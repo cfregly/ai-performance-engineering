@@ -2200,6 +2200,7 @@ ENTRIES["ch09"] = chapter_entry(
         "`inline_ptx_example.cu` demonstrates how to wrap tcgen05 intrinsics safely with architecture guards.",
         "`requirements.txt` includes the shared source pins for PyTorch 2.14.1 and Triton 3.8.0. Current Linux x86-64 CPython 3.12 installs consume `requirements_torch2141_linux_x86_64.lock`.",
         "`optimized_cublaslt_gemm_fp4` is intentionally capability-gated: if cuBLASLt cannot provide the native block-scaled NVFP4 heuristic, the benchmark reports a clean skip instead of silently falling back to a different FP4 mode.",
+        "The FP4, FP8, and FP16 cuBLASLt performance references are retired pending matched runs with fixed heuristic selection.",
     ],
     trailing_sections=[FAST_CU_RELATED_SECTION],
 )
@@ -2504,7 +2505,7 @@ ENTRIES["ch12"] = chapter_entry(
                 | `kernel_fusion` | `1.776 ms` | `0.654 ms` | `2.72x` | fewer launches through fused graph-friendly execution |
                 | `work_queue` | `2.100 ms` | `0.442 ms` | `4.75x` | GPU-resident work queue path |
 
-                Result status: the earlier `cuda_graphs` result is retired because this revision changes its measured workload and verification contract. Remeasure the repaired pair before publishing another result.
+                The earlier `cuda_graphs` and `cuda_graphs_router` results are retired. Remeasure the graph paths with verification that each measured replay writes a fresh output.
 
                 This chapter is useful because it separates "graphs help" from "graphs help on a workload that is actually stable enough to benefit." The work-queue target also keeps the chapter from being only about graph replay."""
             ),
@@ -2671,7 +2672,9 @@ ENTRIES["ch13"] = chapter_entry(
                 | Both weight tensors | `(0.001, 0.00075)` | `0.000534058` |
                 | Both bias tensors | `(0.001, 0.00005)` | `0.000041008` |
 
-                The frozen map passed all holdouts and independently rejected zeroed and localized corrupted copies of all five outputs. These bounds apply to this TE 2.18 workload and establish numerical verification only; they do not establish a speedup."""
+                The frozen map passed all holdouts and independently rejected zeroed and localized corrupted copies of all five outputs. These bounds apply to this TE 2.18 workload.
+
+                The earlier `training_speed`, `quantization`, `fp4_perchannel`, `fp8_perchannel`, `torchao_quantization`, and `precisionmixed` results are retired pending matched B200 output checks. The training check includes every model parameter and optimizer state."""
             ),
         ),
         MarkdownSection(
@@ -2826,12 +2829,11 @@ ENTRIES["ch14"] = chapter_entry(
 
                 | Target | Baseline | Optimized | Measured delta | What changed |
                 | --- | ---: | ---: | ---: | --- |
-                | `model_compile_reduced_precision` | `29.873 ms` | `7.978 ms` | `3.74x` | eager reduced precision vs reduced precision + `torch.compile` |
                 | `triton_persistent` | `0.830 ms` | `0.086 ms` | `9.68x` | persistent Triton kernel scheduling |
 
-                Result status: the earlier `regional_triton` result is retired because this revision changes its measured workload and full-output contract. Remeasure the repaired pair before publishing another result.
+                The earlier `regional_triton` result is retired because its measured workload and full-output contract changed. The eager and compiled `model_compile_reduced_precision` paths need matched B200 logits to establish a valid tolerance before reporting another speedup.
 
-                These are chapter-level proof points, not vendor peak numbers. The chapter is most useful when you separate "compiler removes Python/graph overhead" from "kernel schedule removes memory-movement overhead." """
+                Use the Triton result to study how the persistent schedule changes memory movement on this workload."""
             ),
         ),
         MarkdownSection(
@@ -2841,7 +2843,6 @@ ENTRIES["ch14"] = chapter_entry(
                 Use the same benchmark targets with deep-dive profiling when you want launch-count and kernel-attribution evidence instead of only the wall-clock delta:
 
                 ```bash
-                python -m cli.aisp bench run --targets ch14:model_compile_reduced_precision --profile deep_dive --single-gpu
                 python -m cli.aisp bench run --targets ch14:regional_triton --profile deep_dive --single-gpu
                 python -m cli.aisp bench run --targets ch14:triton_persistent --profile deep_dive --single-gpu
                 ```
@@ -2881,7 +2882,7 @@ ENTRIES["ch14"] = chapter_entry(
         ("`compare.py`, `requirements.txt`, `expectations_{hardware_key}.json`, `train.py`, `transformer.py`", "Harness entry plus model definitions and dependency pins."),
     ],
     validation=[
-        "`python -m cli.aisp bench run --targets ch14:model_compile_reduced_precision --profile minimal` produces compile-time summaries followed by steady-state throughput gains vs an eager baseline running the same reduced-precision model.",
+        "The reduced-precision compile target compares eager and compiled execution of the same model. Its speedup awaits an output policy verified on B200.",
         "`python -m ch14.triton_tma_blackwell --validate` compares Triton and CUDA outputs to double-check TMA scheduling logic.",
         "`python -m ch14.compare --examples attention_eager_sdpa` shows the fused SDPA path reducing kernel launch count without changing accuracy.",
     ],
@@ -2889,7 +2890,7 @@ ENTRIES["ch14"] = chapter_entry(
         "`inspect_compiled_code.py` dumps Triton/PTX/Graph captures for any target; edit the helper to introspect new workloads.",
         "`requirements.txt` includes the shared `requirements_latest.txt` pins for stable PyTorch and Triton wheels aligned with the CUDA 13 toolchain.",
         "For repo-native supporting examples that fill the training hot-path gaps without changing this chapter's primary compile narrative, see `labs/training_hotpath`.",
-        "`cublas_vs_cutlass` is a supplementary comparison pair. Current chapter-native performance claims stay anchored on `model_compile_reduced_precision` and `triton_persistent`. Remeasure `regional_triton` before publishing a replacement result.",
+        "`cublas_vs_cutlass` is a supplementary comparison pair. Remeasure `regional_triton` before publishing a replacement result.",
     ],
     trailing_sections=[FAST_CU_RELATED_SECTION],
 )
@@ -6918,14 +6919,14 @@ ENTRIES["labs/moe_cuda"] = lab_entry(
                 | Target | Baseline | Optimized | Measured delta |
                 | --- | ---: | ---: | ---: |
                 | `decode_attention` | `0.259 ms` | `0.207 ms` | `1.25x` |
-                | `kv_transfer` | `1.224 ms` | `1.085 ms` | `1.13x` |
                 | `kv_transfer_direct` | baseline transfer path | batched direct KV writes | destination-placement + launch-removal variant |
-                | `kv_transfer_graphs` | `1.224 ms` | `0.315 ms` | `3.88x` |
                 | `kv_transfer_direct_graphs` | baseline transfer path | direct KV writes + graph replay | destination + launch-removal variant |
                 | `moe_backend_selection` | `1.747 ms` | `0.308 ms` | `5.67x` |
                 | `router` | `67.265 ms` | `8.674 ms` | `7.75x` |
 
-                Each KV variant uses 32 chunks of 256 tokens and the same 1,024-wide FP16 projection on one GPU. Verification compares the complete destination buffer using the actual input chunks and projection weights. The overlap variant adds stream and event coordination, so its speed depends on whether the copy and compute can overlap enough to recover that cost. The direct variants eliminate the workspace copy and batch the projections. Graph variants replay a captured schedule."""
+                Each KV variant uses 32 chunks of 256 tokens and the same 1,024-wide FP16 projection on one GPU. Verification compares the complete destination buffer using the actual input chunks and projection weights. The overlap variant adds stream and event coordination, so its speed depends on whether the copy and compute can overlap enough to recover that cost. The direct variants eliminate the workspace copy and batch the projections. Graph variants replay a captured schedule.
+
+                The earlier `kv_transfer` and `kv_transfer_graphs` ratios are retired pending measured runs that verify a fresh destination write."""
             ),
         ),
         MarkdownSection(

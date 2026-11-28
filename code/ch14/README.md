@@ -21,18 +21,16 @@ Representative validated results from `artifacts/runs/20260303_163946__bench__pr
 
 | Target | Baseline | Optimized | Measured delta | What changed |
 | --- | ---: | ---: | ---: | --- |
-| `model_compile_reduced_precision` | `29.873 ms` | `7.978 ms` | `3.74x` | eager reduced precision vs reduced precision + `torch.compile` |
 | `triton_persistent` | `0.830 ms` | `0.086 ms` | `9.68x` | persistent Triton kernel scheduling |
 
-Result status: the earlier `regional_triton` result is retired because this revision changes its measured workload and full-output contract. Remeasure the repaired pair before publishing another result.
+The earlier `regional_triton` result is retired because its measured workload and full-output contract changed. The eager and compiled `model_compile_reduced_precision` paths need matched B200 logits to establish a valid tolerance before reporting another speedup.
 
-These are chapter-level proof points, not vendor peak numbers. The chapter is most useful when you separate "compiler removes Python/graph overhead" from "kernel schedule removes memory-movement overhead."
+Use the Triton result to study how the persistent schedule changes memory movement on this workload.
 
 ## Profiler Evidence
 Use the same benchmark targets with deep-dive profiling when you want launch-count and kernel-attribution evidence instead of only the wall-clock delta:
 
 ```bash
-python -m cli.aisp bench run --targets ch14:model_compile_reduced_precision --profile deep_dive --single-gpu
 python -m cli.aisp bench run --targets ch14:regional_triton --profile deep_dive --single-gpu
 python -m cli.aisp bench run --targets ch14:triton_persistent --profile deep_dive --single-gpu
 ```
@@ -79,7 +77,7 @@ python -m cli.aisp bench run --targets ch14 --profile minimal
 - Expectation baselines live next to each chapter in `expectations_{hardware_key}.json`; refresh with `--update-expectations` after validating new hardware. In portable mode, add `--allow-portable-expectations-update` to write expectation files explicitly.
 
 ## Validation Checklist
-- `python -m cli.aisp bench run --targets ch14:model_compile_reduced_precision --profile minimal` produces compile-time summaries followed by steady-state throughput gains vs an eager baseline running the same reduced-precision model.
+- The reduced-precision compile target compares eager and compiled execution of the same model. Its speedup awaits an output policy verified on B200.
 - `python -m ch14.triton_tma_blackwell --validate` compares Triton and CUDA outputs to double-check TMA scheduling logic.
 - `python -m ch14.compare --examples attention_eager_sdpa` shows the fused SDPA path reducing kernel launch count without changing accuracy.
 
@@ -87,7 +85,7 @@ python -m cli.aisp bench run --targets ch14 --profile minimal
 - `inspect_compiled_code.py` dumps Triton/PTX/Graph captures for any target; edit the helper to introspect new workloads.
 - `requirements.txt` includes the shared `requirements_latest.txt` pins for stable PyTorch and Triton wheels aligned with the CUDA 13 toolchain.
 - For repo-native supporting examples that fill the training hot-path gaps without changing this chapter's primary compile narrative, see `labs/training_hotpath`.
-- `cublas_vs_cutlass` is a supplementary comparison pair. Current chapter-native performance claims stay anchored on `model_compile_reduced_precision` and `triton_persistent`. Remeasure `regional_triton` before publishing a replacement result.
+- `cublas_vs_cutlass` is a supplementary comparison pair. Remeasure `regional_triton` before publishing a replacement result.
 
 ## Related fast.cu experiments
 

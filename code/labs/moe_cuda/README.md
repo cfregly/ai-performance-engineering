@@ -23,14 +23,14 @@ Representative strict result from `artifacts/runs/20260302_full_strict_chapter_l
 | Target | Baseline | Optimized | Measured delta |
 | --- | ---: | ---: | ---: |
 | `decode_attention` | `0.259 ms` | `0.207 ms` | `1.25x` |
-| `kv_transfer` | `1.224 ms` | `1.085 ms` | `1.13x` |
 | `kv_transfer_direct` | baseline transfer path | batched direct KV writes | destination-placement + launch-removal variant |
-| `kv_transfer_graphs` | `1.224 ms` | `0.315 ms` | `3.88x` |
 | `kv_transfer_direct_graphs` | baseline transfer path | direct KV writes + graph replay | destination + launch-removal variant |
 | `moe_backend_selection` | `1.747 ms` | `0.308 ms` | `5.67x` |
 | `router` | `67.265 ms` | `8.674 ms` | `7.75x` |
 
 Each KV variant uses 32 chunks of 256 tokens and the same 1,024-wide FP16 projection on one GPU. Verification compares the complete destination buffer using the actual input chunks and projection weights. The overlap variant adds stream and event coordination, so its speed depends on whether the copy and compute can overlap enough to recover that cost. The direct variants eliminate the workspace copy and batch the projections. Graph variants replay a captured schedule.
+
+The earlier `kv_transfer` and `kv_transfer_graphs` ratios are retired pending measured runs that verify a fresh destination write.
 
 ## Profiler Evidence
 ```bash

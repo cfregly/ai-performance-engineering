@@ -54,68 +54,6 @@
       },
       "type": "python"
     },
-    "cublaslt_gemm_fp16_cuda": {
-      "example": "cublaslt_gemm_fp16_cuda",
-      "metadata": {
-        "best_optimization": "optimized_cublaslt_gemm_fp16",
-        "best_optimization_file": "optimized_cublaslt_gemm_fp16.cu",
-        "best_optimization_speedup": 145.35882724022952,
-        "best_optimization_technique": "optimized_cublaslt_gemm_fp16",
-        "best_optimization_time_ms": 0.011096333333333333,
-        "optimization_goal": "speed"
-      },
-      "metrics": {
-        "baseline_p75_ms": 1.61295,
-        "baseline_p90_ms": 1.61295,
-        "baseline_time_ms": 1.61295,
-        "best_optimized_p75_ms": 0.011097,
-        "best_optimized_p90_ms": 0.011097,
-        "best_optimized_speedup": 145.35882724022952,
-        "best_optimized_time_ms": 0.011096333333333333,
-        "best_speedup": 145.35882724022952,
-        "is_regression": false
-      },
-      "provenance": {
-        "git_commit": "4fe709b0cf0876851d645e87c589d44dc5a59a91",
-        "hardware_key": "2x_b200",
-        "iterations": 20,
-        "profile_name": "none",
-        "timestamp": "2026-01-03T06:06:44.601207",
-        "warmup_iterations": 5
-      },
-      "type": "cuda"
-    },
-    "cublaslt_gemm_fp4_cuda": {
-      "example": "cublaslt_gemm_fp4_cuda",
-      "metadata": {
-        "best_optimization": "optimized_cublaslt_gemm_fp4",
-        "best_optimization_file": "optimized_cublaslt_gemm_fp4.cu",
-        "best_optimization_speedup": 528.9741303254817,
-        "best_optimization_technique": "optimized_cublaslt_gemm_fp4",
-        "best_optimization_time_ms": 0.028110133333333332,
-        "optimization_goal": "speed"
-      },
-      "metrics": {
-        "baseline_p75_ms": 14.8697,
-        "baseline_p90_ms": 14.8697,
-        "baseline_time_ms": 14.869533333333333,
-        "best_optimized_p75_ms": 0.0281188,
-        "best_optimized_p90_ms": 0.0281188,
-        "best_optimized_speedup": 528.9741303254817,
-        "best_optimized_time_ms": 0.028110133333333332,
-        "best_speedup": 528.9741303254817,
-        "is_regression": false
-      },
-      "provenance": {
-        "git_commit": "4fe709b0cf0876851d645e87c589d44dc5a59a91",
-        "hardware_key": "2x_b200",
-        "iterations": 20,
-        "profile_name": "none",
-        "timestamp": "2026-01-03T06:07:23.472124",
-        "warmup_iterations": 5
-      },
-      "type": "cuda"
-    },
     "cutlass_gemm_fp4_perchannel_cuda": {
       "example": "cutlass_gemm_fp4_perchannel",
       "metadata": {
@@ -143,37 +81,6 @@
         "iterations": 20,
         "profile_name": "none",
         "timestamp": "2026-01-03T06:06:06.506803",
-        "warmup_iterations": 5
-      },
-      "type": "cuda"
-    },
-    "cublaslt_gemm_fp8_cuda": {
-      "example": "cublaslt_gemm_fp8_cuda",
-      "metadata": {
-        "best_optimization": "optimized_cublaslt_gemm_fp8",
-        "best_optimization_file": "optimized_cublaslt_gemm_fp8.cu",
-        "best_optimization_speedup": 276.75242197742324,
-        "best_optimization_technique": "optimized_cublaslt_gemm_fp8",
-        "best_optimization_time_ms": 0.046986400000000005,
-        "optimization_goal": "speed"
-      },
-      "metrics": {
-        "baseline_p75_ms": 13.0036,
-        "baseline_p90_ms": 13.0036,
-        "baseline_time_ms": 13.0036,
-        "best_optimized_p75_ms": 0.0469796,
-        "best_optimized_p90_ms": 0.0469796,
-        "best_optimized_speedup": 276.75242197742324,
-        "best_optimized_time_ms": 0.046986400000000005,
-        "best_speedup": 276.75242197742324,
-        "is_regression": false
-      },
-      "provenance": {
-        "git_commit": "4fe709b0cf0876851d645e87c589d44dc5a59a91",
-        "hardware_key": "2x_b200",
-        "iterations": 20,
-        "profile_name": "none",
-        "timestamp": "2026-01-03T06:07:04.198911",
         "warmup_iterations": 5
       },
       "type": "cuda"

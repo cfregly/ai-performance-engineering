@@ -45,7 +45,9 @@ The TE 2.18 pair now verifies its captured prediction and every post-step parame
 | Both weight tensors | `(0.001, 0.00075)` | `0.000534058` |
 | Both bias tensors | `(0.001, 0.00005)` | `0.000041008` |
 
-The frozen map passed all holdouts and independently rejected zeroed and localized corrupted copies of all five outputs. These bounds apply to this TE 2.18 workload and establish numerical verification only; they do not establish a speedup.
+The frozen map passed all holdouts and independently rejected zeroed and localized corrupted copies of all five outputs. These bounds apply to this TE 2.18 workload.
+
+The earlier `training_speed`, `quantization`, `fp4_perchannel`, `fp8_perchannel`, `torchao_quantization`, and `precisionmixed` results are retired pending matched B200 output checks. The training check includes every model parameter and optimizer state.
 
 ## Matched Batch Controls
 `precisionfp8_te` keeps batch size 256 as its default workload. Omitting a target override preserves that default for both the eager FP16 baseline and eager Transformer Engine FP8 candidate:

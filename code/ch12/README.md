@@ -37,7 +37,7 @@ Representative validated results from `artifacts/runs/20260303_163946__bench__pr
 | `kernel_fusion` | `1.776 ms` | `0.654 ms` | `2.72x` | fewer launches through fused graph-friendly execution |
 | `work_queue` | `2.100 ms` | `0.442 ms` | `4.75x` | GPU-resident work queue path |
 
-Result status: the earlier `cuda_graphs` result is retired because this revision changes its measured workload and verification contract. Remeasure the repaired pair before publishing another result.
+The earlier `cuda_graphs` and `cuda_graphs_router` results are retired. Remeasure the graph paths with verification that each measured replay writes a fresh output.
 
 This chapter is useful because it separates "graphs help" from "graphs help on a workload that is actually stable enough to benefit." The work-queue target also keeps the chapter from being only about graph replay.
 

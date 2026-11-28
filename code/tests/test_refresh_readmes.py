@@ -228,17 +228,23 @@ def test_all_generator_readmes_match_generated_content() -> None:
 
 def test_superseded_results_are_not_published_in_generated_readmes() -> None:
     retired_rows = {
-        "ch05": "| `storage_cpu` | `111.652 ms` | `53.898 ms` | `2.07x` |",
-        "ch06": "| `attention_ilp` | `140.603 ms` | `0.529 ms` | `265.82x` |",
-        "ch10": "| `cluster_group_single_cta` | `2.203 ms` | `0.031 ms` | `71.42x` |",
-        "ch12": "| `cuda_graphs` | `529.532 ms` | `125.874 ms` | `4.21x` |",
-        "ch14": "| `regional_triton` | `1.944 ms` | `0.863 ms` | `2.25x` |",
+        "ch05": ("| `storage_cpu` | `111.652 ms` | `53.898 ms` | `2.07x` |",),
+        "ch06": ("| `attention_ilp` | `140.603 ms` | `0.529 ms` | `265.82x` |",),
+        "ch10": ("| `cluster_group_single_cta` | `2.203 ms` | `0.031 ms` | `71.42x` |",),
+        "ch12": ("| `cuda_graphs` | `529.532 ms` | `125.874 ms` | `4.21x` |",),
+        "ch14": (
+            "| `regional_triton` | `1.944 ms` | `0.863 ms` | `2.25x` |",
+            "| `model_compile_reduced_precision` | `29.873 ms` | `7.978 ms` | `3.74x` |",
+        ),
+        "labs/moe_cuda": (
+            "| `kv_transfer` | `1.224 ms` | `1.085 ms` | `1.13x` |",
+            "| `kv_transfer_graphs` | `1.224 ms` | `0.315 ms` | `3.88x` |",
+        ),
     }
-    for slug, retired_row in retired_rows.items():
+    for slug, rows in retired_rows.items():
         markdown = _format_markdown(ENTRIES[slug])
-        assert retired_row not in markdown
-        assert "Result status:" in markdown
-        assert "Remeasure the repaired pair before publishing another result." in markdown
+        assert all(row not in markdown for row in rows)
+        assert "retired" in markdown
 
     status_notes = {
         "ch03": "the earlier `rack_prep` expectation is retired",
@@ -256,13 +262,23 @@ def test_changed_workload_expectations_are_retired_across_hardware_profiles() ->
     retired_keys = {
         "ch03": {"rack_prep"},
         "ch04": {"bandwidth_benchmark_suite_multigpu", "nvlink_multigpu"},
-        "ch09": {"cublaslt_gemm_cuda"},
+        "ch09": {
+            "cublaslt_gemm_cuda", "cublaslt_gemm_fp4_cuda",
+            "cublaslt_gemm_fp8_cuda", "cublaslt_gemm_fp16_cuda",
+        },
         "ch11": {
             "warp_specialized_multistream_cuda",
             "warp_specialized_two_pipelines_driver_cuda",
         },
+        "ch12": {"cuda_graphs_router"},
+        "ch13": {
+            "training_speed", "quantization", "fp4_perchannel", "fp8_perchannel",
+            "torchao_quantization", "precisionmixed",
+        },
+        "ch14": {"sliding_window", "model_compile_reduced_precision"},
         "ch18": {"vllm_decode_graphs"},
         "ch19": {"kv_prefetch_overlap_cuda"},
+        "labs/moe_cuda": {"kv_transfer", "kv_transfer_graphs"},
     }
     for chapter, keys in retired_keys.items():
         expectation_paths = sorted((REPO_ROOT / chapter).glob("expectations_*.json"))
