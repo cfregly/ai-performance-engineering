@@ -238,14 +238,14 @@ def test_w2_072_bucketed_loop_uses_vllm_016_params_keyword(monkeypatch) -> None:
 
 def test_w2_073_d2h_copies_complete_before_cpu_dequantization() -> None:
     source = _source("ch19/baseline_dynamic_quantized_cache.py")
-    finalize = source.split("def _finalize_quantized_output", maxsplit=1)[1].split(
-        "def benchmark_fn",
+    finalize = source.split("def _dequantize_output", maxsplit=1)[1].split(
+        "def _finalize_quantized_output",
         maxsplit=1,
     )[0]
 
-    scale_copy = finalize.index("scale_cpu.copy_(self._last_scale")
-    packed_copy = finalize.index("packed_view.copy_(self._last_packed_dst")
+    scale_copy = finalize.index("scale_cpu.copy_(scale")
+    packed_copy = finalize.index("packed_view.copy_(packed")
     synchronize = finalize.index("torch.cuda.current_stream(self.device).synchronize()")
-    cpu_dequant = finalize.index("dequantized.copy_(packed_cpu.view(torch.int8))")
+    cpu_dequant = finalize.index("dequantized.copy_(packed_view.view(torch.int8))")
     assert scale_copy < synchronize
     assert packed_copy < synchronize < cpu_dequant

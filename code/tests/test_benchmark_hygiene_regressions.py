@@ -1312,7 +1312,7 @@ def test_ch19_dynamic_quantized_cache_reuses_int8_source_buffer() -> None:
         "class BaselineDynamicQuantizedCacheBenchmark",
         maxsplit=1,
     )[0]
-    finalize_section = source.split("def _finalize_quantized_output", maxsplit=1)[1].split(
+    finalize_section = source.split("def _dequantize_output", maxsplit=1)[1].split(
         "def benchmark_fn",
         maxsplit=1,
     )[0]
@@ -1349,12 +1349,10 @@ def test_ch19_dynamic_quantized_cache_reuses_int8_source_buffer() -> None:
     assert "return self._empty_iteration_result" in benchmark_section
     assert "return {}" not in benchmark_section
     assert "dequantized = self._dequantized_cpu" in finalize_section
-    assert "scale_cpu.copy_(self._last_scale" in finalize_section
-    assert "packed_view = packed_cpu" in finalize_section
-    assert "packed_view.copy_(self._last_packed_dst" in finalize_section
-    assert "packed_view = packed_cpu[..., :_FP6_PACKED_LAST_DIM]" in finalize_section
-    assert "packed_view = packed_cpu[..., :_FP4_PACKED_LAST_DIM]" in finalize_section
-    assert "dequantized.copy_(packed_cpu.view(torch.int8))" in finalize_section
+    assert "scale_cpu.copy_(scale" in finalize_section
+    assert "packed_view.copy_(packed" in finalize_section
+    assert "packed_view = packed_cpu[..., :packed.shape[-1]]" in finalize_section
+    assert "dequantized.copy_(packed_view.view(torch.int8))" in finalize_section
     assert "self._error_total += error" in finalize_section
     assert "self._error_count += 1" in finalize_section
     assert "torch.empty_like(self._reference_cache_cpu)" not in finalize_section

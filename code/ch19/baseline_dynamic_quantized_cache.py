@@ -31,6 +31,12 @@ _FP4_PACKED_LAST_DIM = _CACHE_LAST_DIM // 2
 _FP6_PACKED_LAST_DIM = (_CACHE_LAST_DIM // 4) * 3
 
 
+def _cache_error_bound(bits: int) -> float:
+    # The tanh input is bounded by one. Add FP32 rounding to half a
+    # round-to-nearest quantization step.
+    return 0.5 / ((1 << (bits - 1)) - 1) + 4 * torch.finfo(torch.float32).eps
+
+
 def _coalesce_repeated_bits(schedule_bits: List[int]) -> List[int]:
     """Collapse consecutive same-width refreshes into one physical copy."""
     coalesced: List[int] = []
@@ -117,7 +123,7 @@ class _DynamicQuantizedCacheBenchmark(VerificationPayloadMixin, BaseBenchmark):
         )
         self.coalesce_repeated_bits = coalesce_repeated_bits
         self.use_fp32_baseline = use_fp32_baseline
-        self._verification_input = torch.tensor(_CACHE_SHAPE, dtype=torch.int32)
+        self.input_jitter_bounds = {"cache": (-1.0, 1.0)}
         self._cache_numel = _CACHE_SHAPE[0] * _CACHE_SHAPE[1] * _CACHE_SHAPE[2]
         self.output: Optional[torch.Tensor] = None
         self._reference_cache: Optional[torch.Tensor] = None
@@ -163,10 +169,10 @@ class _DynamicQuantizedCacheBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._quant_scratch = torch.randn(*_CACHE_SHAPE, device=self.device, dtype=torch.float32)
         self._reference_cache = torch.empty_like(self._quant_scratch)
         self._refresh_reference_cache()
-        self._reference_cache_cpu = self._reference_cache.detach().cpu()
         if self.use_fp32_baseline:
             self._fp32_active = torch.empty_like(self._reference_cache)
         else:
+            self._reference_cache_cpu = self._reference_cache.detach().cpu()
             self._quantized_int8_src = torch.empty_like(self._reference_cache, dtype=torch.int8)
             self._packed_int6_src = torch.empty(
                 self._reference_cache.shape[:-1] + (_FP6_PACKED_LAST_DIM,),
@@ -252,6 +258,50 @@ class _DynamicQuantizedCacheBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._quant_scratch.round_().clamp_(-8, 7)
         _pack_int4(self._quant_scratch.to(torch.int16), self._packed_int4_src)
 
+    def refresh_verification_inputs(self) -> None:
+        if self.use_fp32_baseline:
+            return
+        if self._reference_cache_cpu is None:
+            raise RuntimeError("The logical cache input is unavailable")
+        with torch.inference_mode():
+            self._reference_cache = self._reference_cache_cpu.to(self.device)
+            self._quant_scratch = torch.empty_like(self._reference_cache)
+            try:
+                self._prepare_quantized_sources()
+            finally:
+                self._reference_cache = None
+                self._quant_scratch = None
+
+    def _packed_buffers(self) -> list[tuple[int, torch.Tensor, torch.Tensor, torch.Tensor, int]]:
+        # INT8 excludes -128 and INT4 excludes -8. A zero INT6 group
+        # decodes to four excluded -32 values.
+        buffers = (
+            (8, self._quantized_int8_src, self._packed_dst_int8, self._scale8_src, 0x80),
+            (6, self._packed_int6_src, self._packed_dst_int6, self._scale6_src, 0),
+            (4, self._packed_int4_src, self._packed_dst_int4, self._scale4_src, 0x88),
+        )
+        refreshes = []
+        for bits, source, destination, scale, poison in buffers:
+            if bits not in self._refresh_schedule_bits:
+                continue
+            if source is None or destination is None or scale is None:
+                raise RuntimeError(f"INT{bits} cache buffers are unavailable")
+            refreshes.append((bits, source.view(torch.uint8), destination, scale, poison))
+        return refreshes
+
+    def prepare_timed_iteration(self) -> None:
+        self.output = None
+        self._last_packed_dst = None
+        self._last_scale = None
+        with torch.inference_mode():
+            if self.use_fp32_baseline:
+                if self._fp32_active is None:
+                    raise RuntimeError("The FP32 cache destination is unavailable")
+                self._fp32_active.fill_(float("nan"))
+            else:
+                for _, _, destination, _, poison in self._packed_buffers():
+                    destination.fill_(poison)
+
     def _non_adaptive_cache_update(self) -> float:
         """Baseline: refresh the full cache in FP32 each step."""
         if self._reference_cache is None or self._fp32_active is None:
@@ -291,62 +341,50 @@ class _DynamicQuantizedCacheBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._last_bits = bits
         return 0.0
 
-    def _finalize_quantized_output(self) -> None:
+    def _dequantize_output(self, bits: int, packed: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
         if (
-            self.use_fp32_baseline
-            or self._reference_cache_cpu is None
-            or self._last_packed_dst is None
-            or self._last_scale is None
-            or self._packed_dst_bytes_cpu is None
+            self._packed_dst_bytes_cpu is None
             or self._last_scale_cpu is None
             or self._dequantized_cpu is None
         ):
-            return
-        last_bits = self._last_bits
+            raise RuntimeError("Host buffers for the measured cache output are unavailable")
         packed_cpu = self._packed_dst_bytes_cpu
         scale_cpu = self._last_scale_cpu
         dequantized = self._dequantized_cpu
-        scale_cpu.copy_(self._last_scale, non_blocking=scale_cpu.is_pinned())
-        if last_bits == 8:
-            packed_view = packed_cpu
-            packed_view.copy_(self._last_packed_dst, non_blocking=packed_cpu.is_pinned())
-        elif last_bits == 6:
-            packed_view = packed_cpu[..., :_FP6_PACKED_LAST_DIM]
-            packed_view.copy_(
-                self._last_packed_dst,
-                non_blocking=packed_cpu.is_pinned(),
-            )
-        elif last_bits == 4:
-            packed_view = packed_cpu[..., :_FP4_PACKED_LAST_DIM]
-            packed_view.copy_(
-                self._last_packed_dst,
-                non_blocking=packed_cpu.is_pinned(),
-            )
-        else:
-            raise ValueError(f"Unsupported final quantization bits: {last_bits}")
+        packed_view = packed_cpu[..., :packed.shape[-1]]
+        scale_cpu.copy_(scale, non_blocking=scale_cpu.is_pinned())
+        packed_view.copy_(packed, non_blocking=packed_cpu.is_pinned())
 
         # The host dequantizers below read both pinned destinations. A
         # non-blocking D2H copy only makes that safe after its CUDA stream has
         # completed the transfers.
-        torch.cuda.current_stream(self.device).synchronize()
+        if self.device.type == "cuda":
+            torch.cuda.current_stream(self.device).synchronize()
 
-        if last_bits == 8:
-            dequantized.copy_(packed_cpu.view(torch.int8))
+        if bits == 8:
+            dequantized.copy_(packed_view.view(torch.int8))
             dequantized.mul_(scale_cpu)
-        elif last_bits == 6:
+        elif bits == 6:
             _unpack_int6_to_float(
                 packed_view,
                 scale_cpu,
                 dequantized,
             )
-        elif last_bits == 4:
+        elif bits == 4:
             _unpack_int4_to_float(
                 packed_view,
                 scale_cpu,
                 dequantized,
             )
-        self.output = dequantized
-        error = float((self._reference_cache_cpu - dequantized).abs().max().item())
+        else:
+            raise ValueError(f"Unsupported quantization bits: {bits}")
+        return dequantized
+
+    def _finalize_quantized_output(self) -> None:
+        if self._reference_cache_cpu is None or self._last_packed_dst is None or self._last_scale is None:
+            raise RuntimeError("No measured quantized cache refresh completed")
+        self.output = self._dequantize_output(self._last_bits, self._last_packed_dst, self._last_scale)
+        error = float((self._reference_cache_cpu - self.output).abs().max().item())
         self._error_total += error
         self._error_count += 1
 
@@ -389,12 +427,36 @@ class _DynamicQuantizedCacheBenchmark(VerificationPayloadMixin, BaseBenchmark):
 
     def capture_verification_payload(self) -> None:
         self.finalize_iteration_metrics()
+        if self.use_fp32_baseline:
+            cache = self._reference_cache
+            output = self.output
+            if cache is None or output is None or not torch.equal(cache, output):
+                raise RuntimeError("The measured FP32 refresh did not copy the full cache")
+        else:
+            cache = self._reference_cache_cpu
+            if (
+                cache is None
+                or self._last_packed_dst is None
+                or self._last_scale is None
+                or self._last_bits != self._refresh_schedule_bits[-1]
+            ):
+                raise RuntimeError("The final quantized cache refresh did not complete")
+            for bits, source, destination, scale, _ in self._packed_buffers():
+                if not torch.equal(source, destination):
+                    raise RuntimeError(f"The measured INT{bits} refresh did not copy the full cache")
+                if bits != self._last_bits:
+                    decoded = self._dequantize_output(bits, destination, scale)
+                    if not torch.allclose(cache, decoded, rtol=0, atol=_cache_error_bound(bits)):
+                        raise RuntimeError(f"The measured INT{bits} cache does not match the logical input")
+            output = self._dequantize_output(self._last_bits, self._last_packed_dst, self._last_scale)
+            if not torch.allclose(cache, output, rtol=0, atol=_cache_error_bound(self._last_bits)):
+                raise RuntimeError(f"The measured INT{self._last_bits} cache does not match the logical input")
         self._set_verification_payload(
-            inputs={"cache_shape": self._verification_input},
-            output=self.output if self.output is not None else self._reference_cache_cpu,
+            inputs={"cache": cache},
+            output=output,
             batch_size=_CACHE_SHAPE[0],
             parameter_count=0,
-            output_tolerance=(0.05, 0.5),
+            output_tolerance=(0.0, _cache_error_bound(4)),
         )
 
     def teardown(self) -> None:
