@@ -25,6 +25,11 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from core.benchmark.skip_reason import (
+    TORCHRUN_SKIP_EXIT_CODE,
+    extract_benchmark_skip_reason,
+    torchrun_skip_record,
+)
 from core.harness.backend_policy import BackendPolicyName, apply_backend_policy
 from core.harness.torchrun_runtime_provenance import emit_torchrun_runtime_provenance
 from core.utils.python_entrypoints import temporary_sys_path
@@ -228,4 +233,12 @@ def main(argv: list[str] | None = None) -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except RuntimeError as exc:
+        reason = extract_benchmark_skip_reason(str(exc).splitlines()[:1])
+        if reason is None:
+            raise
+        record = torchrun_skip_record(_parse_int_env("RANK") or 0, reason)
+        os.write(sys.stdout.fileno(), (record + "\n").encode())
+        raise SystemExit(TORCHRUN_SKIP_EXIT_CODE) from None

@@ -187,16 +187,13 @@ def test_profile_env_overrides_merge_into_profiler_env() -> None:
     [BaselineAutogradStandardBenchmark, OptimizedAutogradCompiledBenchmark],
     ids=["baseline", "optimized"],
 )
-def test_autograd_standard_verification_payload_uses_float_output(factory) -> None:
+def test_autograd_standard_cannot_verify_predictions_without_a_training_update(factory) -> None:
     bench = factory()
     bench.inputs = torch.randn(2, 4, dtype=torch.float16)
     bench.targets = torch.randn(2, 4, dtype=torch.float16)
     bench.output = torch.randn(2, 4, dtype=torch.float16)
-    # setup() preallocates this transport buffer; keep the focused fixture's
-    # lifecycle equivalent while avoiding model and optimizer setup.
     bench._verify_output_buffer = torch.empty_like(bench.output, dtype=torch.float32)
-    bench.capture_verification_payload()
-
-    verify_output = bench.get_verify_output()
-
-    assert verify_output.dtype == torch.float32
+    with pytest.raises(RuntimeError, match="requires initialized training state"):
+        bench.capture_verification_payload()
+    with pytest.raises(RuntimeError, match="complete measured autograd update is unavailable"):
+        bench.get_verify_output()

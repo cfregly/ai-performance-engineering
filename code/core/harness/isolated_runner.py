@@ -237,7 +237,7 @@ def run_benchmark(input_data: Dict[str, Any]) -> Dict[str, Any]:
     """Run benchmark and return results in harness-expected format."""
     import importlib.util
     from core.benchmark.wrapper_utils import attach_benchmark_metadata
-    from core.harness.verify_output_codec import serialize_verify_tensor
+    from core.harness.verify_output_codec import serialize_verify_tensor, snapshot_verify_output
     
     def _execute() -> Dict[str, Any]:
         """Execute a single benchmark inside an isolated subprocess.
@@ -353,31 +353,15 @@ def run_benchmark(input_data: Dict[str, Any]) -> Dict[str, Any]:
                 if capture_state["captured"]:
                     return
                 try:
-                    verify_output_obj = benchmark.get_verify_output()
+                    verify_output_obj = getattr(benchmark, "_thread_verify_output", None)
+                    if verify_output_obj is None:
+                        verify_output_obj = snapshot_verify_output(benchmark.get_verify_output())
+                    capture_state["verify_output"] = verify_output_obj
                     output_tol_obj = benchmark.get_output_tolerance()
                     from core.benchmark.verification import get_output_tolerances
 
                     output_tolerances_obj = get_output_tolerances(benchmark)
                     signature_obj = benchmark.get_input_signature()
-
-                    import torch  # local import after module load
-
-                    if isinstance(verify_output_obj, torch.Tensor):
-                        capture_state["verify_output"] = verify_output_obj.detach().cpu().clone()
-                    elif isinstance(verify_output_obj, dict):
-                        tensor_map: Dict[str, torch.Tensor] = {}
-                        for name, tensor in verify_output_obj.items():
-                            if not isinstance(tensor, torch.Tensor):
-                                raise TypeError(
-                                    f"verify_output['{name}'] must be a torch.Tensor, got {type(tensor)}"
-                                )
-                            tensor_map[name] = tensor.detach().cpu().clone()
-                        capture_state["verify_output"] = tensor_map
-                    else:
-                        raise TypeError(
-                            "get_verify_output() must return torch.Tensor or Dict[str, torch.Tensor], "
-                            f"got {type(verify_output_obj)}"
-                        )
 
                     output_names = (
                         {"output"}

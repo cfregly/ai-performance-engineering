@@ -58,7 +58,7 @@ from core.benchmark.evaluation_provenance import (
     finalize_evaluation as finalize_evaluation_provenance,
     start_evaluation,
 )
-from core.benchmark.skip_reason import extract_benchmark_skip_reason
+from core.benchmark.skip_reason import extract_benchmark_skip_reason, extract_torchrun_skip_reason
 from core.benchmark.verification import (
     OutputToleranceMap,
     get_output_tolerances,
@@ -72,7 +72,7 @@ from core.harness.device_identity_contract import (
     DeviceIdentityContract,
     build_device_identity_expectation,
 )
-from core.harness.verify_output_codec import deserialize_verify_tensor
+from core.harness.verify_output_codec import deserialize_verify_tensor, snapshot_verify_output
 
 if TYPE_CHECKING:
     from core.benchmark.evaluation_provenance import EvaluationContract
@@ -3067,9 +3067,10 @@ class BenchmarkHarness:
                 stdout, f"torchrun_{spec.name or benchmark.__class__.__name__}", config, stream="stdout"
             )
             if process.returncode != 0:
-                stdout_lines = stdout.splitlines() if stdout else []
                 stderr_lines = [line.strip() for line in (stderr or "").splitlines() if line.strip()]
-                skip_reason = extract_benchmark_skip_reason([*stdout_lines, *stderr_lines])
+                skip_reason = extract_torchrun_skip_reason(
+                    stdout or "", stderr or "", exit_code=process.returncode, used_elastic=sockets_permitted,
+                )
                 if skip_reason:
                     errors.append(f"SKIPPED: {skip_reason}")
                 else:
@@ -3308,10 +3309,9 @@ class BenchmarkHarness:
             # Preserve provided name if the benchmark did not set one
             benchmark.name = name
 
-        # Subprocess verification artifacts belong to exactly one completed
-        # dispatch. Reusing a benchmark instance must never admit a later run
-        # with output, tolerance, or signature data from an earlier child.
+        # Verification snapshots belong to exactly one completed dispatch.
         for transport_attr in (
+            "_thread_verify_output",
             "_subprocess_verify_output",
             "_subprocess_output_tolerance",
             "_subprocess_output_tolerances",
@@ -3816,11 +3816,9 @@ class BenchmarkHarness:
                 print(f"Verification failed: {result.reason}")
         """
         from core.benchmark.verify_runner import VerifyRunner, VerifyConfig
-        from core.benchmark.verification import VerifyResult
-        
-        # Fail early on missing jitter metadata to avoid late surprises.
-        self._validate_jitter_signature(baseline)
-        self._validate_jitter_signature(optimized)
+        if not any(getattr(benchmark, "comparison_unavailable_reason", None) for benchmark in (baseline, optimized)):
+            self._validate_jitter_signature(baseline)
+            self._validate_jitter_signature(optimized)
 
         runner = VerifyRunner()
         config = VerifyConfig(
@@ -5128,6 +5126,9 @@ class BenchmarkHarness:
                     ):
                         benchmark._verification_input_hashes = hash_verification_inputs(
                             benchmark.get_verify_inputs()
+                        )
+                        benchmark._thread_verify_output = snapshot_verify_output(
+                            benchmark.get_verify_output()
                         )
 
                     # Capture benchmark-specific metrics before teardown mutates benchmark state.

@@ -130,6 +130,77 @@ def test_public_compare_benchmarks_returns_verified_real_cpu_results() -> None:
     assert optimized.benchmark_calls > 5
 
 
+def test_threaded_comparison_retains_training_outputs_before_teardown() -> None:
+    class TrainingBenchmark(_CpuComparisonBenchmark):
+        def __init__(self, update_offset: float):
+            super().__init__()
+            self.update_offset = update_offset
+            self.updated_parameters = None
+
+        def benchmark_fn(self):
+            output = super().benchmark_fn()
+            self.updated_parameters = output * 3 + self.update_offset
+            return output
+
+        def get_verify_output(self):
+            if self.updated_parameters is None:
+                return super().get_verify_output()
+            return {
+                "predictions": super().get_verify_output(),
+                "updated_parameters": self.updated_parameters,
+            }
+
+        def teardown(self):
+            self.updated_parameters.zero_()
+            self.updated_parameters = None
+
+    baseline = TrainingBenchmark(0.0)
+    optimized = TrainingBenchmark(1.0)
+    with pytest.raises(VerifiedComparisonError, match="output_mismatch"):
+        compare_benchmarks(baseline, optimized, harness=_cpu_harness())
+    assert baseline.updated_parameters is optimized.updated_parameters is None
+    assert baseline._thread_verify_output["updated_parameters"][1] == 6.0
+    assert optimized._thread_verify_output["updated_parameters"][1] == 7.0
+
+
+@pytest.mark.parametrize(
+    ("baseline_declares", "optimized_declares", "reason"),
+    [(True, True, None), (True, False, "expected_zero_outputs_mismatch"), (False, False, "all zero")],
+)
+def test_public_compare_requires_both_arms_to_declare_an_analytic_zero_field(
+    baseline_declares, optimized_declares, reason,
+) -> None:
+    class BoundaryBenchmark(_CpuComparisonBenchmark):
+        def get_verify_output(self):
+            output = super().get_verify_output()
+            return {"values": output, "boundary_residual": torch.zeros_like(output)}
+
+    baseline = BoundaryBenchmark()
+    optimized = BoundaryBenchmark()
+    if baseline_declares:
+        baseline.verification_expected_zero_outputs = ("boundary_residual",)
+    if optimized_declares:
+        optimized.verification_expected_zero_outputs = ("boundary_residual",)
+    if reason:
+        with pytest.raises(VerifiedComparisonError, match=reason):
+            compare_benchmarks(baseline, optimized, harness=_cpu_harness())
+    else:
+        result = compare_benchmarks(baseline, optimized, harness=_cpu_harness())
+        assert result["verification"]["expected_zero_outputs"] == ["boundary_residual"]
+
+
+def test_harness_verify_reports_a_hold_before_reading_signatures() -> None:
+    class HeldBenchmark(_CpuComparisonBenchmark):
+        comparison_unavailable_reason = "pending matched accuracy calibration"
+
+        def get_input_signature(self):
+            pytest.fail("A held benchmark should not construct verification evidence")
+
+    result = _cpu_harness().verify(_CpuComparisonBenchmark(), HeldBenchmark())
+    assert not result.passed
+    assert "pending matched accuracy calibration" in result.reason
+
+
 def test_public_compare_rejects_different_inputs_with_equal_outputs() -> None:
     baseline = _CpuComparisonBenchmark(square_input_sign=1)
     optimized = _CpuComparisonBenchmark(square_input_sign=-1)
@@ -149,8 +220,10 @@ def test_bare_harness_run_clears_a_previous_measured_input_receipt() -> None:
     optimized = _CpuComparisonBenchmark()
     harness.benchmark_with_manifest(baseline, capture_input_hashes=True)
     assert getattr(baseline, "_verification_input_hashes", None)
+    assert hasattr(baseline, "_thread_verify_output")
 
     baseline_run = harness.benchmark_with_manifest(baseline)
+    assert not hasattr(baseline, "_thread_verify_output")
     optimized_run = harness.benchmark_with_manifest(optimized)
 
     assert not baseline_run.result.errors and not optimized_run.result.errors

@@ -156,26 +156,27 @@ class OptimizedAutogradCompiledBenchmark(VerificationPayloadMixin, BaseBenchmark
     def capture_verification_payload(self) -> None:
         if self.output is None or self._verify_output_buffer is None:
             raise RuntimeError("benchmark_fn() must run before capture_verification_payload()")
+        if self.model is None or self.optimizer is None or self._training_state is None:
+            raise RuntimeError("Autograd verification requires initialized training state")
+        if not self._training_boundary_ready or self.loss is None:
+            raise RuntimeError(
+                "prepare_timed_iteration() and benchmark_fn() must run before verification capture"
+            )
         self._verify_output_buffer.copy_(self.output)
-        verification_inputs = {"input": self.inputs, "targets": self.targets}
-        parameter_count = 0
-        if self.model is not None and self.optimizer is not None and self._training_state is not None:
-            if not self._training_boundary_ready or self.loss is None:
-                raise RuntimeError(
-                    "prepare_timed_iteration() and benchmark_fn() must run before verification capture"
-                )
-            verification_inputs.update(
-                autograd_standard_parameter_inputs(self._training_state)
-            )
-            self._measured_outputs = capture_autograd_standard_update(
-                self.model,
-                self.optimizer,
-                self._training_state,
-                predictions=self._verify_output_buffer,
-                loss=self.loss,
-            )
-            self._measured_outputs["predictions"] = self._verify_output_buffer
-            parameter_count = sum(parameter.numel() for parameter in self.model.parameters())
+        verification_inputs = {
+            "input": self.inputs,
+            "targets": self.targets,
+            **autograd_standard_parameter_inputs(self._training_state),
+        }
+        self._measured_outputs = capture_autograd_standard_update(
+            self.model,
+            self.optimizer,
+            self._training_state,
+            predictions=self._verify_output_buffer,
+            loss=self.loss,
+        )
+        self._measured_outputs["predictions"] = self._verify_output_buffer
+        parameter_count = sum(parameter.numel() for parameter in self.model.parameters())
         self._set_verification_payload(
             inputs=verification_inputs,
             output=self._verify_output_buffer,
@@ -189,8 +190,7 @@ class OptimizedAutogradCompiledBenchmark(VerificationPayloadMixin, BaseBenchmark
             },
             output_tolerance=(0.0, 0.0),
         )
-        if self._training_state is not None:
-            self._training_boundary_ready = False
+        self._training_boundary_ready = False
 
     def _train_step(self, batch: torch.Tensor, target: torch.Tensor, capture_output: bool = False) -> None:
         assert self.model is not None and self.optimizer is not None and self.criterion is not None
@@ -264,10 +264,10 @@ class OptimizedAutogradCompiledBenchmark(VerificationPayloadMixin, BaseBenchmark
             return "Model not initialized"
         return None
 
-    def get_verify_output(self) -> torch.Tensor | dict[str, torch.Tensor]:
+    def get_verify_output(self) -> dict[str, torch.Tensor]:
         """Return the measured logits, loss, gradients, and updated parameters."""
         if self._measured_outputs is None:
-            return super().get_verify_output()
+            raise RuntimeError("The complete measured autograd update is unavailable")
         return {
             name: tensor.detach().clone()
             for name, tensor in self._measured_outputs.items()

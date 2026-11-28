@@ -1,0 +1,38 @@
+"""Only the ranks that actually exit for a capability can skip a torchrun."""
+
+import pytest
+from torch.distributed.elastic.multiprocessing.errors import ChildFailedError, ProcessFailure
+
+from core.benchmark.skip_reason import extract_torchrun_skip_reason, torchrun_skip_record
+
+
+@pytest.mark.parametrize(
+    ("exit_codes", "skip_ranks", "expected"),
+    [
+        ({0: 3}, [0], "requires a second device"),
+        ({0: 3, 1: 3}, [0, 1], "requires a second device"),
+        ({0: 3, 1: 1}, [0], None),
+        ({1: 3}, [0], None),
+        ({0: 1}, [0], None),
+        ({0: 3}, [0, 0], None),
+        ({0: 3}, [], None),
+    ],
+)
+def test_elastic_skip_uses_actual_failed_rank_and_exit_code(exit_codes, skip_ranks, expected):
+    failures = {
+        rank: ProcessFailure(local_rank=rank, pid=rank + 100, exitcode=status, error_file="")
+        for rank, status in exit_codes.items()
+    }
+    elastic_error = ChildFailedError("core.harness.torchrun_wrapper", failures)
+    stderr = "ChildFailedError:\n" + str(elastic_error)
+    stdout = "\n".join([
+        "WARNING: SKIPPED: a line from a different phase",
+        *(torchrun_skip_record(rank, "requires a second device") for rank in skip_ranks),
+    ])
+    assert extract_torchrun_skip_reason(stdout, stderr, exit_code=1, used_elastic=True) == expected
+
+
+def test_single_process_skip_requires_its_exit_code():
+    stdout = torchrun_skip_record(0, "requires a second device")
+    assert extract_torchrun_skip_reason(stdout, "", exit_code=3, used_elastic=False) == "requires a second device"
+    assert extract_torchrun_skip_reason(stdout, "", exit_code=1, used_elastic=False) is None

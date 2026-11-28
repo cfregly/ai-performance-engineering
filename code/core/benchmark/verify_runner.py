@@ -22,7 +22,7 @@ import tempfile
 import time
 import traceback
 import warnings
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -139,6 +139,7 @@ class GoldenOutput:
     input_hashes: Optional[Dict[str, str]] = None
     native_input_hashes: Optional[Dict[str, str]] = None
     native_capture_receipt: Optional[Dict[str, Any]] = None
+    expected_zero_outputs: Tuple[str, ...] = ()
     
     def compute_checksum(self) -> str:
         """Compute checksum of outputs for integrity verification."""
@@ -217,6 +218,14 @@ class GoldenOutputCache:
             native_capture_receipt = data.get("native_capture_receipt")
             if native_capture_receipt is not None and not isinstance(native_capture_receipt, dict):
                 raise TypeError("Golden output cache native_capture_receipt must be a dictionary")
+            expected_zero_outputs = data.get("expected_zero_outputs", ())
+            if not isinstance(expected_zero_outputs, (list, tuple)) or not all(
+                isinstance(name, str) and name
+                for name in expected_zero_outputs
+            ):
+                raise TypeError(
+                    "Golden output cache expected_zero_outputs must be a list of names"
+                )
             golden = GoldenOutput(
                 signature_hash=data["signature_hash"],
                 signature=data.get("signature"),
@@ -233,6 +242,7 @@ class GoldenOutputCache:
                 input_hashes=data.get("input_hashes"),
                 native_input_hashes=data.get("native_input_hashes"),
                 native_capture_receipt=native_capture_receipt,
+                expected_zero_outputs=tuple(expected_zero_outputs),
             )
             if golden.signature_hash != signature_hash or golden.checksum != golden.compute_checksum():
                 raise ValueError("Golden output signature key or checksum does not match")
@@ -262,6 +272,7 @@ class GoldenOutputCache:
             "input_hashes": golden.input_hashes,
             "native_input_hashes": golden.native_input_hashes,
             "native_capture_receipt": golden.native_capture_receipt,
+            "expected_zero_outputs": list(golden.expected_zero_outputs),
         }
         temporary_path: Optional[Path] = None
         try:
@@ -703,6 +714,46 @@ class VerifyRunner:
         
         return outputs
 
+    @staticmethod
+    def _expected_zero_outputs(
+        benchmark: Any,
+        outputs: Mapping[str, torch.Tensor],
+    ) -> Tuple[str, ...]:
+        """Validate an explicit contract for outputs whose correct value is all zero."""
+        declared = getattr(benchmark, "verification_expected_zero_outputs", ())
+        if not isinstance(declared, tuple):
+            raise TypeError(
+                "verification_expected_zero_outputs must be a tuple of output names"
+            )
+        if not all(isinstance(name, str) and name for name in declared):
+            raise TypeError(
+                "verification_expected_zero_outputs must contain nonempty string names"
+            )
+
+        if len(set(declared)) != len(declared):
+            raise ValueError(
+                "verification_expected_zero_outputs must not contain duplicate names"
+            )
+
+        names = tuple(sorted(declared))
+        unknown = sorted(set(names) - set(outputs))
+        if unknown:
+            raise ValueError(
+                "verification_expected_zero_outputs names missing from measured outputs: "
+                f"{unknown}"
+            )
+        for name in names:
+            tensor = outputs[name]
+            if not tensor.is_floating_point():
+                raise TypeError(
+                    f"Expected-zero output {name!r} must be a floating-point tensor"
+                )
+            if tensor.numel() == 0 or bool(torch.count_nonzero(tensor)):
+                raise ValueError(
+                    f"Expected-zero output {name!r} contains nonzero values or is empty"
+                )
+        return names
+
     def _extract_output_for_aliasing(self, benchmark: Any) -> Dict[str, torch.Tensor]:
         """Extract output tensors WITHOUT cloning for aliasing detection.
 
@@ -857,6 +908,7 @@ class VerifyRunner:
         tolerance: Optional[ToleranceSpec] = None,
         output_tolerances: Optional[OutputToleranceMap] = None,
         require_discriminating_tolerance: bool = False,
+        expected_zero_outputs: Collection[str] = (),
     ) -> ComparisonDetails:
         """Compare expected and actual outputs.
         
@@ -866,12 +918,20 @@ class VerifyRunner:
             tolerance: Optional global tolerance override
             output_tolerances: Optional exact-keyed per-output tolerances
             require_discriminating_tolerance: Reject tolerances that admit scaled or erased output
+            expected_zero_outputs: Names explicitly declared to have an exact all-zero result
             
         Returns:
             ComparisonDetails with comparison results
         """
         expected_names = set(expected)
         actual_names = set(actual)
+        expected_zero_names = set(expected_zero_outputs)
+        unknown_expected_zero_names = expected_zero_names - expected_names
+        if unknown_expected_zero_names:
+            raise ValueError(
+                "expected_zero_outputs names missing from expected outputs: "
+                f"{sorted(unknown_expected_zero_names)}"
+            )
         if output_tolerances is not None:
             tolerance_names = set(output_tolerances)
             if tolerance_names != expected_names or tolerance_names != actual_names:
@@ -951,6 +1011,40 @@ class VerifyRunner:
                             tolerance_used=tol,
                             rejection_reason=f"Output {name!r} contains non-finite values",
                         )
+                check_zero_contract = (
+                    name in expected_zero_names or require_discriminating_tolerance
+                )
+                expected_is_zero = (
+                    not bool(torch.count_nonzero(exp_tensor))
+                    if check_zero_contract
+                    else False
+                )
+                actual_is_zero = (
+                    not bool(torch.count_nonzero(act_tensor))
+                    if check_zero_contract
+                    else False
+                )
+                if name in expected_zero_names:
+                    if not expected_is_zero or not actual_is_zero:
+                        return _details(
+                            passed=False,
+                            tolerance_used=tol,
+                            rejection_reason=(
+                                f"Expected-zero output {name!r} contains nonzero values"
+                            ),
+                        )
+                elif (
+                    require_discriminating_tolerance
+                    and expected_is_zero
+                    and actual_is_zero
+                ):
+                    return _details(
+                        passed=False,
+                        tolerance_used=tol,
+                        rejection_reason=(
+                            f"Output {name!r} is all zero without an explicit expected-zero contract"
+                        ),
+                    )
                 if require_discriminating_tolerance and (tol.rtol or tol.atol):
                     low, high = torch.aminmax(exp_tensor)
                     magnitude = max(abs(float(low)), abs(float(high)))
@@ -1031,6 +1125,7 @@ class VerifyRunner:
         tolerance: Union[Tuple[float, float], OutputToleranceMap],
         *,
         require_discriminating_tolerance: bool = False,
+        expected_zero_outputs: Collection[str] = (),
     ) -> ComparisonDetails:
         """Compare already-captured perf-run outputs strictly.
 
@@ -1066,11 +1161,13 @@ class VerifyRunner:
                 actual,
                 output_tolerances=output_tolerances,
                 require_discriminating_tolerance=require_discriminating_tolerance,
+                expected_zero_outputs=expected_zero_outputs,
             )
         tol_spec = ToleranceSpec(rtol=tolerance[0], atol=tolerance[1])
         return self._compare_outputs(
             expected, actual, tol_spec,
             require_discriminating_tolerance=require_discriminating_tolerance,
+            expected_zero_outputs=expected_zero_outputs,
         )
     
     def _run_with_seed(
@@ -1373,6 +1470,19 @@ class VerifyRunner:
 
     def _enforce_skip_policy(self, benchmark: Any) -> None:
         """Allow verification skips only for sanctioned cases."""
+        unavailable_reason = getattr(benchmark, "comparison_unavailable_reason", None)
+        if unavailable_reason is not None:
+            if not isinstance(unavailable_reason, str):
+                raise RuntimeError(
+                    "comparison_unavailable_reason must be a nonempty string"
+                )
+            reason = unavailable_reason.strip()
+            if not reason:
+                raise RuntimeError(
+                    "comparison_unavailable_reason must be a nonempty string"
+                )
+            raise RuntimeError(f"COMPARISON_UNAVAILABLE: {reason}")
+
         cfg = getattr(benchmark, "_config", None) or getattr(benchmark, "config", None)
         multi_gpu_required = bool(
             getattr(cfg, "multi_gpu_required", False)
@@ -1470,7 +1580,25 @@ class VerifyRunner:
             # We check if they're suspiciously identical when they shouldn't be
             
             if not fresh_outputs:
-                return True, "Fresh-input check skipped because the rerun produced no output tensors."
+                return False, "Fresh-input rerun produced no output tensors"
+            if set(fresh_outputs) != set(original_outputs):
+                return False, (
+                    "Fresh-input rerun changed the output structure "
+                    f"from {sorted(original_outputs)} to {sorted(fresh_outputs)}"
+                )
+            try:
+                original_expected_zero_outputs = self._expected_zero_outputs(
+                    benchmark,
+                    original_outputs,
+                )
+                fresh_expected_zero_outputs = self._expected_zero_outputs(
+                    benchmark,
+                    fresh_outputs,
+                )
+            except (TypeError, ValueError) as exc:
+                return False, f"Fresh-input expected-zero contract failed: {exc}"
+            if original_expected_zero_outputs != fresh_expected_zero_outputs:
+                return False, "Fresh-input expected-zero output declarations changed"
             
             # Simple check: if outputs are bitwise identical with different seed,
             # that's suspicious for most algorithms (might be cached)
@@ -1493,9 +1621,9 @@ class VerifyRunner:
             
             return True, None
             
-        except Exception as e:
-            # Fresh input check is advisory, don't fail hard
-            return True, f"Fresh input check warning: {e}"
+        except Exception as exc:
+            detail = str(exc) or type(exc).__name__
+            return False, f"Fresh-input rerun failed: {detail}"
     
     def _run_jitter_check(
         self,
@@ -1553,6 +1681,21 @@ class VerifyRunner:
                 return True, "Jitter check skipped because the benchmark produced no output."
         except (RuntimeError, NotImplementedError) as exc:
             return True, f"Jitter check skipped because the output could not be read: {exc}"
+        expected_zero_outputs: Tuple[str, ...] = ()
+        declared_expected_zero_outputs = getattr(
+            benchmark,
+            "verification_expected_zero_outputs",
+            (),
+        )
+        if declared_expected_zero_outputs != ():
+            try:
+                original_named_outputs = self._extract_output(benchmark)
+                expected_zero_outputs = self._expected_zero_outputs(
+                    benchmark,
+                    original_named_outputs,
+                )
+            except (TypeError, ValueError) as exc:
+                return False, f"Jitter expected-zero contract failed: {exc}"
         
         # Get the input tensor to perturb from declared verification inputs.
         try:
@@ -1713,6 +1856,22 @@ class VerifyRunner:
             # Losing the output contract cannot establish input dependence.
             if perturbed_output is None:
                 return False, "Jitter check failed: output missing after perturbation"
+            perturbed_declaration = getattr(
+                benchmark,
+                "verification_expected_zero_outputs",
+                (),
+            )
+            if expected_zero_outputs or perturbed_declaration != ():
+                try:
+                    perturbed_named_outputs = self._extract_output(benchmark)
+                    perturbed_expected_zero_outputs = self._expected_zero_outputs(
+                        benchmark,
+                        perturbed_named_outputs,
+                    )
+                except (TypeError, ValueError) as exc:
+                    return False, f"Jitter expected-zero contract failed: {exc}"
+                if perturbed_expected_zero_outputs != expected_zero_outputs:
+                    return False, "Jitter expected-zero output declarations changed"
             perturbed_leaves, perturbed_spec = tree_flatten(perturbed_output)
             if original_spec != perturbed_spec:
                 return False, "Jitter check failed: output structure changed after perturbation"
@@ -1892,6 +2051,15 @@ class VerifyRunner:
                     details={"error": "Baseline produced no extractable outputs"},
                     timestamp=datetime.now(),
                 )
+            try:
+                expected_zero_outputs = self._expected_zero_outputs(
+                    baseline,
+                    outputs,
+                )
+            except (TypeError, ValueError) as exc:
+                return VerifyResult.fail(
+                    f"Invalid baseline expected-zero output contract: {exc}"
+                )
 
             if not config.skip_workload_check and not metrics:
                 return VerifyResult(
@@ -1915,6 +2083,7 @@ class VerifyRunner:
                 input_hashes=input_hashes,
                 native_input_hashes=native_input_hashes,
                 native_capture_receipt=native_capture_receipt,
+                expected_zero_outputs=expected_zero_outputs,
             )
             golden.checksum = golden.compute_checksum()
             if self._persist_golden:
@@ -1929,6 +2098,9 @@ class VerifyRunner:
             if self._last_evaluation_provenance is not None:
                 details = dict(details or {})
                 details["evaluation_provenance"] = self._last_evaluation_provenance.model_dump(mode="json")
+            if expected_zero_outputs:
+                details = dict(details or {})
+                details["expected_zero_outputs"] = list(expected_zero_outputs)
 
             return VerifyResult.success(
                 signature_hash=sig_hash,
@@ -2143,6 +2315,47 @@ class VerifyRunner:
             
             if not outputs:
                 return VerifyResult.fail("Optimized produced no extractable outputs")
+            try:
+                expected_zero_outputs = self._expected_zero_outputs(
+                    optimized,
+                    outputs,
+                )
+            except (TypeError, ValueError) as exc:
+                return VerifyResult.fail(
+                    f"Invalid optimized expected-zero output contract: {exc}"
+                )
+            if expected_zero_outputs != golden.expected_zero_outputs:
+                return VerifyResult(
+                    passed=False,
+                    reason=QuarantineReason.OUTPUT_MISMATCH.value,
+                    signature_hash=sig_hash,
+                    details={
+                        "error": (
+                            "Baseline and optimized expected-zero output declarations differ"
+                        ),
+                        "baseline_expected_zero_outputs": list(
+                            golden.expected_zero_outputs
+                        ),
+                        "optimized_expected_zero_outputs": list(
+                            expected_zero_outputs
+                        ),
+                    },
+                    timestamp=datetime.now(),
+                )
+            if expected_zero_outputs and set(expected_zero_outputs) == set(outputs):
+                return VerifyResult(
+                    passed=False,
+                    reason=QuarantineReason.OUTPUT_MISMATCH.value,
+                    signature_hash=sig_hash,
+                    details={
+                        "error": (
+                            "The measured output must include evidence of work beyond "
+                            "the expected-zero tensors"
+                        ),
+                        "expected_zero_outputs": list(expected_zero_outputs),
+                    },
+                    timestamp=datetime.now(),
+                )
             
             # Get tolerance - enforce baseline-bound tolerances
             tolerance = config.tolerance_override
@@ -2212,6 +2425,7 @@ class VerifyRunner:
                 tolerance,
                 output_tolerances=output_tolerances,
                 require_discriminating_tolerance=True,
+                expected_zero_outputs=expected_zero_outputs,
             )
             comparison.baseline_tolerance = baseline_tol
             comparison.optimized_tolerance = optimized_tol
@@ -2252,20 +2466,19 @@ class VerifyRunner:
             
             if native_capture_receipt is None:
                 fresh_passed, fresh_msg = self._run_fresh_input_check(optimized, outputs, config)
+                if not fresh_passed:
+                    return VerifyResult(
+                        passed=False,
+                        reason=QuarantineReason.FRESH_INPUT_FAIL.value,
+                        signature_hash=sig_hash,
+                        details={"error": fresh_msg},
+                        timestamp=datetime.now(),
+                    )
                 jitter_passed, jitter_msg = self._run_live_jitter_check(optimized, config)
             else:
                 fresh_passed = jitter_passed = True
                 fresh_msg = "Fresh-input and jitter checks were skipped because the native inputs are fixed."
                 jitter_msg = None
-            
-            if not fresh_passed:
-                return VerifyResult(
-                    passed=False,
-                    reason=QuarantineReason.FRESH_INPUT_FAIL.value,
-                    signature_hash=sig_hash,
-                    details={"error": fresh_msg},
-                    timestamp=datetime.now(),
-                )
             if not jitter_passed:
                 return VerifyResult(
                     passed=False,
@@ -2289,6 +2502,8 @@ class VerifyRunner:
             }
             if advisory_warnings:
                 details["warnings"] = advisory_warnings
+            if expected_zero_outputs:
+                details["expected_zero_outputs"] = list(expected_zero_outputs)
             if evaluation_provenance is not None:
                 details["evaluation_provenance"] = evaluation_provenance.model_dump(mode="json")
             if native_capture_receipt is not None:

@@ -5,6 +5,31 @@ from typing import Any, Dict
 import torch
 
 
+def snapshot_verify_output(output: Any) -> torch.Tensor | Dict[str, torch.Tensor]:
+    """Retain a standalone copy of the measured output before teardown."""
+    if isinstance(output, torch.Tensor):
+        return output.detach().to("cpu", copy=True)
+    if isinstance(output, dict) and output:
+        tensors = {}
+        for name, value in output.items():
+            if not isinstance(name, str) or not name or not isinstance(value, torch.Tensor):
+                raise TypeError(f"Invalid measured output tensor at {name!r}")
+            tensors[name] = value.detach().to("cpu", copy=True)
+        return tensors
+    raise TypeError("get_verify_output() must return a tensor or nonempty tensor dictionary")
+
+
+def get_captured_verify_output(benchmark: Any) -> torch.Tensor | Dict[str, torch.Tensor]:
+    """Read the retained measurement when execution transported or snapshotted it."""
+    for attr in ("_thread_verify_output", "_subprocess_verify_output"):
+        if hasattr(benchmark, attr):
+            output = getattr(benchmark, attr)
+            if output is None:
+                raise RuntimeError("The retained verification output is unavailable")
+            return output
+    return benchmark.get_verify_output()
+
+
 def _parse_torch_dtype(dtype_name: str | None) -> torch.dtype:
     if not dtype_name:
         return torch.float32

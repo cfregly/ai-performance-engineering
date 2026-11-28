@@ -106,6 +106,7 @@ def test_autograd_standard_binds_boundary_state_and_full_training_result(
         "gradient.fc2.bias",
     }
     assert torch.isfinite(verify_output["predictions"]).all()
+    assert verify_output["predictions"].dtype == torch.float32
     assert torch.isfinite(verify_output["loss"]).all()
     assert any(
         not torch.equal(

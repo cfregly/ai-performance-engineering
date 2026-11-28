@@ -26,6 +26,7 @@ from core.benchmark.verification import (
     signature_workload_dict,
 )
 from core.benchmark.verify_runner import VerifyRunner
+from core.harness.verify_output_codec import get_captured_verify_output
 
 
 class VerifiedComparisonError(RuntimeError):
@@ -220,22 +221,14 @@ def _require_tolerance(benchmark: Any, *, side: str) -> ToleranceSpec:
 
 
 def _require_captured_output(benchmark: Any, *, side: str) -> torch.Tensor | dict[str, torch.Tensor]:
-    getter = None
-    if not hasattr(benchmark, "_subprocess_verify_output"):
-        getter = getattr(benchmark, "get_verify_output", None)
-        if not callable(getter):
+    if not any(hasattr(benchmark, attr) for attr in ("_thread_verify_output", "_subprocess_verify_output")):
+        if not callable(getattr(benchmark, "get_verify_output", None)):
             raise VerifiedComparisonError(
                 f"{side}_verify_output_missing",
                 f"{side.title()} benchmark must expose get_verify_output().",
             )
     try:
-        if hasattr(benchmark, "_subprocess_verify_output"):
-            output = getattr(benchmark, "_subprocess_verify_output")
-            if output is None:
-                raise ValueError("transported subprocess verify output is missing")
-        else:
-            assert getter is not None
-            output = getter()
+        output = get_captured_verify_output(benchmark)
     except Exception as exc:
         raise VerifiedComparisonError(
             f"{side}_verify_output_invalid",
@@ -296,6 +289,36 @@ def _output_names(output: torch.Tensor | dict[str, torch.Tensor]) -> set[str]:
     return {"output"} if isinstance(output, torch.Tensor) else set(output)
 
 
+def require_matching_expected_zero_outputs(
+    baseline: Any,
+    optimized: Any,
+    baseline_output: torch.Tensor | dict[str, torch.Tensor],
+    optimized_output: torch.Tensor | dict[str, torch.Tensor],
+) -> tuple[str, ...]:
+    """Require both arms to declare the same analytically zero outputs."""
+    try:
+        baseline_names = VerifyRunner._expected_zero_outputs(
+            baseline, {"output": baseline_output} if isinstance(baseline_output, torch.Tensor) else baseline_output
+        )
+        optimized_names = VerifyRunner._expected_zero_outputs(
+            optimized, {"output": optimized_output} if isinstance(optimized_output, torch.Tensor) else optimized_output
+        )
+    except (TypeError, ValueError) as exc:
+        raise VerifiedComparisonError("expected_zero_outputs_invalid", str(exc)) from exc
+    if baseline_names != optimized_names:
+        raise VerifiedComparisonError(
+            "expected_zero_outputs_mismatch",
+            "The baseline and optimized arms must declare the same expected-zero outputs",
+            evidence={"baseline": baseline_names, "optimized": optimized_names},
+        )
+    if baseline_names and set(baseline_names) == _output_names(baseline_output):
+        raise VerifiedComparisonError(
+            "expected_zero_outputs_only",
+            "The measured output must include evidence of work beyond the expected-zero tensors",
+        )
+    return baseline_names
+
+
 def _compare_outputs(
     baseline: Any,
     optimized: Any,
@@ -319,6 +342,9 @@ def _compare_outputs(
 
     baseline_output = _require_captured_output(baseline, side="baseline")
     optimized_output = _require_captured_output(optimized, side="optimized")
+    expected_zero_outputs = require_matching_expected_zero_outputs(
+        baseline, optimized, baseline_output, optimized_output,
+    )
     try:
         _, baseline_capture = VerifyRunner.get_measured_native_capture(
             baseline, baseline_output, baseline_times_ms,
@@ -354,6 +380,7 @@ def _compare_outputs(
         if output_tolerances is not None
         else (effective_tolerance.rtol, effective_tolerance.atol),
         require_discriminating_tolerance=True,
+        expected_zero_outputs=expected_zero_outputs,
     )
     comparison_receipt = comparison.to_dict()
     comparison_receipt.update(
@@ -362,6 +389,7 @@ def _compare_outputs(
             "baseline_tolerance": baseline_tolerance.to_dict(),
             "optimized_tolerance": optimized_tolerance.to_dict(),
             "output_tolerances": output_tolerances_to_dict(output_tolerances),
+            "expected_zero_outputs": list(expected_zero_outputs),
         }
     )
     if baseline_capture is not None:

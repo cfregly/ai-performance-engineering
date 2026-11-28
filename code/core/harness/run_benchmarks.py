@@ -134,11 +134,16 @@ from core.benchmark.expectations import (
 from core.benchmark.target_overrides import normalize_target_label, parse_target_extra_args
 from core.discovery import chapter_slug, resolve_target_chapters, is_cuda_binary_benchmark_file
 from core.utils.python_entrypoints import build_python_entry_command, build_repo_python_env
+from core.harness.verify_output_codec import get_captured_verify_output
 
 # Import verification system for mandatory correctness checks
 try:
     from core.benchmark.verify_runner import VerifyRunner
-    from core.benchmark.verified_comparison import VerifiedComparisonError, require_matching_python_inputs
+    from core.benchmark.verified_comparison import (
+        VerifiedComparisonError,
+        require_matching_expected_zero_outputs,
+        require_matching_python_inputs,
+    )
     from core.benchmark.verification import (
         ToleranceSpec,
         coerce_input_signature,
@@ -6163,14 +6168,6 @@ def _test_chapter_impl(
     # ---------------------------------------------------------------------
     perf_compare_runner = VerifyRunner() if VERIFICATION_AVAILABLE else None
 
-    def _get_perf_output(bench: Any):
-        if hasattr(bench, "_subprocess_verify_output"):
-            out = getattr(bench, "_subprocess_verify_output")
-            if out is None:
-                raise RuntimeError("Missing subprocess verify_output")
-            return out
-        return bench.get_verify_output()
-
     def _get_perf_tolerance(bench: Any) -> ToleranceSpec:
         tolerance = get_output_tolerance(bench)
         if tolerance is None:
@@ -6657,7 +6654,7 @@ def _test_chapter_impl(
                             baseline_signature = coerce_input_signature(_get_perf_signature(baseline_benchmark))
                             baseline_equivalence = get_signature_equivalence_spec(baseline_benchmark)
                         if verify_output:
-                            baseline_verify_output = _get_perf_output(baseline_benchmark)
+                            baseline_verify_output = get_captured_verify_output(baseline_benchmark)
                             if getattr(baseline_benchmark, "capture_spec", None) is not None:
                                 if perf_compare_runner is None:
                                     raise RuntimeError("Verification system unavailable for native capture")
@@ -7579,7 +7576,7 @@ def _test_chapter_impl(
                                 raise RuntimeError("Verification system unavailable")
                             if baseline_verify_output is None or baseline_verify_tolerance is None:
                                 raise RuntimeError("Baseline verify_output/tolerance missing")
-                            optimized_verify_output = _get_perf_output(optimized_benchmark)
+                            optimized_verify_output = get_captured_verify_output(optimized_benchmark)
                             optimized_verify_tolerance = _get_perf_tolerance(optimized_benchmark)
                             verification_receipt = {
                                 "passed": False,
@@ -7626,6 +7623,10 @@ def _test_chapter_impl(
                                 baseline_output_names=_perf_output_names(baseline_verify_output),
                                 optimized_output_names=_perf_output_names(optimized_verify_output),
                             )
+                            expected_zero_outputs = require_matching_expected_zero_outputs(
+                                baseline_benchmark, optimized_benchmark,
+                                baseline_verify_output, optimized_verify_output,
+                            )
                             comparison = perf_compare_runner.compare_perf_outputs(
                                 baseline_verify_output,
                                 optimized_verify_output,
@@ -7633,6 +7634,7 @@ def _test_chapter_impl(
                                 if output_tolerances is not None
                                 else (effective_tolerance.rtol, effective_tolerance.atol),
                                 require_discriminating_tolerance=True,
+                                expected_zero_outputs=expected_zero_outputs,
                             )
                             verification_receipt.update({
                                 "passed": comparison.passed,
@@ -7641,6 +7643,7 @@ def _test_chapter_impl(
                                 "output_tolerances": output_tolerances_to_dict(
                                     output_tolerances
                                 ),
+                                "expected_zero_outputs": list(expected_zero_outputs),
                             })
                             if output_tolerances is None:
                                 verification_receipt["rtol"] = effective_tolerance.rtol
