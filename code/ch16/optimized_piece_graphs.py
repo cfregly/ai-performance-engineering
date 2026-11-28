@@ -117,6 +117,12 @@ class OptimizedPieceGraphsBenchmark(VerificationPayloadMixin, BaseBenchmark):
         )
         torch.cuda.synchronize(self.device)
 
+    def prepare_timed_iteration(self) -> None:
+        (_, _, head_output), (_, _, tail_output) = self.graph_cache[self.seq_len]
+        with torch.inference_mode():
+            head_output.fill_(float("nan"))
+            tail_output.fill_(float("nan"))
+
     def benchmark_fn(self) -> None:
         if self.model is None:
             raise RuntimeError("Model not initialized")
@@ -139,11 +145,16 @@ class OptimizedPieceGraphsBenchmark(VerificationPayloadMixin, BaseBenchmark):
         verify_tokens = self._payload_verify_tokens
         if verify_tokens is None:
             raise RuntimeError("benchmark_fn() must run before capture_verification_payload()")
-        if self.output is None or self._verify_output_buffer is None:
+        if self.model is None or self.output is None or self._verify_output_buffer is None:
             raise RuntimeError("benchmark_fn() must run before capture_verification_payload()")
+        if not torch.isfinite(self.output).all():
+            raise RuntimeError("Measured piece graphs did not write a finite output")
         self._verify_output_buffer.copy_(self.output)
         self._set_verification_payload(
-            inputs={"input": verify_tokens},
+            inputs={
+                "input": verify_tokens,
+                **{f"parameter.{name}": value.detach() for name, value in self.model.named_parameters()},
+            },
             output=self._verify_output_buffer,
             batch_size=verify_tokens.shape[0],
             parameter_count=self.parameter_count,

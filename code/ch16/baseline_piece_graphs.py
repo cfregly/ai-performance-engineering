@@ -101,6 +101,11 @@ class BaselinePieceGraphsBenchmark(VerificationPayloadMixin, BaseBenchmark):
         torch.cuda.synchronize(self.device)
         self.graph_cache[self.seq_len] = (graph, static_input, static_output)
 
+    def prepare_timed_iteration(self) -> None:
+        _, _, output = self.graph_cache[self.seq_len]
+        with torch.inference_mode():
+            output.fill_(float("nan"))
+
     def benchmark_fn(self) -> None:
         with nvtx_range("baseline_piece_graphs", enable=self._enable_nvtx):
             if self.model is None or self._verify_input is None:
@@ -115,13 +120,18 @@ class BaselinePieceGraphsBenchmark(VerificationPayloadMixin, BaseBenchmark):
             self._seq_len_used = self.seq_len
 
     def capture_verification_payload(self) -> None:
-        if self.output is None or self._verify_output_buffer is None:
+        if self.model is None or self.output is None or self._verify_output_buffer is None:
             raise RuntimeError("benchmark_fn() must run before capture_verification_payload()")
         if self._verify_input is None:
             raise RuntimeError("Verification input not initialized")
+        if not torch.isfinite(self.output).all():
+            raise RuntimeError("Measured whole graph did not write a finite output")
         self._verify_output_buffer.copy_(self.output)
         self._set_verification_payload(
-            inputs={"input": self._verify_input},
+            inputs={
+                "input": self._verify_input,
+                **{f"parameter.{name}": value.detach() for name, value in self.model.named_parameters()},
+            },
             output=self._verify_output_buffer,
             batch_size=self._verify_input.shape[0],
             parameter_count=self.parameter_count,

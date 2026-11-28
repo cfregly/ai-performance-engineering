@@ -1582,7 +1582,7 @@ def test_decode_optimization_keeps_decode_streams_canonical_and_marks_decode_pin
 def test_ch20_bf16_mlp_no_longer_claims_fused_ops() -> None:
     source = _read("ch20/optimized_bf16_mlp.py")
 
-    assert "does not implement a fused MLP kernel today" in source
+    assert "shared eager MLP" in source
     assert '"ch20.uses_fused_ops": 0.0' in source
 
 

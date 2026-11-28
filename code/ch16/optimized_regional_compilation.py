@@ -170,6 +170,12 @@ class OptimizedRegionalCompilationBenchmark(VerificationPayloadMixin, BaseBenchm
         torch.cuda.synchronize()
         self.capture_ms = float(capture_start.elapsed_time(capture_stop))
 
+    def prepare_timed_iteration(self) -> None:
+        seq_len = self.sequence_schedule[self._iteration % self._sequence_schedule_len]
+        _, _, output = self.graph_cache[seq_len]
+        with torch.inference_mode():
+            output.fill_(float("nan"))
+
     def benchmark_fn(self) -> None:
         if self.model is None:
             raise RuntimeError("Optimized model not initialized")
@@ -186,8 +192,10 @@ class OptimizedRegionalCompilationBenchmark(VerificationPayloadMixin, BaseBenchm
 
     def capture_verification_payload(self) -> None:
         verify_input = self._payload_verify_input
-        if self.output is None or self._verify_output_buffer is None:
+        if self.model is None or self.output is None or self._verify_output_buffer is None:
             raise RuntimeError("benchmark_fn() must run before capture_verification_payload()")
+        if not torch.isfinite(self.output).all():
+            raise RuntimeError("Measured regional compilation replay did not write a finite output")
         if verify_input is None:
             raise RuntimeError("Verification input not initialized")
         verify_output = self._verify_output_buffer[
@@ -197,7 +205,10 @@ class OptimizedRegionalCompilationBenchmark(VerificationPayloadMixin, BaseBenchm
         ]
         verify_output.copy_(self.output)
         self._set_verification_payload(
-            inputs={"input": verify_input},
+            inputs={
+                "input": verify_input,
+                **{f"parameter.{name}": value.detach() for name, value in self.model.named_parameters()},
+            },
             output=verify_output,
             batch_size=1,
             parameter_count=self.parameter_count,

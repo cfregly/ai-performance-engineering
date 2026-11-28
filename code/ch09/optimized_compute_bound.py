@@ -12,6 +12,7 @@ from typing import Optional
 import torch
 import torch.nn as nn
 
+from ch09.baseline_compute_bound import COMPUTE_BOUND_OUTPUT_TOLERANCE
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.benchmark_harness import (
     BaseBenchmark,
@@ -104,7 +105,7 @@ class OptimizedComputeBoundBenchmark(VerificationPayloadMixin, BaseBenchmark):
         # Capture the full repeated chain into a CUDA graph.
         graph = torch.cuda.CUDAGraph()
         static_output: Optional[torch.Tensor] = None
-        with torch.cuda.graph(graph):
+        with torch.inference_mode(), torch.cuda.graph(graph):
             out = self.input
             for _ in self._repeat_range:
                 out = self.model(out)
@@ -114,7 +115,13 @@ class OptimizedComputeBoundBenchmark(VerificationPayloadMixin, BaseBenchmark):
             raise RuntimeError("CUDA graph capture failed to produce output")
         self._graph = graph
         self._static_output = static_output
-    
+
+    def prepare_timed_iteration(self) -> None:
+        if self._static_output is None:
+            raise RuntimeError("CUDA graph output not initialized")
+        with torch.inference_mode():
+            self._static_output.fill_(float("nan"))
+
     def benchmark_fn(self) -> None:
         """Benchmark: replay captured CUDA graph."""
         if self._graph is None or self._static_output is None:
@@ -126,11 +133,16 @@ class OptimizedComputeBoundBenchmark(VerificationPayloadMixin, BaseBenchmark):
             raise RuntimeError("benchmark_fn() must produce output for verification")
 
     def capture_verification_payload(self) -> None:
-        if self.output is None or self._verify_output_buffer is None:
+        if self.model is None or self.input is None or self.output is None or self._verify_output_buffer is None:
             raise RuntimeError("benchmark_fn() must produce output before verification")
+        if not torch.isfinite(self.output).all():
+            raise RuntimeError("Timed compute-bound replay did not write its full output")
         self._verify_output_buffer.copy_(self.output)
         self._set_verification_payload(
-            inputs={"input": self.input},
+            inputs={
+                "input": self.input,
+                **{f"parameter_{index}": value.detach() for index, value in enumerate(self.model.parameters())},
+            },
             output=self._verify_output_buffer,
             batch_size=self.input.shape[0],
             parameter_count=self._payload_parameter_count,
@@ -140,7 +152,7 @@ class OptimizedComputeBoundBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 "fp8": False,
                 "tf32": torch.backends.cuda.matmul.allow_tf32 if torch.cuda.is_available() else False,
             },
-            output_tolerance=(1e-1, 1e-1),
+            output_tolerance=COMPUTE_BOUND_OUTPUT_TOLERANCE,
         )
     
     def teardown(self) -> None:

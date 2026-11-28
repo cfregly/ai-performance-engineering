@@ -3908,7 +3908,7 @@ def test_ch09_optimized_compute_bound_reuses_graph_mlp_buffers() -> None:
         "def capture_verification_payload",
         maxsplit=1,
     )[0]
-    graph_capture_section = setup_section.split("with torch.cuda.graph(graph):", maxsplit=1)[1]
+    graph_capture_section = setup_section.split("with torch.inference_mode(), torch.cuda.graph(graph):", maxsplit=1)[1]
 
     assert "self._fc1_buffer: Optional[torch.Tensor] = None" in model_section
     assert "self._fc2_buffer: Optional[torch.Tensor] = None" in model_section
@@ -8720,9 +8720,8 @@ def test_ch20_bf16_mlp_preconverts_activation_dtype_outside_hot_loop() -> None:
     assert "self._model_dtype =" in setup_section
     assert "self._x_model_dtype = self.x.to(dtype=self._model_dtype)" in setup_section
     assert "self._verification_payload = None" in setup_section
-    assert "if self._verification_payload is not None:" in benchmark_section
-    assert "getattr(self, \"_verification_payload\", None)" not in benchmark_section
-    assert "next(self.model.parameters()).dtype" not in benchmark_section
+    assert "def refresh_verification_inputs(self) -> None:" in setup_section
+    assert "refresh_verification_inputs" not in benchmark_section
     assert ".to(dtype=" not in benchmark_section
     assert "self.output = self.model(self._x_model_dtype)" in benchmark_section
 
@@ -8853,24 +8852,12 @@ def test_ch18_optimized_tensor_cores_reuses_verification_buffer() -> None:
 
 
 def test_ch20_bf16_mlp_uses_inplace_relu_activations() -> None:
-    for relative in (
-        "ch20/baseline_bf16_mlp.py",
-        "ch20/optimized_bf16_mlp.py",
-    ):
-        source = (REPO_ROOT / relative).read_text(encoding="utf-8")
-        forward_section = source.split("def forward(self, x)", maxsplit=1)[1].split(
-            "class ",
-            maxsplit=1,
-        )[0]
-
-        assert "torch.relu_(x)" in forward_section
-        assert "torch.relu(x)" not in forward_section
-
-        if relative.endswith("optimized_bf16_mlp.py"):
-            assert "norm = x.norm(dim=-1, keepdim=True)" in forward_section
-            assert "norm.clamp_(min=1e-8)" in forward_section
-            assert "x.div_(norm)" in forward_section
-            assert "x = x / x.norm(dim=-1, keepdim=True).clamp(min=1e-8)" not in forward_section
+    source = (REPO_ROOT / "ch20/bf16_mlp_common.py").read_text(encoding="utf-8")
+    assert source.count("torch.relu_(x)") == 2
+    assert "torch.relu(x)" not in source
+    assert "norm = x.norm(dim=-1, keepdim=True)" in source
+    assert "norm.clamp_(min=1e-8)" in source
+    assert "x.div_(norm)" in source
 
 
 def test_ch20_autotuning_model_uses_inplace_pointwise_chain() -> None:

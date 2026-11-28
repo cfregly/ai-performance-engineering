@@ -141,13 +141,16 @@ class BaselineRegionalCompilationBenchmark(VerificationPayloadMixin, BaseBenchma
             raise RuntimeError("Verification input not initialized")
 
     def capture_verification_payload(self) -> None:
-        if self.output is None or self._verify_output_buffer is None:
+        if self.model is None or self.output is None or self._verify_output_buffer is None:
             raise RuntimeError("benchmark_fn() must run before capture_verification_payload()")
         if self._verify_input is None:
             raise RuntimeError("Verification input not initialized")
         self._verify_output_buffer.copy_(self.output)
         self._set_verification_payload(
-            inputs={"input": self._verify_input},
+            inputs={
+                "input": self._verify_input,
+                **{f"parameter.{name}": value.detach() for name, value in self.model.named_parameters()},
+            },
             output=self._verify_output_buffer,
             batch_size=self._verify_input.shape[0],
             parameter_count=self.parameter_count,

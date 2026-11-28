@@ -23,6 +23,11 @@ from core.harness.benchmark_harness import (  # noqa: E402
 )
 
 
+# Three full-size CPU controls of the eager and buffered FP16 chains differed
+# by at most 1.53e-5. The two device implementations still require B200 proof.
+COMPUTE_BOUND_OUTPUT_TOLERANCE = (0.0, 1e-4)
+
+
 class BaselineComputeBoundBenchmark(VerificationPayloadMixin, BaseBenchmark):
     """Eager vector MLP chain at about 1 FLOP/byte, below the ridge point."""
 
@@ -63,11 +68,14 @@ class BaselineComputeBoundBenchmark(VerificationPayloadMixin, BaseBenchmark):
             raise RuntimeError("benchmark_fn() must produce output for verification")
 
     def capture_verification_payload(self) -> None:
-        if self.output is None or self._verify_output_buffer is None:
+        if self.model is None or self.input is None or self.output is None or self._verify_output_buffer is None:
             raise RuntimeError("benchmark_fn() must produce output before verification")
         self._verify_output_buffer.copy_(self.output)
         self._set_verification_payload(
-            inputs={"input": self.input},
+            inputs={
+                "input": self.input,
+                **{f"parameter_{index}": value.detach() for index, value in enumerate(self.model.parameters())},
+            },
             output=self._verify_output_buffer,
             batch_size=self.input.shape[0],
             parameter_count=self._payload_parameter_count,
@@ -77,7 +85,7 @@ class BaselineComputeBoundBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 "fp8": False,
                 "tf32": torch.backends.cuda.matmul.allow_tf32 if torch.cuda.is_available() else False,
             },
-            output_tolerance=(1e-1, 1e-1),
+            output_tolerance=COMPUTE_BOUND_OUTPUT_TOLERANCE,
         )
 
     def teardown(self) -> None:

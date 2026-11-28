@@ -47,7 +47,6 @@ STORED_EXPECTATIONS = [
     pytest.param(filename, example, baseline_factory, optimized_factory, id=f"{filename}:{example}")
     for filename in ("expectations_b200.json", "expectations_4x_gb200.json")
     for example, baseline_factory, optimized_factory in (
-        ("bf16_mlp", BaselineBF16MLPBenchmark, OptimizedBF16MLPBenchmark),
         ("autotuning", BaselineAutotuningBenchmark, OptimizedAutotuningBenchmark),
     )
 ]
