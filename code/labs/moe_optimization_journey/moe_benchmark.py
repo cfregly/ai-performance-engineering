@@ -201,7 +201,7 @@ class MoEJourneyBenchmark(VerificationPayloadMixin, BaseBenchmark):
             raise RuntimeError("benchmark_fn() did not produce output")
 
     def capture_verification_payload(self) -> None:
-        if self.input_ids is None or self.output is None or self._verify_output_buffer is None:
+        if self.model is None or self.input_ids is None or self.output is None or self._verify_output_buffer is None:
             raise RuntimeError("setup() and benchmark_fn() must be called before capture_verification_payload()")
         if self.output.shape != self._verify_output_buffer.shape:
             raise RuntimeError(
@@ -209,13 +209,15 @@ class MoEJourneyBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 f"output={tuple(self.output.shape)} buffer={tuple(self._verify_output_buffer.shape)}"
             )
         self._verify_output_buffer.copy_(self.output)
+        inputs = {"input_ids": self.input_ids.detach()}
+        inputs.update({f"parameter.{name}": parameter.detach() for name, parameter in self.model.named_parameters()})
         self._set_verification_payload(
-            inputs={"input_ids": self.input_ids.detach()},
+            inputs=inputs,
             output=self._verify_output_buffer,
             batch_size=self.BATCH_SIZE,
             parameter_count=self.parameter_count,
             precision_flags={"bf16": True, "tf32": torch.backends.cuda.matmul.allow_tf32},
-            output_tolerance=(0.1, 1.0),
+            output_tolerance=(0.0, 0.0),
         )
     
     def teardown(self) -> None:

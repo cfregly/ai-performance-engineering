@@ -104,6 +104,10 @@ class TorchrunScriptBenchmark(BaseBenchmark):
     def capture_verification_payload(self) -> None:
         self._require_torchrun_launcher()
 
+    def _prepare_verification_payload(self) -> NoReturn:
+        """Reject direct verification through the former hook."""
+        self._require_torchrun_launcher()
+
     def get_verify_inputs(self) -> dict[str, torch.Tensor]:
         if self._child_result_contract is None:
             self._unsupported_child_verification()

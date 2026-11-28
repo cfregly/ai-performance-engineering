@@ -26,7 +26,7 @@ def test_topology_pair_uses_one_matched_peer_cycle_on_mocked_gpus(
         (device_id, device_ids[(index + 1) % device_count])
         for index, device_id in enumerate(device_ids)
     ]
-    real_randn = torch.randn
+    real_rand = torch.rand
     real_empty = torch.empty
 
     monkeypatch.setattr(torch.cuda, "device_count", lambda: device_count)
@@ -46,8 +46,8 @@ def test_topology_pair_uses_one_matched_peer_cycle_on_mocked_gpus(
     monkeypatch.setattr(optimized_topology, "require_min_gpus", lambda *args: None)
     monkeypatch.setattr(
         torch,
-        "randn",
-        lambda size, *, device, dtype: real_randn(size, dtype=dtype),
+        "rand",
+        lambda size, *, device, dtype: real_rand(size, dtype=dtype),
     )
     monkeypatch.setattr(
         torch,

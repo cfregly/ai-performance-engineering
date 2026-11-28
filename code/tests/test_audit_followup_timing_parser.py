@@ -242,6 +242,36 @@ class TimeRegexWrapper:
     time_regex: str
 
 
+def _shared_wrapper_targets(
+    source: Path, declaration: ast.ClassDef, time_regex: str,
+) -> list[TimeRegexWrapper]:
+    """Find concrete binary names for a chapter's shared wrapper constructor."""
+    module = ".".join(source.relative_to(CODE_ROOT).with_suffix("").parts)
+    targets = []
+    for path in sorted(source.parent.glob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        imported_bases = {declaration.name} if path == source else set()
+        for node in tree.body:
+            if isinstance(node, ast.ImportFrom) and node.module == module:
+                imported_bases.update(
+                    alias.asname or alias.name for alias in node.names if alias.name == declaration.name
+                )
+        for subclass in tree.body:
+            if not isinstance(subclass, ast.ClassDef) or not any(
+                isinstance(base, ast.Name) and base.id in imported_bases for base in subclass.bases
+            ):
+                continue
+            for node in ast.walk(subclass):
+                if not isinstance(node, ast.Call):
+                    continue
+                names = [item.value for item in node.keywords if item.arg == "binary_name"]
+                if names:
+                    binary, = names
+                    assert isinstance(binary, ast.Constant) and isinstance(binary.value, str)
+                    targets.append(TimeRegexWrapper(path.relative_to(CODE_ROOT), binary.value, time_regex))
+    return targets
+
+
 def _time_regex_wrappers() -> list[TimeRegexWrapper]:
     wrappers: list[TimeRegexWrapper] = []
     for path in sorted(CODE_ROOT.rglob("*.py")):
@@ -251,7 +281,8 @@ def _time_regex_wrappers() -> list[TimeRegexWrapper]:
         text = path.read_text(encoding="utf-8", errors="replace")
         if "time_regex" not in text:
             continue
-        for node in ast.walk(ast.parse(text, filename=str(path))):
+        tree = ast.parse(text, filename=str(path))
+        for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
                 continue
             keywords = {keyword.arg: keyword.value for keyword in node.keywords if keyword.arg}
@@ -265,6 +296,15 @@ def _time_regex_wrappers() -> list[TimeRegexWrapper]:
                 f"{location}: time_regex must be a string literal so this audit can check it"
             )
             binary_node = keywords.get("binary_name")
+            if isinstance(binary_node, ast.Name):
+                declaration, = [
+                    item for item in tree.body
+                    if isinstance(item, ast.ClassDef) and node in ast.walk(item)
+                ]
+                targets = _shared_wrapper_targets(path, declaration, regex_node.value)
+                assert targets, f"{location}: no concrete binaries found for {declaration.name}"
+                wrappers.extend(targets)
+                continue
             assert isinstance(binary_node, ast.Constant) and isinstance(binary_node.value, str), (
                 f"{location}: time_regex needs a literal binary_name in the same call"
             )

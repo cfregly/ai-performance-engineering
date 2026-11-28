@@ -280,12 +280,12 @@ def test_fullstack_cluster_docs_call_out_uniform_default_and_topology_override()
     assert "Single-GPU `moe_hybrid_ep` benchmark runs measure `HybridEPTrainer.run_step()` in-process" in readme_text
 
 
-def test_block_scaling_readme_calls_out_local_floor_below_stale_single_run_peak() -> None:
+def test_block_scaling_readme_requires_full_output_before_publishing_speedup() -> None:
     readme_text = (REPO_ROOT / "labs" / "block_scaling" / "README.md").read_text(encoding="utf-8")
 
-    assert "roughly `1.76x`" in readme_text
-    assert "local gating floor is `1.75x`" in readme_text
-    assert "`1.784x` single-run best" in readme_text
+    assert "The `block_scaling` harness expectation is retired" in readme_text
+    assert "must verify the full output before publishing another harness result" in readme_text
+    assert not any(ratio in readme_text for ratio in ("`1.76x`", "`1.75x`", "`1.784x`"))
 
 
 def test_top_k_kernel_docs_and_defaults_align_to_large_forward_routing_case() -> None:
