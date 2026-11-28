@@ -29,21 +29,28 @@ except ImportError as exc:
     ) from exc
 
 from ch18.decode_kernels import DEVICE, build_decode_kernel  # noqa: E402
+from ch18.vllm_decode_graphs_common import (  # noqa: E402
+    DECODE_BUCKETS,
+    TOKEN_JITTER_BOUNDS,
+    active_decode_output_numel,
+    build_decode_input_bank,
+    copy_active_decode_logits,
+    copy_active_seq_lens,
+    decode_verification_inputs,
+    pick_decode_bucket,
+)
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig  # noqa: E402
 
 # Keep a moderately coarse bucket set that limits padding overhead while still
 # reducing shape churn relative to the ragged baseline.
-BUCKETS = (7, 9, 12, 18, 24, 28)
+BUCKETS = DECODE_BUCKETS
 FRAG_LIMIT = 0.20
 AGE_LIMIT = 6  # steps; small for the toy demo
 
 
 def pick_bucket(size: int) -> int:
-    for b in BUCKETS:
-        if size <= b:
-            return b
-    return BUCKETS[-1]
+    return pick_decode_bucket(size, BUCKETS)
 
 
 @dataclass
@@ -62,21 +69,29 @@ class BucketWorkspace:
     def ensure(self) -> None:
         if self.initialized:
             return
-        dtype = torch.float16 if torch.cuda.is_available() else torch.float32
-        # Keep tokens + KV contiguous so we can initialize both with a single kernel.
-        self.tokens_kv = torch.empty((2, self.batch, self.hidden), device=self.device, dtype=dtype)
+        if self.tokens_kv is None:
+            raise RuntimeError("workspace is missing its matched token and KV inputs")
+        if tuple(self.tokens_kv.shape) != (2, self.batch, self.hidden):
+            raise RuntimeError("workspace token and KV inputs do not match its physical bucket")
+        dtype = self.tokens_kv.dtype
         self.tokens = self.tokens_kv[0]
         self.kv = self.tokens_kv[1]
-        # Populate once and reuse to avoid per-step RNG overhead in the optimized path.
-        self.tokens_kv.normal_(mean=0.0, std=1.0)
-        if torch.cuda.is_available():
-            self.stream = torch.cuda.Stream(device=self.device)
+        if self.tokens_kv.is_cuda:
+            self.stream = torch.cuda.Stream(device=self.tokens_kv.device)
             with torch.cuda.stream(self.stream):
-                self.logits = torch.empty((self.batch, self.hidden), device=self.device, dtype=dtype)
+                self.logits = torch.empty(
+                    (self.batch, self.hidden),
+                    device=self.tokens_kv.device,
+                    dtype=dtype,
+                )
                 self.tmp = torch.empty_like(self.logits)
             self.stream.synchronize()
         else:
-            self.logits = torch.empty((self.batch, self.hidden), device=self.device, dtype=dtype)
+            self.logits = torch.empty(
+                (self.batch, self.hidden),
+                device=self.tokens_kv.device,
+                dtype=dtype,
+            )
             self.tmp = torch.empty_like(self.logits)
         self.initialized = True
 
@@ -135,7 +150,13 @@ class OptimizedDecodeDriver:
     Decode loop that keeps shapes stable, preallocates per-bucket workspaces, and lazily compacts KV.
     """
 
-    def __init__(self, trace: Iterable[int] | None = None, hidden: int = 256) -> None:
+    def __init__(
+        self,
+        trace: Iterable[int] | None = None,
+        hidden: int = 256,
+        *,
+        input_seed: int | None = None,
+    ) -> None:
         self.trace = list(trace) if trace is not None else default_trace()
         self.hidden = hidden
         self.decode_kernel = build_decode_kernel(hidden=self.hidden, max_batch=max(BUCKETS))
@@ -143,8 +164,20 @@ class OptimizedDecodeDriver:
         self.workspaces: Dict[int, BucketWorkspace] = {}
         self.captured_shapes: set[Tuple[int, int]] = set()
         self._vllm_kernel = self._resolve_vllm_kernel()
+        if self._vllm_kernel is None:
+            raise RuntimeError("FAIL FAST: optimized decode driver requires the vLLM kernel")
+        setup_seed = int(torch.initial_seed()) if input_seed is None else int(input_seed)
+        self.input_bank = build_decode_input_bank(
+            buckets=BUCKETS,
+            hidden=self.hidden,
+            device=DEVICE,
+            dtype=self._vllm_kernel.key_cache.dtype,
+            seed=setup_seed,
+        )
         self._seq_lens_profiles: Dict[Tuple[int, int], torch.Tensor] = {}
         self._trace_schedule: list[Tuple[int, BucketWorkspace, Optional[torch.Tensor]]] = []
+        self._verification_seq_lens: list[torch.Tensor] = []
+        self._last_logits: list[Optional[torch.Tensor]] = [None] * len(self.trace)
         self._prepare_trace_schedule()
 
     def _resolve_vllm_kernel(self):
@@ -159,7 +192,11 @@ class OptimizedDecodeDriver:
 
     def workspace_for(self, bucket: int) -> BucketWorkspace:
         if bucket not in self.workspaces:
-            self.workspaces[bucket] = BucketWorkspace(batch=bucket, hidden=self.hidden)
+            self.workspaces[bucket] = BucketWorkspace(
+                batch=bucket,
+                hidden=self.hidden,
+                tokens_kv=self.input_bank[bucket],
+            )
         return self.workspaces[bucket]
 
     def seq_lens_profile(self, batch_size: int, bucket: int) -> torch.Tensor:
@@ -178,6 +215,7 @@ class OptimizedDecodeDriver:
 
     def _prepare_trace_schedule(self) -> None:
         self._trace_schedule = []
+        self._verification_seq_lens = []
         for batch_size in self.trace:
             bucket = pick_bucket(batch_size)
             workspace = self.workspace_for(bucket)
@@ -187,10 +225,14 @@ class OptimizedDecodeDriver:
                 else None
             )
             self._trace_schedule.append((batch_size, workspace, seq_lens_profile))
+            if seq_lens_profile is None:
+                raise RuntimeError("vLLM seq_lens profile missing from trace schedule")
+            self._verification_seq_lens.append(seq_lens_profile)
 
     def run(self) -> DecodeMetrics:
         metrics = DecodeMetrics()
         for batch_size, ws, seq_lens_profile in self._trace_schedule:
+            step_idx = metrics.steps
             was_initialized = ws.initialized
             ws.ensure()
 
@@ -205,9 +247,11 @@ class OptimizedDecodeDriver:
                 seq_lens = self._vllm_kernel.seq_lens
                 bucket = ws.batch
                 seq_lens[:bucket].copy_(seq_lens_profile)
-            # Keep the compute path aligned with the baseline (no masking); the
-            # benchmark's outputs are metrics, not decoded logits.
+            # Release this step's previous result before the kernel allocates its
+            # replacement. This keeps steady-state allocator reuse unchanged.
+            self._last_logits[step_idx] = None
             logits = self.decode_kernel(ws.tokens, ws.kv, None)
+            self._last_logits[step_idx] = logits
 
             shape_key = (logits.shape[0], logits.shape[1])
             if shape_key not in self.captured_shapes:
@@ -221,6 +265,28 @@ class OptimizedDecodeDriver:
             metrics.steps += 1
 
         return metrics
+
+    def copy_active_logits(self, output: torch.Tensor) -> torch.Tensor:
+        return copy_active_decode_logits(
+            self._last_logits,
+            self._verification_seq_lens,
+            output,
+        )
+
+    def copy_active_seq_lens(self, output: torch.Tensor) -> torch.Tensor:
+        return copy_active_seq_lens(self._verification_seq_lens, output)
+
+    def verification_inputs(
+        self,
+        trace: torch.Tensor,
+        active_seq_lens: torch.Tensor,
+    ) -> dict[str, torch.Tensor]:
+        return decode_verification_inputs(
+            trace=trace,
+            input_bank=self.input_bank,
+            active_seq_lens=active_seq_lens,
+            vllm_kernel=self._vllm_kernel,
+        )
 
 
 def parse_args() -> argparse.Namespace:
@@ -266,11 +332,14 @@ class OptimizedVLLMDecodeGraphsBenchmark(VerificationPayloadMixin, BaseBenchmark
         self._driver: Optional[OptimizedDecodeDriver] = None
         self._last_metrics: Optional[DecodeMetrics] = None
         self.output: Optional[torch.Tensor] = None
-        self._output_values: Optional[list[float]] = None
-        self._payload_output_values = [float(len(self._trace)), float(sum(self._trace))]
         self._output_tensor: Optional[torch.Tensor] = None
         self._trace_tensor: Optional[torch.Tensor] = None
+        self._active_seq_lens_tensor: Optional[torch.Tensor] = None
         self._verification_payload = None
+        self.input_jitter_bounds = {
+            f"tokens_bucket_{bucket:02d}": TOKEN_JITTER_BOUNDS
+            for bucket in BUCKETS
+        }
         self.register_workload_metadata(requests_per_iteration=1.0)
 
     def get_config(self) -> BenchmarkConfig:
@@ -281,37 +350,63 @@ class OptimizedVLLMDecodeGraphsBenchmark(VerificationPayloadMixin, BaseBenchmark
         )
 
     def setup(self) -> None:
-        torch.manual_seed(self.seed)
-        self._driver = OptimizedDecodeDriver(trace=self._trace, hidden=self.hidden)
-        self._output_tensor = torch.empty(len(self._payload_output_values), dtype=torch.float32)
+        setup_seed = int(torch.initial_seed())
+        self._driver = OptimizedDecodeDriver(
+            trace=self._trace,
+            hidden=self.hidden,
+            input_seed=setup_seed,
+        )
+        dtype = next(iter(self._driver.input_bank.values())).dtype
+        active_rows = int(sum(self._trace))
+        self._output_tensor = torch.empty(
+            active_decode_output_numel(self._trace, self.hidden),
+            dtype=dtype,
+            device=DEVICE,
+        )
         self._trace_tensor = torch.tensor(self._trace, device=DEVICE)
+        self._active_seq_lens_tensor = torch.empty(
+            active_rows,
+            dtype=torch.int32,
+            device=DEVICE,
+        )
 
     def benchmark_fn(self) -> None:
         if self._driver is None:
             raise RuntimeError("FAIL FAST: optimized decode driver not initialized")
         self._last_metrics = self._driver.run()
-        self._output_values = self._payload_output_values
 
     def capture_verification_payload(self) -> None:
-        if self._output_values is None:
+        if self._last_metrics is None:
             raise RuntimeError("benchmark_fn() must run before capture_verification_payload()")
-        if self._output_tensor is None or self._trace_tensor is None:
+        if self._driver is None:
+            raise RuntimeError("setup() must initialize the optimized decode driver")
+        if (
+            self._output_tensor is None
+            or self._trace_tensor is None
+            or self._active_seq_lens_tensor is None
+        ):
             raise RuntimeError("setup() must initialize verification tensors")
-        for idx, value in enumerate(self._output_values):
-            self._output_tensor[idx] = value
+        self._driver.copy_active_logits(self._output_tensor)
+        self._driver.copy_active_seq_lens(self._active_seq_lens_tensor)
         self.output = self._output_tensor
         self._set_verification_payload(
-            inputs={"trace": self._trace_tensor},
+            inputs=self._driver.verification_inputs(
+                self._trace_tensor,
+                self._active_seq_lens_tensor,
+            ),
             output=self.output,
-            batch_size=1,
+            batch_size=int(sum(self._trace)),
             parameter_count=0,
-            precision_flags={"fp16": False, "bf16": False, "fp8": False, "tf32": False},
-            output_tolerance=(0.1, 1.0),
+            precision_flags={"fp16": True, "bf16": False, "fp8": False, "tf32": False},
+            output_tolerance=(0.0, 0.0),
         )
 
     def teardown(self) -> None:
         super().teardown()
         self._driver = None
+        self._output_tensor = None
+        self._trace_tensor = None
+        self._active_seq_lens_tensor = None
 
     def get_custom_metrics(self) -> Optional[Dict[str, float]]:
         if self._last_metrics is None:

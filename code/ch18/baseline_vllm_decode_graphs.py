@@ -21,6 +21,16 @@ import torch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
+from ch18.vllm_decode_graphs_common import (  # noqa: E402
+    DECODE_BUCKETS,
+    TOKEN_JITTER_BOUNDS,
+    active_decode_output_numel,
+    build_decode_input_bank,
+    copy_active_decode_logits,
+    copy_active_seq_lens,
+    decode_verification_inputs,
+    pick_decode_bucket,
+)
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig  # noqa: E402
 
@@ -109,26 +119,50 @@ class BaselineDecodeDriver:
     aggressive KV compaction.
     """
 
-    def __init__(self, trace: Iterable[int] | None = None, hidden: int = 256) -> None:
+    def __init__(
+        self,
+        trace: Iterable[int] | None = None,
+        hidden: int = 256,
+        *,
+        input_seed: int | None = None,
+    ) -> None:
         self.trace = list(trace) if trace is not None else default_trace()
         self.hidden = hidden
         self.decode_kernel = build_decode_kernel(hidden=self.hidden, max_batch=max(self.trace or [1]))
         dtype = torch.float16 if getattr(self.decode_kernel, "backend", "") == "vllm" else torch.float32
+        self._vllm_kernel = getattr(self.decode_kernel, "fn", None)
+        if getattr(self.decode_kernel, "backend", None) != "vllm" or self._vllm_kernel is None:
+            raise RuntimeError("FAIL FAST: baseline decode driver requires the vLLM kernel")
         self.kv_layout = NaiveKVLayout(hidden=self.hidden, device=DEVICE, dtype=dtype)
         self.captured_shapes: set[Tuple[int, int]] = set()
-        self._token_bank = [
-            torch.randn(batch_size, self.hidden, device=DEVICE, dtype=dtype)
-            for batch_size in self.trace
-        ]
-        self._kv_bank = [
-            torch.randn(batch_size, self.hidden, device=DEVICE, dtype=dtype)
-            for batch_size in self.trace
-        ]
+        setup_seed = int(torch.initial_seed()) if input_seed is None else int(input_seed)
+        self.input_bank = build_decode_input_bank(
+            buckets=DECODE_BUCKETS,
+            hidden=self.hidden,
+            device=DEVICE,
+            dtype=dtype,
+            seed=setup_seed,
+        )
+        self._trace_schedule: list[tuple[int, torch.Tensor, torch.Tensor]] = []
+        self._seq_lens_profiles: list[torch.Tensor] = []
+        for batch_size in self.trace:
+            bucket = pick_decode_bucket(batch_size)
+            tokens_kv = self.input_bank[bucket]
+            self._trace_schedule.append(
+                (batch_size, tokens_kv[0, :batch_size], tokens_kv[1, :batch_size])
+            )
+            self._seq_lens_profiles.append(self._vllm_kernel.seq_lens[:batch_size])
+        self._last_logits: list[Optional[torch.Tensor]] = [None] * len(self.trace)
 
     def run(self) -> DecodeMetrics:
         metrics = DecodeMetrics()
-        for batch_size, tokens, kv in zip(self.trace, self._token_bank, self._kv_bank):
+        for step_idx, (batch_size, tokens, kv) in enumerate(self._trace_schedule):
+            # Release this step's previous result before the kernel allocates its
+            # replacement. This retains the complete last run without changing
+            # steady-state allocator reuse in the measured loop.
+            self._last_logits[step_idx] = None
             logits = self.decode_kernel(tokens, kv, None)
+            self._last_logits[step_idx] = logits
 
             shape_key = (logits.shape[0], logits.shape[1])
             if shape_key not in self.captured_shapes:
@@ -141,6 +175,24 @@ class BaselineDecodeDriver:
             metrics.steps += 1
 
         return metrics
+
+    def copy_active_logits(self, output: torch.Tensor) -> torch.Tensor:
+        return copy_active_decode_logits(self._last_logits, self._seq_lens_profiles, output)
+
+    def copy_active_seq_lens(self, output: torch.Tensor) -> torch.Tensor:
+        return copy_active_seq_lens(self._seq_lens_profiles, output)
+
+    def verification_inputs(
+        self,
+        trace: torch.Tensor,
+        active_seq_lens: torch.Tensor,
+    ) -> dict[str, torch.Tensor]:
+        return decode_verification_inputs(
+            trace=trace,
+            input_bank=self.input_bank,
+            active_seq_lens=active_seq_lens,
+            vllm_kernel=self._vllm_kernel,
+        )
 
 
 def format_metrics(label: str, metrics: DecodeMetrics, backend: str = "torch") -> str:
@@ -248,11 +300,14 @@ class VLLMDecodeGraphsBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._driver: Optional[BaselineDecodeDriver] = None
         self._last_metrics: Optional[DecodeMetrics] = None
         self.output: Optional[torch.Tensor] = None
-        self._output_values: Optional[list[float]] = None
-        self._payload_output_values = [float(len(self._trace)), float(sum(self._trace))]
         self._output_tensor: Optional[torch.Tensor] = None
         self._trace_tensor: Optional[torch.Tensor] = None
+        self._active_seq_lens_tensor: Optional[torch.Tensor] = None
         self._verification_payload = None
+        self.input_jitter_bounds = {
+            f"tokens_bucket_{bucket:02d}": TOKEN_JITTER_BOUNDS
+            for bucket in DECODE_BUCKETS
+        }
         self.register_workload_metadata(requests_per_iteration=1.0)
 
     def get_config(self) -> BenchmarkConfig:
@@ -264,37 +319,63 @@ class VLLMDecodeGraphsBenchmark(VerificationPayloadMixin, BaseBenchmark):
         )
 
     def setup(self) -> None:
-        torch.manual_seed(self.seed)
-        self._driver = BaselineDecodeDriver(trace=self._trace, hidden=self.hidden)
-        self._output_tensor = torch.empty(len(self._payload_output_values), dtype=torch.float32)
+        setup_seed = int(torch.initial_seed())
+        self._driver = BaselineDecodeDriver(
+            trace=self._trace,
+            hidden=self.hidden,
+            input_seed=setup_seed,
+        )
+        dtype = next(iter(self._driver.input_bank.values())).dtype
+        active_rows = int(sum(self._trace))
+        self._output_tensor = torch.empty(
+            active_decode_output_numel(self._trace, self.hidden),
+            dtype=dtype,
+            device=DEVICE,
+        )
         self._trace_tensor = torch.tensor(self._trace, device=DEVICE)
+        self._active_seq_lens_tensor = torch.empty(
+            active_rows,
+            dtype=torch.int32,
+            device=DEVICE,
+        )
 
     def benchmark_fn(self) -> None:
         if self._driver is None:
             raise RuntimeError("FAIL FAST: decode driver not initialized")
         self._last_metrics = self._driver.run()
-        self._output_values = self._payload_output_values
 
     def capture_verification_payload(self) -> None:
-        if self._output_values is None:
+        if self._last_metrics is None:
             raise RuntimeError("benchmark_fn() must run before capture_verification_payload()")
-        if self._output_tensor is None or self._trace_tensor is None:
+        if self._driver is None:
+            raise RuntimeError("setup() must initialize the decode driver")
+        if (
+            self._output_tensor is None
+            or self._trace_tensor is None
+            or self._active_seq_lens_tensor is None
+        ):
             raise RuntimeError("setup() must initialize verification tensors")
-        for idx, value in enumerate(self._output_values):
-            self._output_tensor[idx] = value
+        self._driver.copy_active_logits(self._output_tensor)
+        self._driver.copy_active_seq_lens(self._active_seq_lens_tensor)
         self.output = self._output_tensor
         self._set_verification_payload(
-            inputs={"trace": self._trace_tensor},
+            inputs=self._driver.verification_inputs(
+                self._trace_tensor,
+                self._active_seq_lens_tensor,
+            ),
             output=self.output,
-            batch_size=1,
+            batch_size=int(sum(self._trace)),
             parameter_count=0,
-            precision_flags={"fp16": False, "bf16": False, "fp8": False, "tf32": False},
-            output_tolerance=(0.1, 1.0),
+            precision_flags={"fp16": True, "bf16": False, "fp8": False, "tf32": False},
+            output_tolerance=(0.0, 0.0),
         )
 
     def teardown(self) -> None:
         super().teardown()
         self._driver = None
+        self._output_tensor = None
+        self._trace_tensor = None
+        self._active_seq_lens_tensor = None
 
     def get_custom_metrics(self) -> Optional[Dict[str, float]]:
         if self._last_metrics is None:

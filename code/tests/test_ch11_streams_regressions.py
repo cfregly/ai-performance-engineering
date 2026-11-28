@@ -209,32 +209,61 @@ def test_baseline_streams_compute_reuses_preallocated_result_buffers() -> None:
     torch.testing.assert_close(actual, expected)
 
 
-def test_streams_verification_reuses_sample_output_buffer() -> None:
-    for filename in ("baseline_streams.py", "optimized_streams.py"):
-        source = (REPO_ROOT / "ch11" / filename).read_text(encoding="utf-8")
-        setup_section = source.split("def setup", maxsplit=1)[1].split(
-            "def _compute",
-            maxsplit=1,
-        )[0]
-        capture_section = source.split("def capture_verification_payload", maxsplit=1)[1].split(
-            "def get_benchmark",
-            maxsplit=1,
-        )[0]
-        teardown_section = source.split("def teardown", maxsplit=1)[1].split(
-            "def get_config",
-            maxsplit=1,
-        )[0]
+@pytest.mark.parametrize(
+    ("filename", "benchmark_type"),
+    (
+        ("baseline_streams.py", BaselineStreamsBenchmark),
+        ("optimized_streams.py", OptimizedStreamsBenchmark),
+    ),
+)
+def test_streams_verification_captures_all_inputs_and_output(
+    filename: str,
+    benchmark_type: type[BaselineStreamsBenchmark] | type[OptimizedStreamsBenchmark],
+) -> None:
+    source = (REPO_ROOT / "ch11" / filename).read_text(encoding="utf-8")
+    setup_section = source.split("def setup", maxsplit=1)[1].split(
+        "def _compute",
+        maxsplit=1,
+    )[0]
+    capture_section = source.split("def capture_verification_payload", maxsplit=1)[1].split(
+        "def get_benchmark",
+        maxsplit=1,
+    )[0]
+    teardown_section = source.split("def teardown", maxsplit=1)[1].split(
+        "def get_config",
+        maxsplit=1,
+    )[0]
 
-        assert "self._verify_output: Optional[torch.Tensor] = None" in source
-        assert "self._verify_indices: tuple[int, int, int] = ()" in source
-        assert "self._verify_slice_len = 0" in source
-        assert "self._verify_slice_len = min(256, self.N)" in setup_section
-        assert "self._verify_indices = (0, self.num_chunks // 2, self.num_chunks - 1)" in setup_section
-        assert "self._verify_output = torch.empty(" in setup_section
-        assert "torch.cat(" not in capture_section
-        assert "[self.results[i][:256].detach() for i in indices]" not in capture_section
-        assert "for slot, result_idx in enumerate(self._verify_indices):" in capture_section
-        assert "self._verify_output[start : start + slice_len].copy_(self.results[result_idx][:slice_len])" in capture_section
-        assert "output=self._verify_output" in capture_section
-        assert "self._verify_output = None" in teardown_section
-        assert "self._verify_indices = ()" in teardown_section
+    assert "self._verify_output: Optional[torch.Tensor] = None" in source
+    assert "self._verify_output = torch.empty(" in setup_section
+    assert "self.N * self.num_chunks" in setup_section
+    assert "torch.cat(" not in capture_section
+    assert "for chunk_idx, result_chunk in enumerate(self.results):" in capture_section
+    assert "self._verify_output[start : start + self.N].copy_(result_chunk)" in capture_section
+    assert 'f"host_data_{chunk_idx:02d}": host_chunk' in capture_section
+    assert "output=self._verify_output" in capture_section
+    assert "self._verify_output = None" in teardown_section
+
+    benchmark = object.__new__(benchmark_type)
+    benchmark.N = 4
+    benchmark.num_chunks = 3
+    benchmark.host_data = [
+        torch.arange(4, dtype=torch.float32) + 10 * chunk_idx
+        for chunk_idx in range(benchmark.num_chunks)
+    ]
+    benchmark.results = [host_chunk.square() for host_chunk in benchmark.host_data]
+    benchmark._verify_output = torch.empty(benchmark.N * benchmark.num_chunks)
+    benchmark._verification_payload = None
+
+    benchmark.capture_verification_payload()
+
+    inputs = benchmark.get_verify_inputs()
+    assert list(inputs) == ["host_data_00", "host_data_01", "host_data_02"]
+    for chunk_idx, host_chunk in enumerate(benchmark.host_data):
+        assert inputs[f"host_data_{chunk_idx:02d}"].data_ptr() == host_chunk.data_ptr()
+    torch.testing.assert_close(
+        benchmark.get_verify_output(),
+        torch.cat(benchmark.results),
+        rtol=0.0,
+        atol=0.0,
+    )
