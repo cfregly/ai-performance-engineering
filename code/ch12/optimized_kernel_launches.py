@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import torch
 
-from ch12.baseline_kernel_launches import many_small_ops_regular
+from ch12.baseline_kernel_launches import many_small_ops_regular, validate_kernel_launch_output
 
 from typing import Optional
 
@@ -23,7 +23,6 @@ class OptimizedKernelLaunchesBenchmark(VerificationPayloadMixin, BaseBenchmark):
         super().__init__()
         self.x_input = None
         self.work_a = None
-        self.work_b = None
         self.graph = None
         self.graph_output = None
         self.size = (1024, 1024)
@@ -39,8 +38,7 @@ class OptimizedKernelLaunchesBenchmark(VerificationPayloadMixin, BaseBenchmark):
     
     def setup(self) -> None:
         """Setup: initialize tensor and capture CUDA graph."""
-        dtype = torch.bfloat16 if self.device.type == "cuda" and torch.cuda.is_bf16_supported() else torch.float32
-        self.x_input = torch.randn(*self.size, device=self.device, dtype=dtype)
+        self.x_input = torch.randn(*self.size, device=self.device, dtype=torch.float32)
         self.work_a = torch.empty_like(self.x_input)
         
         many_small_ops_regular(self.x_input, self.iterations, out=self.work_a)
@@ -51,7 +49,13 @@ class OptimizedKernelLaunchesBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.graph_output = self.work_a
         self._verify_input = self.x_input.detach()
         self._verify_output_buffer = torch.empty_like(self.graph_output)
-    
+
+    def prepare_timed_iteration(self) -> None:
+        if self.graph_output is None:
+            raise RuntimeError("Graph output not initialized")
+        with torch.inference_mode():
+            self.graph_output.fill_(float("nan"))
+
     def benchmark_fn(self) -> None:
         """Function to benchmark."""
         with torch.inference_mode(), self._nvtx_range("kernel_launches"):
@@ -63,8 +67,9 @@ class OptimizedKernelLaunchesBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._payload_dtype = dtype
 
     def capture_verification_payload(self) -> None:
-        if self.graph_output is None or self._verify_output_buffer is None:
+        if self._verify_input is None or self.graph_output is None or self._verify_output_buffer is None:
             raise RuntimeError("benchmark_fn() must produce output for verification")
+        validate_kernel_launch_output(self._verify_input, self.graph_output, self.iterations)
         dtype = self._payload_dtype
         self._verify_output_buffer.copy_(self.graph_output)
         self._set_verification_payload(
@@ -78,12 +83,12 @@ class OptimizedKernelLaunchesBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 "fp8": False,
                 "tf32": torch.backends.cuda.matmul.allow_tf32,
             },
-            output_tolerance=(1e-4, 1e-4),
+            output_tolerance=(0.0, 0.0),
         )
 
     def teardown(self) -> None:
         """Cleanup."""
-        del self.x_input, self.work_a, self.graph, self.graph_output
+        self.x_input = self.work_a = self.graph = self.graph_output = self.output = None
         self._verify_input = None
         self._verify_output_buffer = None
         if torch.cuda.is_available():

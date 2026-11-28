@@ -21,17 +21,25 @@ from core.harness.benchmark_harness import (  # noqa: E402
 def many_small_ops_regular(
     x: torch.Tensor, iterations: int = 100, *, out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Apply a bounded reflection with three launches per step."""
+    """Transform the input with three eager launches per step."""
     if iterations <= 0:
         return x
     if out is None:
         out = torch.empty_like(x)
     for _ in range(iterations):
-        torch.add(x, -1.0, out=out)
-        out.mul_(-1.0)
+        torch.add(x, 1.0, out=out)
         out.clamp_min_(0.0)
+        out.round_()
         x = out
     return x
+
+
+def validate_kernel_launch_output(x: torch.Tensor, output: torch.Tensor, steps: int) -> None:
+    # After the first step every element is a nonnegative integer. Each later
+    # step adds one exactly at the FP32 values used by this benchmark.
+    expected = (x + 1.0).clamp_min_(0.0).round_().add_(steps - 1) if steps > 0 else x
+    if not torch.equal(output, expected):
+        raise RuntimeError(f"Measured output does not contain all {steps} kernel-launch steps")
 
 
 class BaselineKernelLaunchesBenchmark(VerificationPayloadMixin, BaseBenchmark):
@@ -55,9 +63,7 @@ class BaselineKernelLaunchesBenchmark(VerificationPayloadMixin, BaseBenchmark):
     
     def setup(self) -> None:
         """Setup: initialize tensor."""
-        # Use bfloat16 for GPU performance
-        dtype = torch.bfloat16 if self.device.type == "cuda" and torch.cuda.is_bf16_supported() else torch.float32
-        self.x = torch.randn(*self.size, device=self.device, dtype=dtype)
+        self.x = torch.randn(*self.size, device=self.device, dtype=torch.float32)
         self._work = torch.empty_like(self.x)
         self._verify_input = self.x.detach()
         self._verify_output_buffer = torch.empty_like(self.x)
@@ -72,8 +78,9 @@ class BaselineKernelLaunchesBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._payload_dtype = dtype
 
     def capture_verification_payload(self) -> None:
-        if self.output is None or self._verify_output_buffer is None:
+        if self._verify_input is None or self.output is None or self._verify_output_buffer is None:
             raise RuntimeError("benchmark_fn() must produce output before verification")
+        validate_kernel_launch_output(self._verify_input, self.output, self.iterations)
         self._verify_output_buffer.copy_(self.output)
         dtype = self._payload_dtype
         self._set_verification_payload(
@@ -87,7 +94,7 @@ class BaselineKernelLaunchesBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 "fp8": False,
                 "tf32": torch.backends.cuda.matmul.allow_tf32,
             },
-            output_tolerance=(1e-4, 1e-4),
+            output_tolerance=(0.0, 0.0),
         )
 
     
