@@ -7,6 +7,8 @@ from typing import Dict
 
 import torch
 
+from core.benchmark.verification import verification_input_seed
+
 from ch19.adaptive_parallelism_strategy import (
     ParallelismStrategy,
     choose_worker_pool,
@@ -32,6 +34,10 @@ def build_workload(
 ) -> Dict[str, torch.Tensor]:
     """Create a deterministic workload that covers every routing branch."""
     slots = torch.arange(cfg.num_requests, device=device, dtype=torch.int64) % 4
+    seed = verification_input_seed.get()
+    if seed is not None:
+        generator = torch.Generator(device=device).manual_seed(seed)
+        slots = slots[torch.randperm(cfg.num_requests, device=device, generator=generator)]
     slot1 = slots == 1
     slot2 = slots == 2
     slot3 = slots == 3

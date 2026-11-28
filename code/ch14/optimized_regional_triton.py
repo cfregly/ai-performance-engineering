@@ -24,6 +24,7 @@ from core.harness.benchmark_harness import (  # noqa: E402
     BenchmarkConfig,
     WorkloadMetadata,
 )
+from core.benchmark.verification import verification_input_seed
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 
 
@@ -75,13 +76,14 @@ class OptimizedRegionalTritonBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.batch_size = 8
         self.sequence_schedule: List[int] = [128, 256, 384, 512]
         self._step = 0
+        self._verify_fixed_shape = False
         self.model: Optional[nn.Module] = None
         self._compiled_model: Optional[nn.Module] = None
         self.inputs: Dict[int, torch.Tensor] = {}
-        max_tokens = self.batch_size * max(self.sequence_schedule) * self.hidden
+        tokens = self.batch_size * sum(self.sequence_schedule) / len(self.sequence_schedule)
         self._workload = WorkloadMetadata(
             requests_per_iteration=1.0,
-            tokens_per_iteration=float(max_tokens),
+            tokens_per_iteration=float(tokens),
         )
         self.output = None
         self._last_input: Optional[torch.Tensor] = None
@@ -93,6 +95,14 @@ class OptimizedRegionalTritonBenchmark(VerificationPayloadMixin, BaseBenchmark):
         )
 
     def setup(self) -> None:
+        self._step = 0
+        self._verify_fixed_shape = verification_input_seed.get() is not None
+        # Keep the live perturbation on the input shape already executed.
+        active_schedule = self.sequence_schedule[:1] if self._verify_fixed_shape else self.sequence_schedule
+        self._workload = WorkloadMetadata(
+            requests_per_iteration=1.0,
+            tokens_per_iteration=float(self.batch_size * sum(active_schedule) / len(active_schedule)),
+        )
         self.model = TinyTransformerBlock(
             hidden=self.hidden,
             num_heads=self.num_heads,
@@ -134,7 +144,8 @@ class OptimizedRegionalTritonBenchmark(VerificationPayloadMixin, BaseBenchmark):
 
     def _next_sequence_length(self) -> int:
         seq = self.sequence_schedule[self._step % len(self.sequence_schedule)]
-        self._step += 1
+        if not self._verify_fixed_shape:
+            self._step += 1
         return seq
 
     def benchmark_fn(self) -> None:
@@ -164,7 +175,7 @@ class OptimizedRegionalTritonBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 "fp8": False,
                 "tf32": torch.backends.cuda.matmul.allow_tf32,
             },
-            output_tolerance=(0.5, 5.0),
+            output_tolerance=(1e-2, 5e-2),
         )
 
     def teardown(self) -> None:

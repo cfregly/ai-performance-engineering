@@ -26,6 +26,7 @@ from ch18.baseline_cudagraph_bucketing import (  # noqa: E402
 )
 from ch18.cudagraph_bucketing_common import (  # noqa: E402
     BucketBands,
+    benchmark_traffic,
     GraphTreeSimulator,
     default_bucket_bands,
     demo_traffic,
@@ -370,11 +371,8 @@ class OptimizedCUDAGraphBucketingBenchmark(VerificationPayloadMixin, BaseBenchma
         self._graph_bucketing: Optional[CUDAGraphBucketing] = None
         self._graph_stats: Optional[Dict[str, int]] = None
         self._optimized_runner: Optional[OptimizedCUDAGraphBucketing] = None
-        self._output_values: Optional[list[float]] = None
-        self._payload_traffic: list[Tuple[int, int]] = []
-        self._payload_output_values: list[float] = []
-        self._output_tensor: Optional[torch.Tensor] = None
-        self._traffic_shape_tensor: Optional[torch.Tensor] = None
+        self._traffic: Optional[torch.Tensor] = None
+        self.input_jitter_bounds = {"batch_sizes": (1, 17), "sequence_lengths": (64, 337)}
         self._verification_payload = None
         
         # Simulator-only workload metadata (one traffic replay per iteration).
@@ -398,17 +396,11 @@ class OptimizedCUDAGraphBucketingBenchmark(VerificationPayloadMixin, BaseBenchma
         self._refresh_payload_metadata()
 
     def _refresh_payload_metadata(self) -> None:
-        traffic = demo_traffic()
-        total_tokens = sum(batch * seqlen for batch, seqlen in traffic)
-        self._payload_traffic = traffic
-        self._payload_output_values = [float(len(traffic)), float(total_tokens)]
         self._optimized_runner = None
-        self._output_tensor = None
-        self._traffic_shape_tensor = None
+        self._traffic = None
 
     def _build_optimized_runner(self) -> OptimizedCUDAGraphBucketing:
         return OptimizedCUDAGraphBucketing(
-            traffic=self._payload_traffic,
             vllm_model=self.vllm_model,
             use_vllm_bins=self.use_vllm_bins,
             region=self.region,
@@ -424,8 +416,13 @@ class OptimizedCUDAGraphBucketingBenchmark(VerificationPayloadMixin, BaseBenchma
 
     def setup(self) -> None:
         self._optimized_runner = self._build_optimized_runner()
-        self._output_tensor = torch.empty(len(self._payload_output_values), dtype=torch.float32)
-        self._traffic_shape_tensor = torch.empty(1, dtype=torch.int64, device=self.device)
+        self._traffic = benchmark_traffic()
+        request_count = float(self._traffic.shape[0])
+        tokens = float((self._traffic[:, 0] * self._traffic[:, 1]).sum())
+        self._workload = WorkloadMetadata(
+            requests_per_iteration=request_count,
+            tokens_per_iteration=tokens,
+        )
 
     def benchmark_fn(self) -> None:
         # NOTE: Keep benchmark_fn() focused on the simulator path so timing
@@ -433,24 +430,23 @@ class OptimizedCUDAGraphBucketingBenchmark(VerificationPayloadMixin, BaseBenchma
         # validation and GPU graph demos belong in standalone scripts, not the
         # timed harness hot path.
         runner = self._optimized_simulator_runner()
-        sim = runner.run()
-        self._last_sim = sim
-        self._output_values = self._payload_output_values
+        if self._traffic is None:
+            raise RuntimeError("Graph simulator traffic is not initialized")
+        self._last_sim = runner.run(self._traffic.tolist())
 
     def capture_verification_payload(self) -> None:
-        traffic = self._payload_traffic
-        if self._output_values is None:
+        if self._traffic is None or self._last_sim is None:
             raise RuntimeError("benchmark_fn() must run before capture_verification_payload()")
-        if self._output_tensor is None or self._traffic_shape_tensor is None:
-            raise RuntimeError("setup() must initialize verification tensors")
-        for idx, value in enumerate(self._output_values):
-            self._output_tensor[idx] = value
-        self._traffic_shape_tensor[0] = len(traffic)
-        self.output = self._output_tensor
+        self.output = torch.tensor(self._last_sim.stats.observed_requests, dtype=torch.int64, device="cpu")
+        if self.output.shape != (self._traffic.shape[0], 3) or not torch.equal(self.output[:, :2], self._traffic):
+            raise RuntimeError("Graph simulator did not observe every request in order")
         self._set_verification_payload(
-            inputs={"traffic_shape": self._traffic_shape_tensor},
+            inputs={
+                "batch_sizes": self._traffic[:, 0],
+                "sequence_lengths": self._traffic[:, 1],
+            },
             output=self.output,
-            batch_size=len(traffic) if len(traffic) > 0 else 1,
+            batch_size=self._traffic.shape[0],
             parameter_count=0,
             precision_flags={"fp16": False, "bf16": False, "fp8": False, "tf32": False},
             output_tolerance=(0.0, 0.0),

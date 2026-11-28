@@ -12,6 +12,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from core.benchmark.verification import verification_input_seed
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.benchmark_harness import (  # noqa: E402
     BaseBenchmark,
@@ -111,6 +112,7 @@ class OptimizedRegionalCompileBenchmark(VerificationPayloadMixin, BaseBenchmark)
         self.batch_size = 16
         self.sequence_schedule: List[int] = [256, 512, 1024, 1536]
         self._step = 0
+        self._verify_fixed_shape = False
 
         self.model: Optional[nn.Module] = None
         self.inputs: Dict[int, torch.Tensor] = {}
@@ -118,18 +120,26 @@ class OptimizedRegionalCompileBenchmark(VerificationPayloadMixin, BaseBenchmark)
         self._verify_output: Optional[torch.Tensor] = None
         self._verify_output_buffer: Optional[torch.Tensor] = None
 
-        max_tokens = self.batch_size * max(self.sequence_schedule) * self.hidden
+        tokens = self.batch_size * sum(self.sequence_schedule) / len(self.sequence_schedule)
         self._workload = WorkloadMetadata(
             requests_per_iteration=1.0,
-            tokens_per_iteration=float(max_tokens),
+            tokens_per_iteration=float(tokens),
         )
         self.output = None
         self.register_workload_metadata(
             requests_per_iteration=1.0,
-            tokens_per_iteration=float(max_tokens),
+            tokens_per_iteration=float(tokens),
         )
 
     def setup(self) -> None:
+        self._step = 0
+        self._verify_fixed_shape = verification_input_seed.get() is not None
+        # Keep the live perturbation on the input shape already executed.
+        active_schedule = self.sequence_schedule[:1] if self._verify_fixed_shape else self.sequence_schedule
+        self._workload = WorkloadMetadata(
+            requests_per_iteration=1.0,
+            tokens_per_iteration=float(self.batch_size * sum(active_schedule) / len(active_schedule)),
+        )
         self.model = TinyTransformerBlock(
             hidden=self.hidden,
             num_heads=self.num_heads,
@@ -165,7 +175,8 @@ class OptimizedRegionalCompileBenchmark(VerificationPayloadMixin, BaseBenchmark)
 
     def _next_sequence_length(self) -> int:
         seq = self.sequence_schedule[self._step % len(self.sequence_schedule)]
-        self._step += 1
+        if not self._verify_fixed_shape:
+            self._step += 1
         return seq
 
     def benchmark_fn(self) -> None:

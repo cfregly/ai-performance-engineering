@@ -9927,6 +9927,14 @@ def test_ch18_metric_wrappers_defer_output_tensors_outside_hot_loop() -> None:
         )[0]
 
         assert "torch.tensor(" not in benchmark_section
+        if relative.endswith(("baseline_cudagraph_bucketing.py", "optimized_cudagraph_bucketing.py")):
+            assert "runner.run(self._traffic.tolist())" in benchmark_section
+            assert ".stats.observed_requests" in capture_section
+            assert '"batch_sizes": self._traffic[:, 0]' in capture_section
+            assert '"sequence_lengths": self._traffic[:, 1]' in capture_section
+            assert "BaselineCUDAGraphBucketing(" not in benchmark_section
+            assert "OptimizedCUDAGraphBucketing(" not in benchmark_section
+            continue
         if relative.endswith("scheduling_vllm_sglang.py"):
             setup_section = source.split("def setup", maxsplit=1)[1].split(
                 "def _enqueue_requests", maxsplit=1
@@ -9958,44 +9966,6 @@ def test_ch18_metric_wrappers_defer_output_tensors_outside_hot_loop() -> None:
             assert "torch.tensor(self._trace" not in capture_section
             assert "sum(self._trace)" not in benchmark_section
             assert "[float(len(self._trace))" not in benchmark_section
-        if relative.endswith(("baseline_cudagraph_bucketing.py", "optimized_cudagraph_bucketing.py")):
-            assert "def _refresh_payload_metadata" in source
-            assert "traffic = getattr(" not in benchmark_section
-            assert "sum(batch * seqlen for batch, seqlen in traffic)" not in benchmark_section
-            assert "traffic = self._payload_traffic" in capture_section
-            assert "self._traffic_shape_tensor" in source
-            assert "self._traffic_shape_tensor[0] = len(traffic)" in capture_section
-            assert '"traffic_shape": self._traffic_shape_tensor' in capture_section
-            assert "torch.tensor([len(traffic)" not in capture_section
-        if relative.endswith("baseline_cudagraph_bucketing.py"):
-            build_section = source.split("def _build_baseline_runner", maxsplit=1)[1].split(
-                "def _baseline_simulator_runner", maxsplit=1
-            )[0]
-            setup_section = source.split("def setup", maxsplit=1)[1].split(
-                "def benchmark_fn", maxsplit=1
-            )[0]
-            assert "self._baseline_runner: Optional[BaselineCUDAGraphBucketing] = None" in source
-            assert "def _build_baseline_runner" in source
-            assert "def _baseline_simulator_runner" in source
-            assert "traffic=self._payload_traffic" in build_section
-            assert "self._baseline_runner = self._build_baseline_runner()" in setup_section
-            assert "runner = self._baseline_simulator_runner()" in benchmark_section
-            assert "BaselineCUDAGraphBucketing(" not in benchmark_section
-        if relative.endswith("optimized_cudagraph_bucketing.py"):
-            setup_section = source.split("def setup", maxsplit=1)[1].split(
-                "def benchmark_fn", maxsplit=1
-            )[0]
-            metrics_section = source.split("def get_custom_metrics", maxsplit=1)[1].split(
-                "def get_workload_metadata", maxsplit=1
-            )[0]
-            assert "self._optimized_runner: Optional[OptimizedCUDAGraphBucketing] = None" in source
-            assert "def _build_optimized_runner" in source
-            assert "def _optimized_simulator_runner" in source
-            assert "self._optimized_runner = self._build_optimized_runner()" in setup_section
-            assert "runner = self._optimized_simulator_runner()" in benchmark_section
-            assert "OptimizedCUDAGraphBucketing(" not in benchmark_section
-            assert "self._last_sim.stats.summary()" in metrics_section
-            assert "self._last_sim.summary()" not in metrics_section
         if relative.endswith("scheduling_vllm_sglang.py"):
             assert "self._enable_nvtx = get_nvtx_enabled(config) if config else False" in setup_section
             assert "get_config()" not in benchmark_section

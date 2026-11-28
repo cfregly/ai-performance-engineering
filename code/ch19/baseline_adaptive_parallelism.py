@@ -6,6 +6,7 @@ from typing import Dict, Optional
 
 import torch
 
+from core.benchmark.verification import verification_input_seed
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig, WorkloadMetadata
 from ch19.adaptive_parallelism_benchmark_common import (
@@ -26,8 +27,9 @@ class BaselineAdaptiveParallelismBenchmark(VerificationPayloadMixin, BaseBenchma
         self._feature_rows: Optional[torch.Tensor] = None
         self._feature_rows_cpu: Optional[torch.Tensor] = None
         self._strategy_ids_cpu: Optional[torch.Tensor] = None
-        self._verify_input_buffers: Optional[Dict[str, torch.Tensor]] = None
         self._verify_output_buffer: Optional[torch.Tensor] = None
+        self.input_jitter_bounds = {"gpu_mem_util": (0.0, 1.0)}
+        self._refresh_live_inputs = False
         self._workload = WorkloadMetadata(
             requests_per_iteration=float(self.cfg.num_requests),
             tokens_per_iteration=float(self.cfg.num_requests),
@@ -37,6 +39,8 @@ class BaselineAdaptiveParallelismBenchmark(VerificationPayloadMixin, BaseBenchma
         if not torch.cuda.is_available():
             raise RuntimeError("SKIPPED: adaptive_parallelism requires CUDA")
         self.workload = build_workload(self.cfg, self.device)
+        # A verification rerun may change the underlying routing values.
+        self._refresh_live_inputs = verification_input_seed.get() is not None
         self._result_buffer = torch.empty(
             self.cfg.num_requests,
             device=self.device,
@@ -64,15 +68,6 @@ class BaselineAdaptiveParallelismBenchmark(VerificationPayloadMixin, BaseBenchma
             feature_rows=self._feature_rows,
             feature_rows_cpu=self._feature_rows_cpu,
         )
-        self._verify_input_buffers = {
-            name: torch.empty(
-                tensor.shape,
-                device="cpu",
-                dtype=tensor.dtype,
-                pin_memory=True,
-            )
-            for name, tensor in self.workload.items()
-        }
         self._verify_output_buffer = torch.empty(
             self.cfg.num_requests,
             device="cpu",
@@ -95,21 +90,19 @@ class BaselineAdaptiveParallelismBenchmark(VerificationPayloadMixin, BaseBenchma
                 device=self.device,
                 feature_rows=self._feature_rows,
                 feature_rows_cpu=self._feature_rows_cpu,
-                refresh_feature_rows=False,
+                refresh_feature_rows=self._refresh_live_inputs,
                 strategy_ids_cpu=self._strategy_ids_cpu,
                 result=self._result_buffer,
             )
 
     def capture_verification_payload(self) -> None:
-        if self.workload is None or self.output is None or self._verify_input_buffers is None:
+        if self.workload is None or self.output is None:
             raise RuntimeError("benchmark_fn() must run before capture_verification_payload()")
         if self._verify_output_buffer is None:
             raise RuntimeError("benchmark verification buffers are not initialized")
-        for name, tensor in self.workload.items():
-            self._verify_input_buffers[name].copy_(tensor, non_blocking=False)
         self._verify_output_buffer.copy_(self.output, non_blocking=False)
         self._set_verification_payload(
-            inputs=self._verify_input_buffers,
+            inputs=self.workload,
             output=self._verify_output_buffer,
             batch_size=self.cfg.num_requests,
             parameter_count=0,
@@ -129,7 +122,6 @@ class BaselineAdaptiveParallelismBenchmark(VerificationPayloadMixin, BaseBenchma
         self._feature_rows = None
         self._feature_rows_cpu = None
         self._strategy_ids_cpu = None
-        self._verify_input_buffers = None
         self._verify_output_buffer = None
         super().teardown()
 

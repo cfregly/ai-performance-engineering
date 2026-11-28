@@ -6,6 +6,10 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
+import torch
+
+from core.benchmark.verification import resolve_verification_input_seed
+
 # Default capture sizes mimic vLLM's descending cudagraph buckets.
 DEFAULT_CAPTURE_BATCH_SIZES: List[int] = [1, 2, 4, 8, 16, 32]
 DEFAULT_BATCH_BUCKETS: List[int] = [1, 2, 4, 8, 16, 32]
@@ -106,6 +110,7 @@ class GraphStats:
     key_hits: Counter = field(default_factory=Counter)
     captures_per_key: Counter = field(default_factory=Counter)
     replays_per_key: Counter = field(default_factory=Counter)
+    observed_requests: list[tuple[int, int, int]] = field(default_factory=list)
 
     def record_capture(self, key: Tuple[int, int], *, prewarm: bool) -> None:
         self.captures += 1
@@ -182,19 +187,20 @@ class GraphTreeSimulator:
             acc = (acc * 1664525 + 1013904223 + i) & 0xFFFFFFFF
         self._capture_cost_sink ^= acc
 
-    def observe(self, batch: int, seqlen: int, *, prewarm: bool = False) -> None:
+    def observe(self, batch: int, seqlen: int, *, prewarm: bool = False) -> bool:
         b_bucket, s_bucket = self.bands.bucket(batch, seqlen)
         padded_batch = self._pad_batch(b_bucket)
         if padded_batch is None:
             self.stats.record_skip()
-            return
+            return False
         key = (padded_batch, s_bucket)
         if key in self._seen:
             self.stats.record_replay(key)
-            return
+            return True
         self._simulate_capture_cost()
         self._seen.add(key)
         self.stats.record_capture(key, prewarm=prewarm)
+        return True
 
     def prewarm(self, shapes: Iterable[Tuple[int, int]]) -> None:
         for batch, seqlen in shapes:
@@ -202,7 +208,8 @@ class GraphTreeSimulator:
 
     def run(self, traffic: Iterable[Tuple[int, int]]) -> GraphStats:
         for batch, seqlen in traffic:
-            self.observe(batch, seqlen, prewarm=False)
+            admitted = self.observe(batch, seqlen, prewarm=False)
+            self.stats.observed_requests.append((batch, seqlen, int(admitted)))
         return self.stats
 
     def format_summary(self) -> str:
@@ -226,6 +233,13 @@ def default_bucket_bands() -> BucketBands:
 
 def demo_traffic() -> List[Tuple[int, int]]:
     return list(DEFAULT_DECODE_TRAFFIC)
+
+
+def benchmark_traffic() -> torch.Tensor:
+    traffic = torch.tensor(DEFAULT_DECODE_TRAFFIC, dtype=torch.int64, device="cpu")
+    # Keep the same drift pattern while varying the sequence lengths.
+    traffic[:, 1].add_(resolve_verification_input_seed(0) % 17)
+    return traffic
 
 
 def capture_bins_from_vllm_config(vllm_config: object) -> List[int]:
