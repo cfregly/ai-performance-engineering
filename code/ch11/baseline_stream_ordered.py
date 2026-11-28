@@ -20,6 +20,10 @@ from core.profiling.stream_ordered import load_stream_ordered_module
 class BaselineStreamOrderedBenchmark(VerificationPayloadMixin, BaseBenchmark):
     """Baseline: cudaMalloc / cudaFree inside a multi-stream loop."""
 
+    # The extension initializes its own fixed input pattern. Its captured
+    # result depends only on elements and inner_iterations, not on RNG state.
+    _is_deterministic = True
+
     def __init__(self) -> None:
         super().__init__()
         # Keep buffers small so allocator overhead dominates.

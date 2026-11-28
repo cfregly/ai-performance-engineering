@@ -1,12 +1,102 @@
 from pathlib import Path
 
+import pytest
 import torch
 
+from ch11.baseline_tensor_cores_streams import BaselineTensorCoresStreamsBenchmark
 from ch11.baseline_streams import BaselineStreamsBenchmark
+from ch11.optimized_tensor_cores_streams import OptimizedTensorCoresStreamsBenchmark
 from ch11.optimized_streams import OptimizedStreamsBenchmark
+from ch11.stream_overlap_base import ConcurrentStreamOptimized
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+class _PublishingStream:
+    """Publish a pending host result only when its CUDA boundary is synchronized."""
+
+    def __init__(self, host_output: torch.Tensor, expected: torch.Tensor) -> None:
+        self.host_output = host_output
+        self.expected = expected
+        self.synchronized = False
+
+    def synchronize(self) -> None:
+        self.host_output.copy_(self.expected)
+        self.synchronized = True
+
+
+def test_multistream_capture_waits_for_complete_pinned_host_output(monkeypatch) -> None:
+    benchmark = object.__new__(ConcurrentStreamOptimized)
+    benchmark.device = torch.device("cuda")
+    benchmark.host_input = torch.arange(8, dtype=torch.float32)
+    benchmark.host_output = torch.full((8,), float("nan"), dtype=torch.float32)
+    benchmark._verify_output_buffer = torch.empty_like(benchmark.host_output)
+    expected = (benchmark.host_input * 2.0 + 1.0) * 1.1 + 0.5
+    publishing_stream = _PublishingStream(benchmark.host_output, expected)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: publishing_stream)
+
+    benchmark.capture_verification_payload()
+
+    assert publishing_stream.synchronized
+    torch.testing.assert_close(benchmark.get_verify_output(), expected, rtol=0.0, atol=0.0)
+
+
+@pytest.mark.parametrize(
+    "benchmark_type",
+    (BaselineTensorCoresStreamsBenchmark, OptimizedTensorCoresStreamsBenchmark),
+)
+def test_tensor_core_stream_capture_waits_for_complete_pinned_host_output(
+    monkeypatch,
+    benchmark_type,
+) -> None:
+    benchmark = object.__new__(benchmark_type)
+    benchmark.device = torch.device("cuda")
+    benchmark.dtype = torch.float16
+    benchmark.host_A = torch.ones((2, 2), dtype=torch.float16)
+    benchmark.host_B = torch.ones((2, 2), dtype=torch.float16)
+    benchmark.host_output = torch.full((2,), float("nan"), dtype=torch.float16)
+    benchmark._verify_output_buffer = torch.empty_like(benchmark.host_output)
+    expected = torch.tensor([2.0, 2.0], dtype=torch.float16)
+    publishing_stream = _PublishingStream(benchmark.host_output, expected)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: publishing_stream)
+
+    benchmark.capture_verification_payload()
+
+    assert publishing_stream.synchronized
+    torch.testing.assert_close(benchmark.get_verify_output(), expected, rtol=0.0, atol=0.0)
+
+
+def test_multistream_completion_sync_stays_outside_timed_work() -> None:
+    overlap_source = (REPO_ROOT / "ch11" / "stream_overlap_base.py").read_text(encoding="utf-8")
+    optimized_source = overlap_source.split("class ConcurrentStreamOptimized", maxsplit=1)[1]
+    optimized_benchmark = optimized_source.split("def benchmark_fn", maxsplit=1)[1].split(
+        "def capture_verification_payload",
+        maxsplit=1,
+    )[0]
+    optimized_capture = optimized_source.split("def capture_verification_payload", maxsplit=1)[1].split(
+        "def teardown",
+        maxsplit=1,
+    )[0]
+
+    assert "current.wait_stream(stream)" in optimized_benchmark
+    assert ".synchronize()" not in optimized_benchmark
+    assert "torch.cuda.current_stream(self.device).synchronize()" in optimized_capture
+
+    for filename in ("baseline_tensor_cores_streams.py", "optimized_tensor_cores_streams.py"):
+        source = (REPO_ROOT / "ch11" / filename).read_text(encoding="utf-8")
+        benchmark_section = source.split("def benchmark_fn", maxsplit=1)[1].split(
+            "def capture_verification_payload",
+            maxsplit=1,
+        )[0]
+        capture_section = source.split("def capture_verification_payload", maxsplit=1)[1].split(
+            "def teardown",
+            maxsplit=1,
+        )[0]
+
+        assert "current.wait_stream(" in benchmark_section
+        assert ".synchronize()" not in benchmark_section
+        assert "torch.cuda.current_stream(self.device).synchronize()" in capture_section
 
 
 def test_optimized_streams_compute_reuses_preallocated_result_buffers() -> None:

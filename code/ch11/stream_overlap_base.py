@@ -253,6 +253,10 @@ class ConcurrentStreamOptimized(VerificationPayloadMixin, BaseBenchmark):
         assert self.host_input is not None
         assert self.host_output is not None
         assert self._verify_output_buffer is not None
+        # benchmark_fn joins every worker stream to the current stream so CUDA
+        # event timing includes the complete workload. Synchronize that same
+        # boundary before the CPU reads pinned D2H output for verification.
+        torch.cuda.current_stream(self.device).synchronize()
         self._verify_output_buffer.copy_(self.host_output)
         self._set_verification_payload(
             inputs={"host_input": self.host_input},

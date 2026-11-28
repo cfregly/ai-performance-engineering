@@ -32,6 +32,14 @@ def test_stream_ordered_benchmarks_prefer_kernel_replay_for_ncu() -> None:
     assert optimized.get_config().ncu_replay_mode == "application"
 
 
+def test_stream_ordered_allocator_benchmarks_declare_deterministic_output() -> None:
+    baseline = BaselineStreamOrderedBenchmark()
+    optimized = OptimizedStreamOrderedBenchmark()
+
+    assert baseline._is_deterministic is True
+    assert optimized._is_deterministic is True
+
+
 def test_stream_ordered_reduces_inner_iterations_only_during_profiling() -> None:
     baseline = BaselineStreamOrderedBenchmark()
     optimized = OptimizedStreamOrderedBenchmark()
