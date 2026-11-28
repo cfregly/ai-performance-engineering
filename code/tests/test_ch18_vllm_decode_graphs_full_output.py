@@ -5,9 +5,10 @@ from pathlib import Path
 import pytest
 import torch
 
-from ch18.baseline_vllm_decode_graphs import VLLMDecodeGraphsBenchmark
+from ch18.baseline_vllm_decode_graphs import NaiveKVLayout, VLLMDecodeGraphsBenchmark
 from ch18.optimized_vllm_decode_graphs import (
     BucketWorkspace,
+    LazyKVLayout,
     OptimizedVLLMDecodeGraphsBenchmark,
 )
 from ch18.vllm_decode_graphs_common import (
@@ -18,6 +19,35 @@ from ch18.vllm_decode_graphs_common import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _contains_tensor(value: object) -> bool:
+    if isinstance(value, torch.Tensor):
+        return True
+    if isinstance(value, dict):
+        return any(_contains_tensor(item) for item in value.values())
+    if isinstance(value, (list, tuple, set)):
+        return any(_contains_tensor(item) for item in value)
+    if hasattr(value, "__dict__"):
+        return _contains_tensor(vars(value))
+    return False
+
+
+def test_decode_compaction_models_track_counts_without_tensor_traffic() -> None:
+    eager = NaiveKVLayout()
+    lazy = LazyKVLayout()
+
+    assert eager.simulate_step(tokens_written=3) == 4
+    assert all(block.used == 0 for block in eager.blocks)
+
+    for _ in range(6):
+        assert lazy.simulate_step(tokens_written=1) == 0
+    assert lazy.simulate_step(tokens_written=1) == 3
+    assert all(block.used == 0 and block.age == 0 for block in lazy.blocks)
+
+    assert _contains_tensor({"scratch": [torch.empty(1)]})
+    assert not _contains_tensor(eager)
+    assert not _contains_tensor(lazy)
 
 
 def test_bucket_input_bank_is_matched_and_does_not_replace_global_rng_state() -> None:

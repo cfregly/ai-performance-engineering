@@ -1,4 +1,4 @@
-"""Decode ragged batches with per-shape workspaces and modeled KV compaction."""
+"""Decode ragged batches with per-shape workspaces and modeled KV compaction counts."""
 
 from __future__ import annotations
 
@@ -73,31 +73,17 @@ class KVBlock:
 
 
 class NaiveKVLayout:
-    """Compacts every step, which models the "micro-motion" overhead."""
+    """Track eager compaction state without adding synthetic GPU work."""
 
-    def __init__(
-        self,
-        blocks: Sequence[int] = (64, 96, 128, 192),
-        *,
-        hidden: int = 256,
-        device: str | torch.device = DEVICE,
-        dtype: torch.dtype = torch.float32,
-    ) -> None:
+    def __init__(self, blocks: Sequence[int] = (64, 96, 128, 192)) -> None:
         self.blocks: List[KVBlock] = [KVBlock(b) for b in blocks]
-        # Scratch buffers model eager KV compaction/copy per block.
-        self._scratch: List[torch.Tensor] = [
-            torch.zeros((b, hidden), device=device, dtype=dtype) for b in blocks
-        ]
 
     def simulate_step(self, tokens_written: int) -> int:
-        """Write tokens into blocks, then compact all blocks eagerly."""
+        """Advance the counter model and compact every block eagerly."""
         compactions = 0
-        for block, scratch in zip(self.blocks, self._scratch):
+        for block in self.blocks:
             block.fill(tokens_written)
             block.compact()
-            # Simulate a zero-fill of the block during compaction to model realistic copy traffic.
-            scratch.fill_(0.0)
-            scratch.add_(float(tokens_written))
             compactions += 1
         return compactions
 
@@ -132,7 +118,7 @@ class BaselineDecodeDriver:
         self._vllm_kernel = getattr(self.decode_kernel, "fn", None)
         if getattr(self.decode_kernel, "backend", None) != "vllm" or self._vllm_kernel is None:
             raise RuntimeError("FAIL FAST: baseline decode driver requires the vLLM kernel")
-        self.kv_layout = NaiveKVLayout(hidden=self.hidden, device=DEVICE, dtype=dtype)
+        self.kv_layout = NaiveKVLayout()
         self.seen_shapes: set[Tuple[int, int]] = set()
         setup_seed = int(torch.initial_seed()) if input_seed is None else int(input_seed)
         self.input_bank = build_decode_input_bank(
@@ -282,7 +268,7 @@ def main() -> None:
 class VLLMDecodeGraphsBenchmark(VerificationPayloadMixin, BaseBenchmark):
     """
     Runs the ragged decode driver under the harness so we capture graph
-    output shapes, allocator growth, and modeled KV compaction costs.
+    output shapes, allocator growth, and modeled KV compaction counts.
     """
 
     def __init__(self, steps: int = 32, hidden: int = 192, seed: int = 42) -> None:

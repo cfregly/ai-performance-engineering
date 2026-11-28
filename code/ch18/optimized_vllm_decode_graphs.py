@@ -1,4 +1,4 @@
-"""Optimized decode loop with bucketed shapes, preallocated workspaces, and lazy KV compaction."""
+"""Optimized decode loop with bucketed shapes, workspaces, and modeled compaction counts."""
 
 from __future__ import annotations
 
@@ -131,12 +131,13 @@ class KVBlock:
 
 
 class LazyKVLayout:
-    """Defers compaction until fragmentation and age cross a threshold."""
+    """Track lazy compaction state without adding synthetic GPU work."""
 
     def __init__(self, blocks: Iterable[int] = (96, 128, 160)) -> None:
         self.blocks = [KVBlock(b) for b in blocks]
 
     def simulate_step(self, tokens_written: int) -> int:
+        """Advance the counter model and compact eligible blocks lazily."""
         compactions = 0
         for block in self.blocks:
             block.advance(tokens_written)
