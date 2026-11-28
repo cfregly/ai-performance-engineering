@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <vector>
 
+#include "../core/common/headers/cuda_capture.cuh"
 #include "../core/common/headers/cuda_verify.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
@@ -308,10 +309,21 @@ int main(int argc, char** argv) {
     std::printf("Results:\n");
     std::printf("  Avg time: %.3f ms\n", avg_ms);
     std::printf("  TFLOPS: %.2f\n", tflops);
+    std::printf("AISP_TIMED_REPEATS: %d\n", iterations);
 
-#ifdef VERIFY
     std::vector<float> h_C(static_cast<size_t>(M) * N);
     CUDA_CHECK(cudaMemcpy(h_C.data(), d_C, bytes_C, cudaMemcpyDeviceToHost));
+    const std::string shape_A = aisp_capture::shape_2d(M, K);
+    const std::string shape_B = aisp_capture::shape_2d(K, N);
+    const std::string shape_C = aisp_capture::shape_2d(M, N);
+    aisp_capture::write_host_tensor(
+        "input", "A", "float32", shape_A.c_str(), h_A.data(), bytes_A);
+    aisp_capture::write_host_tensor(
+        "input", "B", "float32", shape_B.c_str(), h_B.data(), bytes_B);
+    aisp_capture::write_host_tensor(
+        "output", "C", "float32", shape_C.c_str(), h_C.data(), bytes_C);
+
+#ifdef VERIFY
     double checksum = 0.0;
     for (float v : h_C) {
         NVTX_RANGE("verify");

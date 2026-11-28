@@ -80,8 +80,11 @@ python -m cli.aisp bench run --targets ch10 --profile minimal
 
 ## Validation Checklist
 - Cluster-enabled kernels fail fast on hardware without DSMEM support, while DSMEM-free variants still execute-use this to confirm cluster capability flags.
+- The native CUDA comparison pairs capture every declared input and output tensor after device timing. The legacy `VERIFY_CHECKSUM` line is diagnostic only and does not admit comparison timings.
+- The cluster-group reductions use centered dyadic float32 inputs. Their atomic and tree reductions therefore produce stable, exact full outputs without hiding atomic-order differences behind a broad tolerance.
+- The four DSMEM reduction arms use the same 64M-element input, four-CTA cluster, 4096 elements per CTA, 4096-element output vector, five internal warmups, and 50 timed repeats.
 - `python -m cli.aisp bench run --targets ch10:flash_attention --profile minimal` produces fewer kernel launches and higher achieved FLOP/s than the baseline script.
-- `python -m ch10.analyze_scaling` summarizes the chapter's scaling behavior without relying on path surgery.
+- `python -m ch10.analyze_scaling` reports illustrative stored GEMM latencies and throughput scaling without relying on path surgery.
 - `python -m ch10.cufile_gds_example` runs the CUDA memory pipeline and GDS demo, highlighting launch amortization and IO overlap.
 
 ## Notes

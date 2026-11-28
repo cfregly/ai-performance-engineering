@@ -6,7 +6,11 @@ from typing import Optional
 from pathlib import Path
 
 from core.harness.benchmark_harness import BaseBenchmark
-from core.benchmark.cuda_binary_benchmark import CudaBinaryBenchmark
+from core.benchmark.cuda_binary_benchmark import (
+    CudaBinaryBenchmark,
+    NativeCaptureSpec,
+    NativeTensorCaptureSpec,
+)
 from core.benchmark.verification import simple_signature
 
 
@@ -26,15 +30,26 @@ class BaselineFlashAttnTmaMicroPipelineBenchmark(CudaBinaryBenchmark):
             # Require pipeline-capable/TMA GPUs to keep A/B runs aligned; SKIP otherwise.
             requires_pipeline_api=True,
             workload_params={
-                "batch_size": 2048,
+                "batch_size": 4096,
                 "dtype": "float32",
                 "seq_len": 4096,
                 "d_head": 64,
                 "tile_kv": 32,
                 "threads": 128,
+                "timed_iterations": 10,
             },
+            capture_spec=NativeCaptureSpec(
+                inputs=(
+                    NativeTensorCaptureSpec("q", "float32", (4096, 64)),
+                    NativeTensorCaptureSpec("k", "float32", (4096, 64)),
+                    NativeTensorCaptureSpec("v", "float32", (4096, 64)),
+                ),
+                outputs=(NativeTensorCaptureSpec("o", "float32", (4096, 64)),),
+            ),
         )
-        self.register_workload_metadata(bytes_per_iteration=1024 * 1024)
+        self.register_workload_metadata(
+            bytes_per_iteration=float(4 * 4096 * 64 * 4)
+        )
 
     def get_custom_metrics(self) -> Optional[dict]:
         """Report the blocking-copy workload without fake stage timing."""
@@ -49,12 +64,13 @@ class BaselineFlashAttnTmaMicroPipelineBenchmark(CudaBinaryBenchmark):
     def get_input_signature(self) -> dict:
         """Signature for FlashAttn micro-pipeline baseline."""
         return simple_signature(
-            batch_size=2048,
+            batch_size=4096,
             dtype="float32",
             seq_len=4096,
             d_head=64,
             tile_kv=32,
             threads=128,
+            timed_iterations=10,
         ).to_dict()
 
     def get_output_tolerance(self) -> tuple[float, float]:

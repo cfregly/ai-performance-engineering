@@ -4,7 +4,11 @@ from __future__ import annotations
 from typing import Optional
 
 from pathlib import Path
-from core.benchmark.cuda_binary_benchmark import CudaBinaryBenchmark
+from core.benchmark.cuda_binary_benchmark import (
+    CudaBinaryBenchmark,
+    NativeCaptureSpec,
+    NativeTensorCaptureSpec,
+)
 from core.benchmark.verification import simple_signature
 
 
@@ -27,7 +31,15 @@ class BaselineWarpSpecPingPongBenchmark(CudaBinaryBenchmark):
                 "tiles": 4096,
                 "elements": 4096 * 64 * 64,
                 "iterations": 10,
+                "timed_iterations": 10,
             },
+            capture_spec=NativeCaptureSpec(
+                inputs=(
+                    NativeTensorCaptureSpec("A", "float32", (4096, 64, 64)),
+                    NativeTensorCaptureSpec("B", "float32", (4096, 64, 64)),
+                ),
+                outputs=(NativeTensorCaptureSpec("C", "float32", (4096, 64, 64)),),
+            ),
         )
         self.register_workload_metadata(bytes_per_iteration=float(4096 * 64 * 64 * 3 * 4))
         self.num_stages = 1
@@ -53,6 +65,7 @@ class BaselineWarpSpecPingPongBenchmark(CudaBinaryBenchmark):
             tiles=4096,
             elements=4096 * 64 * 64,
             iterations=10,
+            timed_iterations=10,
         ).to_dict()
 
     def get_output_tolerance(self) -> tuple[float, float]:

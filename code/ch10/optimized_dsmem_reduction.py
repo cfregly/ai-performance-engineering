@@ -5,7 +5,11 @@ from typing import Optional
 
 from pathlib import Path
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig
-from core.benchmark.cuda_binary_benchmark import CudaBinaryBenchmark
+from core.benchmark.cuda_binary_benchmark import (
+    CudaBinaryBenchmark,
+    NativeCaptureSpec,
+    NativeTensorCaptureSpec,
+)
 from core.benchmark.verification import simple_signature
 class OptimizedDSMEMReductionBenchmark(CudaBinaryBenchmark):
     """Wraps the DSMEM cluster reduction kernel for cross-CTA aggregation."""
@@ -19,18 +23,26 @@ class OptimizedDSMEMReductionBenchmark(CudaBinaryBenchmark):
             friendly_name="Optimized Dsmem Reduction",
             iterations=3,
             warmup=5,
+            run_args=("--dsmem-only",),
             # Full deep-dive instrumentation can slow the standalone CUDA binary
             # enough that the default subprocess budget becomes a false failure.
             timeout_seconds=600,
             workload_params={
-                "batch_size": 1024,
+                "batch_size": 1,
                 "dtype": "float32",
                 "N": workload_n,
                 "cluster_size": 4,
                 "block_elems": 4096,
+                "timed_iterations": 50,
             },
+            capture_spec=NativeCaptureSpec(
+                inputs=(NativeTensorCaptureSpec("input", "float32", (workload_n,)),),
+                outputs=(NativeTensorCaptureSpec("cluster_sums", "float32", (4096,)),),
+            ),
         )
-        self.register_workload_metadata(bytes_per_iteration=float(workload_n * 4))
+        self.register_workload_metadata(
+            bytes_per_iteration=float((workload_n + 4096) * 4)
+        )
 
     def get_custom_metrics(self) -> Optional[dict]:
         """Report the reduction workload without fake pipeline timing."""
@@ -47,6 +59,9 @@ class OptimizedDSMEMReductionBenchmark(CudaBinaryBenchmark):
             batch_size=1,
             dtype="float32",
             N=64 * 1024 * 1024,
+            cluster_size=4,
+            block_elems=4096,
+            timed_iterations=50,
         ).to_dict()
 
     def get_output_tolerance(self) -> tuple[float, float]:

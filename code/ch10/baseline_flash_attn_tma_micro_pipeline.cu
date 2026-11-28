@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <vector>
 
+#include "../core/common/headers/cuda_capture.cuh"
 #include "../core/common/headers/cuda_verify.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
@@ -198,9 +199,17 @@ int main() {
     CHECK_CUDA(cudaEventDestroy(start));
     CHECK_CUDA(cudaEventDestroy(stop));
 
-#ifdef VERIFY
     std::vector<float> h_o(seq_len * d_head);
     CHECK_CUDA(cudaMemcpy(h_o.data(), d_o, bytes, cudaMemcpyDeviceToHost));
+    aisp_capture::write_host_tensor(
+        "input", "q", "float32", "4096,64", h_q.data(), bytes);
+    aisp_capture::write_host_tensor(
+        "input", "k", "float32", "4096,64", h_k.data(), bytes);
+    aisp_capture::write_host_tensor(
+        "input", "v", "float32", "4096,64", h_v.data(), bytes);
+    aisp_capture::write_host_tensor(
+        "output", "o", "float32", "4096,64", h_o.data(), bytes);
+#ifdef VERIFY
     double checksum = 0.0;
     for (float v : h_o) {
         NVTX_RANGE("verify");
@@ -217,5 +226,6 @@ int main() {
 
     std::printf("FlashAttention baseline: %.3f ms\n", avg_ms);
     std::printf("TIME_MS: %.6f\n", avg_ms);
+    std::printf("AISP_TIMED_REPEATS: %d\n", ITERS);
     return 0;
 }

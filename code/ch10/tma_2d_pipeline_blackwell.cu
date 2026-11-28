@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "../core/common/headers/arch_detection.cuh"
+#include "../core/common/headers/cuda_capture.cuh"
 #include "../core/common/headers/cuda_verify.cuh"
 #include "../core/common/headers/tma_helpers.cuh"
 
@@ -431,6 +432,7 @@ int main(int argc, char** argv) {
     cudaEventCreate(&stop);
     
     const int iterations = 3;
+    std::vector<float> h_selected_output;
     
     // Benchmark TMA path
     float tma_ms = 0;
@@ -444,6 +446,13 @@ int main(int argc, char** argv) {
         cudaEventSynchronize(stop);
         cudaEventElapsedTime(&tma_ms, start, stop);
         tma_ms /= iterations;
+        if (aisp_capture::enabled()) {
+            h_selected_output.resize(static_cast<std::size_t>(M) * N);
+            check_cuda(
+                cudaMemcpy(
+                    h_selected_output.data(), d_out, bytes, cudaMemcpyDeviceToHost),
+                "capture timed TMA output");
+        }
     }
     
     // Benchmark baseline path
@@ -457,6 +466,13 @@ int main(int argc, char** argv) {
     cudaEventSynchronize(stop);
     cudaEventElapsedTime(&baseline_ms, start, stop);
     baseline_ms /= iterations;
+    if (!enable_tma && aisp_capture::enabled()) {
+        h_selected_output.resize(static_cast<std::size_t>(M) * N);
+        check_cuda(
+            cudaMemcpy(
+                h_selected_output.data(), d_out, bytes, cudaMemcpyDeviceToHost),
+            "capture timed baseline output");
+    }
     
     cudaEventDestroy(start);
     cudaEventDestroy(stop);
@@ -476,6 +492,15 @@ int main(int argc, char** argv) {
     // In baseline-only mode (or when TMA is unavailable), report baseline_ms.
     const float selected_ms = (enable_tma && tma_ms > 0.0f) ? tma_ms : baseline_ms;
     std::printf("TIME_MS: %.6f\n", selected_ms);
+    std::printf("AISP_TIMED_REPEATS: %d\n", iterations);
+
+    if (aisp_capture::enabled()) {
+        aisp_capture::write_host_tensor(
+            "input", "input", "float32", "4096,4096", h_in.data(), bytes);
+        aisp_capture::write_host_tensor(
+            "output", "output", "float32", "4096,4096",
+            h_selected_output.data(), bytes);
+    }
 
     std::vector<float> h_out(TILE_M * tile_width);
     check_cuda(cudaMemcpy(h_out.data(), d_out, h_out.size() * sizeof(float), cudaMemcpyDeviceToHost), "copy sample");

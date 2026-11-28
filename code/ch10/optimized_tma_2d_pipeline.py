@@ -6,7 +6,11 @@ from typing import Optional
 from pathlib import Path
 
 from core.harness.benchmark_harness import BaseBenchmark
-from core.benchmark.cuda_binary_benchmark import CudaBinaryBenchmark
+from core.benchmark.cuda_binary_benchmark import (
+    CudaBinaryBenchmark,
+    NativeCaptureSpec,
+    NativeTensorCaptureSpec,
+)
 from core.benchmark.verification import simple_signature
 
 
@@ -29,9 +33,16 @@ class OptimizedTma2DPipelineBenchmark(CudaBinaryBenchmark):
                 "dtype": "float32",
                 "M": 4096,
                 "N": 4096,
+                "timed_iterations": 3,
             },
+            capture_spec=NativeCaptureSpec(
+                inputs=(NativeTensorCaptureSpec("input", "float32", (4096, 4096)),),
+                outputs=(NativeTensorCaptureSpec("output", "float32", (4096, 4096)),),
+            ),
         )
-        self.register_workload_metadata(bytes_per_iteration=1024 * 1024)
+        self.register_workload_metadata(
+            bytes_per_iteration=float(2 * 4096 * 4096 * 4)
+        )
 
     def get_custom_metrics(self) -> Optional[dict]:
         """Report the TMA-enabled workload without fake stage timing."""
@@ -50,11 +61,11 @@ class OptimizedTma2DPipelineBenchmark(CudaBinaryBenchmark):
             dtype="float32",
             M=4096,
             N=4096,
+            timed_iterations=3,
         ).to_dict()
 
     def get_output_tolerance(self) -> tuple[float, float]:
-        # The VERIFY mode checksum matches exactly between baseline-only and TMA
-        # paths, so keep tolerance strict.
+        # Both paths apply the same elementwise transform in float32.
         return (0.0, 0.0)
 
 def get_benchmark() -> CudaBinaryBenchmark:

@@ -6,7 +6,11 @@ from typing import Optional
 from pathlib import Path
 
 from core.harness.benchmark_harness import BaseBenchmark
-from core.benchmark.cuda_binary_benchmark import CudaBinaryBenchmark
+from core.benchmark.cuda_binary_benchmark import (
+    CudaBinaryBenchmark,
+    NativeCaptureSpec,
+    NativeTensorCaptureSpec,
+)
 from core.benchmark.verification import simple_signature
 
 from ch10.cluster_group_utils import raise_cluster_skip
@@ -31,9 +35,19 @@ class BaselineClusterGroupBenchmark(CudaBinaryBenchmark):
                 "dtype": "float32",
                 "elements": 1 << 24,
                 "chunk_elems": 2048,
+                "timed_iterations": 200,
             },
+            capture_spec=NativeCaptureSpec(
+                inputs=(NativeTensorCaptureSpec("input", "float32", (8192, 2048)),),
+                outputs=(
+                    NativeTensorCaptureSpec("chunk_sums", "float32", (8192,)),
+                    NativeTensorCaptureSpec("chunk_squares", "float32", (8192,)),
+                ),
+            ),
         )
-        self.register_workload_metadata(bytes_per_iteration=1024 * 1024)
+        self.register_workload_metadata(
+            bytes_per_iteration=float(((1 << 24) + 2 * 8192) * 4)
+        )
 
     def get_custom_metrics(self) -> Optional[dict]:
         """Report the cooperative-group workload without fake pipeline timing."""
@@ -58,7 +72,12 @@ class BaselineClusterGroupBenchmark(CudaBinaryBenchmark):
             dtype="float32",
             elements=1 << 24,
             chunk_elems=2048,
+            timed_iterations=200,
         ).to_dict()
+
+    def get_output_tolerance(self) -> tuple[float, float]:
+        # The common dyadic input keeps both reductions exact in float32.
+        return (0.0, 0.0)
 
 
 def get_benchmark() -> BaselineClusterGroupBenchmark:

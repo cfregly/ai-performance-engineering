@@ -5,7 +5,11 @@ from typing import Optional
 from pathlib import Path
 
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig
-from core.benchmark.cuda_binary_benchmark import CudaBinaryBenchmark
+from core.benchmark.cuda_binary_benchmark import (
+    CudaBinaryBenchmark,
+    NativeCaptureSpec,
+    NativeTensorCaptureSpec,
+)
 from core.benchmark.verification import simple_signature
 
 
@@ -21,6 +25,7 @@ class OptimizedDSMEMReductionV3Benchmark(CudaBinaryBenchmark):
 
     def __init__(self) -> None:
         chapter_dir = Path(__file__).parent
+        workload_n = 64 * 1024 * 1024
         super().__init__(
             chapter_dir=chapter_dir,
             binary_name="optimized_dsmem_reduction_v3",
@@ -31,14 +36,21 @@ class OptimizedDSMEMReductionV3Benchmark(CudaBinaryBenchmark):
             # enough that the default subprocess budget becomes a false failure.
             timeout_seconds=600,
             workload_params={
-                "batch_size": 2048,
+                "batch_size": 1,
                 "dtype": "float32",
-                "N": 64 * 1024 * 1024,
-                "cluster_size": 2,
+                "N": workload_n,
+                "cluster_size": 4,
                 "block_elems": 4096,
+                "timed_iterations": 50,
             },
+            capture_spec=NativeCaptureSpec(
+                inputs=(NativeTensorCaptureSpec("input", "float32", (workload_n,)),),
+                outputs=(NativeTensorCaptureSpec("cluster_sums", "float32", (4096,)),),
+            ),
         )
-        self.register_workload_metadata(bytes_per_iteration=float(64 * 1024 * 1024 * 4))
+        self.register_workload_metadata(
+            bytes_per_iteration=float((workload_n + 4096) * 4)
+        )
 
     def get_custom_metrics(self) -> Optional[dict]:
         """Report the actual reduction workload and measured bandwidth."""
@@ -48,7 +60,7 @@ class OptimizedDSMEMReductionV3Benchmark(CudaBinaryBenchmark):
             num_elements=64 * 1024 * 1024,
             elapsed_ms=self.last_time_ms,
             uses_dsmem=True,
-            cluster_size=2.0,
+            cluster_size=4.0,
         )
 
     def get_input_signature(self) -> dict:
@@ -57,6 +69,9 @@ class OptimizedDSMEMReductionV3Benchmark(CudaBinaryBenchmark):
             batch_size=1,
             dtype="float32",
             N=64 * 1024 * 1024,
+            cluster_size=4,
+            block_elems=4096,
+            timed_iterations=50,
         ).to_dict()
 
     def get_output_tolerance(self) -> tuple[float, float]:

@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "cluster_group_common.cuh"
+#include "../core/common/headers/cuda_capture.cuh"
 #include "../core/common/headers/cuda_verify.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
@@ -136,13 +137,20 @@ int main() {
     const float avg_ms = elapsed_ms / static_cast<float>(kIterations);
     printf("Optimized (block-level reduction, no DSMEM): %.3f ms\n", avg_ms);
     printf("TIME_MS: %.6f\n", avg_ms);
+    printf("AISP_TIMED_REPEATS: %d\n", kIterations);
 
-#ifdef VERIFY
     std::vector<float> h_sum(chunks, 0.0f);
     std::vector<float> h_squares(chunks, 0.0f);
     CUDA_CHECK(cudaMemcpy(h_sum.data(), d_sum, result_bytes, cudaMemcpyDeviceToHost));
     CUDA_CHECK(cudaMemcpy(h_squares.data(), d_sq, result_bytes, cudaMemcpyDeviceToHost));
+    aisp_capture::write_host_tensor(
+        "input", "input", "float32", "8192,2048", h_input.data(), input_bytes);
+    aisp_capture::write_host_tensor(
+        "output", "chunk_sums", "float32", "8192", h_sum.data(), result_bytes);
+    aisp_capture::write_host_tensor(
+        "output", "chunk_squares", "float32", "8192", h_squares.data(), result_bytes);
 
+#ifdef VERIFY
     double checksum = 0.0;
     for (int i = 0; i < chunks; ++i) {
         NVTX_RANGE("verify");

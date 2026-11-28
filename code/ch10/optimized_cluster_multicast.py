@@ -11,7 +11,11 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Optional
 
-from core.benchmark.cuda_binary_benchmark import CudaBinaryBenchmark
+from core.benchmark.cuda_binary_benchmark import (
+    CudaBinaryBenchmark,
+    NativeCaptureSpec,
+    NativeTensorCaptureSpec,
+)
 from core.benchmark.verification import simple_signature
 from core.harness.benchmark_harness import BaseBenchmark
 
@@ -44,7 +48,15 @@ class OptimizedClusterMulticastBenchmark(CudaBinaryBenchmark):
                 "tile_k": 128,
                 "cluster_m": 16,
                 "cluster_n": 1,
+                "timed_iterations": 20,
             },
+            capture_spec=NativeCaptureSpec(
+                inputs=(
+                    NativeTensorCaptureSpec("A", "float32", (m, k)),
+                    NativeTensorCaptureSpec("B", "float32", (k, n)),
+                ),
+                outputs=(NativeTensorCaptureSpec("C", "float32", (m, n)),),
+            ),
         )
         self._m = m
         self._n = n
@@ -68,6 +80,12 @@ class OptimizedClusterMulticastBenchmark(CudaBinaryBenchmark):
             M=self._m,
             N=self._n,
             K=self._k,
+            tile_m=4,
+            tile_n=128,
+            tile_k=128,
+            cluster_m=16,
+            cluster_n=1,
+            timed_iterations=20,
         ).to_dict()
 
 

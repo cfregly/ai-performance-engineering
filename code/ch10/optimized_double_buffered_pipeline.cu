@@ -9,6 +9,7 @@
 #include <random>
 #include <vector>
 
+#include "../core/common/headers/cuda_capture.cuh"
 #include "../core/common/headers/cuda_verify.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
@@ -211,7 +212,8 @@ int main() {
     CUDA_CHECK(cudaEventCreate(&start));
     CUDA_CHECK(cudaEventCreate(&stop));
 
-    const int iterations = 10;
+    // Match the baseline launch count so both arms measure the same repeated work.
+    const int iterations = 5;
     CUDA_CHECK(cudaEventRecord(start));
     for (int i = 0; i < iterations; ++i) {
         NVTX_RANGE("compute_kernel:smem");
@@ -225,6 +227,12 @@ int main() {
     CUDA_CHECK(cudaEventElapsedTime(&elapsed_ms, start, stop));
     const float avg_ms = elapsed_ms / static_cast<float>(iterations);
     CUDA_CHECK(cudaMemcpy(h_C.data(), d_C, bytes_C, cudaMemcpyDeviceToHost));
+    aisp_capture::write_host_tensor(
+        "input", "A", "float32", "2048,2048", h_A.data(), bytes_A);
+    aisp_capture::write_host_tensor(
+        "input", "B", "float32", "2048,2048", h_B.data(), bytes_B);
+    aisp_capture::write_host_tensor(
+        "output", "C", "float32", "2048,2048", h_C.data(), bytes_C);
 
     double checksum = 0.0;
     for (float v : h_C) {
@@ -236,6 +244,7 @@ int main() {
     std::printf("Optimized GEMM (double buffered tiles): %.3f ms (avg over %d iters)\n",
                 avg_ms, iterations);
     std::printf("TIME_MS: %.6f\n", avg_ms);
+    std::printf("AISP_TIMED_REPEATS: %d\n", iterations);
     std::printf("Checksum: %.6f\n", checksum);
     VERIFY_PRINT_CHECKSUM(static_cast<float>(checksum));
 

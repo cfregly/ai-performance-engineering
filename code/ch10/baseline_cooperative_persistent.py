@@ -5,7 +5,11 @@ from typing import Optional
 
 from pathlib import Path
 
-from core.benchmark.cuda_binary_benchmark import CudaBinaryBenchmark
+from core.benchmark.cuda_binary_benchmark import (
+    CudaBinaryBenchmark,
+    NativeCaptureSpec,
+    NativeTensorCaptureSpec,
+)
 from core.benchmark.verification import simple_signature
 
 
@@ -27,7 +31,14 @@ class BaselineCooperativePersistentBenchmark(CudaBinaryBenchmark):
                 "dtype": "float32",
                 "elements": 1 << 24,
                 "iterations": 40,
+                "timed_iterations": 40,
             },
+            capture_spec=NativeCaptureSpec(
+                inputs=(
+                    NativeTensorCaptureSpec("timed_input", "float32", (1 << 24,)),
+                ),
+                outputs=(NativeTensorCaptureSpec("data", "float32", (1 << 24,)),),
+            ),
         )
         self.register_workload_metadata(bytes_per_iteration=float((1 << 24) * 2 * 4))
 
@@ -49,6 +60,8 @@ class BaselineCooperativePersistentBenchmark(CudaBinaryBenchmark):
             dtype="float32",
             elements=1 << 24,
             iterations=40,
+            warmup_iterations=2,
+            timed_iterations=40,
         ).to_dict()
 
     def get_output_tolerance(self) -> tuple[float, float]:

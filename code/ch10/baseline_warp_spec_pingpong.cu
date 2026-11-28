@@ -25,6 +25,7 @@
 #include <cstdlib>
 #include <vector>
 
+#include "../core/common/headers/cuda_capture.cuh"
 #include "../core/common/headers/cuda_verify.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
@@ -169,10 +170,17 @@ int main() {
     const float avg_ms = total_ms / static_cast<float>(ITERATIONS);
 
     CUDA_CHECK(cudaMemcpy(h_C.data(), d_C, bytes, cudaMemcpyDeviceToHost));
+    aisp_capture::write_host_tensor(
+        "input", "A", "float32", "4096,64,64", h_A.data(), bytes);
+    aisp_capture::write_host_tensor(
+        "input", "B", "float32", "4096,64,64", h_B.data(), bytes);
+    aisp_capture::write_host_tensor(
+        "output", "C", "float32", "4096,64,64", h_C.data(), bytes);
     const double chk = checksum(h_C);
 
     std::printf("Baseline warp-specialized single-stage pipeline: %.3f ms\n", avg_ms);
     std::printf("TIME_MS: %.6f\n", avg_ms);
+    std::printf("AISP_TIMED_REPEATS: %d\n", ITERATIONS);
     std::printf("Checksum: %.6f\n", chk);
     VERIFY_PRINT_CHECKSUM(static_cast<float>(chk));
 

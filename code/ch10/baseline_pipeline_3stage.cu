@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <vector>
 
+#include "../core/common/headers/cuda_capture.cuh"
 #include "../core/common/headers/cuda_verify.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
@@ -129,12 +130,17 @@ int main() {
     
     printf("Results:\n");
     printf("  Time: %.3f ms\n", avg_ms);
+    printf("AISP_TIMED_REPEATS: %d\n", iterations);
     printf("\nNote: Kernels execute sequentially, no overlap.\n");
     printf("Compare with optimized_pipeline_3stage for stream parallelism.\n");
 
-#ifdef VERIFY
     std::vector<float> h_output(N);
     CUDA_CHECK(cudaMemcpy(h_output.data(), d_output, N * sizeof(float), cudaMemcpyDeviceToHost));
+    aisp_capture::write_host_tensor(
+        "input", "input", "float32", "8388608", h_input.data(), N * sizeof(float));
+    aisp_capture::write_host_tensor(
+        "output", "output", "float32", "8388608", h_output.data(), N * sizeof(float));
+#ifdef VERIFY
     double checksum = 0.0;
     NVTX_RANGE("verify");
     for (float v : h_output) {

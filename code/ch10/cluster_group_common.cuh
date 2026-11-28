@@ -15,8 +15,10 @@ constexpr int kIterations = 200;
 
 inline void initialize_input(std::vector<float>& buffer) {
     for (std::size_t i = 0; i < buffer.size(); ++i) {
-        float base = std::sin(0.0005f * static_cast<float>(i));
-        buffer[i] = base + static_cast<float>(i % 17) * 0.03125f;
+        // Centered dyadic fractions keep both the sum and sum of squares exact
+        // in float32 for every 2,048-element chunk, independent of atomic order.
+        const int centered = static_cast<int>(i % 17) - 8;
+        buffer[i] = static_cast<float>(centered) * 0.0625f;
     }
 }
 

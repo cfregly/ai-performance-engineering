@@ -15,6 +15,7 @@
 #include <vector>
 #include <numeric>
 
+#include "../core/common/headers/cuda_capture.cuh"
 #include "../core/common/headers/cuda_verify.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
@@ -30,13 +31,9 @@ namespace cg = cooperative_groups;
 } while(0)
 
 constexpr int BLOCK_SIZE = 256;
-constexpr int CLUSTER_SIZE = 2;  // Keep small for reliability
-// 256 KB/block (was 4096 = 16 KB): amortizes the per-block cluster.sync + DSMEM
-// peer-read over far more streamed bytes, and the long grid-stride load loop gives
-// each thread many in-flight loads (MLP from ILP) so HBM BW rises even as the block
-// count falls. Same GB300 knee as the warp_specialized sibling (4096->65536 lifts
-// it 54.5% -> ~80% HBM SoL).
-constexpr int ELEMENTS_PER_BLOCK = 65536;
+constexpr int CLUSTER_SIZE = 4;
+// Match the canonical baseline's per-cluster output partition.
+constexpr int ELEMENTS_PER_BLOCK = 4096;
 
 namespace {
 int env_or_default(const char* name, int fallback) {
@@ -254,10 +251,16 @@ int main() {
     // Verify
     std::vector<float> h_output(num_clusters);
     CUDA_CHECK(cudaMemcpy(h_output.data(), d_output, num_clusters * sizeof(float), cudaMemcpyDeviceToHost));
+    aisp_capture::write_host_tensor(
+        "input", "input", "float32", "67108864", h_input.data(), N * sizeof(float));
+    aisp_capture::write_host_tensor(
+        "output", "cluster_sums", "float32", "4096", h_output.data(),
+        num_clusters * sizeof(float));
     float total = std::accumulate(h_output.begin(), h_output.end(), 0.0f);
     
     printf("\nResults:\n");
     printf("  Time: %.3f ms\n", avg_ms);
+    printf("AISP_TIMED_REPEATS: %d\n", iterations);
     printf("  Sum: %.0f (expected: %d) %s\n", total, N, 
            (fabs(total - N) < 0.01f * N) ? "✓" : "✗");
     printf("  Bandwidth: %.2f GB/s\n", (N * sizeof(float)) / (avg_ms * 1e6));

@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "cluster_group_common.cuh"
+#include "../core/common/headers/cuda_capture.cuh"
 #include "../core/common/headers/cuda_verify.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
@@ -90,6 +91,19 @@ int main() {
     const float avg_ms = elapsed_ms / static_cast<float>(kIterations);
     printf("Baseline (per-element atomics): %.3f ms\n", avg_ms);
     printf("TIME_MS: %.6f\n", avg_ms);
+    printf("AISP_TIMED_REPEATS: %d\n", kIterations);
+
+    std::vector<float> h_timed_sum(chunks, 0.0f);
+    std::vector<float> h_timed_squares(chunks, 0.0f);
+    CUDA_CHECK(cudaMemcpy(h_timed_sum.data(), d_sum, result_bytes, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_timed_squares.data(), d_sq, result_bytes, cudaMemcpyDeviceToHost));
+    aisp_capture::write_host_tensor(
+        "input", "input", "float32", "8192,2048", h_input.data(), input_bytes);
+    aisp_capture::write_host_tensor(
+        "output", "chunk_sums", "float32", "8192", h_timed_sum.data(), result_bytes);
+    aisp_capture::write_host_tensor(
+        "output", "chunk_squares", "float32", "8192", h_timed_squares.data(),
+        result_bytes);
 
     // Single run for verification
     CUDA_CHECK(cudaMemset(d_sum, 0, result_bytes));

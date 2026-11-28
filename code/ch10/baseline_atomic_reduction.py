@@ -12,7 +12,11 @@ from typing import Optional
 from pathlib import Path
 
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig
-from core.benchmark.cuda_binary_benchmark import CudaBinaryBenchmark
+from core.benchmark.cuda_binary_benchmark import (
+    CudaBinaryBenchmark,
+    NativeCaptureSpec,
+    NativeTensorCaptureSpec,
+)
 from core.benchmark.verification import simple_signature
 
 
@@ -21,6 +25,8 @@ class BaselineAtomicReductionBenchmark(CudaBinaryBenchmark):
 
     def __init__(self) -> None:
         chapter_dir = Path(__file__).parent
+        elements = 16 * 1024 * 1024
+        output_groups = 1024
         super().__init__(
             chapter_dir=chapter_dir,
             binary_name="baseline_atomic_reduction",
@@ -28,16 +34,32 @@ class BaselineAtomicReductionBenchmark(CudaBinaryBenchmark):
             iterations=3,
             warmup=5,
             timeout_seconds=120,
-            workload_params={"type": "atomic_reduction"},
+            workload_params={
+                "batch_size": 1,
+                "dtype": "float32",
+                "elements": elements,
+                "output_groups": output_groups,
+                "elements_per_block": 4096,
+                "groups_per_output": 4,
+                "timed_iterations": 50,
+            },
+            capture_spec=NativeCaptureSpec(
+                inputs=(NativeTensorCaptureSpec("input", "float32", (elements,)),),
+                outputs=(
+                    NativeTensorCaptureSpec("group_sums", "float32", (output_groups,)),
+                ),
+            ),
         )
-        self.register_workload_metadata(bytes_per_iteration=64 * 1024 * 1024)
+        self.register_workload_metadata(
+            bytes_per_iteration=float((elements + output_groups) * 4)
+        )
 
     def get_custom_metrics(self) -> Optional[dict]:
         """Report the actual reduction workload and measured bandwidth."""
         from ch10.benchmark_metrics_common import compute_reduction_workload_metrics
 
         return compute_reduction_workload_metrics(
-            num_elements=64 * 1024 * 1024,
+            num_elements=16 * 1024 * 1024,
             elapsed_ms=self.last_time_ms,
             single_pass=False,
             timed_output_reset_memset=False,
@@ -45,10 +67,19 @@ class BaselineAtomicReductionBenchmark(CudaBinaryBenchmark):
 
     def get_input_signature(self) -> dict:
         """Return input signature for verification."""
-        return simple_signature(batch_size=1, dtype="float32", workload=1).to_dict()
+        return simple_signature(
+            batch_size=1,
+            dtype="float32",
+            elements=16 * 1024 * 1024,
+            output_groups=1024,
+            elements_per_block=4096,
+            groups_per_output=4,
+            timed_iterations=50,
+        ).to_dict()
 
     def get_output_tolerance(self) -> tuple[float, float]:
-        return (0.1, 1.0)
+        # Every group sums 16,384 exact float32 ones, so rounding is impossible.
+        return (0.0, 0.0)
 
 
 def get_benchmark() -> BaseBenchmark:

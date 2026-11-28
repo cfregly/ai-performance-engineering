@@ -22,6 +22,7 @@
 #include <vector>
 #include <numeric>
 
+#include "../core/common/headers/cuda_capture.cuh"
 #include "../core/common/headers/cuda_verify.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
@@ -235,10 +236,16 @@ int main() {
     // Verify
     std::vector<float> h_output(num_clusters);
     CUDA_CHECK(cudaMemcpy(h_output.data(), d_output, num_clusters * sizeof(float), cudaMemcpyDeviceToHost));
+    aisp_capture::write_host_tensor(
+        "input", "input", "float32", "67108864", h_input.data(), N * sizeof(float));
+    aisp_capture::write_host_tensor(
+        "output", "cluster_sums", "float32", "4096", h_output.data(),
+        num_clusters * sizeof(float));
     float total = std::accumulate(h_output.begin(), h_output.end(), 0.0f);
     
     printf("Results:\n");
     printf("  Time: %.3f ms\n", avg_ms);
+    printf("AISP_TIMED_REPEATS: %d\n", iterations);
     printf("  Sum: %.0f (expected: %d)\n", total, N);
     printf("\nNote: Two-pass reduction requires global memory round-trip.\n");
     printf("Compare with optimized_dsmem_reduction for single-pass cluster reduction.\n");

@@ -29,9 +29,11 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 #include <numeric>
 
+#include "../core/common/headers/cuda_capture.cuh"
 #include "../core/common/headers/cuda_verify.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
@@ -258,8 +260,15 @@ __global__ void final_reduction_kernel(
 // Benchmark
 //============================================================================
 
-int main() {
+int main(int argc, char** argv) {
     NVTX_RANGE("main");
+    bool dsmem_only = false;
+    if (argc == 2 && std::strcmp(argv[1], "--dsmem-only") == 0) {
+        dsmem_only = true;
+    } else if (argc != 1) {
+        std::fprintf(stderr, "Usage: %s [--dsmem-only]\n", argv[0]);
+        return 1;
+    }
     cudaDeviceProp prop;
     CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
     
@@ -309,37 +318,42 @@ int main() {
     //========================================================================
     // Benchmark Standard Two-Pass Reduction
     //========================================================================
-    printf("Standard Two-Pass Reduction:\n");
-    
-    CUDA_CHECK(cudaMemset(d_output, 0, num_clusters * sizeof(float)));
-    
-    for (int i = 0; i < warmup; ++i) {
-        NVTX_RANGE("warmup");
-        standard_block_reduction_kernel<<<num_blocks, BLOCK_SIZE>>>(d_input, d_partial, N);
-        final_reduction_kernel<<<num_clusters, BLOCK_SIZE>>>(d_partial, d_output, num_blocks, CLUSTER_SIZE);
-    }
-    CUDA_CHECK(cudaDeviceSynchronize());
-    
-    CUDA_CHECK(cudaEventRecord(start));
-    for (int i = 0; i < iterations; ++i) {
-        NVTX_RANGE("compute_kernel:standard_block_reduction_kernel");
-        standard_block_reduction_kernel<<<num_blocks, BLOCK_SIZE>>>(d_input, d_partial, N);
-        final_reduction_kernel<<<num_clusters, BLOCK_SIZE>>>(d_partial, d_output, num_blocks, CLUSTER_SIZE);
-    }
-    CUDA_CHECK(cudaEventRecord(stop));
-    CUDA_CHECK(cudaEventSynchronize(stop));
-    
-    float ms_standard;
-    CUDA_CHECK(cudaEventElapsedTime(&ms_standard, start, stop));
-    float avg_standard = ms_standard / iterations;
-    
-    // Verify
     std::vector<float> h_output(num_clusters);
-    CUDA_CHECK(cudaMemcpy(h_output.data(), d_output, num_clusters * sizeof(float), cudaMemcpyDeviceToHost));
-    float total_standard = std::accumulate(h_output.begin(), h_output.end(), 0.0f);
-    
-    printf("  Time: %.3f ms\n", avg_standard);
-    printf("  Sum: %.0f (expected: %d)\n", total_standard, N);
+    float avg_standard = 0.0f;
+    if (!dsmem_only) {
+        printf("Standard Two-Pass Reduction:\n");
+        CUDA_CHECK(cudaMemset(d_output, 0, num_clusters * sizeof(float)));
+
+        for (int i = 0; i < warmup; ++i) {
+            NVTX_RANGE("warmup");
+            standard_block_reduction_kernel<<<num_blocks, BLOCK_SIZE>>>(d_input, d_partial, N);
+            final_reduction_kernel<<<num_clusters, BLOCK_SIZE>>>(
+                d_partial, d_output, num_blocks, CLUSTER_SIZE);
+        }
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        CUDA_CHECK(cudaEventRecord(start));
+        for (int i = 0; i < iterations; ++i) {
+            NVTX_RANGE("compute_kernel:standard_block_reduction_kernel");
+            standard_block_reduction_kernel<<<num_blocks, BLOCK_SIZE>>>(d_input, d_partial, N);
+            final_reduction_kernel<<<num_clusters, BLOCK_SIZE>>>(
+                d_partial, d_output, num_blocks, CLUSTER_SIZE);
+        }
+        CUDA_CHECK(cudaEventRecord(stop));
+        CUDA_CHECK(cudaEventSynchronize(stop));
+
+        float ms_standard;
+        CUDA_CHECK(cudaEventElapsedTime(&ms_standard, start, stop));
+        avg_standard = ms_standard / iterations;
+        CUDA_CHECK(cudaMemcpy(
+            h_output.data(), d_output, num_clusters * sizeof(float),
+            cudaMemcpyDeviceToHost));
+        const float total_standard =
+            std::accumulate(h_output.begin(), h_output.end(), 0.0f);
+
+        printf("  Time: %.3f ms\n", avg_standard);
+        printf("  Sum: %.0f (expected: %d)\n", total_standard, N);
+    }
     
     //========================================================================
     // Benchmark DSMEM Cluster Reduction
@@ -385,9 +399,15 @@ int main() {
     
     // Verify
     CUDA_CHECK(cudaMemcpy(h_output.data(), d_output, num_clusters * sizeof(float), cudaMemcpyDeviceToHost));
+    aisp_capture::write_host_tensor(
+        "input", "input", "float32", "67108864", h_input.data(), N * sizeof(float));
+    aisp_capture::write_host_tensor(
+        "output", "cluster_sums", "float32", "4096", h_output.data(),
+        num_clusters * sizeof(float));
     float total_dsmem = std::accumulate(h_output.begin(), h_output.end(), 0.0f);
     
     printf("  Time: %.3f ms\n", avg_dsmem);
+    printf("AISP_TIMED_REPEATS: %d\n", iterations);
     printf("  Sum: %.0f (expected: %d)\n", total_dsmem, N);
 
     VERIFY_PRINT_CHECKSUM(total_dsmem);
@@ -395,12 +415,14 @@ int main() {
     //========================================================================
     // Summary
     //========================================================================
-    printf("\nSummary:\n");
-    float speedup = avg_standard / avg_dsmem;
-    if (speedup > 1.0f) {
-        printf("  DSMEM is %.2fx FASTER\n", speedup);
-    } else {
-        printf("  Standard is %.2fx faster (DSMEM requires cluster launch for full benefit)\n", 1.0f / speedup);
+    if (!dsmem_only) {
+        printf("\nSummary:\n");
+        float speedup = avg_standard / avg_dsmem;
+        if (speedup > 1.0f) {
+            printf("  DSMEM is %.2fx FASTER\n", speedup);
+        } else {
+            printf("  Standard is %.2fx faster (DSMEM requires cluster launch for full benefit)\n", 1.0f / speedup);
+        }
     }
     
     printf("\nNote: Full DSMEM benefit requires:\n");

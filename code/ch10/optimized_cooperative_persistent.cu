@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "../core/common/headers/cuda_helpers.cuh"
+#include "../core/common/headers/cuda_capture.cuh"
 #include "../core/common/headers/cuda_verify.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
@@ -161,6 +162,13 @@ int main() {
   CUDA_CHECK_LAST_ERROR();
   CUDA_CHECK(cudaDeviceSynchronize());
 
+  std::vector<float> h_timed_input;
+  if (aisp_capture::enabled()) {
+    h_timed_input.resize(ELEMENTS);
+    CUDA_CHECK(cudaMemcpy(
+        h_timed_input.data(), d_data, bytes, cudaMemcpyDeviceToHost));
+  }
+
   cudaEvent_t start, stop;
   CUDA_CHECK(cudaEventCreate(&start));
   CUDA_CHECK(cudaEventCreate(&stop));
@@ -178,12 +186,17 @@ int main() {
   const float avg_ms = total_ms / static_cast<float>(ITERATIONS);
 
   CUDA_CHECK(cudaMemcpy(h_data.data(), d_data, bytes, cudaMemcpyDeviceToHost));
+  aisp_capture::write_host_tensor(
+      "input", "timed_input", "float32", "16777216", h_timed_input.data(), bytes);
+  aisp_capture::write_host_tensor(
+      "output", "data", "float32", "16777216", h_data.data(), bytes);
   const double chk = checksum(h_data);
 
   std::printf("Optimized cooperative persistent pipeline: %.3f ms (%d iterations)\n",
               avg_ms,
               ITERATIONS);
   std::printf("TIME_MS: %.6f\n", avg_ms);
+  std::printf("AISP_TIMED_REPEATS: %d\n", ITERATIONS);
   std::printf("Checksum: %.6f\n", chk);
   VERIFY_PRINT_CHECKSUM(static_cast<float>(chk));
 
