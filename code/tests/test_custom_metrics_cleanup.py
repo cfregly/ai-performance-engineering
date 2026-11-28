@@ -222,6 +222,76 @@ def test_ch05_reduction_rejects_missing_late_input_values(benchmark_type) -> Non
         benchmark.capture_verification_payload()
 
 
+@pytest.mark.parametrize(
+    ("benchmark_type", "drop_output_copy"),
+    (
+        (BaselineHostStagedReductionBenchmark, False),
+        (BaselineHostStagedReductionBenchmark, True),
+        (OptimizedHostStagedReductionBenchmark, False),
+    ),
+)
+def test_ch05_reduction_rejects_the_first_omitted_write_after_warmup(
+    monkeypatch, benchmark_type, drop_output_copy: bool
+) -> None:
+    from core.harness.benchmark_harness import BenchmarkConfig, BenchmarkHarness
+
+    class CpuReduction(benchmark_type):
+        allow_cpu = True
+        prepared_samples = 0
+        warmup_wrote_output = False
+
+        def setup(self) -> None:
+            generator = torch.Generator().manual_seed(31)
+            self.data = torch.randn(64, generator=generator)
+            self._output_buffer = torch.empty((), dtype=self.data.dtype)
+            if self.is_host_staged():
+                self._host_buffer = self._make_host_buffer(self.data)
+                self._host_sum = torch.empty((), dtype=self.data.dtype)
+
+        def is_host_staged(self) -> bool:
+            return isinstance(self, BaselineHostStagedReductionBenchmark)
+
+        def prepare_timed_iteration(self) -> None:
+            if self.prepared_samples == 0:
+                self.warmup_wrote_output = torch.equal(self.output, self.data.sum())
+            super().prepare_timed_iteration()
+            self.prepared_samples += 1
+
+    benchmark = CpuReduction()
+    benchmark.device = torch.device("cpu")
+    sum_operation = torch.sum
+    copy_operation = torch.Tensor.copy_
+
+    def maybe_omit_sum(tensor, *args, **kwargs):
+        output = benchmark._host_sum if benchmark.is_host_staged() else benchmark._output_buffer
+        if not drop_output_copy and benchmark.prepared_samples == 1 and kwargs.get("out") is output:
+            return output
+        return sum_operation(tensor, *args, **kwargs)
+
+    def maybe_omit_copy(destination, source, *args, **kwargs):
+        if drop_output_copy and benchmark.prepared_samples == 1 and destination is benchmark._output_buffer:
+            return destination
+        return copy_operation(destination, source, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "sum", maybe_omit_sum)
+    monkeypatch.setattr(torch.Tensor, "copy_", maybe_omit_copy)
+    harness = BenchmarkHarness(config=BenchmarkConfig(
+        device=torch.device("cpu"),
+        iterations=3,
+        warmup=5,
+        use_subprocess=False,
+        enable_profiling=False,
+        enable_memory_tracking=False,
+        enforce_environment_validation=False,
+    ))
+    result = harness.benchmark(benchmark)
+
+    assert benchmark.warmup_wrote_output
+    assert benchmark.prepared_samples == 1
+    assert result.timing.iterations == 0
+    assert any("Timed reduction did not write a finite scalar" in error for error in result.errors)
+
+
 def test_ch10_remaining_metrics_no_longer_emit_fake_pipeline_timing() -> None:
     baseline_batch = BaselineBatchBenchmark().get_custom_metrics()
     optimized_batch = OptimizedBatchBenchmark().get_custom_metrics()

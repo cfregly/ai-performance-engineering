@@ -6,7 +6,7 @@ from typing import Optional
 
 import torch
 
-from ch05.host_staged_reduction_common import verify_reduction_sum
+from ch05.host_staged_reduction_common import require_finite_reduction_output, verify_reduction_sum
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig, WorkloadMetadata
 
@@ -72,6 +72,12 @@ class BaselineHostStagedReductionBenchmark(VerificationPayloadMixin, BaseBenchma
             raise RuntimeError("setup() must initialize the device output buffer")
         return self._output_buffer
 
+    def prepare_timed_iteration(self) -> None:
+        self.output = None
+        self._host_sum_for_data().fill_(float("nan"))
+        self._output_for_data().fill_(float("nan"))
+        self._synchronize()
+
     def benchmark_fn(self) -> None:
         """Benchmark: Single-node operations."""
         assert self.data is not None
@@ -83,6 +89,9 @@ class BaselineHostStagedReductionBenchmark(VerificationPayloadMixin, BaseBenchma
             torch.sum(host_buffer, dim=0, out=host_sum)
             output_buffer.copy_(host_sum, non_blocking=False)
         self.output = output_buffer
+
+    def finalize_iteration_metrics(self) -> None:
+        require_finite_reduction_output(self.output)
 
     def capture_verification_payload(self) -> None:
         if self.data is None or self.output is None:

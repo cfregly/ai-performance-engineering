@@ -812,6 +812,9 @@ def quantize_mxfp8_reference(matrix: torch.Tensor, *, include_transpose: bool) -
 
 
 def quantize_mxfp8_optimized(matrix: torch.Tensor, *, include_transpose: bool) -> QuantizedBundle:
+    """Quantize BF16 or FP16 activations with logarithmic block scales."""
+    if matrix.dtype not in (torch.bfloat16, torch.float16):
+        raise ValueError(f"Optimized MXFP8 quantization requires BF16 or FP16 input, got {matrix.dtype}")
     forward = _quantize_matrix(matrix)
     transpose = _quantize_matrix(matrix.t().contiguous()) if include_transpose else None
     return QuantizedBundle(forward=forward, transpose=transpose)

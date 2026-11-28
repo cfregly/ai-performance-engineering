@@ -74,7 +74,7 @@ class BaselineSymmetricMemoryPerfBenchmark(
         self._inner_iteration_range = range(self._inner_iterations)
         self._timing_pair: Optional[tuple[torch.cuda.Event, torch.cuda.Event]] = None
         self._pending_timing_pair: Optional[tuple[torch.cuda.Event, torch.cuda.Event]] = None
-        self.register_workload_metadata(requests_per_iteration=1.0)
+        self._register_exchange_workload()
         self._verify_input: Optional[torch.Tensor] = None
         self._verify_output: Optional[torch.Tensor] = None
         self._verify_output_buffer: Optional[torch.Tensor] = None

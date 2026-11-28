@@ -365,6 +365,7 @@ def test_symmetric_memory_perf_worker_profiles_only_measured_iterations() -> Non
         "benchmark.prepare_timed_iteration",
         "benchmark.finalize_iteration_metrics",
         "measured_times_ms.append",
+        "measured_inner_repetitions.append",
         "benchmark.capture_verification_payload",
         "measured_outputs.append",
     ]
@@ -456,6 +457,7 @@ def test_symmetric_memory_perf_callback_checks_actual_output_and_canonical_dtype
         "variant": "baseline",
         "world_size": 2,
         "measured_iterations": 2,
+        "inner_repetitions": benchmark._inner_iterations,
         "retention": "pending-child-result",
     }
     input_tensors = [
@@ -485,8 +487,10 @@ def test_symmetric_memory_perf_callback_checks_actual_output_and_canonical_dtype
                 "launch_wall_ns": launch_wall_ns,
                 "created_wall_ns": 20,
                 "input_seed": 42,
+                "symmetric_memory_backend": None,
                 "verify_inputs": {"tensor": input_tensors[rank]},
                 "measured_outputs": torch.stack((sender_source, output)),
+                "measured_inner_repetitions": [benchmark._inner_iterations] * 2,
                 "input_signature": signature.to_dict(),
                 "output_tolerance": [0.0, 0.0],
             },

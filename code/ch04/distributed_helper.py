@@ -7,6 +7,11 @@ from typing import Callable, TypeVar
 
 import torch
 
+from core.benchmark.skip_reason import (
+    TORCHRUN_SKIP_EXIT_CODE,
+    emit_torchrun_skip_record,
+    extract_benchmark_skip_reason,
+)
 from core.common.device_utils import resolve_local_rank
 
 _T = TypeVar("_T")
@@ -58,8 +63,11 @@ def run_main_with_skip_status(main_fn: Callable[[], _T]) -> int:
         main_fn()
     except RuntimeError as exc:
         message = str(exc).strip()
-        if message.startswith("SKIPPED:"):
-            print(message, flush=True)
-            return 3
-        raise
+        reason = extract_benchmark_skip_reason((message,))
+        if reason is None:
+            raise
+        print(message, flush=True)
+        if rank := os.environ.get("RANK"):
+            emit_torchrun_skip_record(int(rank), reason)
+        return TORCHRUN_SKIP_EXIT_CODE
     return 0

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import csv
+import io
 import json
 import sys
 import urllib.request
@@ -211,20 +213,24 @@ def test_dispatched_hardware_uses_the_selected_device_index(monkeypatch) -> None
     assert result["hardware_key"] == "h100"
 
 
-@pytest.mark.parametrize(("models", "expected"), [
-    (("NVIDIA B200", "NVIDIA B200", "NVIDIA B200"), "2x_b200"),
-    (("NVIDIA B200", "NVIDIA H100", "NVIDIA B200"), None),
+@pytest.mark.parametrize(("models", "configured_workers", "expected"), [
+    (("NVIDIA B200", "NVIDIA B200", "NVIDIA B200"), None, "b200"),
+    (("NVIDIA B200", "NVIDIA B200", "NVIDIA B200"), 2, "2x_b200"),
+    (("NVIDIA B200", "NVIDIA H100", "NVIDIA B200"), 2, None),
 ])
-def test_dispatched_torchrun_hardware_records_the_selected_gpu_count(monkeypatch, models, expected) -> None:
+def test_dispatched_torchrun_hardware_records_the_selected_gpu_count(
+    monkeypatch, models, configured_workers, expected
+) -> None:
     import torch
 
     from core.harness import run_benchmarks
-    from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig, LaunchVia
+    from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig, BenchmarkHarness, LaunchVia
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "device_count", lambda: len(models))
     monkeypatch.setattr(run_benchmarks, "_observed_cuda_model", lambda index: models[index])
-    config = BenchmarkConfig(launch_via=LaunchVia.TORCHRUN, nnodes="1", nproc_per_node=2)
+    config = BenchmarkConfig(launch_via=LaunchVia.TORCHRUN, nnodes="1", nproc_per_node=configured_workers)
+    assert BenchmarkHarness(config=config)._world_size_hint(config) == (configured_workers or 1)
     result = {}
 
     run_benchmarks._record_baseline_device(
@@ -328,7 +334,11 @@ def get_benchmark():
     assert any(event.get("phase") == "baseline_timing" and event["event_type"] == "phase_start" for event in events)
 
     data = load_benchmark_data(bench_roots=[tmp_path])
-    assert {row["run_id"] for row in data["benchmarks"]} == {"prior_gpu", "unknown"}
+    assert {row["run_id"] for row in data["benchmarks"]} == {"prior_gpu"}
+    assert any(
+        row["run_id"] == "unknown" and row["status"] == "unattributed"
+        for row in data["diagnostics"]
+    )
     (superseded,) = data["superseded_benchmarks"]
     assert superseded["run_id"] == "prior_cpu"
     assert superseded["newer_diagnostic"]["run_id"] == "early_cpu_failure"
@@ -350,26 +360,105 @@ def test_report_cannot_use_expectation_provenance_to_attach_a_skip_to_an_actual_
 
     data = load_benchmark_data(bench_roots=[tmp_path])
 
-    assert {row["run_id"] for row in data["benchmarks"]} == {"known", "unknown"}
+    assert {row["run_id"] for row in data["benchmarks"]} == {"known"}
     assert not data["superseded_benchmarks"]
-    (diagnostic,) = data["diagnostics"]
-    assert diagnostic["run_id"] == "later"
-    assert "hardware_key" not in diagnostic
+    diagnostics = {row["run_id"]: row for row in data["diagnostics"]}
+    assert diagnostics["unknown"]["status"] == "unattributed"
+    assert diagnostics["unknown"]["speedup"] == 2.0
+    assert "hardware_key" not in diagnostics["later"]
+
+
+def test_unattributed_measurements_stay_visible_without_joining_current_exports(tmp_path: Path) -> None:
+    from core.profile_artifacts import export_benchmarks_csv, export_detailed_csv
+    from core.report_export import generate_html_report
+
+    def write_run(
+        index: int, run_id: str, hardware_key: str | None,
+        validity_profile: str | None, speedup: float | None,
+    ) -> None:
+        path = tmp_path / "artifacts" / "runs" / run_id / "results" / "benchmark_test_results.json"
+        row = {"example": "gemm", "baseline_device": "cuda:0", "hardware_key": hardware_key}
+        if speedup is None:
+            row["status"] = "failed_verification"
+            if hardware_key is None:
+                del row["baseline_device"]
+        else:
+            row.update(
+                status="succeeded",
+                baseline_time_ms=16.0,
+                best_speedup=speedup,
+                optimizations=[_verified_optimization(speedup, 16.0 / speedup)],
+            )
+        _write_results(
+            path, f"2026-01-0{index}T00:00:00Z", run_id, [row],
+            validity_profile=validity_profile,
+            hardware_inventory={"visible_cuda_device_count": 2, "visible_cuda_models": ["NVIDIA B200"] * 2},
+            **({"hardware_key": "2x_b200"} if run_id == "unknown_failure" else {}),
+        )
+
+    write_run(1, "single", "b200", "strict", 2.0)
+    write_run(2, "dual", "2x_b200", "strict", 4.0)
+    write_run(3, "unknown_early", None, "strict", 8.0)
+    write_run(4, "unknown_later", None, "strict", 16.0)
+    write_run(5, "unknown_profile", "b200", None, 32.0)
+    write_run(6, "unknown_failure", None, "strict", None)
+
+    data = load_benchmark_data(bench_roots=[tmp_path])
+
+    assert [(row["hardware_key"], row["speedup"]) for row in data["benchmarks"]] == [
+        ("2x_b200", 4.0), ("b200", 2.0),
+    ]
+    assert data["summary"]["avg_speedup"] == 3.0
+    assert data["summary"]["max_speedup"] == 4.0
+    assert data["superseded_benchmarks"] == []
+    diagnostics = {row["run_id"]: row for row in data["diagnostics"]}
+    unknown = {
+        row["run_id"]: row["speedup"] for row in data["latest_outcomes"]
+        if row["status"] == "unattributed"
+    }
+    assert unknown == {"unknown_early": 8.0, "unknown_later": 16.0, "unknown_profile": 32.0}
+    for run_id in unknown:
+        assert diagnostics[run_id]["comparison_verified"] is True
+        assert diagnostics[run_id]["optimized_time_ms"] == 16.0 / unknown[run_id]
+    assert diagnostics["unknown_failure"]["status"] == "failed_verification"
+    assert "hardware_key" not in diagnostics["unknown_failure"]
+
+    for export in (export_benchmarks_csv, export_detailed_csv):
+        rows = list(csv.DictReader(io.StringIO(export(data))))
+        assert [(row["Evidence Scope"], row["Speedup"]) for row in rows] == [
+            ("current", "4.00"), ("current", "2.00"),
+        ]
+    dashboard = generate_html_report(data, {}, {}, {}, {}, {})
+    report_path = generate_report(data, tmp_path / "report.html", format="html")
+    ranking, report_history = report_path.read_text(encoding="utf-8").split("Run Diagnostics", 1)
+    for run_id, value in unknown.items():
+        speedup = f"{value:.2f}x"
+        assert speedup not in ranking and speedup not in dashboard
+        assert run_id in report_history and f"<td>unattributed</td><td>{speedup}</td>" in report_history
+
+    write_run(7, "dual_failure", "2x_b200", "strict", None)
+    data = load_benchmark_data(bench_roots=[tmp_path])
+    (current,) = data["benchmarks"]
+    assert current["run_id"] == "single"
+    (superseded,) = data["superseded_benchmarks"]
+    assert superseded["run_id"] == "dual"
+    assert superseded["newer_diagnostic"]["run_id"] == "dual_failure"
 
 
 def test_latest_qualified_measurement_is_selected_and_failures_stay_visible(tmp_path: Path) -> None:
     old = tmp_path / "artifacts" / "a" / "benchmark_test_results.json"
     new = tmp_path / "artifacts" / "b" / "benchmark_test_results.json"
+    cohort = {"hardware_key": "b200", "validity_profile": "strict"}
     _write_results(old, "2026-01-01T00:00:00Z", "earlier", [
         {
             "example": "gemm", "status": "succeeded", "best_speedup": 8.0, "baseline_time_ms": 16.0,
             "optimizations": [_verified_optimization(8.0, 2.0)],
         },
-    ])
+    ], **cohort)
     legacy = tmp_path / "artifacts" / "legacy" / "benchmark_test_results.json"
     _write_results(legacy, "2026-01-01T00:00:00Z", None, [
         {"example": "gemm", "type": "cuda", "baseline_time_ms": 3.0, "best_speedup": 1.5, **comparison_summary(1.5, 2.0)},
-    ])
+    ], **cohort)
     failure_statuses = [
         "failed_verification", "failed_profiler", "failed_expectation_invalid",
         "failed_regression", "failed_no_speedup",
@@ -383,7 +472,7 @@ def test_latest_qualified_measurement_is_selected_and_failures_stay_visible(tmp_
             {"example": "gemm", "status": status, "baseline_time_ms": 10.0, "best_speedup": 99.0}
             for status in failure_statuses
         ],
-    ])
+    ], **cohort)
 
     data = load_benchmark_data(bench_roots=[tmp_path])
 
@@ -432,7 +521,7 @@ def test_explicit_variants_must_back_the_reported_speedup(tmp_path: Path) -> Non
             ("inconsistent_pair", 99.0, [{**measured, "speedup": 99.0}]),
             ("measured_equal", 1.0, [{**measured, "time_ms": 10.0, "speedup": 1.0}]),
         ]
-    ])
+    ], hardware_key="b200", validity_profile="strict")
 
     data = load_benchmark_data(data_file=result)
     assert [row["name"] for row in data["benchmarks"]] == ["measured_equal"]
@@ -592,7 +681,7 @@ def test_scanned_malformed_rows_keep_valid_siblings_and_report_errors(tmp_path: 
         None,
         {"example": "legacy", "baseline_time_ms": 10.0, "best_speedup": 2.0, **comparison_summary(2.0, 5.0)},
         {"example": "broken", "best_speedup": "unknown"},
-    ])
+    ], hardware_key="b200", validity_profile="strict")
     with pytest.raises(ValueError, match="Invalid benchmark"):
         load_benchmark_data(data_file=path)
 
@@ -641,7 +730,7 @@ def test_cli_triage_counts_failed_results_without_admitting_them(tmp_path: Path,
             "example": "qualified", "status": "succeeded", "baseline_time_ms": 10.0, "best_speedup": 2.0,
             "optimizations": [_verified_optimization(2.0, 5.0)],
         })
-    _write_results(path, "2026-01-01T00:00:00Z", "triage", rows)
+    _write_results(path, "2026-01-01T00:00:00Z", "triage", rows, hardware_key="b200", validity_profile="strict")
 
     result = CliRunner().invoke(app, ["triage", "--data-file", str(path), "--json"])
 
@@ -654,6 +743,26 @@ def test_cli_triage_counts_failed_results_without_admitting_them(tmp_path: Path,
     assert payload["diagnostics"][0]["name"] == "failed"
 
 
+def test_cli_triage_retains_an_unattributed_only_run(tmp_path: Path) -> None:
+    from typer.testing import CliRunner
+    from core.benchmark.bench_commands import app
+
+    path = tmp_path / "benchmark_test_results.json"
+    _write_results(path, "2026-01-01T00:00:00Z", "triage-unattributed", [{
+        "example": "gemm", "status": "succeeded", "baseline_device": "cuda:0", "hardware_key": None,
+        "baseline_time_ms": 10.0, "best_speedup": 2.0, "optimizations": [_verified_optimization(2.0, 5.0)],
+    }], validity_profile="strict")
+
+    result = CliRunner().invoke(app, ["triage", "--data-file", str(path), "--json"])
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload["summary"]["passed"] == 0
+    assert payload["summary"]["unqualified"] == 1
+    assert payload["improvements"] == []
+    assert payload["diagnostics"][0]["status"] == "unattributed"
+
+
 def test_cli_triage_surfaces_discovered_ingest_errors_without_discarding_good_rows(tmp_path: Path, monkeypatch) -> None:
     from typer.testing import CliRunner
     from core.benchmark import bench_commands
@@ -662,7 +771,7 @@ def test_cli_triage_surfaces_discovered_ingest_errors_without_discarding_good_ro
     _write_results(path, "2026-01-01T00:00:00Z", None, [
         {"example": "legacy", "baseline_time_ms": 10.0, "best_speedup": 2.0, **comparison_summary(2.0, 5.0)},
         {"example": "broken", "best_speedup": "unknown"},
-    ])
+    ], hardware_key="b200", validity_profile="strict")
     monkeypatch.setattr(
         bench_commands, "load_benchmark_results",
         lambda data_file: load_benchmark_data(data_file, bench_roots=[tmp_path]),

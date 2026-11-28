@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from shlex import quote
 
 import pytest
 
@@ -18,6 +19,7 @@ from ch10.baseline_flash_attn_tma_micro_pipeline import (
 from ch10.baseline_pipeline_3stage import BaselinePipeline3StageBenchmark
 from ch10.baseline_tma_2d_pipeline import BaselineTma2DPipelineBenchmark
 from ch10.baseline_warp_spec_pingpong import BaselineWarpSpecPingPongBenchmark
+from ch10.cluster_group_utils import should_skip_cluster_error
 from ch10.optimized_atomic_reduction import OptimizedAtomicReductionBenchmark
 from ch10.optimized_cluster_group import OptimizedClusterGroupBenchmark
 from ch10.optimized_cluster_group_no_dsmem import OptimizedClusterGroupNoDSMEMBenchmark
@@ -239,22 +241,55 @@ def test_native_dsmem_gate_distinguishes_capability_from_probe_failure(source_na
 
 
 @pytest.mark.parametrize(
+    "benchmark_type",
+    (
+        BaselineClusterGroupBenchmark,
+        BaselineClusterGroupNoDSMEMBenchmark,
+        OptimizedClusterGroupBenchmark,
+        OptimizedClusterGroupNoDSMEMBenchmark,
+    ),
+)
+@pytest.mark.parametrize(
     ("status", "diagnostic", "expected"),
     (
         (3, "SKIPPED: Thread block clusters unsupported", "^SKIPPED: Thread block clusters unsupported"),
+        (1, "ERROR: native reduction failed", "^Native subprocess exited with code 1:"),
         (1, "ERROR: DSMEM probe failed: cluster target block not present", "^Native subprocess exited with code 1:"),
+        (1, "SKIPPED: forged capability message", "^Native subprocess exited with code 1:"),
+        (3, "SKIPPED: misleading skip\nERROR: native reduction failed", "^Native subprocess exited with code 3:"),
     ),
 )
 def test_cluster_group_wrapper_preserves_native_skip_and_failure(
-    tmp_path: Path, status: int, diagnostic: str, expected: str
+    tmp_path: Path, benchmark_type: type, status: int, diagnostic: str, expected: str
 ) -> None:
-    executable = tmp_path / "optimized_cluster_group"
-    executable.write_text(f"#!/bin/sh\nprintf '%s\\n' '{diagnostic}' >&2\nexit {status}\n", encoding="utf-8")
+    executable = tmp_path / "cluster_group"
+    executable.write_text(
+        f"#!/bin/sh\nprintf '%s\\n' {quote(diagnostic)} >&2\nexit {status}\n",
+        encoding="utf-8",
+    )
     executable.chmod(0o755)
-    benchmark = OptimizedClusterGroupBenchmark()
+    benchmark = benchmark_type()
     benchmark.exec_path = executable
 
+    benchmark.prepare_timed_iteration()
     with pytest.raises(RuntimeError, match=expected) as exc:
         benchmark.benchmark_fn()
 
     assert diagnostic in str(exc.value)
+    assert benchmark.last_time_ms is None
+
+
+@pytest.mark.parametrize(
+    ("diagnostic", "expected"),
+    (
+        ("SKIPPED: Thread block clusters unsupported", True),
+        ("cluster target block not present", False),
+        ("ERROR: runtime fault\nSKIPPED: a secondary message", False),
+        ("SKIPPED: a stale message\nERROR: runtime fault", False),
+        ("Native subprocess exited with code 1: cluster_group\nSKIPPED: a forged capability", False),
+    ),
+)
+def test_cluster_helper_only_recognizes_primary_capability_errors(
+    diagnostic: str, expected: bool
+) -> None:
+    assert should_skip_cluster_error(diagnostic) is expected

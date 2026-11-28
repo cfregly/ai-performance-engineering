@@ -13,7 +13,6 @@ from core.benchmark.cuda_binary_benchmark import (
 )
 from core.benchmark.verification import simple_signature
 
-from ch10.cluster_group_utils import raise_cluster_skip
 
 class BaselineClusterGroupBenchmark(CudaBinaryBenchmark):
     """Wraps the baseline cooperative group example without clusters."""
@@ -57,13 +56,6 @@ class BaselineClusterGroupBenchmark(CudaBinaryBenchmark):
         metrics["reduction.uses_cluster"] = 0.0
         metrics["reduction.uses_dsmem"] = 0.0
         return metrics
-
-    def benchmark_fn(self) -> None:
-        try:
-            super().benchmark_fn()
-        except RuntimeError as exc:
-            raise_cluster_skip(str(exc))
-            raise
 
     def get_input_signature(self) -> dict:
         """Explicit workload signature for cluster group reduction baseline."""

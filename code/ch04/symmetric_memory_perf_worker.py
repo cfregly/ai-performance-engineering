@@ -75,6 +75,7 @@ def main() -> None:
         benchmark._synchronize()
         measured_times_ms: list[float] = []
         measured_outputs: list[torch.Tensor] = []
+        measured_inner_repetitions: list[int] = []
         with nvtx_range(profile_range, enable=True):
             for _ in range(args.iterations):
                 benchmark.prepare_timed_iteration()
@@ -82,6 +83,7 @@ def main() -> None:
                     benchmark.benchmark_fn()
                 benchmark.finalize_iteration_metrics()
                 measured_times_ms.append(float(benchmark._last_avg_ms))
+                measured_inner_repetitions.append(len(benchmark._inner_iteration_range))
                 benchmark.capture_verification_payload()
                 measured_outputs.append(
                     benchmark.get_verify_output().detach().to(device="cpu", copy=True)
@@ -102,10 +104,13 @@ def main() -> None:
             rank=rank,
             world_size=world_size,
             measured_outputs=measured_outputs,
+            measured_inner_repetitions=measured_inner_repetitions,
         )
         dist.barrier()
         if rank == 0:
             print(f"rank0 time_per_iter_ms: {mean_iteration_ms:.9f}", flush=True)
+            if args.variant == "optimized":
+                print(f"symmetric_memory_backend={benchmark.handle.backend}", flush=True)
             print(
                 f"symmetric_memory_perf variant={args.variant} "
                 f"warmup={args.warmup} iterations={args.iterations} validated",

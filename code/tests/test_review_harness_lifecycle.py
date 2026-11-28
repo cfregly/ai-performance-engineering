@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ctypes
+import inspect
 import math
 import os
 from pathlib import Path
@@ -74,7 +76,32 @@ class _TermResistantDescendantBenchmark(_CpuTransportBenchmark):
         subprocess.Popen(
             [sys.executable, "-c", child_code, self.pid_path],
         )
-        time.sleep(60)
+        sleep_with_gil = ctypes.PyDLL(None).sleep
+        sleep_with_gil.argtypes = [ctypes.c_uint]
+        sleep_with_gil.restype = ctypes.c_uint
+        sleep_with_gil(60)
+
+
+class _ForkedDescendantBenchmark(_CpuTransportBenchmark):
+    """Return successfully while a fork child retains inherited descriptors."""
+
+    pid_path = ""
+    measuring = False
+    spawned = False
+
+    def prepare_timed_iteration(self) -> None:
+        self.measuring = True
+
+    def benchmark_fn(self) -> None:
+        super().benchmark_fn()
+        if not self.measuring or self.spawned:
+            return
+        self.spawned = True
+        child_pid = os.fork()
+        if child_pid == 0:
+            Path(self.pid_path).write_text(str(os.getpid()), encoding="utf-8")
+            time.sleep(60)
+            os._exit(0)
 
 
 class _InvalidReportedTimingBenchmark(_CpuTransportBenchmark):
@@ -172,6 +199,14 @@ def test_cpu_memory_tracking_does_not_query_cuda_allocator(monkeypatch) -> None:
     torch.testing.assert_close(output, torch.tensor([0., 1., 4., 9., 16., 25., 36., 49.]))
 
 
+def test_custom_cuda_events_bind_the_selected_device_current_stream() -> None:
+    source = inspect.getsource(BenchmarkHarness._benchmark_custom)
+
+    assert "timing_stream = torch.cuda.current_stream(self.device)" in source
+    assert "start_event.record(timing_stream)" in source
+    assert "end_event.record(timing_stream)" in source
+
+
 def _wait_for_pid_exit(pid: int, timeout: float = 3.0) -> bool:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -191,13 +226,21 @@ def test_isolated_subprocess_removes_verify_output_tempfile(tmp_path, monkeypatc
     assert list(tmp_path.glob("aisp_verify_output_*.pt")) == []
 
 
-def _write_worker_probe(path: Path, *, setup_delay: float = 0.0) -> None:
+def _write_worker_probe(
+    path: Path,
+    *,
+    import_delay: float = 0.0,
+    setup_delay: float = 0.0,
+    warmup_delay: float = 0.0,
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(dedent("""
         from pathlib import Path
         import time
 
         import torch
+
+        time.sleep(__import_delay__)
 
         from core.benchmark.verification_mixin import VerificationPayloadMixin
         from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig
@@ -207,10 +250,14 @@ def _write_worker_probe(path: Path, *, setup_delay: float = 0.0) -> None:
 
             def setup(self):
                 self.values = torch.arange(1, 9, dtype=torch.float32)
+                self.delayed_warmup = False
                 Path(__file__).with_suffix(".setup").write_text(str(self._config.setup_timeout_seconds))
                 time.sleep(__setup_delay__)
 
             def benchmark_fn(self):
+                if not self.delayed_warmup:
+                    self.delayed_warmup = True
+                    time.sleep(__warmup_delay__)
                 self.output = self.values.square()
 
             def capture_verification_payload(self):
@@ -226,7 +273,9 @@ def _write_worker_probe(path: Path, *, setup_delay: float = 0.0) -> None:
 
         def get_benchmark():
             return WorkerProbe()
-    """).replace("__setup_delay__", repr(setup_delay)))
+    """).replace("__import_delay__", repr(import_delay)).replace(
+        "__setup_delay__", repr(setup_delay)
+    ).replace("__warmup_delay__", repr(warmup_delay)))
 
 
 def test_isolated_subprocess_loads_the_selected_factory_path_when_module_names_match(tmp_path):
@@ -259,8 +308,57 @@ def test_isolated_subprocess_transports_a_locked_no_limit_setup_setting(tmp_path
     assert path.with_suffix(".setup").read_text() == "None"
 
 
+def test_finite_setup_budget_covers_worker_bootstrap(tmp_path):
+    path = tmp_path / "worker_slow_import.py"
+    _write_worker_probe(path, import_delay=1.5)
+    benchmark = load_benchmark(path)
+    assert benchmark is not None
+    harness, config = _cpu_harness(
+        setup_timeout_seconds=1,
+        measurement_timeout_seconds=5,
+        locked_fields=["setup_timeout_seconds", "measurement_timeout_seconds"],
+    )
+
+    result = harness._benchmark_with_subprocess(benchmark, config)
+
+    assert result.timeout_stage == "setup"
+    assert result.timeout_limit_seconds == 1
+    assert result.timeout_duration_seconds is not None
+    assert result.timeout_duration_seconds >= 1.0
+
+
+def test_terminal_setup_receipt_cannot_hide_bootstrap_overrun():
+    watchdog = {"setup": {"status": "pending"}}
+    tracker = harness_module._PhaseDeadlineTracker(
+        limits={"setup": 1.0},
+        watchdog=watchdog,
+    )
+    tracker.record(
+        {"stage": "setup", "status": "running", "started_monotonic": 10.0}
+    )
+    tracker.record(
+        {"stage": "setup", "status": "running", "started_monotonic": 11.05}
+    )
+    tracker.record(
+        {
+            "stage": "setup",
+            "status": "completed",
+            "duration": 0.05,
+            "finished_monotonic": 11.1,
+        }
+    )
+
+    timeout = tracker.expired(now=11.1)
+
+    assert timeout is not None
+    assert timeout.stage == "setup"
+    assert timeout.duration == pytest.approx(1.1)
+    assert timeout.limit == 1.0
+    assert watchdog["setup"]["status"] == "timeout"
+
+
 @pytest.mark.parametrize("isolated", [False, True])
-def test_unbounded_setup_does_not_spend_the_measurement_budget(tmp_path, monkeypatch, isolated):
+def test_unbounded_setup_does_not_spend_the_measurement_budget(tmp_path, isolated):
     path = tmp_path / "worker_slow_setup.py"
     _write_worker_probe(path, setup_delay=1.25)
     benchmark = load_benchmark(path)
@@ -269,8 +367,6 @@ def test_unbounded_setup_does_not_spend_the_measurement_budget(tmp_path, monkeyp
         setup_timeout_seconds=None, locked_fields=["setup_timeout_seconds"], measurement_timeout_seconds=1,
     )
     if isolated:
-        # Exercise the old parent deadline without waiting for its full provenance grace period.
-        monkeypatch.setattr(harness_module, "_RUNTIME_PROVENANCE_TIMEOUT_SECONDS", 0.25)
         result = harness._benchmark_with_subprocess(benchmark, config)
     else:
         result = harness.benchmark(benchmark)
@@ -278,6 +374,119 @@ def test_unbounded_setup_does_not_spend_the_measurement_budget(tmp_path, monkeyp
     assert not result.errors, result.errors
     assert result.timing.iterations > 0
     assert path.with_suffix(".setup").read_text() == "None"
+
+
+@pytest.mark.parametrize("isolated", [False, True])
+def test_warmup_budget_starts_at_warmup_and_retains_its_stage(tmp_path, isolated):
+    path = tmp_path / "worker_slow_warmup.py"
+    _write_worker_probe(path, setup_delay=0.25, warmup_delay=1.5)
+    benchmark = load_benchmark(path)
+    assert benchmark is not None
+    harness, config = _cpu_harness(
+        setup_timeout_seconds=None,
+        warmup_timeout_seconds=1,
+        measurement_timeout_seconds=1,
+        locked_fields=[
+            "setup_timeout_seconds",
+            "warmup_timeout_seconds",
+            "measurement_timeout_seconds",
+        ],
+    )
+
+    result = (
+        harness._benchmark_with_subprocess(benchmark, config)
+        if isolated
+        else harness.benchmark(benchmark)
+    )
+
+    assert result.timeout_stage == "warmup"
+    assert result.timeout_limit_seconds == 1
+    assert result.timeout_duration_seconds is not None
+    assert result.timeout_duration_seconds >= 1.0
+    assert "warmup" in (result.validation_message or "")
+
+
+def test_subprocess_preserves_child_warmup_timeout_receipt(tmp_path, monkeypatch):
+    path = tmp_path / "worker_child_warmup_timeout.py"
+    _write_worker_probe(path, warmup_delay=1.25)
+    benchmark = load_benchmark(path)
+    assert benchmark is not None
+    harness, config = _cpu_harness(
+        setup_timeout_seconds=None,
+        warmup_timeout_seconds=1,
+        measurement_timeout_seconds=5,
+        locked_fields=[
+            "setup_timeout_seconds",
+            "warmup_timeout_seconds",
+            "measurement_timeout_seconds",
+        ],
+    )
+
+    def wait_for_child_receipt(process, progress_fd, **kwargs):
+        process.wait()
+        return None
+
+    monkeypatch.setattr(
+        harness_module,
+        "_supervise_benchmark_subprocess",
+        wait_for_child_receipt,
+    )
+
+    result = harness._benchmark_with_subprocess(benchmark, config)
+
+    assert result.timeout_stage == "warmup"
+    assert result.timeout_limit_seconds == 1
+    assert result.timeout_duration_seconds is not None
+    assert result.timeout_duration_seconds >= 1.0
+    assert '"warmup": {"status": "timeout"' in (result.validation_message or "")
+
+
+@pytest.mark.parametrize("isolated", [False, True])
+def test_explicit_unbounded_warmup_does_not_spend_measurement_budget(tmp_path, isolated):
+    path = tmp_path / "worker_unbounded_warmup.py"
+    _write_worker_probe(path, warmup_delay=0.25)
+    benchmark = load_benchmark(path)
+    assert benchmark is not None
+    harness, config = _cpu_harness(
+        setup_timeout_seconds=None,
+        measurement_timeout_seconds=0.1,
+        locked_fields=[
+            "setup_timeout_seconds",
+            "warmup_timeout_seconds",
+            "measurement_timeout_seconds",
+        ],
+    )
+    config.warmup_timeout_seconds = None
+
+    result = (
+        harness._benchmark_with_subprocess(benchmark, config)
+        if isolated
+        else harness.benchmark(benchmark)
+    )
+
+    assert not result.errors, result.errors
+    assert result.timing.iterations > 0
+
+
+@pytest.mark.skipif(os.name != "posix", reason="process-group lifecycle requires POSIX")
+def test_successful_subprocess_reaps_fork_child_that_inherits_progress_pipe(tmp_path):
+    pid_path = tmp_path / "forked-descendant.pid"
+    benchmark = _ForkedDescendantBenchmark()
+    benchmark.pid_path = str(pid_path)
+    harness, config = _cpu_harness(measurement_timeout_seconds=5)
+    child_pid = None
+
+    try:
+        result = harness._benchmark_with_subprocess(benchmark, config)
+        assert not result.errors, result.errors
+        assert pid_path.exists(), "forked descendant did not start"
+        child_pid = int(pid_path.read_text(encoding="utf-8"))
+        assert _wait_for_pid_exit(child_pid), f"forked descendant {child_pid} survived"
+    finally:
+        if child_pid is None and pid_path.exists():
+            child_pid = int(pid_path.read_text(encoding="utf-8"))
+        if child_pid is not None and _pid_exists(child_pid):
+            os.kill(child_pid, signal.SIGKILL)
 
 
 def test_isolated_subprocess_preserves_a_skip_before_device_execution():
@@ -293,7 +502,7 @@ def test_subprocess_timeout_reaps_term_resistant_descendant(tmp_path, setup_time
     pid_path = tmp_path / "descendant.pid"
     benchmark = _TermResistantDescendantBenchmark()
     benchmark.pid_path = str(pid_path)
-    harness, config = _cpu_harness(measurement_timeout_seconds=5, setup_timeout_seconds=setup_timeout_seconds)
+    harness, config = _cpu_harness(measurement_timeout_seconds=1, setup_timeout_seconds=setup_timeout_seconds)
     child_pid = None
 
     try:

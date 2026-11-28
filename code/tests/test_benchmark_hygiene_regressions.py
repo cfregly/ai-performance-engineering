@@ -20578,7 +20578,8 @@ def test_ch04_multigpu_symmetric_memory_reuses_timing_events_outside_hot_loop() 
         assert "Timing events not initialized" in benchmark_section
         assert 'fill_(float("nan"))' in prepare_section
         if filename == "optimized_symmetric_memory_perf_multigpu.py":
-            assert "SymmetricMemoryHandle(torch.zeros_like(self.local_tensor))" in setup_section
+            assert 'SymmetricMemoryHandle(torch.zeros_like(self.local_tensor), backend="CUDA")' in setup_section
+            assert "require_cuda_symmetric_memory_barrier(handle)" in setup_section
             assert "self.handle.barrier(channel=0)" in prepare_section
             put = "self._peer_inbox.copy_(self.local_tensor, non_blocking=True)"
             assert benchmark_section.count(".copy_(") == 1

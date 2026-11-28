@@ -2,7 +2,9 @@
 
 from collections.abc import Iterable
 import json
+import os
 import re
+import sys
 
 
 _SKIP_MARKER = re.compile(
@@ -24,10 +26,19 @@ _TORCHRUN_FAILURE = re.compile(
 
 def has_benchmark_failure_marker(messages: Iterable[str]) -> bool:
     """Identify explicit execution failures that take priority over capability messages."""
-    return any(
-        _FAILURE_MARKER.search(message.lstrip().partition("\n")[0]) is not None
-        for message in messages
-    )
+    for message in messages:
+        primary, _, details = message.lstrip().partition("\n")
+        if primary.startswith(("Traceback:", "Traceback (")):
+            continue
+        if _FAILURE_MARKER.search(primary):
+            return True
+        for detail in details.splitlines():
+            detail = detail.lstrip()
+            if detail.startswith(("Traceback:", "Traceback (")):
+                break
+            if _FAILURE_MARKER.match(detail):
+                return True
+    return False
 
 
 def extract_benchmark_skip_reason(messages: Iterable[str]) -> str | None:
@@ -55,6 +66,12 @@ def extract_native_skip_reason(stdout: str, stderr: str, *, exit_code: int) -> s
 
 def torchrun_skip_record(rank: int, reason: str) -> str:
     return _TORCHRUN_SKIP_PREFIX + json.dumps({"rank": rank, "reason": reason})
+
+
+def emit_torchrun_skip_record(rank: int, reason: str) -> None:
+    """Write one complete capability record to the launcher output pipe."""
+    record = torchrun_skip_record(rank, reason)
+    os.write(sys.stdout.fileno(), (record + "\n").encode())
 
 
 def extract_torchrun_skip_reason(

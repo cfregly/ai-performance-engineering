@@ -8,6 +8,7 @@ import torch
 from core.harness.benchmark_harness import BenchmarkConfig, BenchmarkHarness
 from labs.block_scaling.baseline_block_scaling import BaselineBlockScalingBenchmark
 from labs.block_scaling import block_scaling_benchmarks
+from labs.block_scaling.block_scaling_common import BlockScalingConfig
 from labs.block_scaling.optimized_block_scaling import OptimizedBlockScalingBenchmark
 
 
@@ -78,13 +79,47 @@ def test_explicit_eager_block_scaling_launch_is_labeled(monkeypatch) -> None:
 
     launches = []
     monkeypatch.setattr(torch.cuda, "Stream", reject_stream)
-    problem = SimpleNamespace(compiled_gemm=object(), run_hardware=lambda: launches.append("eager"))
+    a = torch.ones((2, 2))
+    b = torch.eye(2)
+    problem = SimpleNamespace(
+        compiled_gemm=object(),
+        run_hardware=lambda: launches.append("eager"),
+        extract_hardware_output=lambda: (a @ b).unsqueeze(-1),
+        baseline_a=a,
+        baseline_b=b,
+        baseline_sfa=torch.ones_like(a),
+        baseline_sfb=torch.ones_like(b),
+    )
     monkeypatch.setattr(block_scaling_benchmarks, "build_problem", lambda *_args, **_kwargs: problem)
     benchmark = OptimizedBlockScalingBenchmark()
 
+    benchmark.device = torch.device("cpu")
+    benchmark.config = BlockScalingConfig(mnkl=(2, 2, 2, 1))
     benchmark.setup()
     benchmark.benchmark_fn()
+    benchmark.capture_verification_payload()
 
     assert launches == ["eager"]
+    assert benchmark.get_verify_inputs()["eager_hardware_launch"].item() == 1
     assert benchmark.get_story_metadata()["block_scaling.execution_mode"] == "eager"
     assert benchmark.get_custom_metrics()["block_scaling.graph_replay"] == 0.0
+
+
+
+def test_block_scaling_eager_cannot_qualify_under_the_graph_target(monkeypatch) -> None:
+    monkeypatch.delenv("AISP_BLOCK_SCALING_DISABLE_GRAPH", raising=False)
+    graph_baseline = BaselineBlockScalingBenchmark()
+    graph_candidate = OptimizedBlockScalingBenchmark()
+    assert not getattr(graph_baseline, "comparison_unavailable_reason", None)
+    assert not getattr(graph_candidate, "comparison_unavailable_reason", None)
+
+    monkeypatch.setenv("AISP_BLOCK_SCALING_DISABLE_GRAPH", "1")
+    eager_baseline = BaselineBlockScalingBenchmark()
+    eager_candidate = OptimizedBlockScalingBenchmark()
+    assert eager_baseline.comparison_unavailable_reason == eager_candidate.comparison_unavailable_reason
+    harness = BenchmarkHarness(config=BenchmarkConfig(device=torch.device("cpu")))
+    result = harness.verify(eager_baseline, eager_candidate)
+
+    assert not result.passed
+    assert "COMPARISON_UNAVAILABLE:" in result.reason
+    assert "labs.block_scaling.compare_block_scaling" in result.reason

@@ -353,7 +353,10 @@ def test_aggregated_data_surfaces_story_metadata_and_story_note(tmp_path: Path) 
     data_file.write_text(json.dumps(raw_results), encoding="utf-8")
 
     data = load_benchmark_data(data_file=data_file)
-    bench = data["benchmarks"][0]
+    assert data["benchmarks"] == []
+    (bench,) = data["diagnostics"]
+    assert bench["status"] == "unattributed"
+    assert bench["comparison_verified"] is True
 
     assert bench["pair_role"] == "comparison"
     assert bench["chapter_alignment"] == "supplementary"

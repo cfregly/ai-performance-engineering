@@ -531,7 +531,10 @@ def test_promote_tier1_history_bootstraps_after_an_advisory_anchor(tmp_path: Pat
     prior_path = live_root / "tier1_v1_anchor" / "summary.json"
     prior = json.loads(prior_path.read_text(encoding="utf-8"))
     if version is None:
-        del prior["targets"][0]["comparison_origin"]
+        target = prior["targets"][0]
+        del target["comparison_origin"]
+        del target["comparison_verification_version"]
+        del target["comparison_verified"]
     else:
         prior["targets"][0]["comparison_verification_version"] = version
     prior_path.write_text(json.dumps(prior), encoding="utf-8")
@@ -547,6 +550,27 @@ def test_promote_tier1_history_bootstraps_after_an_advisory_anchor(tmp_path: Pat
     assert result["success"] is True
     archived_prior = output_root / "tier1_v1_anchor" / "summary.json"
     assert archived_prior.read_bytes() == prior_path.read_bytes()
+
+
+@pytest.mark.parametrize("version", [COMPARISON_VERIFICATION_VERSION, COMPARISON_VERIFICATION_VERSION + 1])
+def test_promote_tier1_history_rejects_versioned_anchor_missing_origin(tmp_path: Path, version: int) -> None:
+    suite_config, evidence_root = _write_candidate(tmp_path)
+    live_root = tmp_path / "live"
+    _write_live_anchor(live_root, tmp_path / "history")
+    prior_path = live_root / "tier1_v1_anchor" / "summary.json"
+    prior = json.loads(prior_path.read_text(encoding="utf-8"))
+    target = prior["targets"][0]
+    assert target["comparison_verified"] is True
+    target["comparison_verification_version"] = version
+    del target["comparison_origin"]
+    prior_path.write_text(json.dumps(prior), encoding="utf-8")
+    output_root = tmp_path / "ratified"
+
+    with pytest.raises(ValueError, match="prior anchor summary has invalid comparison metrics"):
+        _promote(tmp_path, suite_config, evidence_root, canonical_history_root=live_root,
+                 output_history_root=output_root, allow_bootstrap=True)
+
+    assert not output_root.exists()
 
 
 def test_promote_tier1_history_bootstraps_new_suite_version_over_valid_prior_version(

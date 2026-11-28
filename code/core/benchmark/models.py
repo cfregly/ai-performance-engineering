@@ -365,7 +365,10 @@ class BenchmarkResult(BaseModel):
     # Timeout information
     timeout_stage: Optional[str] = Field(None, description="Stage that timed out (e.g., 'setup', 'warmup', 'measurement', 'profiling')")
     timeout_duration_seconds: Optional[float] = Field(None, description="Duration before timeout occurred (in seconds)")
-    timeout_limit_seconds: Optional[int] = Field(None, description="Timeout limit that was exceeded (in seconds)")
+    timeout_limit_seconds: Optional[float] = Field(
+        None,
+        description="Timeout limit that was exceeded (in seconds)",
+    )
     
     # Metadata
     benchmark_name: Optional[str] = Field(None, description="Name of the benchmark")

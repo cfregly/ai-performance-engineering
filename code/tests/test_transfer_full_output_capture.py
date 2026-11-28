@@ -18,8 +18,10 @@ from ch04.transfer_verification import (
     create_device_distinct_transfer_source,
 )
 from core.benchmark.verification_mixin import VerificationPayloadMixin
+from core.benchmark.verified_comparison import compare_verified_benchmark_runs
 from core.benchmark.verify_runner import VerifyRunner
 from core.harness.benchmark_harness import BaseBenchmark
+from tests.test_evaluation_harness_integration import _harness
 
 
 class _TransferCapture(CompleteTransferVerificationMixin):
@@ -117,6 +119,30 @@ def test_ch04_complete_capture_passes_direct_verification_lifecycle(tmp_path) ->
     )
 
     assert result.passed, result.to_dict()
+
+
+def test_ch04_in_process_comparison_retains_measured_signature_after_teardown() -> None:
+    class FixedInputTransfer(_CpuTransferBenchmark):
+        def setup(self) -> None:
+            self.source = torch.arange(16, dtype=torch.float32)
+            self.destination = torch.empty_like(self.source)
+
+    harness = _harness()
+    baseline = FixedInputTransfer()
+    optimized = FixedInputTransfer()
+    baseline_run = harness.benchmark_with_manifest(baseline, capture_input_hashes=True)
+    optimized_run = harness.benchmark_with_manifest(optimized, capture_input_hashes=True)
+
+    for arm, run in ((baseline, baseline_run), (optimized, optimized_run)):
+        assert not run.result.errors, run.result.errors
+        assert arm.source is None and arm.destination is None
+        with pytest.raises(RuntimeError, match="must register complete transfers"):
+            arm.get_verify_inputs()
+        assert arm.get_input_signature().shapes == {"transfer_000_cpu_to_cpu": (16,)}
+
+    comparison = compare_verified_benchmark_runs(baseline, optimized, baseline_run, optimized_run)
+    assert comparison["input_verification"]["passed"]
+    assert comparison["verification"]["passed"]
 
 
 def test_ch04_gate_rejects_a_destination_left_over_from_setup(tmp_path) -> None:

@@ -198,6 +198,15 @@ def create_symmetric_memory_handle(
     return SymmetricMemoryHandle(tensor, group=group, backend=backend)
 
 
+def require_cuda_symmetric_memory_barrier(handle: SymmetricMemoryHandle | None) -> None:
+    """Require the backend whose barrier orders peer access on the current stream."""
+    backend = getattr(handle, "backend", None)
+    if backend != "CUDA":
+        raise RuntimeError(f"Symmetric-memory barrier requires the CUDA backend. Observed: {backend!r}")
+    if not callable(getattr(handle, "barrier", None)):
+        raise RuntimeError("CUDA symmetric-memory handle has no device barrier")
+
+
 def maybe_create_symmetric_memory_handle(
     tensor: torch.Tensor,
     group: str | ProcessGroup | None = None,

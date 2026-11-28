@@ -13,7 +13,8 @@ Protocol:
     "config_dict": {...},
     "target_override_argv": ["--flag", "value"] | null,
     "device": "cuda:0" | null,
-    "initial_state": {...} | null
+    "initial_state": {...} | null,
+    "progress_fd": 7 | null
   }
   
 - Output (stdout JSON):
@@ -256,6 +257,8 @@ def run_benchmark(input_data: Dict[str, Any]) -> Dict[str, Any]:
         mode_str = input_data.get("mode") or config_dict.pop("mode", None)
         verify_output_path = input_data.get("verify_output_path")
         verify_output_max_bytes = int(input_data.get("verify_output_max_bytes", 0) or 0)
+        progress_fd_raw = input_data.get("progress_fd")
+        progress_fd = int(progress_fd_raw) if progress_fd_raw is not None else None
         raw_target_override_argv = input_data.get("target_override_argv") or []
         if not isinstance(raw_target_override_argv, list) or not all(
             isinstance(arg, str) for arg in raw_target_override_argv
@@ -323,6 +326,13 @@ def run_benchmark(input_data: Dict[str, Any]) -> Dict[str, Any]:
             import torch  # local import after benchmark module load
 
             config = BenchmarkConfig(**config_dict)
+            if (
+                "warmup_timeout_seconds" in config_dict
+                and config_dict["warmup_timeout_seconds"] is None
+            ):
+                # BenchmarkConfig supplies a finite default for an omitted warmup
+                # limit. Preserve an explicitly transported unbounded setting.
+                config.warmup_timeout_seconds = None
             if device_str is not None:
                 # The parent transports the device separately from config_dict.
                 # Preserve explicit CPU timing even on a CUDA-capable host.
@@ -335,6 +345,12 @@ def run_benchmark(input_data: Dict[str, Any]) -> Dict[str, Any]:
 
             mode = BenchmarkMode(mode_str) if mode_str else BenchmarkMode.CUSTOM
             harness = BenchmarkHarness(mode=mode, config=config)
+            if progress_fd is not None:
+                def _emit_phase_transition(event: Dict[str, Any]) -> None:
+                    payload = json.dumps(event, separators=(",", ":")) + "\n"
+                    os.write(progress_fd, payload.encode("utf-8"))
+
+                harness._phase_transition_callback = _emit_phase_transition
 
             # Capture verification artifacts at teardown-time to preserve the exact
             # timing-run state before benchmark.teardown() mutates benchmark fields.
@@ -612,6 +628,7 @@ def _make_success_response(
 
 def main() -> None:
     """Main entry point - read JSON from stdin, run benchmark, write JSON to stdout."""
+    input_data: Optional[Dict[str, Any]] = None
     try:
         _apply_owner_markers_from_argv(sys.argv[1:])
         # Read input JSON from stdin
@@ -637,6 +654,12 @@ def main() -> None:
         error_result = _make_error_response([f"Runner failed: {e}", traceback.format_exc()])
         print(json.dumps(error_result))
         sys.exit(1)
+    finally:
+        if input_data is not None and input_data.get("progress_fd") is not None:
+            try:
+                os.close(int(input_data["progress_fd"]))
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":

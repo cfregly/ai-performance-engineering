@@ -14,8 +14,10 @@ import importlib
 import inspect
 import math
 import os
+import queue
 import random
 import re
+import selectors
 import shutil
 import signal
 import statistics
@@ -27,7 +29,7 @@ import threading
 import time
 import traceback
 import warnings
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as _FuturesTimeoutError
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from enum import Enum
@@ -100,7 +102,7 @@ from core.harness.validity_checks import (
     check_rank_execution,
     check_stream_sync_completeness,
 )
-from core.utils.python_entrypoints import build_repo_python_env
+from core.utils.python_entrypoints import build_repo_python_env, find_repo_root
 
 # Import unified profiling runner
 try:
@@ -858,6 +860,236 @@ _VERIFY_OUTPUT_MAX_BYTES = 64 * 1024 * 1024
 _RUNTIME_PROVENANCE_TIMEOUT_SECONDS = 15.0
 
 
+@dataclass(frozen=True)
+class _StageTimeoutReceipt:
+    """A phase deadline observed by the thread or subprocess supervisor."""
+
+    stage: str
+    duration: float
+    limit: float
+
+
+class _PhaseDeadlineTracker:
+    """Track independently configured phase budgets from transition receipts."""
+
+    def __init__(
+        self,
+        *,
+        limits: Dict[str, Optional[float]],
+        watchdog: Dict[str, Dict[str, Any]],
+    ) -> None:
+        self._limits = limits
+        self._watchdog = watchdog
+        self._active: Dict[str, float] = {}
+        self._observed_timeout: Optional[_StageTimeoutReceipt] = None
+
+    def record(self, event: Dict[str, Any]) -> None:
+        stage = str(event.get("stage", ""))
+        status = str(event.get("status", ""))
+        if stage not in self._limits:
+            raise ValueError(f"Unknown benchmark phase receipt: {stage!r}")
+        if status == "running":
+            started = float(event.get("started_monotonic", time.monotonic()))
+            # The supervisor starts setup at worker launch so bootstrap and import
+            # work cannot reset a finite setup budget when setup() begins.
+            self._active.setdefault(stage, started)
+            self._watchdog[stage] = {"status": "running"}
+            return
+        if status not in {"completed", "skipped", "error", "timeout"}:
+            raise ValueError(f"Unknown benchmark phase status: {status!r}")
+        started = self._active.pop(stage, None)
+        finished = float(event.get("finished_monotonic", time.monotonic()))
+        duration_value = event.get("duration")
+        if duration_value is not None:
+            duration = float(duration_value)
+        elif started is not None:
+            duration = max(0.0, finished - started)
+        else:
+            duration = 0.0
+        self._watchdog[stage] = {"status": status, "duration": duration}
+        limit = self._limits.get(stage)
+        supervised_duration = max(0.0, finished - started) if started is not None else duration
+        if self._observed_timeout is None and limit is not None and (
+            status == "timeout" or supervised_duration >= float(limit)
+        ):
+            self._watchdog[stage] = {
+                "status": "timeout",
+                "duration": supervised_duration,
+            }
+            self._observed_timeout = _StageTimeoutReceipt(
+                stage=stage,
+                duration=supervised_duration,
+                limit=float(limit),
+            )
+
+    def seconds_until_deadline(self, now: Optional[float] = None) -> Optional[float]:
+        current = time.monotonic() if now is None else now
+        deadlines = [
+            started + float(limit)
+            for stage, started in self._active.items()
+            if (limit := self._limits.get(stage)) is not None
+        ]
+        if not deadlines:
+            return None
+        return max(0.0, min(deadlines) - current)
+
+    def expired(self, now: Optional[float] = None) -> Optional[_StageTimeoutReceipt]:
+        if self._observed_timeout is not None:
+            return self._observed_timeout
+        current = time.monotonic() if now is None else now
+        expired: List[Tuple[float, str, float, float]] = []
+        for stage, started in self._active.items():
+            limit = self._limits.get(stage)
+            if limit is None:
+                continue
+            deadline = started + float(limit)
+            if current >= deadline:
+                expired.append((deadline, stage, started, float(limit)))
+        if not expired:
+            return None
+        _, stage, started, limit = min(expired)
+        duration = max(0.0, current - started)
+        self._watchdog[stage] = {"status": "timeout", "duration": duration}
+        return _StageTimeoutReceipt(stage=stage, duration=duration, limit=limit)
+
+
+def _phase_timeout_limits(
+    config: Any,
+    *,
+    measurement_timeout: float,
+) -> Dict[str, Optional[float]]:
+    """Return phase budgets without replacing an explicit unbounded setting."""
+
+    return {
+        "setup": config.get_effective_timeout("setup"),
+        "warmup": config.get_effective_timeout("warmup"),
+        "measurement": measurement_timeout,
+        "profiling": config.get_effective_timeout("profiling"),
+        "runtime_provenance": _RUNTIME_PROVENANCE_TIMEOUT_SECONDS,
+    }
+
+
+def _supervise_benchmark_subprocess(
+    process: subprocess.Popen[str],
+    progress_fd: int,
+    *,
+    config: Any,
+    measurement_timeout: float,
+    watchdog: Dict[str, Dict[str, Any]],
+    launched_monotonic: float,
+) -> Optional[_StageTimeoutReceipt]:
+    """Wait for a worker while enforcing budgets from its phase transition pipe."""
+
+    tracker = _PhaseDeadlineTracker(
+        limits=_phase_timeout_limits(config, measurement_timeout=measurement_timeout),
+        watchdog=watchdog,
+    )
+    tracker.record(
+        {
+            "stage": "setup",
+            "status": "running",
+            "started_monotonic": launched_monotonic,
+        }
+    )
+    decoder = json.JSONDecoder()
+    pending = ""
+    os.set_blocking(progress_fd, False)
+    exit_read_fd, exit_write_fd = os.pipe()
+    os.set_blocking(exit_read_fd, False)
+
+    def _signal_worker_exit() -> None:
+        try:
+            process.wait()
+            os.write(exit_write_fd, b"1")
+        except (BrokenPipeError, OSError):
+            pass
+        finally:
+            try:
+                os.close(exit_write_fd)
+            except OSError:
+                pass
+
+    exit_waiter = threading.Thread(
+        target=_signal_worker_exit,
+        name=f"benchmark-worker-{process.pid}-exit",
+        daemon=True,
+    )
+    exit_waiter.start()
+    selector = selectors.DefaultSelector()
+    selector.register(progress_fd, selectors.EVENT_READ, data="progress")
+    selector.register(exit_read_fd, selectors.EVENT_READ, data="exit")
+    try:
+        while True:
+            ready = selector.select(tracker.seconds_until_deadline())
+            if not ready:
+                timeout = tracker.expired()
+                if timeout is not None:
+                    return timeout
+                continue
+
+            worker_exited = False
+            for key, _ in ready:
+                if key.data == "exit":
+                    try:
+                        os.read(key.fd, 1)
+                    except BlockingIOError:
+                        pass
+                    worker_exited = True
+                    continue
+                try:
+                    chunk = os.read(key.fd, 64 * 1024)
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    selector.unregister(progress_fd)
+                    continue
+                pending += chunk.decode("utf-8", errors="strict")
+
+            if worker_exited:
+                # Drain receipts already written by the launched worker. A forked
+                # descendant may still own progress_fd, so exit does not require EOF.
+                while True:
+                    try:
+                        chunk = os.read(progress_fd, 64 * 1024)
+                    except BlockingIOError:
+                        break
+                    if not chunk:
+                        break
+                    pending += chunk.decode("utf-8", errors="strict")
+
+            lines = pending.split("\n")
+            pending = lines.pop()
+            for line in lines:
+                if not line:
+                    continue
+                event, end = decoder.raw_decode(line)
+                if line[end:].strip():
+                    raise ValueError("Unexpected trailing data in benchmark phase receipt")
+                if not isinstance(event, dict):
+                    raise TypeError("Benchmark phase receipt must be a JSON object")
+                tracker.record(event)
+
+            timeout = tracker.expired()
+            if timeout is not None:
+                return timeout
+            if worker_exited:
+                if pending.strip():
+                    event, end = decoder.raw_decode(pending)
+                    if pending[end:].strip() or not isinstance(event, dict):
+                        raise ValueError("Invalid final benchmark phase receipt")
+                    tracker.record(event)
+                    timeout = tracker.expired()
+                    if timeout is not None:
+                        return timeout
+                return None
+    finally:
+        selector.close()
+        try:
+            os.close(exit_read_fd)
+        except OSError:
+            pass
+
+
 from core.profiling.gpu_memory_logger import (
     GpuMemoryLogger,
     resolve_gpu_log_interval,
@@ -893,6 +1125,11 @@ class LaunchVia(str, Enum):
     """Which launcher to use for running a benchmark."""
     PYTHON = "python"
     TORCHRUN = "torchrun"
+
+
+def resolve_torchrun_nproc_per_node(configured_count: Optional[int]) -> int:
+    """Use one local worker when the configuration omits a count."""
+    return configured_count or 1
 
 
 # Import BenchmarkDefaults to use as source of truth for defaults
@@ -2521,6 +2758,8 @@ class BenchmarkHarness:
     def _world_size_hint(self, config: BenchmarkConfig) -> Optional[int]:
         """Best-effort world size estimation from config."""
         nproc = getattr(config, "nproc_per_node", None)
+        if getattr(config, "launch_via", LaunchVia.PYTHON) == LaunchVia.TORCHRUN:
+            nproc = resolve_torchrun_nproc_per_node(nproc)
         nnodes = getattr(config, "nnodes", None)
         world_size: Optional[int] = None
         try:
@@ -2736,7 +2975,7 @@ class BenchmarkHarness:
             errors=errors,
             timeout_stage=stage,
             timeout_duration_seconds=duration,
-            timeout_limit_seconds=int(limit) if limit is not None else None,
+            timeout_limit_seconds=float(limit) if limit is not None else None,
             inference_timing=None,
             memory=None,
             artifacts=None,
@@ -2887,7 +3126,7 @@ class BenchmarkHarness:
             errors.append(message)
             raise RuntimeError(message)
 
-        nproc_per_node = getattr(config, "nproc_per_node", None) or 1
+        nproc_per_node = resolve_torchrun_nproc_per_node(getattr(config, "nproc_per_node", None))
         def _sockets_permitted() -> bool:
             """Return True if the runtime can create sockets (required by torchrun rendezvous)."""
             try:
@@ -3887,12 +4126,16 @@ class BenchmarkHarness:
         child_evaluation: Optional[EvaluationProvenance] = None
         child_runtime_provenance: Optional[RuntimeProvenance] = None
         child_device: Optional[str] = None
+        child_timeout_stage: Optional[str] = None
+        child_timeout_duration: Optional[float] = None
+        child_timeout_limit: Optional[float] = None
         execution_process_ids: Dict[int, int] = {}
         stage_watchdog: Dict[str, Dict[str, Any]] = {
             "setup": {"status": "pending"},
             "warmup": {"status": "pending"},
             "profiling": {"status": "pending"},
             "measurement": {"status": "pending"},
+            "runtime_provenance": {"status": "pending"},
         }
         
         # Get benchmark name and module info for error messages
@@ -3943,7 +4186,10 @@ class BenchmarkHarness:
         for key, value in config.__dict__.items():
             if str(key).startswith("_") or key == "device":
                 continue
-            if value is None and key != "setup_timeout_seconds":
+            if value is None and key not in {
+                "setup_timeout_seconds",
+                "warmup_timeout_seconds",
+            }:
                 continue
             if key == "percentiles":
                 if not isinstance(value, list):
@@ -4003,12 +4249,6 @@ class BenchmarkHarness:
         if not isinstance(measurement_timeout, (int, float)) or measurement_timeout <= 0:
             raise ValueError(f"Invalid measurement timeout: {measurement_timeout!r}")
         measurement_timeout = float(measurement_timeout)
-        subprocess_timeout = (
-            measurement_timeout + _RUNTIME_PROVENANCE_TIMEOUT_SECONDS
-            if config.get_effective_timeout("setup") is not None
-            else None
-        )
-
         try:
             fd, verify_output_path = tempfile.mkstemp(prefix="aisp_verify_output_", suffix=".pt")
             os.close(fd)
@@ -4016,15 +4256,19 @@ class BenchmarkHarness:
             raise RuntimeError(f"Failed to allocate verify_output file for subprocess: {e}") from e
         input_data["verify_output_path"] = verify_output_path
         input_data["verify_output_max_bytes"] = _VERIFY_OUTPUT_MAX_BYTES
-        start_time = time.time()
         process: Optional[subprocess.Popen[str]] = None
         child_pgid: Optional[int] = None
+        progress_read_fd: Optional[int] = None
+        progress_write_fd: Optional[int] = None
         child_streams = ExitStack()
         
         try:
             import signal
             stdout_file = child_streams.enter_context(tempfile.TemporaryFile())
             stderr_file = child_streams.enter_context(tempfile.TemporaryFile())
+            progress_read_fd, progress_write_fd = os.pipe()
+            child_streams.callback(os.close, progress_read_fd)
+            input_data["progress_fd"] = progress_write_fd
 
             def read_worker_output() -> tuple[str, str]:
                 stdout_file.seek(0)
@@ -4034,8 +4278,26 @@ class BenchmarkHarness:
                     stderr_file.read().decode("utf-8", errors="replace"),
                 )
 
-            repo_root = Path(__file__).resolve().parents[2]
-            env = build_repo_python_env(repo_root, base_env=os.environ.copy())
+            runner_root = Path(__file__).resolve().parents[2]
+            source_root = find_repo_root(module_path)
+            if not (source_root / "core" / "common").is_dir():
+                source_root = runner_root
+            worker_cwd = source_root if source_root != runner_root else None
+            inherited_env = os.environ.copy()
+            fallback_paths: tuple[Path, ...] = ()
+            if worker_cwd is not None:
+                if (source_root / "core" / "harness" / "isolated_runner.py").is_file():
+                    # A complete checkout supplies its own harness and chapter helpers.
+                    inherited_paths = inherited_env.get("PYTHONPATH", "").split(os.pathsep)
+                    inherited_env["PYTHONPATH"] = os.pathsep.join(
+                        path for path in inherited_paths
+                        if path and not (Path(path).resolve() / "core" / "common").is_dir()
+                    )
+                else:
+                    fallback_paths = (runner_root,)
+            env = build_repo_python_env(
+                source_root, base_env=inherited_env, extra_pythonpath=fallback_paths,
+            )
             owner_run_id = os.environ.get("AISP_BENCHMARK_OWNER_RUN_ID", str(os.getpid()))
             owner_pid = os.environ.get("AISP_BENCHMARK_OWNER_PID", str(os.getpid()))
             env.setdefault("AISP_BENCHMARK_OWNER_RUN_ID", owner_run_id)
@@ -4044,6 +4306,7 @@ class BenchmarkHarness:
                 env["CUDA_VISIBLE_DEVICES"] = self._select_single_gpu_visible()
                 if self.device.type == "cuda":
                     input_data["device"] = "cuda:0"
+            launched_monotonic = time.monotonic()
             process = subprocess.Popen(
                 [
                     sys.executable,
@@ -4059,8 +4322,12 @@ class BenchmarkHarness:
                 stderr=stderr_file,
                 text=True,
                 env=env,
+                cwd=worker_cwd,
                 preexec_fn=_benchmark_child_preexec,
+                pass_fds=(progress_write_fd,),
             )
+            os.close(progress_write_fd)
+            progress_write_fd = None
             child_pgid = process.pid  # _benchmark_child_preexec() starts a fresh session.
             execution_process_ids = {0: process.pid}
             if LOGGER_AVAILABLE:
@@ -4072,13 +4339,23 @@ class BenchmarkHarness:
                     owner_pid,
                 )
             
-            # Send input JSON and wait for result
+            # Send input JSON, then supervise the worker from phase transitions.
             input_json = json.dumps(input_data)
             subprocess_failed = False
             try:
-                process.communicate(
-                    input=input_json,
-                    timeout=subprocess_timeout,
+                if process.stdin is None:
+                    raise BrokenPipeError("Benchmark worker stdin is unavailable")
+                process.stdin.write(input_json)
+                process.stdin.close()
+                process.stdin = None
+                assert progress_read_fd is not None
+                parent_timeout = _supervise_benchmark_subprocess(
+                    process,
+                    progress_read_fd,
+                    config=config,
+                    measurement_timeout=measurement_timeout,
+                    watchdog=stage_watchdog,
+                    launched_monotonic=launched_monotonic,
                 )
             except BrokenPipeError as exc:
                 subprocess_failed = True
@@ -4088,13 +4365,30 @@ class BenchmarkHarness:
                         process.stdin.close()
                 except Exception as close_exc:
                     errors.append(f"Failed to close subprocess stdin after broken pipe: {close_exc}")
-                try:
-                    process.communicate(timeout=5)
-                except Exception as follow_exc:
-                    errors.append(f"Failed to read subprocess output after broken pipe: {follow_exc}")
-                _cleanup_process_group(child_pgid)
+                _terminate_process_group(process, child_pgid, grace_seconds=2.0)
+                parent_timeout = None
             else:
-                _cleanup_process_group(child_pgid)
+                if parent_timeout is not None:
+                    _terminate_process_group(process, child_pgid, grace_seconds=2.0)
+                    stdout, stderr = read_worker_output()
+                    _maybe_write_subprocess_stream(stdout, benchmark_name, config, stream="stdout")
+                    _maybe_write_subprocess_stderr(stderr, benchmark_name, config)
+                    timeout_error_msg = (
+                        f"TIMEOUT: Benchmark {parent_timeout.stage} stage exceeded timeout of "
+                        f"{parent_timeout.limit:g} seconds (ran for {parent_timeout.duration:.2f}s)."
+                    )
+                    errors.append(timeout_error_msg)
+                    return self._create_timeout_result(
+                        stage=parent_timeout.stage,
+                        duration=parent_timeout.duration,
+                        limit=parent_timeout.limit,
+                        errors=errors,
+                        benchmark_name=benchmark_name,
+                        config=config,
+                        watchdog=stage_watchdog,
+                    )
+
+            _cleanup_process_group(child_pgid)
 
             stdout, stderr = read_worker_output()
             _maybe_write_subprocess_stream(stdout, benchmark_name, config, stream="stdout")
@@ -4146,6 +4440,18 @@ class BenchmarkHarness:
                     )
                     if benchmark_result is not None:
                         child_story_metadata = copy.deepcopy(benchmark_result.story_metadata)
+                        child_timeout_stage = benchmark_result.timeout_stage
+                        child_timeout_duration = benchmark_result.timeout_duration_seconds
+                        child_timeout_limit = benchmark_result.timeout_limit_seconds
+                        if child_timeout_stage and benchmark_result.validation_message:
+                            try:
+                                child_watchdog = json.loads(benchmark_result.validation_message)
+                            except (json.JSONDecodeError, TypeError):
+                                child_watchdog = None
+                            if isinstance(child_watchdog, dict):
+                                for stage, metadata in child_watchdog.items():
+                                    if stage in stage_watchdog and isinstance(metadata, dict):
+                                        stage_watchdog[stage] = copy.deepcopy(metadata)
                     if benchmark_result is not None and benchmark_result.evaluation is not None:
                         child_evaluation = benchmark_result.evaluation.model_copy(deep=True)
                     if benchmark_result is not None and benchmark_result.runtime_provenance is not None:
@@ -4325,7 +4631,6 @@ class BenchmarkHarness:
             if process is not None:
                 _terminate_process_group(process, child_pgid, grace_seconds=2.0)
                 try:
-                    process.communicate()
                     stdout, stderr = read_worker_output()
                     _maybe_write_subprocess_stream(stdout, benchmark_name, config, stream="stdout")
                     _maybe_write_subprocess_stderr(stderr, benchmark_name, config)
@@ -4335,59 +4640,9 @@ class BenchmarkHarness:
                         exc=exc,
                     )
             raise
-        except subprocess.TimeoutExpired:
-            # TIMEOUT - kill the process group
-            elapsed_time = time.time() - start_time
-            
-            logger.error("=" * 80)
-            logger.error("TIMEOUT: Benchmark execution exceeded timeout limit")
-            logger.error("=" * 80)
-            logger.error(f"   Benchmark: {benchmark_name}")
-            logger.error(f"   Stage: measurement (benchmark iterations)")
-            logger.error(f"   Timeout limit: {measurement_timeout} seconds")
-            logger.error(f"   Elapsed time: {elapsed_time:.2f} seconds")
-            logger.error(f"   Config: iterations={config.iterations}, warmup={config.warmup}")
-            logger.error(f"   Status: Benchmark subprocess did not complete within timeout period")
-            logger.error("")
-            logger.error("   Possible causes:")
-            logger.error("   - Benchmark is too slow for current timeout")
-            logger.error("   - Benchmark is hanging or deadlocked")
-            logger.error("   - GPU is under heavy load from other processes")
-            logger.error("")
-            logger.error("   Suggested actions:")
-            logger.error(f"   - Increase timeout: config.measurement_timeout_seconds = {measurement_timeout * 2}")
-            logger.error(f"   - Use timeout multiplier: config.timeout_multiplier = 2.0")
-            logger.error("   - Check for GPU resource contention")
-            logger.error("   - Review benchmark code for potential deadlocks")
-            logger.error("")
-            logger.error("   Action: Terminating subprocess to free GPU resources")
-            logger.error("=" * 80)
-            
-            _terminate_process_group(process, child_pgid, grace_seconds=2.0)
-            stdout, stderr = read_worker_output()
-            _maybe_write_subprocess_stream(stdout, benchmark_name, config, stream="stdout")
-            _maybe_write_subprocess_stderr(stderr, benchmark_name, config)
-            
-            timeout_error_msg = (
-                f"TIMEOUT: Benchmark measurement stage exceeded timeout of {measurement_timeout} seconds "
-                f"(ran for {elapsed_time:.2f}s). "
-                f"Consider increasing measurement_timeout_seconds or using timeout_multiplier."
-            )
-            errors.append(timeout_error_msg)
-            times_ms = cast(List[float], [])
-            
-            # Create a result with timeout information even though we failed
-            if not times_ms:
-                return self._create_timeout_result(
-                    stage="measurement",
-                    duration=elapsed_time,
-                    limit=measurement_timeout,
-                    errors=errors,
-                    benchmark_name=benchmark_name,
-                    config=config,
-                )
-        
         except Exception as e:
+            if process is not None and process.poll() is None:
+                _terminate_process_group(process, child_pgid, grace_seconds=2.0)
             error_msg = f"Subprocess execution failed: {str(e)}"
             errors.append(error_msg)
             if LOGGER_AVAILABLE:
@@ -4396,6 +4651,11 @@ class BenchmarkHarness:
             times_ms = cast(List[float], [])
             child_timing = None
         finally:
+            if progress_write_fd is not None:
+                try:
+                    os.close(progress_write_fd)
+                except OSError:
+                    pass
             child_streams.close()
             try:
                 Path(verify_output_path).unlink(missing_ok=True)
@@ -4439,21 +4699,38 @@ class BenchmarkHarness:
                     logger.error(f"  {detail}")
                 logger.error("=" * 80)
 
-            # Return a structured failure result instead of raising
-            stage_watchdog["measurement"] = {"status": "error", "duration": 0.0}
-            failure_stage = next(
-                (stage for stage, meta in stage_watchdog.items() if meta.get('status') in ('error', 'timeout')),
-                "measurement",
-            )
+            # Return a structured failure result without relabeling a child timeout.
+            if child_timeout_stage is not None:
+                failure_stage = child_timeout_stage
+                stage_watchdog[failure_stage] = {
+                    "status": "timeout",
+                    "duration": child_timeout_duration or 0.0,
+                }
+            else:
+                stage_watchdog["measurement"] = {"status": "error", "duration": 0.0}
+                failure_stage = next(
+                    (
+                        stage
+                        for stage, meta in stage_watchdog.items()
+                        if meta.get("status") in ("error", "timeout")
+                    ),
+                    "measurement",
+                )
             failure_meta = stage_watchdog.get(failure_stage, {})
-            duration = failure_meta.get("duration", 0.0) or 0.0
+            duration = child_timeout_duration or failure_meta.get("duration", 0.0) or 0.0
             limit_lookup = {
                 "setup": config.get_effective_timeout("setup"),
                 "warmup": config.get_effective_timeout("warmup"),
                 "profiling": config.get_effective_timeout("profiling"),
                 "measurement": getattr(config, 'measurement_timeout_seconds', config.timeout_seconds),
+                "runtime_provenance": _RUNTIME_PROVENANCE_TIMEOUT_SECONDS,
             }
-            limit = limit_lookup.get(failure_stage, getattr(config, 'measurement_timeout_seconds', config.timeout_seconds))
+            limit = child_timeout_limit
+            if limit is None:
+                limit = limit_lookup.get(
+                    failure_stage,
+                    getattr(config, "measurement_timeout_seconds", config.timeout_seconds),
+                )
             result = self._create_timeout_result(
                 stage=failure_stage,
                 duration=duration,
@@ -4699,8 +4976,6 @@ class BenchmarkHarness:
         # Use a lock to prevent teardown from running while benchmark is executing
         execution_lock = threading.Lock()
         execution_complete = threading.Event()
-        measurement_ready = threading.Event()
-        provenance_started = threading.Event()
         provenance_start_time: List[float] = []
         teardown_called = threading.Event()  # Track if teardown has been called
         
@@ -4714,22 +4989,51 @@ class BenchmarkHarness:
             'runtime_provenance': {'status': 'pending', 'duration': 0.0},
         }
         stage_start_times: Dict[str, float] = {}
+        phase_events: "queue.Queue[Optional[Dict[str, Any]]]" = queue.Queue()
+
+        def publish_stage(event: Dict[str, Any]) -> None:
+            phase_events.put(copy.deepcopy(event))
+            callback = getattr(self, "_phase_transition_callback", None)
+            if callback is not None:
+                callback(copy.deepcopy(event))
 
         def start_stage(stage: str) -> None:
-            stage_start_times[stage] = time.time()
+            started = time.monotonic()
+            stage_start_times[stage] = started
             stage_watchdog[stage] = {'status': 'running'}
-            if stage == "measurement":
-                measurement_ready.set()
+            publish_stage(
+                {
+                    "stage": stage,
+                    "status": "running",
+                    "started_monotonic": started,
+                }
+            )
 
         def finish_stage(stage: str, status: str = "completed") -> None:
             start = stage_start_times.get(stage)
-            duration = time.time() - start if start else 0.0
+            duration = time.monotonic() - start if start else 0.0
             stage_watchdog[stage] = {'status': status, 'duration': duration}
+            publish_stage(
+                {
+                    "stage": stage,
+                    "status": status,
+                    "duration": duration,
+                    "finished_monotonic": time.monotonic(),
+                }
+            )
 
         def mark_stage(stage: str, status: str) -> None:
             entry = stage_watchdog.get(stage, {})
             entry['status'] = status
             stage_watchdog[stage] = entry
+            publish_stage(
+                {
+                    "stage": stage,
+                    "status": status,
+                    "duration": 0.0,
+                    "finished_monotonic": time.monotonic(),
+                }
+            )
 
         def attach_evaluation(result: PydanticBenchmarkResult) -> PydanticBenchmarkResult:
             """Attach a stable worker receipt to every result path."""
@@ -5169,7 +5473,6 @@ class BenchmarkHarness:
                     # A separate bounded grace period covers this receipt stage.
                     start_stage('runtime_provenance')
                     provenance_start_time.append(time.monotonic())
-                    provenance_started.set()
                     worker_runtime_provenance = capture_runtime_provenance()
                     if time.monotonic() - provenance_start_time[0] > _RUNTIME_PROVENANCE_TIMEOUT_SECONDS:
                         raise TimeoutError(
@@ -5281,98 +5584,83 @@ class BenchmarkHarness:
         if not isinstance(measurement_timeout, (int, float)) or measurement_timeout <= 0:
             raise ValueError(f"Invalid measurement timeout: {measurement_timeout!r}")
         measurement_timeout = float(measurement_timeout)
-        thread_start_time = time.time()
+        launched_monotonic = time.monotonic()
         self._ensure_thread_executor()
         future = self._thread_executor.submit(run_benchmark_internal)
+        future.add_done_callback(lambda _: phase_events.put(None))
         timeout_result: Optional[PydanticBenchmarkResult] = None
+        deadline_tracker = _PhaseDeadlineTracker(
+            limits=_phase_timeout_limits(config, measurement_timeout=measurement_timeout),
+            watchdog=stage_watchdog,
+        )
+        deadline_tracker.record(
+            {
+                "stage": "setup",
+                "status": "running",
+                "started_monotonic": launched_monotonic,
+            }
+        )
+        timeout_receipt: Optional[_StageTimeoutReceipt] = None
         try:
-            measurement_wait = measurement_timeout
-            if config.get_effective_timeout("setup") is None:
-                # Let an explicitly unbounded setup finish before starting the measurement limit.
-                future.add_done_callback(lambda _: measurement_ready.set())
-                measurement_ready.wait()
-                thread_start_time = stage_start_times.get("measurement", time.time())
-                measurement_wait = max(0.0, measurement_timeout - (time.time() - thread_start_time))
-            try:
-                future.result(timeout=measurement_wait)
-            except _FuturesTimeoutError:
-                if not provenance_started.is_set():
-                    raise
-                remaining = _RUNTIME_PROVENANCE_TIMEOUT_SECONDS - (
-                    time.monotonic() - provenance_start_time[0]
-                )
-                future.result(timeout=max(0.0, remaining))
-            elapsed_time = time.time() - thread_start_time
-        except _FuturesTimeoutError:
-            elapsed_time = time.time() - thread_start_time
-            future.cancel()
-            timeout_stage = 'measurement'
-            if provenance_started.is_set():
-                timeout_stage = (
-                    'runtime_provenance'
-                    if stage_watchdog['runtime_provenance']['status'] == 'running'
-                    else 'finalization'
-                )
-            timeout_limit = _RUNTIME_PROVENANCE_TIMEOUT_SECONDS if provenance_started.is_set() else measurement_timeout
-            timeout_duration = (
-                time.monotonic() - provenance_start_time[0]
-                if provenance_started.is_set() else elapsed_time
-            )
-            finish_stage(timeout_stage, status='timeout')
+            while True:
+                try:
+                    event = phase_events.get(timeout=deadline_tracker.seconds_until_deadline())
+                except queue.Empty:
+                    timeout_receipt = deadline_tracker.expired()
+                    if timeout_receipt is not None:
+                        break
+                    continue
+                if event is None:
+                    future.result()
+                    break
+                deadline_tracker.record(event)
+                timeout_receipt = deadline_tracker.expired()
+                if timeout_receipt is not None:
+                    break
 
-            if timeout_result_storage[0] is not None:
-                timeout_result = timeout_result_storage[0]
+            if timeout_receipt is None:
+                pass
             else:
-                logger.error("=" * 80)
-                logger.error("TIMEOUT: Benchmark execution exceeded timeout limit")
-                logger.error("=" * 80)
-                logger.error(f"   Benchmark: {benchmark_name}")
-                logger.error(f"   Stage: {timeout_stage}")
-                logger.error(f"   Timeout limit: {timeout_limit} seconds")
-                logger.error(f"   Elapsed time: {elapsed_time:.2f} seconds")
-                logger.error(f"   Config: iterations={config.iterations}, warmup={config.warmup}")
-                logger.error(f"   Status: Benchmark did not complete within timeout period")
-                logger.error("")
-                logger.error("   Possible causes:")
-                logger.error("   - Benchmark is too slow for current timeout")
-                logger.error("   - Benchmark is hanging or deadlocked")
-                logger.error("   - CUDA kernel is hung (cannot be interrupted from Python)")
-                logger.error("   - GPU is under heavy load from other processes")
-                logger.error("")
-                logger.error("   Suggested actions:")
-                logger.error(f"   - Increase timeout: config.measurement_timeout_seconds = {measurement_timeout * 2}")
-                logger.error(f"   - Use timeout multiplier: config.timeout_multiplier = 2.0")
-                logger.error("   - Check for GPU resource contention")
-                logger.error("   - Review benchmark code for potential deadlocks")
-                logger.error("   - Use subprocess mode (more reliable): config.use_subprocess = True")
-                logger.error("")
-                logger.error("   WARNING: Threading timeout cannot force-stop hung CUDA kernels.")
-                logger.error("=" * 80)
-                
-                timeout_error_msg = (
-                    f"TIMEOUT: Benchmark {timeout_stage} stage exceeded timeout of {timeout_limit} seconds "
-                    f"(ran for {timeout_duration:.2f}s). "
-                    f"Consider increasing measurement_timeout_seconds or using timeout_multiplier. "
-                    f"Thread-mode cannot force-stop hung CUDA kernels - consider subprocess mode for stricter isolation."
-                )
-                errors.append(timeout_error_msg)
-                times_ms = cast(List[float], [])
-                
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-                    torch.cuda.reset_peak_memory_stats()
-                gc.collect()
-                gc.collect()
-                
-                timeout_result = self._create_timeout_result(
-                    stage=timeout_stage,
-                    duration=timeout_duration,
-                    limit=timeout_limit,
-                    errors=errors,
-                    benchmark_name=benchmark_name,
-                    config=config,
-                    watchdog=stage_watchdog,
-                )
+                future.cancel()
+                timeout_stage = timeout_receipt.stage
+                timeout_limit = timeout_receipt.limit
+                timeout_duration = timeout_receipt.duration
+
+                if timeout_result_storage[0] is not None:
+                    timeout_result = timeout_result_storage[0]
+                else:
+                    logger.error("=" * 80)
+                    logger.error("TIMEOUT: Benchmark execution exceeded timeout limit")
+                    logger.error("=" * 80)
+                    logger.error(f"   Benchmark: {benchmark_name}")
+                    logger.error(f"   Stage: {timeout_stage}")
+                    logger.error(f"   Timeout limit: {timeout_limit} seconds")
+                    logger.error(f"   Elapsed time: {timeout_duration:.2f} seconds")
+                    logger.error(f"   Config: iterations={config.iterations}, warmup={config.warmup}")
+                    logger.error("   Status: Benchmark did not complete within timeout period")
+                    logger.error("   Use subprocess mode when a hard process-level stop is required")
+                    logger.error("=" * 80)
+
+                    timeout_error_msg = (
+                        f"TIMEOUT: Benchmark {timeout_stage} stage exceeded timeout of "
+                        f"{timeout_limit:g} seconds (ran for {timeout_duration:.2f}s). "
+                        "Thread mode cannot force-stop a hung native call."
+                    )
+                    errors.append(timeout_error_msg)
+                    times_ms = cast(List[float], [])
+
+                    timeout_result = self._create_timeout_result(
+                        stage=timeout_stage,
+                        duration=timeout_duration,
+                        limit=timeout_limit,
+                        errors=errors,
+                        benchmark_name=benchmark_name,
+                        config=config,
+                        watchdog=stage_watchdog,
+                    )
+        except BaseException:
+            future.cancel()
+            raise
         finally:
             self._reset_thread_executor()
 
@@ -5942,6 +6230,7 @@ class BenchmarkHarness:
             # Create events once - reuse across iterations (efficient)
             start_event = torch.cuda.Event(enable_timing=True) if use_cuda_events else None
             end_event = torch.cuda.Event(enable_timing=True) if use_cuda_events else None
+            timing_stream = torch.cuda.current_stream(self.device) if use_cuda_events else None
             
             # L2 cache clearing buffer (Triton best practice)
             # See: https://github.com/triton-lang/triton/blob/main/python/triton/testing.py
@@ -6021,7 +6310,7 @@ class BenchmarkHarness:
                 
                 # Record start event (non-blocking)
                 if start_event is not None:
-                    start_event.record()
+                    start_event.record(timing_stream)
                 
                 result = None
                 
@@ -6042,7 +6331,7 @@ class BenchmarkHarness:
                 
                 # Record end event (non-blocking)
                 if end_event is not None:
-                    end_event.record()
+                    end_event.record(timing_stream)
                 
                 # The event waits for its own stream. Device synchronization also
                 # waits for work issued on side streams of the selected device.

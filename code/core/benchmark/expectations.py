@@ -608,10 +608,13 @@ def comparison_summaries_are_advisory(records: List[Dict[str, Any]]) -> bool:
             continue
         origin = record.get("comparison_origin")
         version = record.get("comparison_verification_version")
-        if "comparison_origin" in record and not (
+        has_earlier_version = type(version) is int and 0 < version < COMPARISON_VERIFICATION_VERSION
+        if "comparison_origin" not in record:
+            if version is not None and not has_earlier_version:
+                return False
+        elif not (
             isinstance(origin, dict)
-            and type(version) is int
-            and 0 < version < COMPARISON_VERIFICATION_VERSION
+            and has_earlier_version
             and record.get("comparison_verified") is True
             and all(
                 isinstance(origin.get(key), dict) and origin[key].get("passed") is True

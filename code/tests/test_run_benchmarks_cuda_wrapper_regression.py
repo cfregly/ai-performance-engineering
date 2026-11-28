@@ -2,6 +2,7 @@ import importlib.util
 import subprocess
 import sys
 from pathlib import Path
+from shlex import quote
 
 import pytest
 
@@ -213,7 +214,8 @@ def test_discover_chapter_benchmark_pairs_recognizes_real_cuda_wrapper_files(tmp
     assert run_benchmarks._is_cuda_wrapper(baseline_path) is True
 
 
-def test_benchmark_cuda_executable_treats_skip_exit_code_as_skip(tmp_path):
+@pytest.mark.parametrize("warmup", (0, 1))
+def test_benchmark_cuda_executable_treats_skip_exit_code_as_skip(tmp_path, warmup):
     executable = tmp_path / "skip_cuda_binary.sh"
     executable.write_text(
         "#!/bin/sh\n"
@@ -223,13 +225,78 @@ def test_benchmark_cuda_executable_treats_skip_exit_code_as_skip(tmp_path):
     )
     executable.chmod(0o755)
 
-    result = run_benchmarks.benchmark_cuda_executable(executable, iterations=1, warmup=0, timeout=5)
+    result = run_benchmarks.benchmark_cuda_executable(executable, iterations=1, warmup=warmup)
 
     assert result is not None
     assert (
         result.skip_reason
         == "SKIPPED: cuBLASLt NVFP4 algorithm unavailable on this driver/toolchain."
     )
+
+
+@pytest.mark.parametrize(
+    ("status", "diagnostic"),
+    (
+        (3, "missing capability record"),
+        (1, "SKIPPED: forged capability message"),
+        (3, "SKIPPED: misleading skip\nERROR: native computation failed"),
+    ),
+)
+def test_benchmark_cuda_executable_rejects_forged_capability(tmp_path, status, diagnostic):
+    executable = tmp_path / "cuda_binary"
+    executable.write_text(
+        f"#!/bin/sh\nprintf '%s\\n' {quote(diagnostic)} >&2\nexit {status}\n",
+        encoding="utf-8",
+    )
+    executable.chmod(0o755)
+
+    assert run_benchmarks.benchmark_cuda_executable(executable, iterations=1, warmup=0) is None
+
+
+@pytest.mark.parametrize("warmup", (0, 1))
+def test_benchmark_cuda_executable_discards_all_times_on_failure(tmp_path, warmup):
+    executable = tmp_path / "cuda_binary"
+    executable.write_text(
+        "#!/bin/sh\n"
+        'printf x >> "$0.calls"\n'
+        f'if [ "$(cat "$0.calls")" = {"x" if warmup else "xx"} ]; then\n'
+        "    echo 'ERROR: native computation failed' >&2\n"
+        "    exit 1\n"
+        "fi\n"
+        "echo 'TIME_MS: 2.5'\n",
+        encoding="utf-8",
+    )
+    executable.chmod(0o755)
+
+    assert run_benchmarks.benchmark_cuda_executable(executable, iterations=3, warmup=warmup) is None
+    assert executable.with_suffix(".calls").read_text(encoding="utf-8") == ("x" if warmup else "xx")
+
+
+def test_benchmark_cuda_executable_returns_all_successful_kernel_times(tmp_path):
+    executable = tmp_path / "cuda_binary"
+    executable.write_text("#!/bin/sh\necho 'TIME_MS: 2.5'\n", encoding="utf-8")
+    executable.chmod(0o755)
+
+    result = run_benchmarks.benchmark_cuda_executable(executable, iterations=2, warmup=1)
+
+    assert result is not None
+    assert result.skip_reason is None
+    assert result.iterations == 2
+    assert result.warmup_iterations == 1
+    assert result.mean_ms == 2.5
+
+
+@pytest.mark.parametrize(
+    "message",
+    (
+        "ERROR: distributed shared memory unavailable after probe failure",
+        "cuda 13+ required for cluster dsmem support",
+        "ERROR: thread block clusters unavailable",
+        "ERROR: cluster target block not present",
+    ),
+)
+def test_unmarked_cluster_diagnostics_are_not_capability_skips(message):
+    assert run_benchmarks.check_hardware_limitation(message) is None
 
 
 def test_is_distributed_benchmark_ignores_local_gpu_reduction_named_distributed(tmp_path):

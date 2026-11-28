@@ -6,7 +6,7 @@ from typing import Optional
 
 import torch
 
-from ch05.host_staged_reduction_common import verify_reduction_sum
+from ch05.host_staged_reduction_common import require_finite_reduction_output, verify_reduction_sum
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig, WorkloadMetadata
 
@@ -44,6 +44,11 @@ class OptimizedHostStagedReductionBenchmark(VerificationPayloadMixin, BaseBenchm
             raise RuntimeError("setup() must initialize the reduction output buffer")
         return self._output_buffer
     
+    def prepare_timed_iteration(self) -> None:
+        self.output = None
+        self._output_for_data().fill_(float("nan"))
+        self._synchronize()
+
     def benchmark_fn(self) -> None:
         """Benchmark: reduce directly on the GPU."""
         assert self.data is not None
@@ -51,6 +56,9 @@ class OptimizedHostStagedReductionBenchmark(VerificationPayloadMixin, BaseBenchm
         with torch.inference_mode(), self._nvtx_range("optimized_host_staged_reduction"):
             torch.sum(self.data, dim=0, out=output_buffer)
         self.output = output_buffer
+
+    def finalize_iteration_metrics(self) -> None:
+        require_finite_reduction_output(self.output)
 
     def capture_verification_payload(self) -> None:
         if self.data is None or self.output is None:

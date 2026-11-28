@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -228,9 +229,22 @@ def test_symmetric_transport_propagates_handle_creation_failure(
 ) -> None:
     parameter = torch.nn.Parameter(torch.tensor([1.0]))
 
-    def fail_strictly(_tensor: torch.Tensor) -> None:
+    def fail_strictly(_tensor: torch.Tensor, *, backend: str) -> None:
+        assert backend == "CUDA"
         raise RuntimeError("strict symmetric handle creation failed")
 
     monkeypatch.setattr(training, "create_symmetric_memory_handle", fail_strictly)
     with pytest.raises(RuntimeError, match="strict symmetric handle creation failed"):
+        training.SymmetricMemoryOptimizer([parameter], lr=0.1, world_size=2)
+
+
+def test_symmetric_optimizer_refuses_callable_nvshmem_barrier(monkeypatch: pytest.MonkeyPatch) -> None:
+    parameter = torch.nn.Parameter(torch.tensor([1.0]))
+
+    def return_nvshmem_stub(_tensor: torch.Tensor, *, backend: str):
+        assert backend == "CUDA"
+        return SimpleNamespace(backend="NVSHMEM", barrier=lambda **kwargs: None)
+
+    monkeypatch.setattr(training, "create_symmetric_memory_handle", return_nvshmem_stub)
+    with pytest.raises(RuntimeError, match="requires the CUDA backend"):
         training.SymmetricMemoryOptimizer([parameter], lr=0.1, world_size=2)

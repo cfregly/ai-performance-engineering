@@ -30,7 +30,11 @@ from core.harness.benchmark_harness import (
     LaunchVia,
     TorchrunLaunchSpec,
 )
-from core.optimization.symmetric_memory_patch import SymmetricMemoryHandle, symmetric_memory_available
+from core.optimization.symmetric_memory_patch import (
+    SymmetricMemoryHandle,
+    require_cuda_symmetric_memory_barrier,
+    symmetric_memory_backend_supported,
+)
 
 
 def init_distributed() -> Tuple[int, int, int]:
@@ -78,18 +82,15 @@ class OptimizedSymmetricMemoryPerfBenchmark(
         self._inner_iteration_range = range(self._inner_iterations)
         self._timing_pair: Optional[tuple[torch.cuda.Event, torch.cuda.Event]] = None
         self._pending_timing_pair: Optional[tuple[torch.cuda.Event, torch.cuda.Event]] = None
-        self.register_workload_metadata(requests_per_iteration=1.0)
+        self._register_exchange_workload()
         self._verify_input: Optional[torch.Tensor] = None
         self._verify_output: Optional[torch.Tensor] = None
         self._verify_output_buffer: Optional[torch.Tensor] = None
 
     def setup(self) -> None:
         """Initialize distributed and allocate symmetric memory."""
-        if not symmetric_memory_available():
-            raise RuntimeError(
-                "SKIPPED: SymmetricMemory not available. "
-                "Install PyTorch with SymmetricMemory support."
-            )
+        if not symmetric_memory_backend_supported("CUDA"):
+            raise RuntimeError("SKIPPED: CUDA symmetric memory is unavailable")
 
         if torch.cuda.device_count() < 2:
             raise RuntimeError("SKIPPED: symmetric_memory_perf requires >= 2 GPUs")
@@ -104,12 +105,7 @@ class OptimizedSymmetricMemoryPerfBenchmark(
         self.local_tensor = make_rank_distinct_input(self.numel, device, self.rank)
 
         # Only the inbox is peer writable. The source remains local and immutable.
-        self.handle = SymmetricMemoryHandle(torch.zeros_like(self.local_tensor))
-        if not callable(getattr(self.handle, "barrier", None)):
-            raise RuntimeError("SKIPPED: SymmetricMemory handle has no device delivery barrier")
-        self.peer_rank = (self.rank + 1) % self.world_size
-        self._inbox = self.handle.buffer
-        self._peer_inbox = self.handle.get_buffer(self.peer_rank)
+        self._bind_inbox(SymmetricMemoryHandle(torch.zeros_like(self.local_tensor), backend="CUDA"))
         self._verify_input = self.local_tensor.detach().clone()
         self._verify_output_buffer = torch.empty_like(self._inbox)
         self._timing_pair = (
@@ -118,6 +114,13 @@ class OptimizedSymmetricMemoryPerfBenchmark(
         )
         self._inner_iteration_range = range(self._inner_iterations)
         self._synchronize()
+
+    def _bind_inbox(self, handle: SymmetricMemoryHandle) -> None:
+        require_cuda_symmetric_memory_barrier(handle)
+        self.handle = handle
+        self.peer_rank = (self.rank + 1) % self.world_size
+        self._inbox = handle.buffer
+        self._peer_inbox = handle.get_buffer(self.peer_rank)
 
     def prepare_timed_iteration(self) -> None:
         """Clear the inbox and order the clear before any peer starts writing."""

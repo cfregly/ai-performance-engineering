@@ -27,8 +27,8 @@ import torch
 
 from core.benchmark.skip_reason import (
     TORCHRUN_SKIP_EXIT_CODE,
+    emit_torchrun_skip_record,
     extract_benchmark_skip_reason,
-    torchrun_skip_record,
 )
 from core.harness.backend_policy import BackendPolicyName, apply_backend_policy
 from core.harness.torchrun_runtime_provenance import emit_torchrun_runtime_provenance
@@ -236,9 +236,8 @@ if __name__ == "__main__":
     try:
         main()
     except RuntimeError as exc:
-        reason = extract_benchmark_skip_reason(str(exc).splitlines()[:1])
+        reason = extract_benchmark_skip_reason((str(exc),))
         if reason is None:
             raise
-        record = torchrun_skip_record(_parse_int_env("RANK") or 0, reason)
-        os.write(sys.stdout.fileno(), (record + "\n").encode())
+        emit_torchrun_skip_record(_parse_int_env("RANK") or 0, reason)
         raise SystemExit(TORCHRUN_SKIP_EXIT_CODE) from None

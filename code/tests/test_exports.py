@@ -35,6 +35,8 @@ def test_speedup_exports_require_a_verified_origin(tmp_path: Path, monkeypatch):
 
     source = tmp_path / "benchmark_test_results.json"
     source.write_text(json.dumps({
+        "hardware_key": "b200",
+        "validity_profile": "strict",
         "results": [{"chapter": "ch01", "benchmarks": [
             {"example": "legacy_cuda", "type": "cuda", "best_speedup": 1.5, "comparison_verified": True, "comparison_verification_version": COMPARISON_VERIFICATION_VERSION},
             {"example": "with_baseline", "baseline_time_ms": 10.0, "best_speedup": 2.0, **comparison_summary(2.0, 5.0)},
@@ -61,6 +63,8 @@ def test_compile_analysis_requires_verified_speedup_and_independent_compile_time
 
     source = tmp_path / "benchmark_test_results.json"
     source.write_text(json.dumps({
+        "hardware_key": "b200",
+        "validity_profile": "strict",
         "results": [{"chapter": "ch01", "benchmarks": [
             {"example": "model_compile", "best_speedup": 1.5, "baseline_time_ms": 3.0, **comparison_summary(1.5, 2.0)},
         ]}],

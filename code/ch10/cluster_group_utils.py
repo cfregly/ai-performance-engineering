@@ -2,22 +2,16 @@
 
 from __future__ import annotations
 
+from core.benchmark.skip_reason import extract_benchmark_skip_reason, has_benchmark_failure_marker
 from core.harness.hardware_capabilities import detect_capabilities
-
-CLUSTER_SKIP_HINTS = (
-    "Thread block clusters unstable",
-    "cluster target block not present",
-    "cudaDevAttrClusterLaunch",
-    "CUDA_EXCEPTION_17",
-)
 
 
 def should_skip_cluster_error(message: str) -> bool:
-    """Return True if the runtime error indicates cluster hardware is unavailable."""
-    msg_upper = message.upper()
-    if "SKIPPED" in msg_upper:
-        return True
-    return any(hint in message for hint in CLUSTER_SKIP_HINTS)
+    """Recognize an explicit capability skip in the primary diagnostic."""
+    lines = message.splitlines()
+    if has_benchmark_failure_marker(lines) or any(line.lstrip().startswith("ERROR:") for line in lines):
+        return False
+    return extract_benchmark_skip_reason((message,)) is not None
 
 
 def _cluster_hint() -> str:

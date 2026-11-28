@@ -13,8 +13,6 @@ from core.benchmark.cuda_binary_benchmark import (
 )
 from core.benchmark.verification import simple_signature
 
-from ch10.cluster_group_utils import raise_cluster_skip
-
 
 class BaselineClusterGroupNoDSMEMBenchmark(CudaBinaryBenchmark):
     """Wraps the DSMEM-free baseline cluster reduction."""
@@ -58,12 +56,6 @@ class BaselineClusterGroupNoDSMEMBenchmark(CudaBinaryBenchmark):
         metrics["reduction.uses_cluster"] = 1.0
         metrics["reduction.uses_dsmem"] = 0.0
         return metrics
-
-    def benchmark_fn(self) -> None:
-        try:
-            super().benchmark_fn()
-        except RuntimeError as exc:
-            raise_cluster_skip(str(exc))
 
     def get_input_signature(self) -> dict:
         """Explicit signature for DSMEM-free cluster reduction baseline."""

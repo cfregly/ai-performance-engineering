@@ -76,6 +76,7 @@ class CompleteTransferVerificationMixin:
 
     _transfer_verify_inputs: dict[str, torch.Tensor]
     _transfer_verify_outputs: dict[str, torch.Tensor]
+    _transfer_input_signature: InputSignature | None = None
 
     @staticmethod
     def _device_label(device: torch.device) -> str:
@@ -99,6 +100,7 @@ class CompleteTransferVerificationMixin:
         raise NotImplementedError
 
     def prepare_timed_iteration(self) -> None:
+        self._transfer_input_signature = None
         devices: set[torch.device] = set()
         for _, destination in self._verification_transfers():
             destination.fill_(float("nan"))
@@ -114,6 +116,7 @@ class CompleteTransferVerificationMixin:
         self,
         transfers: Sequence[tuple[torch.Tensor, torch.Tensor]],
     ) -> None:
+        self._transfer_input_signature = None
         if not transfers:
             raise RuntimeError("At least one completed transfer is required for verification")
 
@@ -149,10 +152,24 @@ class CompleteTransferVerificationMixin:
             if not torch.equal(destination, inputs[name].to(destination.device)):
                 raise RuntimeError(f"Timed transfer destination differs from its source in {name}")
 
+        all_tensors = (*inputs.values(), *outputs.values())
+        self._transfer_input_signature = coerce_input_signature(InputSignature(
+            shapes={name: tuple(tensor.shape) for name, tensor in inputs.items()},
+            dtypes={name: str(tensor.dtype) for name, tensor in inputs.items()},
+            batch_size=len(outputs),
+            parameter_count=0,
+            precision_flags=PrecisionFlags(
+                fp16=all(tensor.dtype == torch.float16 for tensor in all_tensors),
+                bf16=all(tensor.dtype == torch.bfloat16 for tensor in all_tensors),
+                fp8=False,
+                tf32=False,
+            ),
+        ))
         self._transfer_verify_inputs = inputs
         self._transfer_verify_outputs = outputs
 
     def _clear_complete_transfer_capture(self) -> None:
+        # Keep the measured shape and dtype metadata for in-process comparison.
         self._transfer_verify_inputs = {}
         self._transfer_verify_outputs = {}
 
@@ -176,23 +193,10 @@ class CompleteTransferVerificationMixin:
         return dict(outputs)
 
     def get_input_signature(self) -> InputSignature:
-        inputs, outputs = self._require_complete_transfer_capture()
-        shapes = {name: tuple(tensor.shape) for name, tensor in inputs.items()}
-        dtypes = {name: str(tensor.dtype) for name, tensor in inputs.items()}
-        all_tensors = (*inputs.values(), *outputs.values())
-        signature = InputSignature(
-            shapes=shapes,
-            dtypes=dtypes,
-            batch_size=len(outputs),
-            parameter_count=0,
-            precision_flags=PrecisionFlags(
-                fp16=all(tensor.dtype == torch.float16 for tensor in all_tensors),
-                bf16=all(tensor.dtype == torch.bfloat16 for tensor in all_tensors),
-                fp8=False,
-                tf32=False,
-            ),
-        )
-        return coerce_input_signature(signature)
+        signature = self._transfer_input_signature
+        if signature is None:
+            raise RuntimeError("capture_verification_payload() must register complete transfers first")
+        return coerce_input_signature(signature.to_dict())
 
     def get_output_tolerance(self) -> tuple[float, float]:
         return (0.0, 0.0)

@@ -43,7 +43,7 @@ from core.harness.validity_profile import (
     VALIDITY_PROFILE_HELP_TEXT,
 )
 from core.discovery import discover_benchmarks
-from core.utils.python_entrypoints import temporary_sys_path
+from core.utils.python_entrypoints import find_repo_root, temporary_sys_path
 
 # Import logger
 try:
@@ -79,17 +79,13 @@ def load_benchmark(module_path: Path, timeout_seconds: int = 120) -> Optional[Ba
         BaseBenchmark instance or None if loading fails or times out
     """
     global _LAST_LOAD_ERROR
+    module_path = module_path.resolve()
     result: Dict[str, Any] = {"benchmark": None, "error": None, "done": False}
     
     def load_internal():
         try:
-            # Add repo root (directory containing the benchmark package) only while loading.
-            repo_root = module_path.resolve()
-            while repo_root.parent != repo_root:
-                if (repo_root / "core" / "common").exists():
-                    break
-                repo_root = repo_root.parent
-            else:
+            repo_root = find_repo_root(module_path)
+            if not (repo_root / "core" / "common").is_dir():
                 repo_root = module_path.parent.parent
             with temporary_sys_path(repo_root):
                 try:
@@ -97,6 +93,19 @@ def load_benchmark(module_path: Path, timeout_seconds: int = 120) -> Optional[Ba
                     module_name = ".".join(rel_path.parts)
                 except ValueError:
                     module_name = module_path.stem
+
+                for package_name in ("core", module_name.partition(".")[0]):
+                    expected_package = repo_root / package_name / "__init__.py"
+                    loaded_package = sys.modules.get(package_name)
+                    if loaded_package is None or not expected_package.is_file():
+                        continue
+                    loaded_file = getattr(loaded_package, "__file__", None)
+                    if not loaded_file or Path(loaded_file).resolve() != expected_package.resolve():
+                        raise ImportError(
+                            f"Package {package_name} is already loaded from another source tree "
+                            f"({loaded_file!r}). Expected {expected_package}. "
+                            "Run this comparison in a fresh process from its checkout."
+                        )
 
                 spec = importlib.util.spec_from_file_location(module_name, module_path)
                 if spec is None or spec.loader is None:

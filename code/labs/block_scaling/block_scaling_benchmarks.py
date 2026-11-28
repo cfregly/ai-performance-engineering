@@ -31,6 +31,14 @@ class BlockScalingBenchmarkBase(VerificationPayloadMixin, BaseBenchmark):
     def __init__(self) -> None:
         super().__init__()
         self.config: BlockScalingConfig = load_lab_config_from_env()
+        self._graph_requested = os.getenv("AISP_BLOCK_SCALING_DISABLE_GRAPH", "").strip().lower() not in {
+            "1", "true", "yes", "on",
+        }
+        if not self._graph_requested:
+            self.comparison_unavailable_reason = (
+                "Eager block scaling is a diagnostic mode. "
+                "Use python -m labs.block_scaling.compare_block_scaling to measure eager launches."
+            )
         self.problem: Optional[BlockScalingProblem] = None
         self.last_run_completed = False
         self.verification_summary: Optional[dict[str, float]] = None
@@ -118,6 +126,8 @@ class BlockScalingBenchmarkBase(VerificationPayloadMixin, BaseBenchmark):
         if output.shape != (self.config.m, self.config.n, self.config.l):
             raise RuntimeError("The measured block scaling call did not produce the complete output")
         inputs = verification_inputs(self.config)
+        if not self._graph_requested:
+            inputs["eager_hardware_launch"] = torch.tensor(1, dtype=torch.int64, device="cpu")
         inputs.update({
             "a": problem.baseline_a,
             "b": problem.baseline_b,
@@ -178,9 +188,6 @@ class OptimizedBlockScalingBenchmarkBase(BlockScalingBenchmarkBase):
 
     def __init__(self) -> None:
         super().__init__()
-        self._graph_requested = os.getenv("AISP_BLOCK_SCALING_DISABLE_GRAPH", "").strip().lower() not in {
-            "1", "true", "yes", "on",
-        }
         self._replay_graph: Optional[torch.cuda.CUDAGraph] = None
 
     def _post_setup(self) -> None:
@@ -188,7 +195,7 @@ class OptimizedBlockScalingBenchmarkBase(BlockScalingBenchmarkBase):
 
         Each replay executes the full GEMM on the same device buffers as the
         eager path. Verification reads the output from the measured launch.
-        Set AISP_BLOCK_SCALING_DISABLE_GRAPH=1 to select eager launches.
+        Direct diagnostics can set AISP_BLOCK_SCALING_DISABLE_GRAPH=1 for eager launches.
         """
         self._replay_graph = None
         problem = self._require_problem()

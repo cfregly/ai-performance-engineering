@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -55,12 +56,18 @@ class _CpuEvent:
 
 
 class _CpuInboxHandle:
+    backend = "CUDA"
+
     def __init__(self, rank: int, folder: Path, trace: list[str]) -> None:
         self.rank = rank
         self.trace = trace
         self.sample = 0
         self.buffer = self._mapped_slot(folder / f"inbox-{rank}")
         self.peer = self._mapped_slot(folder / f"inbox-{1 - rank}")
+
+    def get_buffer(self, rank: int) -> _CpuInboxHandle:
+        assert rank == 1 - self.rank
+        return self
 
     @staticmethod
     def _mapped_slot(path: Path) -> torch.Tensor:
@@ -89,6 +96,7 @@ def _initialize_cpu_rank(benchmark, trace: list[str]) -> torch.Tensor:
     benchmark._timing_pair = (_CpuEvent("start", trace), _CpuEvent("end", trace))
     benchmark._inner_iterations = INNER_REPETITIONS
     benchmark._inner_iteration_range = range(INNER_REPETITIONS)
+    benchmark._register_exchange_workload()
     # Different prior draws in the two independently launched arms must not
     # change the source derived from the selected harness seed.
     if isinstance(benchmark, OptimizedSymmetricMemoryPerfBenchmark):
@@ -109,10 +117,7 @@ class _CpuOptimized(OptimizedSymmetricMemoryPerfBenchmark):
         self.trace: list[str] = []
         self.local_tensor = _initialize_cpu_rank(self, self.trace)
         folder = Path(os.environ[SYMMETRIC_MEMORY_PERF_RESULT_DIR_ENV])
-        handle = _CpuInboxHandle(self.rank, folder, self.trace)
-        self.handle = handle
-        self._inbox = handle.buffer
-        self._peer_inbox = handle
+        self._bind_inbox(_CpuInboxHandle(self.rank, folder, self.trace))
         self._verify_input = self.local_tensor.clone()
         self._verify_output_buffer = torch.empty_like(self._inbox)
 
@@ -137,6 +142,8 @@ def _launch_cpu_workers(tmp_path: Path, variant: str, *, omit: int = 0):
         else OptimizedSymmetricMemoryPerfBenchmark
     )
     parent = benchmark_type(SIZE_MB)
+    parent._inner_iterations = INNER_REPETITIONS
+    parent._register_exchange_workload()
     spec = parent.get_torchrun_spec(BenchmarkConfig(nproc_per_node=2, warmup=WARMUP, iterations=MEASURED))
     result_dir = Path(spec.env[SYMMETRIC_MEMORY_PERF_RESULT_DIR_ENV])
     for rank in range(2):
@@ -164,6 +171,8 @@ def _launch_cpu_workers(tmp_path: Path, variant: str, *, omit: int = 0):
     (tmp_path / f"{variant}-{omit}.stdout").write_text(completed.stdout, encoding="utf-8")
     assert completed.returncode == 0, completed.stdout + completed.stderr
     assert completed.stdout.count("rank0 time_per_iter_ms:") == 1
+    if variant == "optimized":
+        assert "symmetric_memory_backend=CUDA" in completed.stdout
     retained = tmp_path / f"{variant}-{omit}-receipts"
     retained.mkdir()
     for path in (*result_dir.glob("rank-*.pt"), *result_dir.glob("trace-*.json")):
@@ -181,6 +190,13 @@ def test_worker_receipts_bind_full_ring_outputs_to_rank_sources(tmp_path: Path) 
             torch.load(result_dir / f"rank-{rank}.pt", weights_only=True) for rank in range(2)
         ]
         assert all(payload["input_seed"] == INPUT_SEED for payload in payloads)
+        backend = "CUDA" if variant == "optimized" else None
+        assert all(payload["symmetric_memory_backend"] == backend for payload in payloads)
+        assert all(
+            payload["measured_inner_repetitions"] == [INNER_REPETITIONS] * MEASURED
+            for payload in payloads
+        )
+        assert parent.get_workload_metadata().custom_units_per_iteration == INNER_REPETITIONS
         assert not torch.equal(payloads[0]["verify_inputs"]["tensor"], payloads[1]["verify_inputs"]["tensor"])
         for rank, payload in enumerate(payloads):
             source = payloads[1 - rank]["verify_inputs"]["tensor"]
@@ -189,9 +205,21 @@ def test_worker_receipts_bind_full_ring_outputs_to_rank_sources(tmp_path: Path) 
                 trace = json.loads((result_dir / f"trace-{rank}.json").read_text())
                 sample = ["fence:0", "start", *(["put"] * INNER_REPETITIONS), "fence:1", "end"]
                 assert trace == sample * (WARMUP + MEASURED)
+        if variant == "optimized":
+            path = result_dir / "rank-1.pt"
+            wrong_backend = {**payloads[1], "symmetric_memory_backend": "NVSHMEM"}
+            torch.save(wrong_backend, path)
+            with pytest.raises(RuntimeError, match="symmetric-memory backend mismatch"):
+                parent.consume_symmetric_memory_perf_child_results(**receipt)
+            reduced = [INNER_REPETITIONS, INNER_REPETITIONS - 1, INNER_REPETITIONS]
+            torch.save({**payloads[1], "measured_inner_repetitions": reduced}, path)
+            with pytest.raises(RuntimeError, match="inner exchange count mismatch"):
+                parent.consume_symmetric_memory_perf_child_results(**receipt)
+            torch.save(payloads[1], path)
         parent.consume_symmetric_memory_perf_child_results(**receipt)
         assert parent._symmetric_memory_perf_result_bundle == {
             "ranks": [0, 1], "input_seed": INPUT_SEED, "measured_iterations": MEASURED,
+            "symmetric_memory_backend": backend, "inner_repetitions": INNER_REPETITIONS,
         }
         inputs = parent.get_verify_inputs()
         assert inputs["tensor"].shape == (2, ELEMENTS)
@@ -213,6 +241,20 @@ def test_late_missing_put_is_rejected_even_when_the_final_sample_succeeds(tmp_pa
     with pytest.raises(RuntimeError, match="sample 2 at rank 1.*sender rank 0"):
         parent.consume_symmetric_memory_perf_child_results(**receipt)
     assert result_dir.is_dir()
+
+
+@pytest.mark.parametrize(
+    ("handle", "error"),
+    [
+        (SimpleNamespace(backend="NVSHMEM", barrier=lambda **kwargs: None), "requires the CUDA backend"),
+        (SimpleNamespace(backend="CUDA", barrier=None), "has no device barrier"),
+    ],
+)
+def test_perf_inbox_refuses_backend_without_cuda_barrier(handle, error: str) -> None:
+    benchmark = OptimizedSymmetricMemoryPerfBenchmark(SIZE_MB)
+    with pytest.raises(RuntimeError, match=error):
+        benchmark._bind_inbox(handle)
+    assert benchmark.handle is None
 
 
 if __name__ == "__main__":

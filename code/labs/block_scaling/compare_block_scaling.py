@@ -133,6 +133,7 @@ def main() -> int:
         "software_tflops": tflops_from_latency_ms(config, software_ms),
         "prescaled_bf16_gemm_latency_ms": prescaled_bf16_ms,
         "prescaled_bf16_gemm_tflops": tflops_from_latency_ms(config, prescaled_bf16_ms),
+        "hardware_execution_mode": "eager",
         "hardware_latency_ms": hardware_ms,
         "hardware_tflops": tflops_from_latency_ms(config, hardware_ms),
         "speedup_hardware_vs_software": software_ms / hardware_ms,
@@ -166,7 +167,7 @@ def main() -> int:
         )
         print(
             f"hardware_blockscaled: {hardware_ms:.6f} ms "
-            f"({payload['hardware_tflops']:.3f} TFLOP/s)"
+            f"({payload['hardware_tflops']:.3f} TFLOP/s, eager)"
         )
         print(f"speedup: {payload['speedup_hardware_vs_software']:.3f}x")
         print(

@@ -5,6 +5,12 @@ import math
 import torch
 
 
+def require_finite_reduction_output(output: torch.Tensor | None) -> None:
+    """Reject a missing or unwritten scalar after the measured invocation."""
+    if output is None or output.ndim != 0 or not torch.isfinite(output).item():
+        raise RuntimeError("Timed reduction did not write a finite scalar")
+
+
 def verify_reduction_sum(data: torch.Tensor, output: torch.Tensor) -> tuple[float, float]:
     """Check the measured sum against an independent FP64 reduction."""
     reference = data.sum(dtype=torch.float64).item()

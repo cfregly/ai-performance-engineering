@@ -166,36 +166,38 @@ See `CONTRIBUTING.md` for detailed warmup guidelines.
 
 ---
 
-### 4. **Comprehensive Timeout Protection**
+### 4. **Timeouts**
 
-The harness provides **per-stage timeouts** to prevent hangs:
+The Python worker tracks the stages independently.
 
-| Stage | Default Timeout | Purpose |
-|-------|----------------|---------|
-| **Setup** | 30s | Model loading, CUDA extension compilation, torch.compile() |
-| **Warmup** | 15s | GPU warmup, cuDNN autotuning |
-| **Measurement** | 15s | Actual benchmark iterations |
-| **Profiling** | 180s | nsys/ncu profiling (can be slow) |
+| Stage | Configuration | Work |
+|-------|---------------|------|
+| Setup | `setup_timeout_seconds` | Worker startup in subprocess mode, model loading and compilation during setup |
+| Warmup | `warmup_timeout_seconds` | Warmup iterations and autotuning |
+| Measurement | `measurement_timeout_seconds` | Measured iterations and their output checks |
+| Profiling | `profiling_timeout_seconds` | Nsight Systems or Nsight Compute activity |
 
-**Timeout multiplier**: Scale all timeouts with `timeout_multiplier=2.0` for slower systems.
+The [benchmark defaults](../core/benchmark/defaults.py) define the starting values.
+Use `timeout_multiplier` to scale the configured budgets. An explicit
+`setup_timeout_seconds=None` leaves setup unbounded. Later stages continue to use
+their configured budgets, and runtime provenance collection has its own budget.
 
-**Timeout behavior**:
-- Creates structured timeout results (not just failures)
-- Logs detailed diagnostics (which stage timed out, elapsed time, suggestions)
-- Automatically cleans up GPU resources
-- Continues with remaining benchmarks
+Timeout results retain the stage, elapsed time and configured limit. In
+subprocess mode the coordinator terminates the worker's process group and
+continues the sweep. A native call can outlive a timeout in thread mode, so use
+subprocess mode when the coordinator must enforce a stop.
 
-**Example timeout result**:
+A measurement timeout receipt has this shape.
 ```json
 {
   "timeout_stage": "measurement",
-  "timeout_duration_seconds": 45.2,
+  "timeout_duration_seconds": 15.2,
   "timeout_limit_seconds": 15,
   "errors": ["TIMEOUT: Benchmark measurement stage exceeded timeout..."],
   "watchdog": {
     "setup": {"status": "completed", "duration": 2.1},
     "warmup": {"status": "completed", "duration": 1.5},
-    "measurement": {"status": "timeout", "duration": 45.2}
+    "measurement": {"status": "timeout", "duration": 15.2}
   }
 }
 ```
@@ -617,7 +619,7 @@ python -m cli.aisp bench run --reproducible
 python -m cli.aisp bench run --timeout-multiplier 2.0
 ```
 
-**Result**: All timeouts doubled (30s → 60s setup, 15s → 30s measurement, etc.).
+The multiplier doubles each configured stage budget.
 
 ### Example 4: Cold Start Measurements
 

@@ -9,7 +9,7 @@ from ch11 import baseline_stream_ordered, optimized_stream_ordered
 
 from ch11.baseline_stream_ordered import BaselineStreamOrderedBenchmark
 from ch11.optimized_stream_ordered import OptimizedStreamOrderedBenchmark
-from core.harness.benchmark_harness import BenchmarkConfig, ReadOnlyBenchmarkConfigView
+from core.harness.benchmark_harness import BenchmarkConfig, BenchmarkHarness, ReadOnlyBenchmarkConfigView
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -181,3 +181,61 @@ def test_stream_ordered_native_captures_all_live_outputs() -> None:
         finally:
             benchmark.teardown()
     torch.testing.assert_close(outputs[0], outputs[1], rtol=0, atol=0)
+
+
+
+@pytest.mark.parametrize(
+    "benchmark_type", (BaselineStreamOrderedBenchmark, OptimizedStreamOrderedBenchmark)
+)
+def test_stream_ordered_harness_rejects_an_early_unwritten_stream(benchmark_type) -> None:
+    class OmissionWorkspace(_RecordingWorkspace):
+        def __init__(self, elements, stream_ordered):
+            super().__init__(elements, stream_ordered)
+            self.prepares = 0
+
+        def poison_output(self):
+            super().poison_output()
+            self.prepares += 1
+            self.output.fill_(float("nan"))
+
+        def run(self, iterations):
+            output = super().run(iterations)
+            if self.prepares == 1:
+                output[:-1].fill_(2.0)
+            else:
+                output.fill_(2.0)
+            return output
+
+    class CpuStreamOrdered(benchmark_type):
+        allow_cpu = True
+
+        def setup(self) -> None:
+            self.elements = 16
+            self._elements_tensor[0] = self.elements
+            self.workspace = OmissionWorkspace(self.elements, False)
+            self._workspace = self.workspace
+
+    benchmark = CpuStreamOrdered()
+    benchmark.device = torch.device("cpu")
+    harness = BenchmarkHarness(config=BenchmarkConfig(
+        device=torch.device("cpu"),
+        iterations=3,
+        warmup=5,
+        use_subprocess=False,
+        enable_profiling=False,
+        enable_memory_tracking=False,
+        enforce_environment_validation=False,
+    ))
+    result = harness.benchmark(benchmark)
+
+    assert benchmark.workspace.prepares == 1
+    assert result.timing.iterations == 0
+    assert any("left unwritten or non-finite output values" in error for error in result.errors)
+
+    # A later fully written invocation would hide the omission under final-only checks.
+    benchmark._workspace = benchmark.workspace
+    benchmark.prepare_timed_iteration()
+    benchmark.benchmark_fn()
+    assert benchmark.finalize_iteration_metrics() is None
+    benchmark.capture_verification_payload()
+    torch.testing.assert_close(benchmark.get_verify_output(), torch.full((8, 16), 2.0))

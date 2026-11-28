@@ -71,6 +71,7 @@ from core.harness.benchmark_harness import (
     TorchrunLaunchSpec,
     _benchmark_config_receipt,
     _lookup_target_extra_args,
+    resolve_torchrun_nproc_per_node,
 )
 from core.harness.validity_profile import (
     VALIDITY_PROFILE_CHOICES,
@@ -109,7 +110,11 @@ try:
 except ImportError:  # pragma: no cover - optional dependency during docs builds
     detect_supported_arch = None  # type: ignore[assignment]
 from core.benchmark.timing_parser import parse_kernel_time_ms
-from core.benchmark.skip_reason import extract_benchmark_skip_reason, has_benchmark_failure_marker
+from core.benchmark.skip_reason import (
+    extract_benchmark_skip_reason,
+    extract_native_skip_reason,
+    has_benchmark_failure_marker,
+)
 from core.analysis.llm_patch_promotion import select_best_verified_llm_patch
 from core.analysis.performance_analyzer import measured_optimizations, qualified_speedup
 from core.harness.llm_patch_worker import (
@@ -1947,13 +1952,6 @@ def check_hardware_limitation(error_msg: str, *, related_errors: Sequence[str] =
     if 'requires compute capability >= 8.0' in error_lower and 'pipeline' in error_lower:
         return "CUDA Pipeline API requires compute capability >= 8.0"
     
-    if 'distributed shared memory unavailable' in error_lower:
-        return "Distributed shared memory (DSMEM) not enabled on this hardware/driver"
-    if 'cuda 13+ required for cluster dsmem support' in error_lower:
-        return "Distributed shared memory (DSMEM) not supported by this toolkit/runtime"
-    if 'thread block clusters unavailable' in error_lower or 'cluster target block not present' in error_lower:
-        return "Thread block clusters unavailable on this driver/toolkit (needs CUDA 13.1+ or compute-sanitizer)"
-    
     # Triton version limitations - missing features in installed Triton version
     if 'triton' in error_lower and ('missing required' in error_lower or 'is missing' in error_lower):
         # Extract feature names if possible
@@ -2219,21 +2217,12 @@ def benchmark_cuda_executable(executable: Path, iterations: int = 3, warmup: int
         
     Returns:
         CudaBenchmarkResult with statistical measures (kernel time from stdout
-        as primary metric, process wall-clock time as diagnostic), or None if failed
+        as primary metric, process wall-clock time as diagnostic), a capability
+        skip, or None if any invocation failed.
     """
-    kernel_times_ms = []  # Parsed from stdout (primary metric)
-    process_times_ms = []  # Wall-clock time (for diagnostics)
-    skip_reason: Optional[str] = None
-    SKIP_EXIT_CODES = {3}
-    
-    def decode_message(stdout: bytes, stderr: bytes, returncode: int) -> str:
-        for stream in (stderr, stdout):
-            if stream:
-                text = stream.decode('utf-8', errors='ignore').strip()
-                if text:
-                    return text.splitlines()[0]
-        return f"{executable.name} exited with code {returncode}"
-    
+    kernel_times_ms: List[float] = []
+    process_times_ms: List[float] = []
+
     def safe_kill_process(process):
         """Safely kill a process and its children."""
         try:
@@ -2267,126 +2256,73 @@ def benchmark_cuda_executable(executable: Path, iterations: int = 3, warmup: int
             # Process already terminated
             pass
     
-    # Warmup runs (executables already perform their own warmup/averaging internally)
-    for _ in range(warmup):
-        try:
-            # Run executable with timeout protection
-            process = subprocess.Popen(
-                [str(executable)],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                preexec_fn=os.setsid if hasattr(os, 'setsid') else None  # Create new process group if available
-            )
-            try:
-                stdout, stderr = process.communicate(timeout=timeout)
-                if process.returncode in SKIP_EXIT_CODES:
-                    reason = decode_message(stdout, stderr, process.returncode)
-                    skip_reason = reason or "Hardware/software limitation detected"
-                    logger.warning(f"CUDA executable {executable.name} reported SKIPPED during warmup: {skip_reason}")
-                    return CudaBenchmarkResult(
-                        mean_ms=0.0,
-                        median_ms=0.0,
-                        std_ms=0.0,
-                        min_ms=0.0,
-                        max_ms=0.0,
-                        percentiles={},
-                        iterations=0,
-                        warmup_iterations=warmup,
-                        skip_reason=skip_reason,
-                    )
-                if process.returncode != 0:
-                    # Executable failed, skip warmup
-                    continue
-            except subprocess.TimeoutExpired:
-                # Timeout occurred - kill the process
-                safe_kill_process(process)
-                logger.warning(f"CUDA executable {executable.name} timed out during warmup (>{timeout}s)")
-                reset_gpu_via_script(f"{executable.name} warmup timeout")
-                return None
-        except Exception as e:
-            # If process creation failed, return None
-            logger.warning(f"Failed to run CUDA executable {executable.name}: {e}")
-            return None
-    
-    # Benchmark runs
-    # Ensure CUDA libraries are in library path
+    # Keep the established CUDA library search paths for measured invocations.
     env = os.environ.copy()
     cuda_lib_paths = [
-        '/usr/lib/aarch64-linux-gnu',  # libcuda.so.1 location
-        '/usr/local/cuda-13.0/lib64',
-        '/usr/local/cuda-13.0/targets/sbsa-linux/lib',
+        "/usr/lib/aarch64-linux-gnu",
+        "/usr/local/cuda-13.0/lib64",
+        "/usr/local/cuda-13.0/targets/sbsa-linux/lib",
     ]
-    existing_ld_path = env.get('LD_LIBRARY_PATH', '')
-    new_ld_path = ':'.join(cuda_lib_paths + ([existing_ld_path] if existing_ld_path else []))
-    env['LD_LIBRARY_PATH'] = new_ld_path
-    
-    for i in range(iterations):
-        try:
-            start = time.perf_counter()
-            # Run executable with timeout protection
-            process = subprocess.Popen(
-                [str(executable)],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                env=env,
-                preexec_fn=os.setsid if hasattr(os, 'setsid') else None  # Create new process group if available
-            )
+    existing_ld_path = env.get("LD_LIBRARY_PATH")
+    if existing_ld_path:
+        cuda_lib_paths.append(existing_ld_path)
+    env["LD_LIBRARY_PATH"] = ":".join(cuda_lib_paths)
+
+    for phase, count, phase_env in (("warmup", warmup, None), ("measurement", iterations, env)):
+        for index in range(1, count + 1):
+            start_time = time.perf_counter()
             try:
+                process = subprocess.Popen(
+                    [str(executable)],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    env=phase_env,
+                    preexec_fn=os.setsid if hasattr(os, "setsid") else None,
+                )
                 stdout, stderr = process.communicate(timeout=timeout)
-                end = time.perf_counter()
-                wall_clock_ms = (end - start) * 1000.0
-                
-                if process.returncode == 0:
-                    # Track process time for diagnostics
-                    process_times_ms.append(wall_clock_ms)
-                    
-                    # Parse kernel timing from stdout
-                    stdout_text = stdout.decode('utf-8', errors='ignore')
-                    parsed_time_ms = parse_kernel_time_ms(stdout_text)
-                    
-                    if parsed_time_ms is None:
-                        logger.error(
-                            f"CUDA executable {executable.name}: could not parse timing from stdout. "
-                            f"stdout: {stdout_text[:500]}"
-                        )
-                        return None
-                    
-                    kernel_times_ms.append(parsed_time_ms)
-                elif process.returncode in SKIP_EXIT_CODES:
-                    skip_reason = decode_message(stdout, stderr, process.returncode)
-                    logger.warning(
-                        f"CUDA executable {executable.name} reported SKIPPED on iteration {i+1}: {skip_reason}"
-                    )
-                    break
-                else:
-                    # Executable failed, log but continue
-                    logger.warning(f"CUDA executable {executable.name} failed with return code {process.returncode} on iteration {i+1}")
-                    if stderr:
-                        logger.warning(f"  stderr: {stderr.decode('utf-8', errors='ignore')[:200]}")
             except subprocess.TimeoutExpired:
-                # Timeout occurred - kill the process
                 safe_kill_process(process)
-                logger.warning(f"CUDA executable {executable.name} timed out on iteration {i+1} (>{timeout}s)")
-                reset_gpu_via_script(f"{executable.name} measurement timeout")
+                logger.warning(f"CUDA executable {executable.name} timed out during {phase} {index} (>{timeout}s)")
+                reset_gpu_via_script(f"{executable.name} {phase} timeout")
                 return None
-        except Exception as e:
-            # If process creation failed, log and return None
-            logger.warning(f"Failed to run CUDA executable {executable.name} on iteration {i+1}: {e}")
-            return None
-    
-    if skip_reason:
-        return CudaBenchmarkResult(
-            mean_ms=0.0,
-            median_ms=0.0,
-            std_ms=0.0,
-            min_ms=0.0,
-            max_ms=0.0,
-            percentiles={},
-            iterations=0,
-            warmup_iterations=warmup,
-            skip_reason=skip_reason,
-        )
-    
+            except Exception as exc:
+                logger.warning(f"Failed to run CUDA executable {executable.name} during {phase} {index}: {exc}")
+                return None
+
+            wall_clock_ms = (time.perf_counter() - start_time) * 1000.0
+            if process.returncode != 0:
+                stdout_text = stdout.decode("utf-8", errors="ignore")
+                stderr_text = stderr.decode("utf-8", errors="ignore")
+                reason = extract_native_skip_reason(stdout_text, stderr_text, exit_code=process.returncode)
+                if reason is None:
+                    diagnostic = (stderr_text.strip() or stdout_text.strip()).partition("\n")[0]
+                    logger.warning(
+                        f"CUDA executable {executable.name} exited with code {process.returncode} "
+                        f"during {phase} {index}: {diagnostic}"
+                    )
+                    return None
+                skip_reason = f"SKIPPED: {reason}"
+                logger.warning(f"CUDA executable {executable.name} reported {skip_reason} during {phase} {index}")
+                return CudaBenchmarkResult(
+                    mean_ms=0.0,
+                    median_ms=0.0,
+                    std_ms=0.0,
+                    min_ms=0.0,
+                    max_ms=0.0,
+                    percentiles={},
+                    iterations=0,
+                    warmup_iterations=warmup,
+                    skip_reason=skip_reason,
+                )
+
+            if phase == "measurement":
+                parsed_time_ms = parse_kernel_time_ms(stdout.decode("utf-8", errors="ignore"))
+                if parsed_time_ms is None:
+                    logger.error(f"CUDA executable {executable.name}: could not parse timing from stdout")
+                    return None
+                kernel_times_ms.append(parsed_time_ms)
+                process_times_ms.append(wall_clock_ms)
+
     if not kernel_times_ms:
         return None
     
@@ -5408,7 +5344,7 @@ def _record_baseline_device(
         if config.nnodes not in (None, 1, "1", "1:1"):
             return
         visible_count = torch.cuda.device_count()
-        count = config.nproc_per_node or visible_count
+        count = resolve_torchrun_nproc_per_node(config.nproc_per_node)
         if not 1 <= count <= visible_count:
             return
         models = {_observed_cuda_model(index) for index in range(visible_count)}

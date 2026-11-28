@@ -446,16 +446,16 @@ def _reported_cohort(
 
     keys = model_keys if "cpu" in model_keys else hardware_keys or model_keys
     hardware_key = next(iter(keys)) if len(keys) == 1 else None
-    if isinstance(bench.get("baseline_device"), str):
-        # A new producer records the selected arm even when its model is unknown.
-        # The initial manifest may instead describe the launcher's GPU.
+    if "hardware_key" in bench or isinstance(bench.get("baseline_device"), str):
+        # A per-target hardware record can explicitly be unknown. The run
+        # header or initial manifest can describe a different device.
         hardware_key = _recorded_hardware_key(bench.get("hardware_key"))
     validity_profile = next(iter(profiles)) if len(profiles) == 1 else None
     return hardware_key, validity_profile
 
 
 def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[List[Path]] = None) -> dict:
-    """Select current results and retain superseded measurements and rejected rows separately."""
+    """Select current results by cohort and retain measurement history and diagnostics."""
     if data_file is not None:
         paths = [Path(data_file)]
     else:
@@ -470,6 +470,7 @@ def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[
 
     selected: Dict[tuple, tuple[float, dict]] = {}
     latest_rejected: Dict[tuple, tuple[float, dict]] = {}
+    unattributed_outcomes = []
     diagnostics = []
     ingest_errors: List[dict] = []
     latest = (float("-inf"), "")
@@ -503,8 +504,18 @@ def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[
                     row["hardware_key"] = hardware_key
                 if validity_profile is not None:
                     row["validity_profile"] = validity_profile
+                qualified = is_qualified_benchmark(row)
+                if hardware_key is None or validity_profile is None:
+                    if qualified:
+                        row["status"] = "unattributed"
+                        reason = "Verified measurement lacks a complete hardware and validity cohort"
+                        detail = row.get("error")
+                        row["error"] = f"{reason}. {detail}" if detail else reason
+                    diagnostics.append(row)
+                    unattributed_outcomes.append(row)
+                    continue
                 key = (row["chapter"], row["name"], row["type"], hardware_key, validity_profile)
-                if is_qualified_benchmark(row):
+                if qualified:
                     destination = selected
                 else:
                     diagnostics.append(row)
@@ -524,10 +535,9 @@ def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[
     superseded_benchmarks = []
     for key, (timestamp, rejected) in latest_rejected.items():
         qualified = selected.get(key)
-        cohort_is_known = None not in key[-2:]
         if qualified is None:
             latest_outcomes[key] = rejected
-        elif timestamp > qualified[0] and cohort_is_known:
+        elif timestamp > qualified[0]:
             latest_outcomes[key] = rejected
             superseded_benchmarks.append({
                 **qualified[1],
@@ -536,7 +546,7 @@ def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[
                 },
             })
 
-    outcomes = list(latest_outcomes.values())
+    outcomes = [*latest_outcomes.values(), *unattributed_outcomes]
     benchmarks = sorted(
         (row for row in outcomes if is_qualified_benchmark(row)),
         key=lambda row: row["speedup"],

@@ -90,6 +90,13 @@ def test_mxfp8_quantizers_produce_the_same_compact_bytes(include_transpose: bool
         assert torch.count_nonzero(left.quantized.view(torch.uint8)[:, shape[1]:]) == 0
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.int32])
+def test_optimized_mxfp8_quantizer_rejects_inputs_outside_its_dtype_contract(dtype) -> None:
+    matrix = torch.full((1, 32), 448, dtype=dtype)
+    with pytest.raises(ValueError, match="requires BF16 or FP16 input"):
+        moe_common.quantize_mxfp8_optimized(matrix, include_transpose=True)
+
+
 def test_run_layer_cuda_forward_skips_standalone_quantize_roundtrip(monkeypatch) -> None:
     workload = moe_common.MoECudaPtxWorkload(mode="forward")
     sentinel_packed = SimpleNamespace(packed_tokens="packed_tokens")

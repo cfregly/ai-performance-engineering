@@ -66,6 +66,7 @@ class OptimizedStreamOrderedBenchmark(VerificationPayloadMixin, BaseBenchmark):
     def prepare_timed_iteration(self) -> None:
         if self._workspace is None:
             raise RuntimeError("Stream-ordered allocator workspace not initialized")
+        self.output = None
         self._workspace.poison_output()
 
     def benchmark_fn(self) -> None:
@@ -79,9 +80,15 @@ class OptimizedStreamOrderedBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._last_inner_iterations = inner_iterations
         self._inner_iterations_tensor[0] = inner_iterations
 
+    def finalize_iteration_metrics(self) -> None:
+        error = self.validate_result()
+        if error is not None:
+            raise RuntimeError(error)
+
     def capture_verification_payload(self) -> None:
         if self.output is None or self._workspace is None:
             raise RuntimeError("benchmark_fn() must run before capture_verification_payload()")
+        self.finalize_iteration_metrics()
         self._set_verification_payload(
             inputs={
                 "input": self._workspace.initial_input(),
@@ -105,9 +112,11 @@ class OptimizedStreamOrderedBenchmark(VerificationPayloadMixin, BaseBenchmark):
 
     def validate_result(self) -> Optional[str]:
         if self.output is None:
-            return "Output not produced"
+            return "Timed stream-ordered workload did not produce output"
+        if self.output.shape != (self.num_streams, self.elements):
+            return "Timed stream-ordered workload did not return every stream buffer"
         if not torch.isfinite(self.output).all():
-            return "Output contains non-finite values"
+            return "Timed stream-ordered workload left unwritten or non-finite output values"
         return None
 
     def teardown(self) -> None:

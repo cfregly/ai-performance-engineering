@@ -14,6 +14,7 @@ from typing import Any, cast
 import torch
 
 from core.benchmark.verification import InputSignature, coerce_input_signature
+from core.optimization.symmetric_memory_patch import require_cuda_symmetric_memory_barrier
 
 SYMMETRIC_MEMORY_PERF_BASELINE_NVTX_RANGE = (
     "transfer_sync:symmetric_memory_perf_nccl_p2p"
@@ -28,7 +29,7 @@ SYMMETRIC_MEMORY_PERF_RESULT_DIR_ENV = "AISP_SYMMETRIC_MEMORY_PERF_RESULT_DIR"
 SYMMETRIC_MEMORY_PERF_RESULT_TOKEN_ENV = "AISP_SYMMETRIC_MEMORY_PERF_RESULT_TOKEN"
 SYMMETRIC_MEMORY_PERF_VARIANT_ENV = "AISP_SYMMETRIC_MEMORY_PERF_VARIANT"
 SYMMETRIC_MEMORY_PERF_LAUNCH_WALL_NS_ENV = "AISP_TORCHRUN_RESULT_LAUNCH_WALL_NS"
-SYMMETRIC_MEMORY_PERF_RESULT_SCHEMA = "aisp.symmetric-memory-perf.child-result.v2"
+SYMMETRIC_MEMORY_PERF_RESULT_SCHEMA = "aisp.symmetric-memory-perf.child-result.v3"
 
 
 def rank_source_seed(device: torch.device) -> int:
@@ -50,8 +51,16 @@ class SymmetricMemoryPerfChildResultMixin:
     """Transport fresh, measured worker outputs back to a torchrun parent."""
 
     numel: int
+    _inner_iterations: int
     _symmetric_memory_perf_result_context: dict[str, Any] | None = None
     _symmetric_memory_perf_result_bundle: dict[str, Any] | None = None
+
+    def _register_exchange_workload(self) -> None:
+        self.register_workload_metadata(  # type: ignore[attr-defined]
+            requests_per_iteration=1.0,
+            custom_units_per_iteration=float(self._inner_iterations),
+            custom_unit_name="ring exchanges",
+        )
 
     def prepare_symmetric_memory_perf_child_result(
         self,
@@ -77,6 +86,7 @@ class SymmetricMemoryPerfChildResultMixin:
             "variant": variant,
             "world_size": int(world_size),
             "measured_iterations": int(measured_iterations),
+            "inner_repetitions": self._inner_iterations,
             "retention": "pending-child-result",
         }
         self._symmetric_memory_perf_result_bundle = None
@@ -117,6 +127,8 @@ class SymmetricMemoryPerfChildResultMixin:
 
         expected_world_size = int(context["world_size"])
         expected_iterations = int(context["measured_iterations"])
+        expected_repetitions = [int(context["inner_repetitions"])] * expected_iterations
+        expected_backend = "CUDA" if context["variant"] == "optimized" else None
         paths = sorted(result_dir.glob("rank-*.pt"))
         if len(paths) != expected_world_size:
             context["retention"] = "retained-incomplete-rank-quorum"
@@ -139,6 +151,18 @@ class SymmetricMemoryPerfChildResultMixin:
                 raise RuntimeError(f"Child-result token mismatch at {path}")
             if payload.get("variant") != context["variant"]:
                 raise RuntimeError(f"Child-result variant mismatch at {path}")
+            if (
+                "symmetric_memory_backend" not in payload
+                or payload["symmetric_memory_backend"] != expected_backend
+            ):
+                raise RuntimeError(f"Child-result symmetric-memory backend mismatch at {path}")
+            repetitions = payload.get("measured_inner_repetitions")
+            if (
+                not isinstance(repetitions, list)
+                or any(type(count) is not int for count in repetitions)
+                or repetitions != expected_repetitions
+            ):
+                raise RuntimeError(f"Child-result inner exchange count mismatch at {path}")
             if int(payload.get("world_size", -1)) != expected_world_size:
                 raise RuntimeError(f"Child-result world-size mismatch at {path}")
             rank = int(payload.get("rank", -1))
@@ -243,6 +267,8 @@ class SymmetricMemoryPerfChildResultMixin:
             "ranks": sorted(seen_ranks),
             "input_seed": input_seed,
             "measured_iterations": expected_iterations,
+            "inner_repetitions": context["inner_repetitions"],
+            "symmetric_memory_backend": rank0["symmetric_memory_backend"],
         }
         try:
             shutil.rmtree(result_dir)
@@ -288,6 +314,7 @@ def write_symmetric_memory_perf_child_result(
     rank: int,
     world_size: int,
     measured_outputs: list[torch.Tensor],
+    measured_inner_repetitions: list[int],
 ) -> None:
     result_dir_value = os.environ.get(SYMMETRIC_MEMORY_PERF_RESULT_DIR_ENV)
     token = os.environ.get(SYMMETRIC_MEMORY_PERF_RESULT_TOKEN_ENV)
@@ -300,6 +327,10 @@ def write_symmetric_memory_perf_child_result(
             f"Symmetric-memory perf child variant mismatch: {expected_variant!r} != {variant!r}"
         )
 
+    backend = None
+    if variant == "optimized":
+        require_cuda_symmetric_memory_barrier(benchmark.handle)
+        backend = benchmark.handle.backend
     source_inputs = benchmark.get_verify_inputs()
     verify_inputs = {
         name: tensor.detach().cpu()
@@ -316,8 +347,10 @@ def write_symmetric_memory_perf_child_result(
         "launch_wall_ns": int(launch_wall_ns),
         "created_wall_ns": time.time_ns(),
         "input_seed": rank_source_seed(source_inputs["tensor"].device),
+        "symmetric_memory_backend": backend,
         "verify_inputs": verify_inputs,
         "measured_outputs": torch.stack(measured_outputs),
+        "measured_inner_repetitions": measured_inner_repetitions,
         "input_signature": benchmark.get_input_signature().to_dict(),
         "output_tolerance": list(benchmark.get_output_tolerance()),
     }

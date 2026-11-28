@@ -27,6 +27,7 @@ from core.utils.chapter_compare_template import load_benchmark
      "RuntimeError: SKIPPED: previous optional device probe", None),
     ("Benchmark execution failed: setup crashed\nTraceback: Triton is missing required TMA", None),
     ("SKIPPED: missing peer access\nTraceback: raise RuntimeError('FAIL FAST: setup failed')", "missing peer access"),
+    ("SKIPPED: earlier device probe\nFAIL FAST: measured delivery failed", None),
     ("WARNING: SKIPPED: optional setup probe", None),
     ("capture_verification_payload() failed: FAIL FAST: paged_attn verification buffers are not initialized", None),
     ("Subprocess exited with code -11\nStderr: WARNING: SKIPPED: optional probe\nSegmentation fault", None),
@@ -46,7 +47,7 @@ def test_hardware_skip_fallback_checks_related_worker_errors() -> None:
     assert check_hardware_limitation(first_error, related_errors=["FAIL FAST: measured delivery failed"]) is None
 
 
-@pytest.mark.parametrize("action", ["crash", "nested_skip", "genuine_skip"])
+@pytest.mark.parametrize("action", ["crash", "nested_skip", "conflicting_skip", "genuine_skip"])
 def test_isolated_worker_skip_requires_a_successfully_transported_capability_result(tmp_path, action):
     path = tmp_path / "worker.py"
     path.write_text(dedent(f"""
@@ -73,6 +74,8 @@ def test_isolated_worker_skip_requires_a_successfully_transported_capability_res
                         raise RuntimeError("SKIPPED: optional setup probe")
                     except RuntimeError as probe:
                         raise RuntimeError("measurement failed") from probe
+                if {action!r} == "conflicting_skip":
+                    raise RuntimeError("SKIPPED: earlier device probe\\nFAIL FAST: measurement failed")
                 print("WARNING: SKIPPED: optional setup probe", file=sys.stderr, flush=True)
                 print("SKIPPED: copied from an earlier optional probe", file=sys.stderr, flush=True)
                 os._exit(7)

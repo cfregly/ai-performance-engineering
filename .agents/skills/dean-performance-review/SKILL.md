@@ -144,9 +144,15 @@ same final values. When outputs occupy distinct slots, retain and check each
 slot and test an omitted write after the first slot. Clear reused destinations
 before timing and check each measured sample before the next can overwrite it.
 For peer transfers, use distinct source and receive storage and test a later
-chunk copied from the wrong device. Check the CLI and
-launcher paths that consume the evidence. Capture all measured outputs before
-teardown or a later run can replace them.
+chunk copied from the wrong device. Check that the selected backend implements
+the fence on the stream being timed. Delay a peer inside one measured sample
+and verify the receiving rank's timer includes the delay. Use the device trace
+to count repeated transfers when every transfer writes identical bytes.
+
+Check the CLI and launcher paths that consume the evidence. Exercise a genuine
+capability skip and a hard worker failure through the real launcher. Inject
+receipt faults at the transport the launcher reads. Capture all measured outputs
+before teardown or a later run can replace them.
 
 Check that the named optimization actually runs in the timed path. For a
 compilation comparison, confirm the compiled callable executes and inspect the

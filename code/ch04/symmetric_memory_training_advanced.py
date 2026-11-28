@@ -81,7 +81,8 @@ from core.optimization.symmetric_memory_patch import (
     SymmetricMemoryHandle,
     create_symmetric_memory_handle,
     maybe_create_symmetric_memory_handle,
-    symmetric_memory_available as _symmetric_memory_available,
+    require_cuda_symmetric_memory_barrier,
+    symmetric_memory_backend_supported,
 )
 from core.benchmark.gpu_requirements import require_min_gpus
 from labs.train_distributed.training_utils.symmem_child_result import (
@@ -96,22 +97,26 @@ from torch.distributed.fsdp import FullyShardedDataParallel as FSDP, ShardingStr
 # ============================================================================
 
 
-def symmetric_memory_available() -> bool:
-    """Check if torch.distributed.nn.SymmetricMemory is available (PyTorch 2.10+)."""
+def symmetric_memory_available(backend: Literal["NVSHMEM", "CUDA"] = "NVSHMEM") -> bool:
+    """Check whether PyTorch supplies the requested symmetric-memory backend."""
     if os.environ.get("SYMMETRIC_MEMORY_DISABLED", "").lower() in {"1", "true", "yes"}:
         return False
-    return _symmetric_memory_available()
+    return symmetric_memory_backend_supported(backend)
 
 
-def init_distributed(*, require_symmetric_memory: bool = True) -> Tuple[int, int, int]:
+def init_distributed(
+    *,
+    require_symmetric_memory: bool = True,
+    backend: Literal["NVSHMEM", "CUDA"] = "NVSHMEM",
+) -> Tuple[int, int, int]:
     """Initialize the required two-rank NCCL group and optional symmetric backend."""
     require_min_gpus(2, script_name="symmetric_memory_training_advanced.py")
     rank, world_size, local_rank = setup_single_gpu_env(
         "symmetric_memory_training_advanced",
         min_world_size=2,
     )
-    if require_symmetric_memory and not symmetric_memory_available():
-        raise RuntimeError("SKIPPED: symmetric_memory_training_advanced requires SymmetricMemory support")
+    if require_symmetric_memory and not symmetric_memory_available(backend):
+        raise RuntimeError(f"SKIPPED: symmetric_memory_training_advanced requires {backend} symmetric memory")
 
     if not dist.is_initialized():
         torch.cuda.set_device(local_rank)
@@ -647,9 +652,11 @@ class SymmetricMemoryOptimizer(_MomentumOptimizer):
         super().__init__(parameters, lr, world_size)
         # The strict constructor propagates setup/runtime failures. This path must
         # never fall back to a collective while labeled as symmetric memory.
-        self.param_buffers = [
-            create_symmetric_memory_handle(param.data) for param in self.parameters
-        ]
+        self.param_buffers: list[SymmetricMemoryHandle] = []
+        for param in self.parameters:
+            handle = create_symmetric_memory_handle(param.data, backend="CUDA")
+            require_cuda_symmetric_memory_barrier(handle)
+            self.param_buffers.append(handle)
 
     def synchronize_parameters(self, rank: int) -> None:
         if rank < 0 or rank >= self.world_size:
@@ -703,7 +710,8 @@ def demo_custom_optimizer(
         if value <= 0:
             raise ValueError(f"{label} must be positive")
     rank, world_size, device = init_distributed(
-        require_symmetric_memory=transport == "symmetric-memory"
+        require_symmetric_memory=transport == "symmetric-memory",
+        backend="CUDA",
     )
 
     # Both transports start from the same model and apply the same update rule.
@@ -775,6 +783,8 @@ def demo_custom_optimizer(
             flush=True,
         )
         print(f"[optimizer] Completed {steps} steps with transport={transport}")
+        if isinstance(optimizer, SymmetricMemoryOptimizer):
+            print(f"[optimizer] symmetric_memory_backend={optimizer.param_buffers[0].backend}")
 
     publish_symmem_child_result(
         model=model,
@@ -967,7 +977,8 @@ def main() -> None:
         dist.barrier()
         if dist.get_rank() == 0:
             print(f"\nDemo complete: {args.demo}")
-            print(f"Symmetric memory available: {symmetric_memory_available()}")
+            if args.demo != "optimizer":
+                print(f"Symmetric memory available: {symmetric_memory_available()}")
     finally:
         if dist.is_initialized():
             dist.destroy_process_group()
