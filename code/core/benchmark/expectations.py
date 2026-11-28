@@ -231,6 +231,11 @@ class ExpectationEntry:
     best_optimization_file: Optional[str] = None
     best_optimization_technique: Optional[str] = None
     minimum_required_speedup: Optional[float] = None
+    comparison_verification_version: Optional[int] = None
+
+    @property
+    def has_current_comparison(self) -> bool:
+        return _is_current_comparison_version(self.comparison_verification_version)
 
     @property
     def best_speedup(self) -> float:
@@ -298,6 +303,8 @@ class ExpectationEntry:
             "provenance": self.provenance.to_dict(),
             "metadata": {},
         }
+        if self.comparison_verification_version is not None:
+            result["comparison_verification_version"] = self.comparison_verification_version
 
         # Add optional memory metrics
         if self.baseline_memory_mb is not None:
@@ -395,6 +402,7 @@ class ExpectationEntry:
             best_optimization_file=metadata.get("best_optimization_file"),
             best_optimization_technique=metadata.get("best_optimization_technique"),
             minimum_required_speedup=metadata.get("minimum_required_speedup"),
+            comparison_verification_version=data.get("comparison_verification_version"),
         )
 
 
@@ -477,30 +485,118 @@ class UpdateResult:
 COMPARISON_VERIFICATION_VERSION = 2
 
 
-def has_verified_comparison(record: Dict[str, Any]) -> bool:
-    """Accept the current verdict and reject any contradictory detail."""
-    version = record.get("comparison_verification_version")
+def _is_current_comparison_version(value: Any) -> bool:
+    return type(value) is int and value == COMPARISON_VERIFICATION_VERSION
+
+
+def _is_sha256(value: Any) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def _native_tensor_hashes(receipt: Any) -> Optional[Dict[str, Dict[str, str]]]:
     if (
-        type(version) is not int
-        or version != COMPARISON_VERIFICATION_VERSION
+        not isinstance(receipt, dict)
+        or receipt.get("protocol") != "fresh_perf_full_output_v1"
+        or receipt.get("provenance") != "measured_invocation"
+        or receipt.get("measured_invocation") is not True
+        or receipt.get("build_mode") != "perf"
+        or not _is_sha256(receipt.get("binary_sha256"))
+        or not isinstance(receipt.get("tensors"), list)
+    ):
+        return None
+    hashes: Dict[str, Dict[str, str]] = {"input": {}, "output": {}}
+    for tensor in receipt["tensors"]:
+        if not isinstance(tensor, dict):
+            return None
+        role, name, digest = tensor.get("role"), tensor.get("name"), tensor.get("sha256")
+        if (
+            role not in ("input", "output")
+            or not isinstance(name, str)
+            or not name
+            or not _is_sha256(digest)
+            or name in hashes[role]
+        ):
+            return None
+        hashes[role][name] = digest
+    return hashes if all(hashes.values()) else None
+
+
+def has_verified_comparison(record: Dict[str, Any]) -> bool:
+    """Require a current comparison and both measured verification receipts."""
+    inputs = record.get("input_verification")
+    outputs = record.get("verification")
+    if (
+        not _is_current_comparison_version(record.get("comparison_verification_version"))
         or record.get("comparison_verified") is not True
+        or not isinstance(inputs, dict)
+        or inputs.get("passed") is not True
+        or not isinstance(outputs, dict)
+        or outputs.get("passed") is not True
+        or "max_diff" not in outputs
     ):
         return False
-
-    for name in ("input_verification", "verification"):
-        if name in record:
-            receipt = record[name]
-            if not isinstance(receipt, dict) or receipt.get("passed") is not True:
-                return False
-    inputs = record.get("input_verification", {})
-    outputs = record.get("verification", {})
     if "input_values_match" in inputs and inputs["input_values_match"] is not True:
+        return False
+    max_diff = outputs["max_diff"]
+    if max_diff is not None and (_finite_number(max_diff) is None or max_diff < 0):
         return False
     if "native_capture" in outputs:
         native = outputs["native_capture"]
         if not isinstance(native, dict) or native.get("input_hashes_match") is not True:
             return False
-    return True
+        baseline_hashes = _native_tensor_hashes(native.get("baseline"))
+        optimized_hashes = _native_tensor_hashes(native.get("optimized"))
+        return bool(baseline_hashes and optimized_hashes and baseline_hashes["input"] == optimized_hashes["input"])
+    hashes = inputs.get("input_hashes")
+    return (
+        inputs.get("input_values_match") is True
+        and isinstance(hashes, dict)
+        and bool(hashes)
+        and all(isinstance(name, str) and name and _is_sha256(digest) for name, digest in hashes.items())
+    )
+
+
+def comparison_summary_evidence(origin: Dict[str, Any]) -> Dict[str, Any]:
+    """Carry the origin's receipts when deriving a comparison summary."""
+    if not has_verified_comparison(origin):
+        return {"comparison_verified": False, "comparison_verification_version": None}
+    return {
+        "comparison_verified": True,
+        "comparison_verification_version": origin["comparison_verification_version"],
+        "comparison_origin": {
+            "time_ms": origin.get("time_ms"),
+            "speedup": origin.get("speedup"),
+            "input_verification": origin["input_verification"],
+            "verification": origin["verification"],
+        },
+    }
+
+
+def has_verified_comparison_summary(record: Dict[str, Any]) -> bool:
+    """Read an explicit summary backed by its source comparison receipts."""
+    origin = record.get("comparison_origin")
+    if not isinstance(origin, dict):
+        return False
+    baseline = _finite_number(record.get("baseline_time_ms"))
+    optimized = _finite_number(origin.get("time_ms"))
+    ratio = _finite_number(origin.get("speedup"))
+    reported = _finite_number(record.get("speedup", record.get("best_speedup")))
+    reported_time = record.get("optimized_time_ms", record.get("best_optimized_time_ms"))
+    if (
+        not baseline or baseline <= 0
+        or not optimized or optimized <= 0
+        or not ratio or ratio <= 0
+        or reported != ratio
+        or (reported_time is not None and _finite_number(reported_time) != optimized)
+        or abs(baseline / optimized - ratio) > SPEEDUP_TOLERANCE
+    ):
+        return False
+    return has_verified_comparison({
+        "comparison_verified": record.get("comparison_verified"),
+        "comparison_verification_version": record.get("comparison_verification_version"),
+        "input_verification": origin.get("input_verification"),
+        "verification": origin.get("verification"),
+    })
 
 
 def select_best_optimization(
@@ -528,7 +624,7 @@ def select_best_optimization(
 
     for opt in optimizations or []:
         # Only consider successful optimizations
-        if opt.get("status") != "succeeded" or not has_verified_comparison(opt):
+        if not isinstance(opt, dict) or opt.get("status") != "succeeded" or not has_verified_comparison(opt):
             continue
 
         opt_goal = str(opt.get("optimization_goal") or "").strip().lower()
@@ -653,7 +749,10 @@ def _compare_metric(metric: str, direction: Optional[str], observed: Optional[fl
 def _finite_number(value: Any) -> Optional[float]:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    value_f = float(value)
+    try:
+        value_f = float(value)
+    except OverflowError:
+        return None
     if not math.isfinite(value_f):
         return None
     return value_f
@@ -936,7 +1035,7 @@ class ExpectationsStore:
         return self._data
 
     def evaluate(self, example_key: str, metrics: Dict[str, float], metadata: Optional[Dict[str, Any]] = None) -> Optional[ExpectationEvaluation]:
-        """Compare metrics against expectations and update stored bests if improved.
+        """Record or display advisory metrics supplied without comparison evidence.
 
         INTEGRITY SAFEGUARD: Speedup values are re-derived from timing values
         before storing to ensure consistency. This prevents stale speedups from
@@ -972,8 +1071,6 @@ class ExpectationsStore:
 
         stored_metrics: Dict[str, float] = entry.setdefault("metrics", {})
         comparisons: List[Dict[str, Any]] = []
-        regressions: List[Dict[str, Any]] = []
-        improvements: List[Dict[str, Any]] = []
         updated_metrics: List[str] = []
 
         for metric_name in sorted(metrics.keys()):
@@ -984,17 +1081,11 @@ class ExpectationsStore:
             expected = stored_metrics.get(metric_name)
             comp = _compare_metric(metric_name, direction, observed, expected)
             comparisons.append(comp)
-            if comp["status"] == "regressed":
-                if self._accept_regressions:
-                    stored_metrics[metric_name] = observed
-                    comp["status"] = "updated"
-                    improvements.append(comp)
-                    updated_metrics.append(metric_name)
-                else:
-                    regressions.append(comp)
-            elif comp["status"] in {"improved", "new"}:
+            if expectation_exists:
+                comp["status"] = "advisory"
+            elif comp["status"] == "new":
                 stored_metrics[metric_name] = observed
-                improvements.append(comp)
+                comp["status"] = "advisory"
                 updated_metrics.append(metric_name)
 
         # Metrics tracked previously but not emitted in this run
@@ -1012,13 +1103,7 @@ class ExpectationsStore:
                 }
                 comparisons.append(comp)
 
-        regressed = bool(regressions)
-
-        if not regressed and updated_metrics:
-            self._update_metadata(entry, metadata)
-
-        if not expectation_exists and not regressed and not updated_metrics:
-            # First run with metrics equal to defaults: still treat as update.
+        if not expectation_exists:
             self._update_metadata(entry, metadata)
 
         if updated_metrics:
@@ -1028,10 +1113,10 @@ class ExpectationsStore:
             example_key=example_key,
             hardware_key=self.hardware_key,
             expectation_exists=expectation_exists,
-            regressed=regressed,
+            regressed=False,
             comparisons=sorted(comparisons, key=lambda c: c["metric"]),
-            regressions=regressions,
-            improvements=improvements,
+            regressions=[],
+            improvements=[],
             updated_metrics=updated_metrics,
             expectation_path=self.path if self.path else None,
         )
@@ -1059,7 +1144,11 @@ class ExpectationsStore:
             UpdateResult with status and any validation issues
         """
         examples = self._data.setdefault("examples", {})
-        existing = examples.get(example_key)
+        previous = examples.get(example_key)
+        current_reference = previous is not None and _is_current_comparison_version(
+            previous.get("comparison_verification_version")
+        )
+        existing = previous if current_reference and entry.has_current_comparison else None
 
         goal = (entry.optimization_goal or "speed").strip().lower()
 
@@ -1078,6 +1167,16 @@ class ExpectationsStore:
                 message=" ".join(reasons),
                 entry=entry,
                 validation_issues=issues + timing_issues,
+            )
+
+        if current_reference and not entry.has_current_comparison:
+            return reject(
+                ["Current expectations require a verified comparison."],
+                [ValidationIssue(
+                    example_key=example_key,
+                    issue_type="comparison_evidence_missing",
+                    message="Current comparison evidence is missing",
+                )],
             )
 
         # Check provenance consistency if entry already exists
@@ -1212,6 +1311,8 @@ class ExpectationsStore:
         self._changed = True
 
         message = f"Entry {example_key} {status} ({goal}) score {float(new_score):.3f}"
+        if previous is not None and not current_reference:
+            message += ". Historical expectation is advisory and did not gate this result."
         if throughput_problems:
             message += ". Accepted throughput changes: " + ", ".join(
                 issue.message for issue in throughput_problems

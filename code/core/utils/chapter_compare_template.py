@@ -557,7 +557,6 @@ def profile_template(
             baseline_timing = baseline_result.timing
             baseline_time = baseline_timing.mean_ms if baseline_timing else 0.0
             baseline_throughput = getattr(baseline_result, "throughput", None)
-            record_throughput(f"{example_name}_baseline", baseline_throughput, all_metrics)
             baseline_mean_for_row = baseline_time if baseline_timing else None
             example_rows.append(
                 build_perf_row(
@@ -617,6 +616,8 @@ def profile_template(
                     all_metrics[f"{example_name}_{technique}_speedup"] = None
                     continue
                 speedup = comparison["speedup"]
+                if not optimized_results:
+                    record_throughput(f"{example_name}_baseline", baseline_throughput, all_metrics)
                 
                 optimized_throughput = getattr(optimized_result, "throughput", None)
                 record_throughput(f"{example_name}_{technique}", optimized_throughput, all_metrics)

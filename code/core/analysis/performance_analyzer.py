@@ -9,7 +9,12 @@ from typing import Any, Callable, Dict, Iterator, List, Optional
 
 # Find the repo root
 CODE_ROOT = Path(__file__).parent.parent.parent
-from core.benchmark.expectations import SPEEDUP_TOLERANCE, has_verified_comparison
+from core.benchmark.expectations import (
+    SPEEDUP_TOLERANCE,
+    comparison_summary_evidence,
+    has_verified_comparison,
+    has_verified_comparison_summary,
+)
 from core.discovery import get_bench_roots
 
 
@@ -135,8 +140,8 @@ def _benchmark_rejection_reason(bench: dict, measured: List[dict]) -> Optional[s
     if "optimizations" not in bench:
         if current:
             return "Current benchmark result is missing its optimization records"
-        if not has_verified_comparison(bench):
-            return "No verified comparison receipt"
+        if not has_verified_comparison_summary(bench):
+            return "No verified comparison origin"
         return None
     if not measured:
         return "No verified optimization with measured timings and speedup"
@@ -148,9 +153,10 @@ def _benchmark_rejection_reason(bench: dict, measured: List[dict]) -> Optional[s
 
 def qualified_speedup(bench: dict) -> Optional[float]:
     """Return a supported speedup from a raw or normalized benchmark row."""
-    if _benchmark_rejection_reason(bench, measured_optimizations(bench)) is not None:
+    measured = measured_optimizations(bench)
+    if _benchmark_rejection_reason(bench, measured) is not None:
         return None
-    return _recorded_speedup(bench)
+    return max((opt["speedup"] for opt in measured), default=_recorded_speedup(bench))
 
 
 def is_qualified_benchmark(bench: dict) -> bool:
@@ -209,17 +215,23 @@ def _normalize_benchmark(
                 raise ValueError(f"Invalid optimization {key} for {chapter}:{name} in {source}")
 
     baseline_time = numbers["baseline_time_ms"]
-    speedup = numbers["best_speedup"]
-    memory_savings = numbers["best_memory_savings_pct"] or 0
+    speedup = _recorded_speedup(bench)
     baseline_memory = numbers["baseline_memory_mb"]
     eligible_optimizations = measured_optimizations(bench)
     best_optimization = max(eligible_optimizations, key=lambda opt: opt["speedup"], default={})
     optimized_memory = min(
-        (opt["memory_mb"] for opt in eligible_optimizations if opt.get("memory_mb")),
+        (opt["memory_mb"] for opt in eligible_optimizations if _positive_measurement(opt.get("memory_mb"))),
         default=None,
     )
-    if optimized_memory is None and baseline_memory and memory_savings:
-        optimized_memory = baseline_memory * (1 - memory_savings / 100)
+    memory_savings = None
+    if optimized_memory is not None and _positive_measurement(baseline_memory):
+        memory_savings = (baseline_memory - optimized_memory) / baseline_memory * 100
+    summary_evidence = comparison_summary_evidence(best_optimization)
+    if not best_optimization and has_verified_comparison_summary(bench):
+        summary_evidence = {
+            name: bench[name]
+            for name in ("comparison_verified", "comparison_verification_version", "comparison_origin")
+        }
 
     baseline_story = bench.get("baseline_story_metadata")
     if not isinstance(baseline_story, dict):
@@ -260,10 +272,7 @@ def _normalize_benchmark(
         "source_file": str(source),
         "source_timestamp": timestamp,
         "run_id": run_id,
-        "comparison_verified": bool(eligible_optimizations) or has_verified_comparison(bench),
-        "comparison_verification_version": best_optimization.get(
-            "comparison_verification_version", bench.get("comparison_verification_version")
-        ),
+        **summary_evidence,
     }
     if "status" in bench:
         if not isinstance(bench["status"], str):
@@ -273,11 +282,11 @@ def _normalize_benchmark(
     if reason is None:
         if "status" not in row:
             row["status_source"] = "legacy_unrecorded"
+        if not best_optimization:
+            row["measurement_source"] = "verified_comparison_summary"
         row["status"] = "succeeded"
-        if best_optimization:
-            row["optimized_time_ms"] = best_optimization["time_ms"]
-        else:
-            row["measurement_source"] = "legacy_speedup_only"
+        row["speedup"] = best_optimization.get("speedup", speedup)
+        row["optimized_time_ms"] = row["comparison_origin"]["time_ms"]
     else:
         if not row["comparison_verified"]:
             row["speedup"] = None
@@ -300,6 +309,9 @@ def _normalize_benchmark(
                 "status": opt.get("status"),
                 "comparison_verified": has_verified_comparison(opt),
                 "comparison_verification_version": opt.get("comparison_verification_version"),
+                "input_verification": opt.get("input_verification"),
+                "verification": opt.get("verification"),
+                "memory_mb": opt.get("memory_mb"),
                 "story_metadata": opt_story,
                 "story_note": _story_note(opt_story),
             })

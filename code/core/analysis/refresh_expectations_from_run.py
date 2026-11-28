@@ -27,6 +27,7 @@ from core.benchmark.expectations import (
     ExpectationEntry,
     ExpectationsStore,
     _slugify,
+    COMPARISON_VERIFICATION_VERSION,
     has_verified_comparison,
 )
 from core.harness.validity_profile import normalize_validity_profile
@@ -235,6 +236,7 @@ def _prepare_entry(
         for opt in optimizations
     ):
         raise ValueError("Expectation preview has no matching verified optimization measurement")
+    entry.comparison_verification_version = COMPARISON_VERIFICATION_VERSION
 
     provenance = entry.provenance
     if not isinstance(provenance.hardware_key, str) or not re.fullmatch(

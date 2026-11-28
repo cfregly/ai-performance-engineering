@@ -21,7 +21,11 @@ from core.analysis.history_index import (
 )
 from core.analysis.regressions import compare_suite_summaries, render_regression_summary
 from core.analysis.trends import build_trend_snapshot
-from core.benchmark.suites.tier1 import _summary_has_baseline_metrics, load_tier1_suite
+from core.benchmark.suites.tier1 import (
+    _summary_has_baseline_metrics,
+    _summary_is_advisory_history,
+    load_tier1_suite,
+)
 
 SAFE_RUN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
@@ -213,6 +217,8 @@ def _load_latest_eligible_summary(history_root: Path, index: dict) -> dict | Non
         if summary_path is None or not summary_path.is_file():
             raise ValueError("Existing Tier-1 eligible summary is missing")
         summary = _load_summary(summary_path)
+        if _summary_is_advisory_history(summary):
+            continue
         if not _summary_has_baseline_metrics(summary):
             raise ValueError("Existing Tier-1 eligible summary has invalid metrics")
         return summary

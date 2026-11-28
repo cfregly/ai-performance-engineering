@@ -24,12 +24,15 @@ from core.analysis.history_index import (
 )
 from core.analysis.regressions import compare_suite_summaries
 from core.analysis.trends import build_trend_snapshot
-from core.benchmark.expectations import COMPARISON_VERIFICATION_VERSION
-from core.benchmark.suites.tier1 import verified_tier1_comparison
+from core.benchmark.expectations import has_verified_comparison_summary
+from core.benchmark.suites.tier1 import (
+    _summary_has_baseline_metrics,
+    _summary_is_advisory_history,
+    verified_tier1_comparison,
+)
 from core.scripts.ci.restore_tier1_history import (
     _comparison_has_valid_shape,
     _summary_has_accepted_provenance,
-    _summary_is_eligible_anchor,
 )
 
 
@@ -175,13 +178,8 @@ def _expected_target_from_result(
         benchmark.get("baseline_time_ms"), label="baseline_time_ms"
     )
     _optional_finite_number(benchmark.get("best_speedup"), label="best_speedup")
-    best_speedup, best_optimization = verified_tier1_comparison(benchmark)
     baseline_memory = _optional_finite_number(
         benchmark.get("baseline_memory_mb"), label="baseline_memory_mb"
-    )
-    memory_savings = _optional_finite_number(
-        benchmark.get("best_memory_savings_pct"),
-        label="best_memory_savings_pct",
     )
     baseline_p75 = _optional_finite_number(
         benchmark.get("baseline_p75_ms"), label="baseline_p75_ms"
@@ -190,32 +188,10 @@ def _expected_target_from_result(
         "key": key,
         "target": target_name,
         "status": status,
-        "comparison_verified": best_speedup is not None,
-        "comparison_verification_version": (
-            COMPARISON_VERIFICATION_VERSION if best_speedup is not None else None
-        ),
+        **verified_tier1_comparison(benchmark),
         "optimization_goal": optimization_goal,
         "baseline_time_ms": baseline_time,
-        "best_speedup": best_speedup,
-        "best_optimized_time_ms": (
-            baseline_time / best_speedup
-            if baseline_time is not None
-            and best_speedup is not None
-            and baseline_time > 0.0
-            and best_speedup > 0.0
-            else None
-        ),
-        "best_optimization": best_optimization,
         "baseline_memory_mb": baseline_memory,
-        "best_memory_savings_pct": memory_savings if best_speedup is not None else None,
-        "best_optimized_memory_mb": (
-            baseline_memory * (1.0 - memory_savings / 100.0)
-            if best_speedup is not None
-            and baseline_memory is not None
-            and memory_savings is not None
-            and baseline_memory > 0.0
-            else None
-        ),
         "baseline_p75_ms": baseline_p75,
     }
 
@@ -275,6 +251,7 @@ def _validate_summary_against_result(
         "status",
         "comparison_verified",
         "comparison_verification_version",
+        "comparison_origin",
         "optimization_goal",
         "baseline_time_ms",
         "best_speedup",
@@ -292,9 +269,9 @@ def _validate_summary_against_result(
             raise ValueError("Tier-1 candidate summary does not match the immutable result")
 
     succeeded_speedups = [
-        float(target["best_speedup"] or 0.0)
+        target["best_speedup"]
         for target in expected_targets
-        if target["status"] == "succeeded"
+        if has_verified_comparison_summary(target)
     ]
     expected_counts: dict[str, int | float] = {
         "target_count": len(expected_targets),
@@ -511,7 +488,7 @@ def promote_tier1_history_anchor(
         set(observed_targets)
     ):
         raise ValueError("Tier-1 candidate target set does not match the checked-out suite")
-    if not _summary_is_eligible_anchor(summary):
+    if not _summary_has_baseline_metrics(summary):
         raise ValueError("Tier-1 candidate is incomplete or has invalid benchmark metrics")
     if not _summary_has_accepted_provenance(summary):
         raise ValueError("Tier-1 candidate does not have clean manifest-bound Git provenance")
@@ -599,6 +576,10 @@ def promote_tier1_history_anchor(
             prior_summary.get("suite_name") == suite_name
             and prior_summary.get("suite_version") == suite_version
         ):
+            if _summary_is_advisory_history(prior_summary):
+                continue
+            if not _summary_has_baseline_metrics(prior_summary):
+                raise ValueError("Tier-1 prior anchor summary has invalid comparison metrics")
             compatible_prior_entries.append((prior_entry, prior_summary))
     expected_baseline_run_id = (
         compatible_prior_entries[-1][0]["run_id"] if compatible_prior_entries else None

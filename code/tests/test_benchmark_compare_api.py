@@ -5,7 +5,7 @@ from pathlib import Path
 
 from typer.testing import CliRunner
 
-from core.benchmark.expectations import COMPARISON_VERIFICATION_VERSION
+from tests.comparison_fixtures import comparison_receipts, comparison_summary
 from core.engine import get_engine
 
 
@@ -30,8 +30,7 @@ def test_compare_runs_python_api(tmp_path):
                         "best_speedup": 2.0,
                         "baseline_time_ms": 100.0,
                         "status": "succeeded",
-                        "comparison_verified": True,
-                        "comparison_verification_version": COMPARISON_VERIFICATION_VERSION,
+                        **comparison_summary(2.0, 50.0),
                     },
                     {
                         "example": "mem",
@@ -56,8 +55,7 @@ def test_compare_runs_python_api(tmp_path):
                         "best_speedup": 3.0,
                         "baseline_time_ms": 100.0,
                         "status": "succeeded",
-                        "comparison_verified": True,
-                        "comparison_verification_version": COMPARISON_VERIFICATION_VERSION,
+                        **comparison_summary(3.0, 100.0 / 3.0),
                     }
                 ],
             },
@@ -84,8 +82,8 @@ def test_compare_runs_python_api(tmp_path):
     assert result["overlap"]["removed"] == 1
     assert result["improvements"][0]["name"] == "gemm"
     assert result["improvements"][0]["delta"] == 1.0
-    assert result["improvements"][0]["baseline_optimized_time_ms"] is None
-    assert result["improvements"][0]["candidate_optimized_time_ms"] is None
+    assert result["improvements"][0]["baseline_optimized_time_ms"] == 50.0
+    assert result["improvements"][0]["candidate_optimized_time_ms"] == 100.0 / 3.0
     assert result["added_benchmarks"][0]["name"] == "transfer"
     assert result["removed_benchmarks"][0]["name"] == "mem"
 
@@ -106,8 +104,7 @@ def _measured_row(name: str, speedup: float, *, status: str = "succeeded", kind:
         "best_speedup": speedup,
         "optimizations": [{
             "status": "succeeded", "speedup": speedup, "time_ms": 20.0 / speedup,
-            "comparison_verified": True,
-            "comparison_verification_version": COMPARISON_VERIFICATION_VERSION,
+            **comparison_receipts(),
         }],
     }
 
@@ -155,16 +152,16 @@ def test_compare_excludes_rejected_candidate_and_keeps_observed_timings(tmp_path
     assert "candidate ch01:x (python): failed_expectation_invalid" in diagnostics
 
 
-def test_compare_keeps_legacy_name_alias_for_verified_speedup_only_rows(tmp_path: Path) -> None:
+def test_compare_keeps_legacy_name_alias_for_verified_origin_summaries(tmp_path: Path) -> None:
     baseline, candidate = tmp_path / "baseline.json", tmp_path / "candidate.json"
     _write_run(baseline, "2025-01-01 00:00:00", [
         {"chapter": "ch01", "benchmarks": [
-            {"name": "legacy", "best_speedup": 2.0, "comparison_verified": True, "comparison_verification_version": COMPARISON_VERIFICATION_VERSION},
+            {"name": "legacy", "best_speedup": 2.0, "baseline_time_ms": 10.0, **comparison_summary(2.0, 5.0)},
         ]},
     ])
     _write_run(candidate, "2025-01-02 00:00:00", [
         {"chapter": "ch01", "benchmarks": [
-            {"example": "legacy", "best_speedup": 1.25, "status": "succeeded", "comparison_verified": True, "comparison_verification_version": COMPARISON_VERIFICATION_VERSION},
+            {"example": "legacy", "best_speedup": 1.25, "baseline_time_ms": 10.0, "status": "succeeded", **comparison_summary(1.25, 8.0)},
         ]},
     ])
 
@@ -173,10 +170,10 @@ def test_compare_keeps_legacy_name_alias_for_verified_speedup_only_rows(tmp_path
     (regression,) = result["regressions"]
     assert regression["key"] == "ch01:legacy"
     assert regression["delta"] == -0.75
-    assert regression["baseline_time_ms"] is None
-    assert regression["candidate_optimized_time_ms"] is None
-    assert regression["baseline_measurement_source"] == "legacy_speedup_only"
-    assert regression["candidate_measurement_source"] == "legacy_speedup_only"
+    assert regression["baseline_time_ms"] == 10.0
+    assert regression["candidate_optimized_time_ms"] == 8.0
+    assert regression["baseline_measurement_source"] == "verified_comparison_summary"
+    assert regression["candidate_measurement_source"] == "verified_comparison_summary"
     assert regression["baseline_status_source"] == "legacy_unrecorded"
     assert regression["candidate_status_source"] is None
 
@@ -185,5 +182,5 @@ def test_compare_keeps_legacy_name_alias_for_verified_speedup_only_rows(tmp_path
     cli = CliRunner().invoke(app, ["compare-runs", "--baseline", str(baseline), "--candidate", str(candidate)])
     assert cli.exit_code == 0, cli.output
     assert "ch01:legacy: 2.00x → 1.25x (Δ -0.75)" in cli.stdout
-    assert "Baseline (legacy speedup-only record, status unrecorded)" in cli.stdout
-    assert "Candidate (legacy speedup-only record)" in cli.stdout
+    assert "Baseline (verified comparison summary, status unrecorded)" in cli.stdout
+    assert "Candidate (verified comparison summary)" in cli.stdout

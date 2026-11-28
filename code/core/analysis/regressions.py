@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
-from core.benchmark.expectations import has_verified_comparison
+from core.benchmark.expectations import has_verified_comparison_summary
 
 
 def _target_map(summary: Optional[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
@@ -93,7 +93,7 @@ def compare_suite_summaries(
                 }
             )
 
-        if not has_verified_comparison(current_target) or not has_verified_comparison(previous):
+        if not has_verified_comparison_summary(current_target) or not has_verified_comparison_summary(previous):
             continue
 
         current_speedup = float(current_target.get("best_speedup", 0.0) or 0.0)

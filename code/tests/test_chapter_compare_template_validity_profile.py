@@ -79,7 +79,8 @@ def test_chapter_comparison_requires_a_verified_ratio(monkeypatch, tmp_path, ver
 
         def benchmark_with_manifest(self, path):
             elapsed = 4.0 if path == baseline else 2.0
-            result = SimpleNamespace(errors=[], timing=SimpleNamespace(mean_ms=elapsed), memory=None)
+            throughput = SimpleNamespace(tokens_per_s=100 / elapsed, requests_per_s=10 / elapsed)
+            result = SimpleNamespace(errors=[], timing=SimpleNamespace(mean_ms=elapsed), memory=None, throughput=throughput)
             return SimpleNamespace(result=result)
 
     def verify_pair(actual_baseline, actual_optimized, baseline_run, optimized_run):
@@ -97,3 +98,6 @@ def test_chapter_comparison_requires_a_verified_ratio(monkeypatch, tmp_path, ver
     assert metrics["example_variant_optimized_time"] == expected
     assert metrics["example_variant_speedup"] == expected
     assert metrics["speedup"] == metrics["average_speedup"] == expected
+    assert metrics.get("example_baseline_tokens_per_s") == (25.0 if verified else None)
+    assert metrics.get("tokens_per_s") == (50.0 if verified else None)
+    assert metrics.get("requests_per_s") == (5.0 if verified else None)

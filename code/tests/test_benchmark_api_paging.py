@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 
 import core.engine as engine_module
-from core.benchmark.expectations import COMPARISON_VERIFICATION_VERSION
+from tests.comparison_fixtures import comparison_receipts
 from core.api.handlers import benchmark_data
 from core.engine import get_engine
 from core.perf_core import PerfCore
@@ -21,7 +21,7 @@ def _configure_with_sample_data(tmp_path, monkeypatch):
                         "best_speedup": 2.0,
                         "baseline_time_ms": 100.0,
                         "optimizations": [
-                            {"status": "succeeded", "speedup": 2.0, "time_ms": 50.0, "comparison_verified": True, "comparison_verification_version": COMPARISON_VERIFICATION_VERSION}
+                            {"status": "succeeded", "speedup": 2.0, "time_ms": 50.0, **comparison_receipts()}
                         ],
                         "status": "succeeded",
                     },

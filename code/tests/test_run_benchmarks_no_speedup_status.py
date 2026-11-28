@@ -1,13 +1,31 @@
 from pathlib import Path
 
+import pytest
+
+from core.benchmark.expectations import COMPARISON_VERIFICATION_VERSION
+from core.benchmark.skip_reason import extract_benchmark_skip_reason
 from core.harness.run_benchmarks import (
     _collect_all_skipped_optimization_reason,
     _format_failed_no_speedup,
     _should_fail_no_speedup,
     _update_best_measured_speedup,
     _update_best_measured_memory_savings,
+    check_hardware_limitation,
     generate_markdown_report,
 )
+from tests.comparison_fixtures import comparison_receipts
+
+
+@pytest.mark.parametrize("message, expected", [
+    ("Kernel failed after a skipped workspace allocation", None),
+    ("RuntimeError: Kernel failed after log entry SKIPPED: previous test", None),
+    ("SKIPPED: device capability is missing", "device capability is missing"),
+    ("[rank1]: RuntimeError: SKIPPED: missing peer access", "missing peer access"),
+    ("Benchmark execution failed: RuntimeError: SKIPPED: helper requires a supported device", "helper requires a supported device"),
+])
+def test_hardware_skip_requires_a_canonical_marker(message: str, expected: str | None) -> None:
+    assert extract_benchmark_skip_reason([message]) == expected
+    assert check_hardware_limitation(message) == expected
 
 
 def test_should_fail_no_speedup_only_for_speed_goal_below_threshold() -> None:
@@ -20,12 +38,15 @@ def test_should_fail_no_speedup_only_for_speed_goal_below_threshold() -> None:
 
 def test_slow_candidates_keep_their_measured_ratio_in_failure_message() -> None:
     result = {
+        "baseline_time_ms": 12.0,
         "best_speedup": 1.0,
         "optimizations": [
-            {"status": "succeeded", "speedup": 0.5},
-            {"status": "succeeded", "speedup": 0.75},
+            {**comparison_receipts(), "status": "succeeded", "time_ms": 24.0, "speedup": 0.5},
+            {**comparison_receipts(), "status": "succeeded", "time_ms": 16.0, "speedup": 0.75},
             {"status": "failed_verification", "speedup": 20.0},
             {"status": "succeeded", "speedup": float("nan")},
+            {"status": "succeeded", "time_ms": 1.0, "speedup": 12.0, "comparison_verified": True,
+             "comparison_verification_version": COMPARISON_VERIFICATION_VERSION},
         ],
     }
     assert _update_best_measured_speedup(result) == 0.75
@@ -33,25 +54,25 @@ def test_slow_candidates_keep_their_measured_ratio_in_failure_message() -> None:
     assert _format_failed_no_speedup(result) == (
         "Best speedup 0.75x below required 1.05x threshold for speed-goal benchmark"
     )
-    result["optimizations"].append({"status": "succeeded", "speedup": 1.2})
+    result["optimizations"].append({**comparison_receipts(), "status": "succeeded", "time_ms": 10.0, "speedup": 1.2})
     assert _update_best_measured_speedup(result) == 1.2
     assert not _should_fail_no_speedup(result)
 
 
 def test_memory_summary_keeps_negative_savings_from_successful_candidates() -> None:
     result = {
+        "baseline_time_ms": 10.0,
+        "baseline_memory_mb": 100.0,
         "best_memory_savings_pct": 0.0,
         "optimizations": [
-            {"status": "succeeded", "memory_savings_pct": -20.0},
-            {"status": "succeeded", "memory_savings_pct": -0.35},
-            {"status": "failed_verification", "memory_savings_pct": 99.0},
-            {"status": "succeeded", "memory_savings_pct": float("nan")},
-            {"status": "succeeded", "memory_savings_pct": float("inf")},
+            {**comparison_receipts(), "status": "succeeded", "time_ms": 5.0, "speedup": 2.0, "memory_mb": 120.0},
+            {**comparison_receipts(), "status": "succeeded", "time_ms": 5.0, "speedup": 2.0, "memory_mb": 100.35},
+            {**comparison_receipts(), "status": "failed_verification", "time_ms": 5.0, "speedup": 2.0, "memory_mb": 1.0},
         ],
     }
-    assert _update_best_measured_memory_savings(result) == -0.35
-    assert result["best_memory_savings_pct"] == -0.35
-    result["optimizations"].append({"status": "succeeded", "memory_savings_pct": 12.0})
+    assert _update_best_measured_memory_savings(result) == pytest.approx(-0.35)
+    assert result["best_memory_savings_pct"] == pytest.approx(-0.35)
+    result["optimizations"].append({**comparison_receipts(), "status": "succeeded", "time_ms": 5.0, "speedup": 2.0, "memory_mb": 88.0})
     assert _update_best_measured_memory_savings(result) == 12.0
     assert _update_best_measured_memory_savings({"optimizations": []}) is None
 

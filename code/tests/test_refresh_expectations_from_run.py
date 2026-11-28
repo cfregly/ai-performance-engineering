@@ -8,6 +8,9 @@ import pytest
 from core.benchmark.expectations import COMPARISON_VERIFICATION_VERSION
 from core.analysis.refresh_expectations_from_run import refresh_expectations_from_run
 
+from tests.comparison_fixtures import comparison_receipts
+
+
 TEST_REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -20,10 +23,7 @@ def _verified_optimization(time_ms: float) -> dict:
     return {
         "status": "succeeded",
         "time_ms": time_ms,
-        "comparison_verified": True,
-        "comparison_verification_version": COMPARISON_VERIFICATION_VERSION,
-        "input_verification": {"passed": True, "input_values_match": True},
-        "verification": {"passed": True},
+        **comparison_receipts(),
     }
 
 
@@ -463,6 +463,7 @@ def test_refresh_rejects_old_and_contradictory_verification(tmp_path: Path) -> N
     for receipt_update in (
         {"comparison_verification_version": None},
         {"verification": {"passed": False}},
+        {"input_verification": None, "verification": None},
     ):
         row = _preview_row("succeeded")
         row["optimizations"][0].update(receipt_update)

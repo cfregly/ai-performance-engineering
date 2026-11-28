@@ -36,7 +36,7 @@ from ch15.baseline_single_gpu_kv_handoff import get_benchmark as get_baseline_si
 from ch15.optimized_single_gpu_kv_handoff import get_benchmark as get_optimized_single_gpu_kv_handoff
 from ch15.baseline_disaggregated_inference_multigpu import BaselineDisaggregatedInferenceMultiGPUBenchmark
 from ch15.optimized_disaggregated_inference_multigpu import OptimizedDisaggregatedInferenceMultiGPUBenchmark
-from core.benchmark.expectations import COMPARISON_VERIFICATION_VERSION
+from tests.comparison_fixtures import comparison_receipts
 from core.analysis.performance_analyzer import load_benchmark_data
 from core.analysis.reporting.generator import generate_report
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig, BenchmarkHarness, BenchmarkMode
@@ -336,8 +336,7 @@ def test_aggregated_data_surfaces_story_metadata_and_story_note(tmp_path: Path) 
                                 "time_ms": 12.5 / 3.2,
                                 "speedup": 3.2,
                                 "status": "succeeded",
-                                "comparison_verified": True,
-                                "comparison_verification_version": COMPARISON_VERIFICATION_VERSION,
+                                **comparison_receipts(),
                                 "story_metadata": {
                                     "pair_role": "comparison",
                                     "chapter_alignment": "supplementary",
@@ -390,8 +389,7 @@ def test_generate_report_from_raw_results_file_renders_story_note(tmp_path: Path
                                 "time_ms": 0.548 / 2.9,
                                 "speedup": 2.9,
                                 "status": "succeeded",
-                                "comparison_verified": True,
-                                "comparison_verification_version": COMPARISON_VERIFICATION_VERSION,
+                                **comparison_receipts(),
                             }
                         ],
                     }

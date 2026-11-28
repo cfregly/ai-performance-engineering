@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple
 
+from core.analysis.performance_analyzer import measured_optimizations
 from core.benchmark.expectations import has_verified_comparison
 
 
@@ -103,15 +104,7 @@ def _should_treat_failure_as_skip(benchmark: Dict, notes: str) -> bool:
 
 def _derive_best_speedup(benchmark: Dict) -> Optional[float]:
     """Derive the best speedup from verified variant records."""
-    optimizations = benchmark.get("optimizations") or []
-    speedups = [
-        float(opt["speedup"])
-        for opt in optimizations
-        if opt.get("speedup") is not None
-        and opt.get("status", "succeeded") == "succeeded"
-        and has_verified_comparison(opt)
-    ]
-    return max((value for value in speedups if math.isfinite(value) and value > 0), default=None)
+    return max((opt["speedup"] for opt in measured_optimizations(benchmark)), default=None)
 
 
 def _derive_best_memory_ratio(benchmark: Dict) -> Tuple[Optional[float], Optional[float], Optional[float]]:
@@ -121,16 +114,16 @@ def _derive_best_memory_ratio(benchmark: Dict) -> Tuple[Optional[float], Optiona
         return None, None, None
 
     optimized_candidates: List[float] = []
-    for opt in benchmark.get("optimizations", []) or []:
-        if (opt.get("status") or "").lower() != "succeeded" or not has_verified_comparison(opt):
-            continue
+    for opt in measured_optimizations(benchmark):
         memory_mb = opt.get("memory_mb")
         if memory_mb is None:
             continue
         try:
-            optimized_candidates.append(float(memory_mb))
+            memory_mb = float(memory_mb)
         except (TypeError, ValueError):
             continue
+        if math.isfinite(memory_mb) and memory_mb > 0:
+            optimized_candidates.append(memory_mb)
 
     if not optimized_candidates:
         return float(baseline_memory_mb), None, None

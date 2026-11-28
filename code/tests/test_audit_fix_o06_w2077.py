@@ -38,6 +38,8 @@ CORRUPTED_BASELINE_P75_MS = 8.510496139526367
 CORRUPTED_OPTIMIZED_MEAN_MS = 3.487565254342967
 CORRUPTED_OPTIMIZED_P75_MS = 3.5392959117889404
 
+from tests.comparison_fixtures import comparison_receipts
+
 
 def _provenance(git_commit: str = "abc123") -> RunProvenance:
     return RunProvenance(
@@ -97,6 +99,7 @@ def _entry(
         )
 
     return ExpectationEntry(
+        comparison_verification_version=COMPARISON_VERIFICATION_VERSION,
         example="stream_copy",
         type="python",
         optimization_goal="speed",
@@ -227,8 +230,7 @@ def test_w2_077_collector_keeps_every_fixed_unit_throughput_field() -> None:
                 "status": "succeeded",
                 "time_ms": 5.0,
                 "speedup": 2.0,
-                "comparison_verified": True,
-                "comparison_verification_version": COMPARISON_VERIFICATION_VERSION,
+                **comparison_receipts(),
                 "throughput": _throughput(5.0, bytes_per_iteration=4.0e9),
             }
         ],
@@ -255,6 +257,26 @@ def test_w2_077_bytes_per_s_regression_fails_the_benchmark_when_timing_is_unchan
     stored = store.get_entry("stream_copy")
     assert stored is not None
     assert stored.baseline_throughput["bytes_per_s"] == 4.0e11
+
+
+def test_legacy_expectation_is_advisory_until_remeasured(tmp_path: Path) -> None:
+    legacy = _entry(10.0, 1.0)
+    legacy.comparison_verification_version = None
+    _seed(tmp_path, legacy)
+    store = _store(tmp_path, allow_mixed_provenance=False)
+    assert store.get_entry("stream_copy").best_speedup == 10.0
+
+    current = _entry(10.0, 5.0, bytes_per_iteration=2.4e9, git_commit="new-base")
+    update_result, payload = _write(store, current)
+    assert _expectation_rejection_status(update_result) is None
+    assert update_result.status == "updated"
+    assert "advisory" in update_result.message
+    assert payload["entry"]["comparison_verification_version"] == COMPARISON_VERIFICATION_VERSION
+    store.save()
+
+    reopened = _store(tmp_path, allow_mixed_provenance=False)
+    regressed, _ = _write(reopened, _entry(10.0, 9.0, bytes_per_iteration=2.4e9, git_commit="new-base"))
+    assert _expectation_rejection_status(regressed) == "failed_regression"
 
 
 def test_w2_077_shared_slowdown_is_rejected_although_speedup_is_unchanged(tmp_path: Path) -> None:
@@ -526,8 +548,7 @@ def test_w2_133_refresh_from_run_refuses_outlier_skewed_preview(tmp_path: Path) 
                                 "optimizations": [{
                                     "status": "succeeded",
                                     "time_ms": CORRUPTED_OPTIMIZED_MEAN_MS,
-                                    "comparison_verified": True,
-                                    "comparison_verification_version": COMPARISON_VERIFICATION_VERSION,
+                                    **comparison_receipts(),
                                 }],
                                 "expectation": {"entry": corrupted},
                             }

@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from core.benchmark.expectations import COMPARISON_VERIFICATION_VERSION
+from tests.comparison_fixtures import comparison_receipts, comparison_summary
 from core.analysis.regressions import compare_suite_summaries
 from core.scripts.benchmarks.merge_tier1_history import merge_tier1_history_evidence
 from core.scripts.benchmarks.promote_tier1_history import promote_tier1_history_anchor
@@ -63,8 +63,7 @@ def _write_candidate(
                 "key": "demo",
                 "target": "ch01:demo",
                 "status": "succeeded",
-                "comparison_verified": True,
-                "comparison_verification_version": COMPARISON_VERIFICATION_VERSION,
+                **comparison_summary(2.0, 1.0),
                 "optimization_goal": "performance",
                 "baseline_time_ms": 2.0,
                 "best_speedup": 2.0,
@@ -114,6 +113,7 @@ def _write_candidate(
         prior_targets = [dict(target) for target in summary["targets"]]
         prior_targets[0]["best_speedup"] = 2.2
         prior_targets[0]["best_optimized_time_ms"] = 2.0 / 2.2
+        prior_targets[0].update(comparison_summary(2.2, 2.0 / 2.2))
         prior_summary = {
             **summary,
             "run_id": "tier1_anchor",
@@ -182,8 +182,7 @@ def _write_candidate(
                                     "status": "succeeded",
                                     "time_ms": 1.0,
                                     "speedup": 2.0,
-                                    "comparison_verified": True,
-                                    "comparison_verification_version": COMPARISON_VERIFICATION_VERSION,
+                                    **comparison_receipts(),
                                 }],
                             }
                         ],
@@ -520,6 +519,29 @@ def test_promote_tier1_history_merges_live_evidence_and_publishes_atomically(
     assert published_index["runs"][-1]["baseline_eligible"] is True
     assert _tree_bytes(candidate_root) == candidate_before
     assert _tree_bytes(live_root) == live_before
+
+
+def test_promote_tier1_history_bootstraps_after_an_advisory_anchor(tmp_path: Path) -> None:
+    suite_config, evidence_root = _write_candidate(tmp_path)
+    candidate_root = tmp_path / "history"
+    live_root = tmp_path / "live"
+    _write_live_anchor(live_root, candidate_root)
+    prior_path = live_root / "tier1_v1_anchor" / "summary.json"
+    prior = json.loads(prior_path.read_text(encoding="utf-8"))
+    del prior["targets"][0]["comparison_origin"]
+    prior_path.write_text(json.dumps(prior), encoding="utf-8")
+    output_root = tmp_path / "ratified"
+
+    with pytest.raises(ValueError, match="bootstrap is disabled"):
+        _promote(tmp_path, suite_config, evidence_root, canonical_history_root=live_root,
+                 output_history_root=output_root)
+
+    result = _promote(tmp_path, suite_config, evidence_root, canonical_history_root=live_root,
+                      output_history_root=output_root, allow_bootstrap=True)
+
+    assert result["success"] is True
+    archived_prior = output_root / "tier1_v1_anchor" / "summary.json"
+    assert archived_prior.read_bytes() == prior_path.read_bytes()
 
 
 def test_promote_tier1_history_bootstraps_new_suite_version_over_valid_prior_version(

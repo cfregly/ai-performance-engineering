@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 import pytest
 
-from core.benchmark.expectations import COMPARISON_VERIFICATION_VERSION
+from tests.comparison_fixtures import comparison_receipts
 from core.benchmark.defaults import BenchmarkDefaults
 from core.benchmark.expectations import select_best_optimization
 from core.benchmark.models import TimingStats
@@ -98,11 +98,11 @@ def test_configured_iterations_do_not_replace_observed_adaptive_sample_count():
 
 def test_selected_candidate_keeps_its_own_configuration():
     first = {
-        "status": "succeeded", "comparison_verified": True, "comparison_verification_version": COMPARISON_VERIFICATION_VERSION,
+        "status": "succeeded", **comparison_receipts(),
         "speedup": 2.0, "timing_configuration": _receipt(_merged(30, 10)),
     }
     later = {
-        "status": "succeeded", "comparison_verified": True, "comparison_verification_version": COMPARISON_VERIFICATION_VERSION,
+        "status": "succeeded", **comparison_receipts(),
         "speedup": 1.1, "timing_configuration": _receipt(_merged(12, 8)),
     }
     result = {

@@ -4661,6 +4661,8 @@ if TYPER_AVAILABLE:
                     provenance = []
                     if row[f"{side}_measurement_source"] == "legacy_speedup_only":
                         provenance.append("legacy speedup-only record")
+                    elif row[f"{side}_measurement_source"] == "verified_comparison_summary":
+                        provenance.append("verified comparison summary")
                     if row[f"{side}_status_source"] == "legacy_unrecorded":
                         provenance.append("status unrecorded")
                     if provenance:

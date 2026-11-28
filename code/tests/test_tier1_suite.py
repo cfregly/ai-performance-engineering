@@ -9,7 +9,6 @@ import core.benchmark.bench_commands as bench_commands
 import core.harness.run_benchmarks as run_benchmarks_module
 import pytest
 from cli.aisp import app
-from core.benchmark.expectations import COMPARISON_VERIFICATION_VERSION
 from core.analysis.history_index import resolve_history_entry_path, update_history_index
 from core.analysis.regressions import compare_suite_summaries
 from core.analysis.trends import build_trend_snapshot
@@ -23,7 +22,7 @@ from core.benchmark.suites.tier1 import (
 from typer.testing import CliRunner
 
 
-VERIFIED = {"comparison_verified": True, "comparison_verification_version": COMPARISON_VERIFICATION_VERSION}
+from tests.comparison_fixtures import comparison_receipts, comparison_summary
 
 
 def _write_result_payload(
@@ -143,7 +142,7 @@ def _write_result_payload(
             if bench["best_speedup"] <= 0:
                 continue
             bench["optimizations"] = [{
-                **VERIFIED,
+                **comparison_receipts(),
                 "status": "succeeded",
                 "time_ms": bench["baseline_time_ms"] / bench["best_speedup"],
                 "speedup": bench["best_speedup"],
@@ -454,6 +453,8 @@ def test_compare_suite_summaries_detects_speedup_regression_and_new_targets(tmp_
     llama_baseline["best_optimized_time_ms"] = 13.143 / 2.49
     llama_current["best_speedup"] = 2.20
     llama_current["best_optimized_time_ms"] = 13.143 / 2.20
+    llama_baseline.update(comparison_summary(2.49, 13.143 / 2.49))
+    llama_current.update(comparison_summary(2.20, 13.143 / 2.20))
 
     comparison = compare_suite_summaries(current_summary, baseline_summary)
 
@@ -473,10 +474,11 @@ def test_compare_suite_summaries_detects_common_mode_optimized_latency_regressio
         "run_id": "tier1_anchor",
         "targets": [
             {
-                **VERIFIED,
+                **comparison_summary(2.0, 50.0),
                 "target": "ch01:demo",
                 "status": "succeeded",
                 "optimization_goal": "performance",
+                "baseline_time_ms": 100.0,
                 "best_speedup": 2.0,
                 "best_optimized_time_ms": 50.0,
             }
@@ -486,10 +488,11 @@ def test_compare_suite_summaries_detects_common_mode_optimized_latency_regressio
         "run_id": "tier1_slower",
         "targets": [
             {
-                **VERIFIED,
+                **comparison_summary(2.0, 100.0),
                 "target": "ch01:demo",
                 "status": "succeeded",
                 "optimization_goal": "performance",
+                "baseline_time_ms": 200.0,
                 "best_speedup": 2.0,
                 "best_optimized_time_ms": 100.0,
             }
@@ -504,9 +507,32 @@ def test_compare_suite_summaries_detects_common_mode_optimized_latency_regressio
     )
 
 
+def test_tier1_rollups_exclude_succeeded_rows_without_receipts(tmp_path: Path) -> None:
+    suite = load_tier1_suite()
+    result_json = tmp_path / "results.json"
+    _write_result_payload(result_json, block_scaling_speedup=1.45, flash_speedup=14.45)
+    payload = json.loads(result_json.read_text(encoding="utf-8"))
+    for chapter in payload["results"]:
+        for bench in chapter["benchmarks"]:
+            if bench["example"] == "block_scaling":
+                for variant in bench["optimizations"]:
+                    del variant["input_verification"]
+                    del variant["verification"]
+    result_json.write_text(json.dumps(payload), encoding="utf-8")
+
+    summary = build_tier1_suite_summary(result_json, suite, run_id="receipt-test")
+    block_scaling = next(target for target in summary["targets"] if target["key"] == "block_scaling")
+    assert block_scaling["status"] == "succeeded"
+    assert block_scaling["best_speedup"] is None
+    assert not block_scaling["comparison_verified"]
+    ratios = [target["best_speedup"] for target in summary["targets"] if target["comparison_verified"]]
+    assert len(ratios) == 5
+    assert summary["summary"]["avg_speedup"] == pytest.approx(sum(ratios) / len(ratios))
+
+
 def test_compare_suite_summaries_does_not_reuse_unversioned_timing() -> None:
     old = {"target": "ch01:demo", "status": "succeeded", "best_speedup": 2.0, "best_optimized_time_ms": 1.0}
-    measured = {**old, **VERIFIED, "best_speedup": 1.0, "best_optimized_time_ms": 2.0}
+    measured = {**old, **comparison_summary(1.0, 2.0), "baseline_time_ms": 2.0, "best_speedup": 1.0, "best_optimized_time_ms": 2.0}
 
     comparison = compare_suite_summaries(
         {"run_id": "measured", "targets": [measured]}, {"run_id": "old", "targets": [old]}
@@ -522,7 +548,8 @@ def test_subthreshold_decline_does_not_move_anchor_before_cumulative_regression(
             "run_id": run_id,
             "targets": [
                 {
-                    **VERIFIED,
+                    **comparison_summary(speedup, optimized_ms),
+                    "baseline_time_ms": speedup * optimized_ms,
                     "target": "ch01:demo",
                     "status": "succeeded",
                     "optimization_goal": "performance",
@@ -555,7 +582,8 @@ def test_unratified_improvement_outlier_does_not_replace_anchor() -> None:
             "run_id": run_id,
             "targets": [
                 {
-                    **VERIFIED,
+                    **comparison_summary(speedup, optimized_ms),
+                    "baseline_time_ms": speedup * optimized_ms,
                     "target": "ch01:demo",
                     "status": "succeeded",
                     "optimization_goal": "performance",
@@ -686,7 +714,10 @@ def test_compare_suite_summaries_detects_common_mode_optimized_memory_regression
         "run_id": "tier1_memory_anchor",
         "targets": [
             {
-                **VERIFIED,
+                **comparison_summary(2.0, 2.0),
+                "baseline_time_ms": 4.0,
+                "best_speedup": 2.0,
+                "best_optimized_time_ms": 2.0,
                 "target": "labs/kv_optimization:kv_standard",
                 "status": "succeeded",
                 "optimization_goal": "memory",
@@ -700,7 +731,10 @@ def test_compare_suite_summaries_detects_common_mode_optimized_memory_regression
         "run_id": "tier1_memory_slower",
         "targets": [
             {
-                **VERIFIED,
+                **comparison_summary(2.0, 2.0),
+                "baseline_time_ms": 4.0,
+                "best_speedup": 2.0,
+                "best_optimized_time_ms": 2.0,
                 "target": "labs/kv_optimization:kv_standard",
                 "status": "succeeded",
                 "optimization_goal": "memory",

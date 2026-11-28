@@ -15,8 +15,8 @@ import yaml
 
 from core.analysis.performance_analyzer import measured_optimizations, qualified_speedup
 from core.benchmark.expectations import (
-    COMPARISON_VERIFICATION_VERSION,
-    has_verified_comparison,
+    comparison_summary_evidence,
+    has_verified_comparison_summary,
     select_best_optimization,
 )
 
@@ -152,19 +152,31 @@ def _example_from_target(target: str) -> Optional[str]:
     return target.split(":", 1)[1].strip() or None
 
 
-def verified_tier1_comparison(benchmark: Dict[str, Any]) -> tuple[Optional[float], Optional[str]]:
-    """Return the qualified ratio and winning variant from the same source record."""
-    speedup = qualified_speedup(benchmark)
-    if speedup is None:
-        return None, None
-    best = select_best_optimization(
-        measured_optimizations(benchmark),
-        goal=benchmark.get("optimization_goal") or "speed",
-    )
-    name = (best.get("technique") or best.get("file")) if best is not None else None
+def verified_tier1_comparison(benchmark: Dict[str, Any]) -> Dict[str, Any]:
+    """Derive the Tier-1 metric and its source receipt from one admitted variant."""
+    best = None
+    if qualified_speedup(benchmark) is not None:
+        best = select_best_optimization(
+            measured_optimizations(benchmark),
+            goal=benchmark.get("optimization_goal") or "speed",
+        )
+    origin = best or {}
+    name = origin.get("technique") or origin.get("file")
     if name is not None and not isinstance(name, str):
         raise ValueError("Tier-1 result has invalid optimization name")
-    return speedup, name
+    baseline_memory = benchmark.get("baseline_memory_mb")
+    optimized_memory = _optional_finite_metric(origin.get("memory_mb"), label="optimized memory")
+    memory_savings = None
+    if baseline_memory is not None and baseline_memory > 0 and optimized_memory is not None:
+        memory_savings = (baseline_memory - optimized_memory) / baseline_memory * 100
+    return {
+        **comparison_summary_evidence(origin),
+        "best_speedup": origin.get("speedup"),
+        "best_optimized_time_ms": origin.get("time_ms"),
+        "best_optimization": name,
+        "best_memory_savings_pct": memory_savings,
+        "best_optimized_memory_mb": optimized_memory,
+    }
 
 
 def _portable_relative_path(path: Path) -> Optional[str]:
@@ -264,19 +276,10 @@ def _summary_is_complete(summary: Dict[str, Any]) -> bool:
     )
 
 
-def _summary_has_baseline_metrics(summary: Dict[str, Any]) -> bool:
+def _summary_has_finite_metrics(summary: Dict[str, Any]) -> bool:
     if not _summary_is_complete(summary):
         return False
-    targets = summary.get("targets")
-    if not isinstance(targets, list) or not targets:
-        return False
-    for target in targets:
-        if (
-            not isinstance(target, dict)
-            or target.get("status") != "succeeded"
-            or not has_verified_comparison(target)
-        ):
-            return False
+    for target in summary["targets"]:
         try:
             baseline_time = float(target.get("baseline_time_ms", 0.0) or 0.0)
         except (TypeError, ValueError):
@@ -306,6 +309,19 @@ def _summary_has_baseline_metrics(summary: Dict[str, Any]) -> bool:
             if not math.isfinite(optimized_time) or optimized_time <= 0.0:
                 return False
     return True
+
+
+def _summary_has_baseline_metrics(summary: Dict[str, Any]) -> bool:
+    return _summary_has_finite_metrics(summary) and all(
+        has_verified_comparison_summary(target) for target in summary["targets"]
+    )
+
+
+def _summary_is_advisory_history(summary: Dict[str, Any]) -> bool:
+    """Recognize historical summaries that predate verified comparison origins."""
+    return _summary_has_finite_metrics(summary) and all(
+        "comparison_origin" not in target for target in summary["targets"]
+    )
 
 
 def _tier1_run_accepted(
@@ -631,14 +647,9 @@ def build_tier1_suite_summary(
             bench.get("best_speedup"),
             label=f"best_speedup for {target.target}",
         )
-        best_speedup, best_optimization = verified_tier1_comparison(bench)
         baseline_memory_mb = _optional_finite_metric(
             bench.get("baseline_memory_mb"),
             label=f"baseline_memory_mb for {target.target}",
-        )
-        best_memory_savings_pct = _optional_finite_metric(
-            bench.get("best_memory_savings_pct"),
-            label=f"best_memory_savings_pct for {target.target}",
         )
         baseline_p75_ms = _optional_finite_metric(
             bench.get("baseline_p75_ms"),
@@ -652,32 +663,10 @@ def build_tier1_suite_summary(
                 "category": target.category,
                 "rationale": target.rationale,
                 "status": bench.get("status", "unknown"),
-                "comparison_verified": best_speedup is not None,
-                "comparison_verification_version": (
-                    COMPARISON_VERIFICATION_VERSION if best_speedup is not None else None
-                ),
+                **verified_tier1_comparison(bench),
                 "baseline_time_ms": baseline_time_ms,
-                "best_speedup": best_speedup,
-                "best_optimized_time_ms": (
-                    baseline_time_ms / best_speedup
-                    if baseline_time_ms is not None
-                    and best_speedup is not None
-                    and baseline_time_ms > 0.0
-                    and best_speedup > 0.0
-                    else None
-                ),
-                "best_optimization": best_optimization,
                 "optimization_goal": bench.get("optimization_goal"),
                 "baseline_memory_mb": baseline_memory_mb,
-                "best_memory_savings_pct": best_memory_savings_pct if best_speedup is not None else None,
-                "best_optimized_memory_mb": (
-                    baseline_memory_mb * (1.0 - best_memory_savings_pct / 100.0)
-                    if best_speedup is not None
-                    and baseline_memory_mb is not None
-                    and best_memory_savings_pct is not None
-                    and baseline_memory_mb > 0.0
-                    else None
-                ),
                 "baseline_p75_ms": baseline_p75_ms,
                 "baseline_file": _portable_repo_source_path(bench.get("baseline_file")),
                 "artifacts": _artifact_refs(bench, run_id=run_id),
@@ -685,9 +674,9 @@ def build_tier1_suite_summary(
         )
 
     speedups = [
-        float(target.get("best_speedup", 0.0) or 0.0)
+        target["best_speedup"]
         for target in targets
-        if target.get("status") == "succeeded"
+        if has_verified_comparison_summary(target)
     ]
     succeeded = sum(1 for target in targets if target.get("status") == "succeeded")
     failed = sum(1 for target in targets if str(target.get("status", "")).startswith("failed"))
@@ -908,6 +897,7 @@ def run_tier1_suite(
     history_warnings.extend(index_warnings)
     previous_summary = None
     suite_identity_reset = False
+    advisory_history = False
     for entry in reversed(previous_index.get("runs", [])):
         entry_run_id = str(entry.get("run_id") or "").strip() or None
         if entry_run_id == execution["run_id"]:
@@ -954,6 +944,9 @@ def run_tier1_suite(
                 history_warnings.append(
                     f"Indexed Tier-1 baseline {entry_run_id or '<unknown>'} has a different suite identity"
                 )
+            continue
+        if candidate_summary is not None and _summary_is_advisory_history(candidate_summary):
+            advisory_history = True
             continue
         if candidate_summary is None or not _summary_has_baseline_metrics(candidate_summary):
             if entry.get("baseline_eligible") is True:
@@ -1075,7 +1068,7 @@ def run_tier1_suite(
         break
 
     if previous_index.get("runs") and previous_summary is None and not (
-        history_anchor_candidate and suite_identity_reset and not history_warnings
+        (advisory_history or (history_anchor_candidate and suite_identity_reset)) and not history_warnings
     ):
         history_warnings.append("Tier-1 history contains runs but no eligible prior baseline")
 
@@ -1156,7 +1149,7 @@ def run_tier1_suite(
         run_accepted=run_accepted,
         comparison=comparison,
         accept_comparison=accepted_comparison,
-        allow_initial_anchor=not history_anchor_candidate,
+        allow_initial_anchor=not history_anchor_candidate and not advisory_history,
     )
     baseline_acceptance = _tier1_baseline_acceptance(
         baseline_eligible=baseline_eligible,
@@ -1182,6 +1175,8 @@ def run_tier1_suite(
         history_warnings.append(str(exc))
         updated_index = previous_index
     run_warnings = list(history_warnings)
+    if advisory_history and previous_summary is None:
+        run_warnings.append("Prior Tier-1 timings are advisory. This run needs explicit promotion to establish a new anchor.")
     run_warnings.extend(updated_index.get("warnings", []))
 
     trend_snapshot = build_trend_snapshot(updated_index)

@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from core.benchmark.expectations import COMPARISON_VERIFICATION_VERSION
+from tests.comparison_fixtures import comparison_summary
 
 TEST_REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -24,8 +24,7 @@ def _valid_summary_payload(run_id: str) -> dict[str, object]:
                 "baseline_time_ms": 1.0,
                 "best_speedup": 2.0,
                 "best_optimized_time_ms": 0.5,
-                "comparison_verified": True,
-                "comparison_verification_version": COMPARISON_VERIFICATION_VERSION,
+                **comparison_summary(2.0, 0.5),
             }
         ],
         "summary": {
@@ -389,6 +388,7 @@ def test_update_history_index_cli_derives_regression_against_eligible_anchor(
     current_target = current_summary["targets"][0]
     current_target["best_speedup"] = 1.0
     current_target["best_optimized_time_ms"] = 1.0
+    current_target.update(comparison_summary(1.0, 1.0))
     summary_json = tmp_path / "summary.json"
     summary_json.write_text(json.dumps(current_summary), encoding="utf-8")
     regression_summary = tmp_path / "regression_summary.md"

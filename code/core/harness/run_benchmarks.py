@@ -108,7 +108,9 @@ try:
 except ImportError:  # pragma: no cover - optional dependency during docs builds
     detect_supported_arch = None  # type: ignore[assignment]
 from core.benchmark.timing_parser import parse_kernel_time_ms
+from core.benchmark.skip_reason import extract_benchmark_skip_reason
 from core.analysis.llm_patch_promotion import select_best_verified_llm_patch
+from core.analysis.performance_analyzer import measured_optimizations, qualified_speedup
 from core.harness.llm_patch_worker import (
     WorkerProtocolError,
     run_llm_patch_worker,
@@ -1157,15 +1159,8 @@ def _resolve_optimization_goal(
 
 def _update_best_measured_speedup(result_entry: Dict[str, Any]) -> Optional[float]:
     """Keep regressions visible instead of treating the baseline as a candidate."""
-    measured = [
-        ratio
-        for optimization in result_entry.get("optimizations", [])
-        if optimization.get("status") == "succeeded"
-        and (ratio := _coerce_positive_float(optimization.get("speedup"))) is not None
-    ]
-    if not measured:
-        return None
-    best = max(measured)
+    measured = [optimization["speedup"] for optimization in measured_optimizations(result_entry)]
+    best = max(measured, default=None)
     result_entry["best_speedup"] = best
     return best
 
@@ -1182,15 +1177,13 @@ def _should_fail_no_speedup(result_entry: Dict[str, Any]) -> bool:
 
 def _update_best_measured_memory_savings(result_entry: Dict[str, Any]) -> Optional[float]:
     """Keep measured memory regressions visible in the comparison summary."""
-    measured = [
-        savings
-        for optimization in result_entry.get("optimizations", [])
-        if optimization.get("status") == "succeeded"
-        and (savings := _coerce_finite_float(optimization.get("memory_savings_pct"))) is not None
+    baseline = _coerce_positive_float(result_entry.get("baseline_memory_mb"))
+    memory = [
+        value
+        for optimization in measured_optimizations(result_entry)
+        if (value := _coerce_positive_float(optimization.get("memory_mb"))) is not None
     ]
-    if not measured:
-        return None
-    best = max(measured)
+    best = (baseline - min(memory)) / baseline * 100 if baseline is not None and memory else None
     result_entry["best_memory_savings_pct"] = best
     return best
 
@@ -1499,7 +1492,7 @@ def log_expectation_delta(
     """Log primary expectation delta for live monitoring during long runs."""
     goal_norm = (goal or "speed").strip().lower()
     new_score = new_entry.primary_improvement
-    old_score = old_entry.primary_improvement if old_entry else None
+    old_score = old_entry.primary_improvement if old_entry and old_entry.has_current_comparison else None
     old_provenance = old_entry.provenance.to_dict() if old_entry else None
     new_provenance = new_entry.provenance.to_dict()
     update_message = update_result.message if update_result else None
@@ -1520,7 +1513,7 @@ def log_expectation_delta(
                 if stored_value.get(field_name) != expected_value.get(field_name):
                     provenance_mismatch_fields.append(field_name)
         break
-    if not provenance_mismatch_fields and old_entry is not None:
+    if not provenance_mismatch_fields and old_entry is not None and old_entry.has_current_comparison:
         provenance_mismatch_fields = new_entry.provenance.mismatch_fields(old_entry.provenance)
     delta = None
     delta_pct = None
@@ -1954,9 +1947,9 @@ def check_hardware_limitation(error_msg: str) -> Optional[str]:
         return f"SKIPPED (software limitation): {reason}"
     
     # Treat explicit SKIPPED markers as hardware limitations.
-    if 'skipped:' in error_lower:
-        reason = error_msg[error_lower.find('skipped:') + len('skipped:'):].strip()
-        return reason or "Benchmark reported SKIPPED"
+    explicit_skip = extract_benchmark_skip_reason([error_msg])
+    if explicit_skip:
+        return explicit_skip
     
     # Device-side assert cascades - these should be prevented by reset_cuda_state()
     # But if they still occur, it's a transient state issue, not a hardware limitation
@@ -1984,8 +1977,6 @@ def check_hardware_limitation(error_msg: str) -> Optional[str]:
             return f"Triton version missing Blackwell features (DSMEM/TMA/cluster). Requires newer Triton."
         return "Triton version missing required features"
     if 'distributed benchmark requires multiple gpus' in error_lower:
-        if 'SKIPPED:' in error_msg:
-            return error_msg.split('SKIPPED:', 1)[1].strip()
         return "Distributed benchmark requires multiple GPUs (insufficient GPUs available)"
     if (
         'world size mismatch' in error_lower
@@ -5621,6 +5612,9 @@ def _expectation_entry_from_result(
         best_optimization_file=best_opt.get("file"),
         best_optimization_technique=best_opt.get("technique"),
         minimum_required_speedup=_coerce_positive_float(result_entry.get("minimum_required_speedup")),
+        comparison_verification_version=(
+            COMPARISON_VERIFICATION_VERSION if has_verified_comparison(best_opt) else None
+        ),
     )
 
 
@@ -6540,21 +6534,8 @@ def _test_chapter_impl(
                 baseline_result = baseline_run.result
                 baseline_errors = list(getattr(baseline_result, "errors", None) or [])
                 if baseline_errors:
-                    skip_reason = None
-                    for msg in baseline_errors:
-                        upper = msg.upper()
-                        if "SKIPPED" not in upper:
-                            continue
-                        if "SKIPPED:" in msg:
-                            skip_reason = msg.split("SKIPPED:", 1)[1].strip()
-                        else:
-                            idx = upper.find("SKIPPED")
-                            skip_reason = msg[idx:].strip() if idx != -1 else msg.strip()
-                        break
-
-                    error_message = baseline_errors[0].strip() if baseline_errors else "Benchmark harness reported errors"
-                    if not skip_reason:
-                        skip_reason = check_hardware_limitation(error_message)
+                    error_message = baseline_errors[0].strip()
+                    skip_reason = extract_benchmark_skip_reason(baseline_errors) or check_hardware_limitation(error_message)
                     if skip_reason:
                         logger.warning(f"    WARNING: SKIPPED: {skip_reason}")
                         result_entry["status"] = "skipped"
@@ -7393,21 +7374,8 @@ def _test_chapter_impl(
                     optimized_result = optimized_run.result
                     optimized_errors = list(getattr(optimized_result, "errors", None) or [])
                     if optimized_errors:
-                        skip_reason = None
-                        for msg in optimized_errors:
-                            upper = msg.upper()
-                            if "SKIPPED" not in upper:
-                                continue
-                            if "SKIPPED:" in msg:
-                                skip_reason = msg.split("SKIPPED:", 1)[1].strip()
-                            else:
-                                idx = upper.find("SKIPPED")
-                                skip_reason = msg[idx:].strip() if idx != -1 else msg.strip()
-                            break
-
-                        error_message = optimized_errors[0].strip() if optimized_errors else "Benchmark harness reported errors"
-                        if not skip_reason:
-                            skip_reason = check_hardware_limitation(error_message)
+                        error_message = optimized_errors[0].strip()
+                        skip_reason = extract_benchmark_skip_reason(optimized_errors) or check_hardware_limitation(error_message)
                         if skip_reason:
                             logger.warning(f"    Testing: {opt_name}... SKIPPED: {skip_reason}")
                             result_entry["optimizations"].append({
@@ -7801,9 +7769,6 @@ def _test_chapter_impl(
                             memory_savings_pct = ((baseline_memory.peak_mb - optimized_memory.peak_mb) 
                                                    / baseline_memory.peak_mb) * 100
                             opt_result['memory_savings_pct'] = memory_savings_pct
-                            # Track best memory savings
-                            if memory_savings_pct > result_entry.get('best_memory_savings_pct', 0):
-                                result_entry['best_memory_savings_pct'] = memory_savings_pct
                     
                     if optimized_timing:
                         _record_timing_fields(
@@ -8238,7 +8203,7 @@ def _test_chapter_impl(
                     _update_best_measured_speedup(result_entry)
                     _update_best_measured_memory_savings(result_entry)
                     measured_speedup = _coerce_positive_float(opt_result.get("speedup"))
-                    if opt_result["status"] == "succeeded" and measured_speedup is not None:
+                    if opt_result["status"] == "succeeded" and has_verified_comparison(opt_result) and measured_speedup is not None:
                         speedups.append(measured_speedup)
                     
                 except Exception as e:
@@ -11199,7 +11164,6 @@ def generate_markdown_report(
     bench_root: Optional[Path] = None,
 ) -> None:
     """Generate markdown summary report."""
-    from core.analysis.performance_analyzer import measured_optimizations, qualified_speedup
 
     report_root = _resolve_report_root(bench_root)
     report_dir = output_path.parent
@@ -11397,10 +11361,7 @@ def generate_markdown_report(
                     reason = bench.get('error') or bench.get('skip_reason') or "No qualified optimization measurement."
                     f.write(f"- {reason}\n")
                     recorded_speedup = _coerce_positive_float(bench.get("best_speedup"))
-                    has_evidence = has_verified_comparison(bench) or any(
-                        has_verified_comparison(variant)
-                        for variant in bench.get("optimizations", [])
-                    )
+                    has_evidence = bool(measured_optimizations(bench))
                     if has_evidence and recorded_speedup is not None:
                         f.write(f"- Recorded speedup was {_format_speedup_ratio(recorded_speedup)}.\n")
                 else:
