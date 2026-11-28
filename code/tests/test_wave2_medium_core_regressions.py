@@ -108,7 +108,7 @@ def test_w2_076_unpadded_chapter_prefix_maps_to_zero_padded_targets() -> None:
     assert "| Nvlink Bandwidth Gbs | 725.00 GB/s | 725.00 GB/s | [OK] PASS |" in report
 
 
-def test_w2_077_bytes_per_second_metrics_participate_in_regression_checks(
+def test_w2_077_advisory_throughput_does_not_gate_regressions(
     tmp_path: Path,
 ) -> None:
     assert METRIC_DIRECTIONS["baseline_throughput.bytes_per_s"] == "higher"
@@ -134,7 +134,9 @@ def test_w2_077_bytes_per_second_metrics_participate_in_regression_checks(
     )
 
     assert evaluation is not None
-    assert {item["metric"] for item in evaluation.regressions} == {
+    assert not evaluation.regressed
+    assert not evaluation.regressions
+    assert {item["metric"] for item in evaluation.comparisons if item["status"] == "advisory"} == {
         "baseline_throughput.bytes_per_s",
         "best_optimized_throughput.bytes_per_s",
     }

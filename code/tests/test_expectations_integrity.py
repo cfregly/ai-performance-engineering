@@ -78,8 +78,45 @@ def test_comparison_receipt_before_measured_input_enforcement_is_ineligible() ->
     assert not has_verified_comparison(receipt)
     real_receipts = comparison_receipts()
     assert has_verified_comparison(real_receipts)
+    assert not has_verified_comparison({**real_receipts, "comparison_verification_version": 2})
     for field in ("input_verification", "verification"):
         assert not has_verified_comparison({key: value for key, value in real_receipts.items() if key != field})
+
+
+@pytest.mark.parametrize("version", [None, 2])
+def test_stale_expectations_remain_readable_but_require_current_evidence_to_write(tmp_path, version):
+    store = ExpectationsStore(tmp_path, "b200", accept_regressions=True, allow_mixed_provenance=True)
+    original = ExpectationEntry(
+        example="probe", type="python", optimization_goal="speed",
+        baseline_time_ms=10.0, best_optimized_time_ms=5.0,
+        provenance=RunProvenance("commit", "b200", "none", "2026-11-28T00:00:00Z", 5, 2),
+        comparison_verification_version=version,
+    )
+    rejected = store.update_entry("probe", original)
+    assert rejected.status == "rejected"
+    assert [issue.issue_type for issue in rejected.validation_issues] == ["comparison_evidence_missing"]
+    store.save()
+    assert not store.path.exists()
+
+    store.data["examples"]["probe"] = original.to_dict()
+    store.save(force=True)
+    before = store.path.read_bytes()
+    reopened = ExpectationsStore(tmp_path, "b200", accept_regressions=True, allow_mixed_provenance=True)
+    assert reopened.get_entry("probe").best_speedup == 2.0
+    assert not reopened.get_entry("probe").has_current_comparison
+    original.best_optimized_time_ms = 4.0
+    assert reopened.update_entry("probe", original).status == "rejected"
+    reopened.save()
+    assert reopened.path.read_bytes() == before
+
+
+def test_evaluation_does_not_persist_unverified_metrics_by_default(tmp_path):
+    store = ExpectationsStore(tmp_path, "b200")
+    result = store.evaluate("probe", {"baseline_time_ms": 10.0, "best_optimized_time_ms": 5.0})
+    assert result is not None and not result.updated_metrics
+    assert all(item["status"] == "advisory" for item in result.comparisons)
+    store.save()
+    assert not store.path.exists()
 
 
 def test_native_comparison_requires_both_measured_arms_and_matching_inputs() -> None:
@@ -679,6 +716,7 @@ class TestAtomicProvenanceConsistency:
         )
 
         entry = ExpectationEntry(
+            comparison_verification_version=COMPARISON_VERIFICATION_VERSION,
             example="test_example",
             type="python",
             optimization_goal="speed",
@@ -777,6 +815,7 @@ class TestMixedProvenanceRejection:
 
         # First entry
         entry1 = ExpectationEntry(
+            comparison_verification_version=COMPARISON_VERIFICATION_VERSION,
             example="test",
             type="python",
             optimization_goal="speed",
@@ -789,6 +828,7 @@ class TestMixedProvenanceRejection:
 
         # Second entry with same commit (different timestamp is OK)
         entry2 = ExpectationEntry(
+            comparison_verification_version=COMPARISON_VERIFICATION_VERSION,
             example="test",
             type="python",
             optimization_goal="speed",
@@ -816,6 +856,7 @@ class TestMixedProvenanceRejection:
 
         # First entry
         entry1 = ExpectationEntry(
+            comparison_verification_version=COMPARISON_VERIFICATION_VERSION,
             example="test",
             type="python",
             optimization_goal="speed",
@@ -835,6 +876,7 @@ class TestMixedProvenanceRejection:
 
         # Second entry with different commit
         entry2 = ExpectationEntry(
+            comparison_verification_version=COMPARISON_VERIFICATION_VERSION,
             example="test",
             type="python",
             optimization_goal="speed",
@@ -867,6 +909,7 @@ class TestMixedProvenanceRejection:
         )
 
         baseline_entry = ExpectationEntry(
+            comparison_verification_version=COMPARISON_VERIFICATION_VERSION,
             example="test",
             type="python",
             optimization_goal="speed",
@@ -888,6 +931,7 @@ class TestMixedProvenanceRejection:
         assert result1.status in ("updated", "improved")
 
         refreshed_entry = ExpectationEntry(
+            comparison_verification_version=COMPARISON_VERIFICATION_VERSION,
             example="test",
             type="python",
             optimization_goal="speed",
@@ -926,6 +970,7 @@ class TestExpectationsStore:
         store = ExpectationsStore(tmp_path, "test_hw")
 
         entry = ExpectationEntry(
+            comparison_verification_version=COMPARISON_VERIFICATION_VERSION,
             example="test",
             type="python",
             optimization_goal="speed",
@@ -953,6 +998,7 @@ class TestExpectationsStore:
         store = ExpectationsStore(tmp_path, "test_hw")
 
         entry = ExpectationEntry(
+            comparison_verification_version=COMPARISON_VERIFICATION_VERSION,
             example="test",
             type="python",
             optimization_goal="speed",
@@ -1075,6 +1121,7 @@ class TestExpectationsStore:
         store = ExpectationsStore(tmp_path, "test_hw")
 
         entry = ExpectationEntry(
+            comparison_verification_version=COMPARISON_VERIFICATION_VERSION,
             example="test",
             type="python",
             optimization_goal="speed",
@@ -1149,6 +1196,7 @@ class TestValidationDetectsInconsistencies:
 
         # Create proper entry using update_entry (which computes speedup correctly)
         entry = ExpectationEntry(
+            comparison_verification_version=COMPARISON_VERIFICATION_VERSION,
             example="test",
             type="python",
             optimization_goal="speed",
@@ -1474,7 +1522,7 @@ class TestCustomMetricsSeparation:
             "best_optimization": "opt1",
         }
 
-        store.evaluate("test_entry", metrics, metadata)
+        store.evaluate("test_entry", metrics, metadata, record_historical=True)
         store.save(force=True)
 
         # The timing-based speedup should be preserved
@@ -1521,6 +1569,7 @@ class TestCustomMetricsSeparation:
         )
 
         entry = ExpectationEntry(
+            comparison_verification_version=COMPARISON_VERIFICATION_VERSION,
             example="test",
             type="python",
             optimization_goal="speed",
@@ -1591,6 +1640,7 @@ class TestEdgeCases:
         # Create a valid file
         store = ExpectationsStore(tmp_path, "test_hw")
         entry = ExpectationEntry(
+            comparison_verification_version=COMPARISON_VERIFICATION_VERSION,
             example="good",
             type="python",
             optimization_goal="speed",
@@ -1742,7 +1792,7 @@ class TestEdgeCases:
             "best_optimized_speedup": 5.0,  # WRONG!
         }
 
-        store.evaluate("test_entry", metrics)
+        store.evaluate("test_entry", metrics, record_historical=True)
         store.save(force=True)
 
         # Read back and verify speedup was corrected
@@ -1782,7 +1832,7 @@ class TestEdgeCases:
             "best_optimization_speedup": 999.0,  # WRONG! Should be derived
         }
 
-        store.evaluate("test_entry", metrics, metadata)
+        store.evaluate("test_entry", metrics, metadata, record_historical=True)
         store.save(force=True)
 
         # Metadata speedup should be derived from timing, not the passed value

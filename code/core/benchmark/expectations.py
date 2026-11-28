@@ -59,7 +59,7 @@ UPDATE_EXPECTATIONS_HELP_TEXT = (
 # accept_regressions does accept a dropped throughput metric
 # (tracked_metric_missing) as a deliberate refresh.
 NON_OVERRIDABLE_ISSUE_TYPES: FrozenSet[str] = frozenset(
-    {"timing_outlier_skew", "invalid_timing_percentile", "missing_memory_metrics"}
+    {"timing_outlier_skew", "invalid_timing_percentile", "missing_memory_metrics", "comparison_evidence_missing"}
 )
 INVALID_EVIDENCE_ISSUE_TYPES: FrozenSet[str] = NON_OVERRIDABLE_ISSUE_TYPES | {"tracked_metric_missing"}
 
@@ -482,7 +482,8 @@ class UpdateResult:
 # =============================================================================
 
 
-COMPARISON_VERIFICATION_VERSION = 2
+# Version 3 requires evidence produced after the measured-work and output checks changed.
+COMPARISON_VERIFICATION_VERSION = 3
 
 
 def _is_current_comparison_version(value: Any) -> bool:
@@ -1034,13 +1035,15 @@ class ExpectationsStore:
     def data(self) -> Dict[str, Any]:
         return self._data
 
-    def evaluate(self, example_key: str, metrics: Dict[str, float], metadata: Optional[Dict[str, Any]] = None) -> Optional[ExpectationEvaluation]:
-        """Record or display advisory metrics supplied without comparison evidence.
-
-        INTEGRITY SAFEGUARD: Speedup values are re-derived from timing values
-        before storing to ensure consistency. This prevents stale speedups from
-        being written even if the caller passes incorrect values.
-        """
+    def evaluate(
+        self,
+        example_key: str,
+        metrics: Dict[str, float],
+        metadata: Optional[Dict[str, Any]] = None,
+        *,
+        record_historical: bool = False,
+    ) -> Optional[ExpectationEvaluation]:
+        """Inspect advisory metrics or explicitly import a missing historical entry."""
         if not metrics:
             return None
 
@@ -1059,6 +1062,7 @@ class ExpectationsStore:
         examples = self._data.setdefault("examples", {})
         entry = examples.get(example_key)
         expectation_exists = bool(entry and entry.get("metrics"))
+        import_historical = record_historical and entry is None
 
         if entry is None:
             entry = {
@@ -1067,9 +1071,7 @@ class ExpectationsStore:
                 "metrics": {},
                 "metadata": {},
             }
-            examples[example_key] = entry
-
-        stored_metrics: Dict[str, float] = entry.setdefault("metrics", {})
+        stored_metrics: Dict[str, float] = entry.get("metrics", {})
         comparisons: List[Dict[str, Any]] = []
         updated_metrics: List[str] = []
 
@@ -1080,13 +1082,11 @@ class ExpectationsStore:
             direction = METRIC_DIRECTIONS.get(metric_name)
             expected = stored_metrics.get(metric_name)
             comp = _compare_metric(metric_name, direction, observed, expected)
-            comparisons.append(comp)
-            if expectation_exists:
-                comp["status"] = "advisory"
-            elif comp["status"] == "new":
+            if import_historical and comp["status"] == "new":
                 stored_metrics[metric_name] = observed
-                comp["status"] = "advisory"
                 updated_metrics.append(metric_name)
+            comp["status"] = "advisory"
+            comparisons.append(comp)
 
         # Metrics tracked previously but not emitted in this run
         for metric_name in sorted(stored_metrics.keys()):
@@ -1103,10 +1103,9 @@ class ExpectationsStore:
                 }
                 comparisons.append(comp)
 
-        if not expectation_exists:
-            self._update_metadata(entry, metadata)
-
         if updated_metrics:
+            self._update_metadata(entry, metadata)
+            examples[example_key] = entry
             self._changed = True
 
         return ExpectationEvaluation(
@@ -1125,6 +1124,7 @@ class ExpectationsStore:
         """Atomically update an entry with enforced consistency.
 
         This is the new schema v2 update method that ensures:
+        - Only measurements under the current comparison contract update the file
         - All metrics are updated together (atomic)
         - Speedup is always derived from timing values
         - Timing is never stored when slow outliers dominate its mean
@@ -1148,7 +1148,7 @@ class ExpectationsStore:
         current_reference = previous is not None and _is_current_comparison_version(
             previous.get("comparison_verification_version")
         )
-        existing = previous if current_reference and entry.has_current_comparison else None
+        existing = previous if current_reference else None
 
         goal = (entry.optimization_goal or "speed").strip().lower()
 
@@ -1169,13 +1169,15 @@ class ExpectationsStore:
                 validation_issues=issues + timing_issues,
             )
 
-        if current_reference and not entry.has_current_comparison:
+        if not entry.has_current_comparison:
             return reject(
-                ["Current expectations require a verified comparison."],
+                ["Updating performance expectations requires a verified comparison under the current contract."],
                 [ValidationIssue(
                     example_key=example_key,
                     issue_type="comparison_evidence_missing",
                     message="Current comparison evidence is missing",
+                    stored_value=entry.comparison_verification_version,
+                    expected_value=COMPARISON_VERIFICATION_VERSION,
                 )],
             )
 

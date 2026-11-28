@@ -59,6 +59,7 @@ from core.profiling.profiler_wrapper import (
 )
 from core.utils.chapter_compare_template import get_last_load_error, load_benchmark
 from scripts.full_virtualized_rerun import _build_entry, _write_eligible_expectation
+from tests.comparison_fixtures import comparison_receipts
 
 CODE_ROOT = Path(__file__).resolve().parents[1]
 DECODE_LAB = CODE_ROOT / "labs" / "decode_optimization"
@@ -262,6 +263,11 @@ def test_classify_entry_fails_every_failed_status_regardless_of_speedup(tmp_path
 
 
 def _rerun_entry(bench: dict[str, Any], best_opt: dict[str, Any]) -> ExpectationEntry:
+    best_opt.update(
+        **comparison_receipts(), status="succeeded",
+        speedup=bench["baseline_time_ms"] / best_opt["time_ms"],
+    )
+    bench.update(status="succeeded", optimizations=[best_opt])
     return _build_entry(
         bench=bench,
         best_opt=best_opt,
@@ -572,7 +578,7 @@ def test_provenance_records_and_compares_the_override_argv() -> None:
 def test_override_run_cannot_replace_a_default_run_bar_without_a_mixed_provenance_write(
     tmp_path: Path, version: int | None,
 ) -> None:
-    def entry(argv: list[str] | None) -> ExpectationEntry:
+    def entry(argv: list[str] | None, *, version: int | None = COMPARISON_VERIFICATION_VERSION) -> ExpectationEntry:
         return ExpectationEntry(
             example="flash_sdp",
             type="python",
@@ -584,8 +590,8 @@ def test_override_run_cannot_replace_a_default_run_bar_without_a_mixed_provenanc
         )
 
     store = ExpectationsStore(tmp_path, "b200")
-    assert store.update_entry("flash_sdp", entry(None)).status == "updated"
-    store.save()
+    store.data["examples"]["flash_sdp"] = entry(None, version=version).to_dict()
+    store.save(force=True)
 
     override_argv = ["--baseline-backend", "cudnn", "--optimized-backend", "flash"]
     rejected = ExpectationsStore(tmp_path, "b200", accept_regressions=True).update_entry(
@@ -612,7 +618,7 @@ def test_advisory_expectation_does_not_gate_a_new_measurement_with_the_same_prov
         best_optimized_time_ms=2.0,
         provenance=_provenance(None),
     )
-    assert store.update_entry(entry.example, entry).status == "updated"
+    store.data["examples"][entry.example] = entry.to_dict()
     entry.comparison_verification_version = COMPARISON_VERIFICATION_VERSION
     entry.best_optimized_time_ms = 5.0
     result = store.update_entry(entry.example, entry)

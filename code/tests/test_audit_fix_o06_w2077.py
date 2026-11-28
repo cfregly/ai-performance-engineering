@@ -195,7 +195,9 @@ def _harness_result_entry(baseline_samples: list[float], optimized_samples: list
         percentiles=baseline.percentiles,
         p90_ms=baseline.p90_ms,
     )
-    best_opt: dict = {"file": "optimized_decode.py", "status": "succeeded", "time_ms": optimized.mean_ms}
+    best_opt: dict = {
+        **comparison_receipts(), "file": "optimized_decode.py", "status": "succeeded", "time_ms": optimized.mean_ms,
+    }
     _record_timing_fields(
         best_opt,
         "",
@@ -262,11 +264,13 @@ def test_w2_077_bytes_per_s_regression_fails_the_benchmark_when_timing_is_unchan
 def test_legacy_expectation_is_advisory_until_remeasured(tmp_path: Path) -> None:
     legacy = _entry(10.0, 1.0)
     legacy.comparison_verification_version = None
-    _seed(tmp_path, legacy)
+    historical = _store(tmp_path)
+    historical.data["examples"]["stream_copy"] = legacy.to_dict()
+    historical.save(force=True)
     store = _store(tmp_path, allow_mixed_provenance=False)
     assert store.get_entry("stream_copy").best_speedup == 10.0
 
-    current = _entry(10.0, 5.0, bytes_per_iteration=2.4e9, git_commit="new-base")
+    current = _entry(10.0, 5.0, bytes_per_iteration=2.4e9)
     update_result, payload = _write(store, current)
     assert _expectation_rejection_status(update_result) is None
     assert update_result.status == "updated"
@@ -275,7 +279,7 @@ def test_legacy_expectation_is_advisory_until_remeasured(tmp_path: Path) -> None
     store.save()
 
     reopened = _store(tmp_path, allow_mixed_provenance=False)
-    regressed, _ = _write(reopened, _entry(10.0, 9.0, bytes_per_iteration=2.4e9, git_commit="new-base"))
+    regressed, _ = _write(reopened, _entry(10.0, 9.0, bytes_per_iteration=2.4e9))
     assert _expectation_rejection_status(regressed) == "failed_regression"
 
 

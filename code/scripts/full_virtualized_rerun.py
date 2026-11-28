@@ -19,6 +19,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from core.analysis.performance_analyzer import measured_optimizations
 from core.benchmark.expectations import (
     ABSOLUTE_TOLERANCE,
     RELATIVE_TOLERANCE,
@@ -26,6 +27,8 @@ from core.benchmark.expectations import (
     ExpectationsStore,
     RunProvenance,
     detect_expectation_key,
+    has_verified_comparison,
+    select_best_optimization,
 )
 from core.benchmark.informational_benchmarks import is_informational_example
 from core.discovery import chapter_slug, discover_all_chapters, discover_benchmarks, get_bench_roots
@@ -703,21 +706,9 @@ def _load_manifest_record(manifest_path: Path, target: str, best_file: Optional[
 
 
 def _best_optimization(bench: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    optimizations = [opt for opt in (bench.get("optimizations") or []) if opt.get("status") == "succeeded"]
-    if not optimizations:
-        return None
-    goal = str(bench.get("optimization_goal") or "speed").strip().lower()
-    if goal == "memory":
-        baseline_memory = bench.get("baseline_memory_mb")
-
-        def _memory_score(opt: Dict[str, Any]) -> float:
-            optimized_memory = opt.get("memory_mb")
-            if baseline_memory is None or optimized_memory in (None, 0):
-                return float("-inf")
-            return float(baseline_memory) / float(optimized_memory)
-
-        return max(optimizations, key=_memory_score)
-    return max(optimizations, key=lambda opt: float(opt.get("speedup") or 0.0))
+    return select_best_optimization(
+        measured_optimizations(bench), goal=str(bench.get("optimization_goal") or "speed")
+    )
 
 
 def _build_entry(
@@ -768,6 +759,9 @@ def _build_entry(
         best_optimization_name=best_opt.get("technique") or best_opt.get("file"),
         best_optimization_file=best_opt.get("file"),
         best_optimization_technique=best_opt.get("technique"),
+        comparison_verification_version=(
+            best_opt["comparison_verification_version"] if has_verified_comparison(best_opt) else None
+        ),
     )
 
 
@@ -819,7 +813,6 @@ def _write_eligible_expectation(
         allow_mixed_provenance=True,
     )
     example_key = _expectation_example_key(bench)
-    existing_entry = store.get_entry(example_key)
     new_score = _score(entry)
     details: Dict[str, Any] = {
         "expectation_path": str(store.path),
@@ -831,8 +824,33 @@ def _write_eligible_expectation(
     if not allow_portable_expectations_update:
         reasons.append("portable_expectation_write_not_allowed")
         return "queued", reasons, details
+    best_opt = _best_optimization(bench)
+    preview = bench.get("expectation")
+    if (
+        bench.get("status") != "succeeded"
+        or bench.get("required_profiler_failures")
+        or (isinstance(preview, dict) and preview.get("required_profiler_failures"))
+        or best_opt is None
+        or not entry.has_current_comparison
+    ):
+        return "queued", ["missing_current_comparison_evidence"], details
+    if (
+        entry.example != bench["example"]
+        or entry.type != bench["type"]
+        or entry.provenance.hardware_key != hardware_key
+        or entry.optimization_goal != str(bench.get("optimization_goal") or "speed")
+        or entry.baseline_time_ms != bench.get("baseline_time_ms")
+        or entry.best_optimized_time_ms != best_opt.get("time_ms")
+        or entry.best_optimization_file != best_opt.get("file")
+        or entry.baseline_memory_mb != bench.get("baseline_memory_mb")
+        or entry.best_optimized_memory_mb != best_opt.get("memory_mb")
+    ):
+        return "queued", ["expectation_measurement_mismatch"], details
+    existing_entry = store.get_entry(example_key)
     if existing_entry is None:
         reasons.append("missing_expectation")
+    elif not existing_entry.has_current_comparison:
+        reasons.append("advisory_expectation")
     else:
         old_score = _score(existing_entry)
         tol = _relative_tolerance(old_score)
@@ -1259,7 +1277,7 @@ def _run_target(
             bench_extra["missing_identity_fields"] = missing_identity_fields
         best_opt = _best_optimization(bench)
         if best_opt is None:
-            bench_reasons.append("missing_successful_optimization")
+            bench_reasons.append("missing_verified_optimization")
 
         if best_opt is not None and not bench_reasons:
             baseline_record, optimized_record = _load_manifest_record(

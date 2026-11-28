@@ -18,6 +18,7 @@ from typing import Any
 import pytest
 
 import scripts.full_virtualized_rerun as rerun
+from tests.comparison_fixtures import comparison_receipts
 
 TARGET_A = "ch01:performance"
 TARGET_B = "ch02:memory_transfer"
@@ -382,6 +383,7 @@ def _succeeded_bench(**identity: str) -> dict[str, Any]:
         "baseline_time_ms": 2.0,
         "optimizations": [
             {
+                **comparison_receipts(),
                 "status": "succeeded",
                 "speedup": 2.0,
                 "time_ms": 1.0,
