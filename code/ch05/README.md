@@ -44,7 +44,8 @@ The expected evidence is:
 python -m ch05.compare
 python -m cli.aisp bench list-targets --chapter ch05
 python -m cli.aisp bench run --targets ch05 --profile minimal
-python -m ch05.gds_cufile_minimal /tmp/gds_test_file.bin 1073741824 --generate
+python -m ch05.gpudirect_storage_example
+python -m ch05.gds_cufile_minimal /tmp/gds_test_file.bin 1048576 --generate
 ```
 
 ## Learning Goals
@@ -61,7 +62,8 @@ python -m ch05.gds_cufile_minimal /tmp/gds_test_file.bin 1073741824 --generate
 | `baseline_ai.py`, `optimized_ai.py`, `storage_io_optimization.py` | LLM-style token pipelines showcasing overlapping compute with streaming reads and prefetch. `ai` is kept as an informational overlap/control demo. |
 | `baseline_host_staged_reduction.py`, `optimized_host_staged_reduction.py` | Single-GPU host-staged reduction vs on-device reduction. |
 | `baseline_distributed_multigpu.py`, `optimized_distributed_multigpu.py` | Actual multi-GPU reduction baseline (CPU staging) vs GPU-side reduce_add. |
-| `gds_cufile_minimal.py`, `gpudirect_storage_example.py` | GPUDirect Storage utilities that verify real cuFile/GDS capability; unsupported hosts fail fast with `SKIPPED:` instead of publishing host-staged fallback throughput. |
+| `gds_cufile_minimal.py` | GPUDirect Storage capability probe for the selected mount. |
+| `gpudirect_storage_example.py` | In-memory data loader with verified access order, CUDA transfers, and worker and prefetch controls. |
 | `compare.py`, `requirements.txt`, `expectations_{hardware_key}.json` | Harness entrypoint plus expectation baselines for spotting regressions. |
 
 ## Running the Benchmarks
@@ -77,7 +79,8 @@ python -m cli.aisp bench run --targets ch05 --profile minimal
 
 ## Validation Checklist
 - `python baseline_storage_cpu.py --inspect` exposes CPU wait time > GPU time; `optimized_storage_cpu.py` reverses the ratio with >=80% GPU utilization.
-- `python -m ch05.gds_cufile_minimal /tmp/gds_test_file.bin 1073741824 --generate` now acts as a strict capability probe: it either confirms usable cuFile/GDS support or exits with `SKIPPED:`.
+- `python -m ch05.gpudirect_storage_example` uses the same tensors for both access orders and checks every measured row and label.
+- `python -m ch05.gds_cufile_minimal /tmp/gds_test_file.bin 1048576 --generate` checks the selected mount and reports `SKIPPED:` when direct GDS is unavailable.
 - `python -m ch05.compare` remains useful for inspecting the `ai` overlap/control demo, but canonical chapter claims should come from `vectorization` and `storage_cpu`.
 
 ## Notes

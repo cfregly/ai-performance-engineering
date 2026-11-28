@@ -7229,8 +7229,9 @@ def test_ch02_and_ch05_host_elapsed_timing_uses_monotonic_clock() -> None:
     assert "self.end_time = time.perf_counter()" in monitor_section
     assert "start_time = time.perf_counter()" in dataloader_section
     assert "end_time = time.perf_counter()" in dataloader_section
-    assert "sequential_time = time.perf_counter() - start_time" in access_demo_section
-    assert "random_time = time.perf_counter() - start_time" in access_demo_section
+    assert "source=sequential" in access_demo_section
+    assert "metrics[\"samples_per_second\"]" in access_demo_section
+    assert "time.perf_counter()" not in access_demo_section
     assert "time.time()" not in monitor_section
     assert "time.time()" not in dataloader_section
     assert "time.time()" not in access_demo_section
