@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <vector>
+#include "../core/common/headers/cuda_capture.cuh"
 #include "../core/common/headers/cuda_verify.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
@@ -109,8 +110,16 @@ int main() {
     float ms = 0.0f;
     CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
     
-    std::printf("Optimized (CUDA graph static path): %.2f ms (%.3f ms/iter)\n", ms, ms / ITERS);
-    std::printf("Note: Fixed path, no dynamic branching\n");
+    std::printf("Optimized (CUDA graph static path): %.2f ms (%.6f ms/iter)\n", ms, ms / ITERS);
+    std::printf("Fixed expensive path replay\n");
+
+
+    if (aisp_capture::enabled()) {
+        const auto shape = std::to_string(N);
+        aisp_capture::write_host_tensor("input", "x", "float32", shape.c_str(), h_data.data(), bytes);
+        aisp_capture::copy_device_tensor_to_host_and_write(
+            "output", "y", "float32", shape.c_str(), h_data.data(), d_data, bytes);
+    }
 
 #ifdef VERIFY
     CUDA_CHECK(cudaMemcpy(h_data.data(), d_data, bytes, cudaMemcpyDeviceToHost));
@@ -120,13 +129,6 @@ int main() {
     }
     VERIFY_PRINT_CHECKSUM(static_cast<float>(checksum));
 #endif
-    
-    if (is_sm10x || is_sm12x) {
-        std::printf("\n✅ Blackwell Optimizations:\n");
-        std::printf("  • Hardware support for conditional execution\n");
-        std::printf("  • Reduced kernel launch overhead in graphs\n");
-        std::printf("  • Better overlap with memory operations\n");
-    }
     
     CUDA_CHECK(cudaGraphExecDestroy(graph_exec_static));
     CUDA_CHECK(cudaGraphDestroy(graph_static));

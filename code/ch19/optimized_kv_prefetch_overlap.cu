@@ -2,7 +2,8 @@
 #include <cuda_runtime.h>
 #include <cmath>
 #include <cstdio>
-#include <vector>
+#include "../core/common/headers/cuda_capture.cuh"
+#include "../core/common/headers/cuda_helpers.cuh"
 #include "../core/common/headers/cuda_verify.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
@@ -19,11 +20,12 @@ __global__ void forward_kernel(float* kv, int elems) {
 void run_optimized(int iterations) {
     const int elems_per_chunk = KV_BYTES / sizeof(float);
 
+    const size_t elements = static_cast<size_t>(iterations) * elems_per_chunk;
     float* host_in = nullptr;
     float* host_out = nullptr;
-    cudaMallocHost(&host_in, iterations * elems_per_chunk * sizeof(float));
-    cudaMallocHost(&host_out, iterations * elems_per_chunk * sizeof(float));
-    for (size_t i = 0; i < static_cast<size_t>(iterations) * elems_per_chunk; ++i) {
+    CUDA_CHECK(cudaMallocHost(&host_in, elements * sizeof(float)));
+    CUDA_CHECK(cudaMallocHost(&host_out, elements * sizeof(float)));
+    for (size_t i = 0; i < elements; ++i) {
         NVTX_RANGE("setup");
         host_in[i] = static_cast<float>((i % 17) * 0.5f);
     }
@@ -31,16 +33,21 @@ void run_optimized(int iterations) {
     constexpr int kStreams = 2;
     cudaStream_t compute_streams[kStreams];
     float* device_slots[kStreams];
+    cudaEvent_t done[kStreams];
     for (int i = 0; i < kStreams; ++i) {
         NVTX_RANGE("setup");
-        cudaStreamCreateWithFlags(&compute_streams[i], cudaStreamNonBlocking);
-        cudaMalloc(&device_slots[i], KV_BYTES);
+        CUDA_CHECK(cudaStreamCreateWithFlags(&compute_streams[i], cudaStreamNonBlocking));
+        CUDA_CHECK(cudaMalloc(&device_slots[i], KV_BYTES));
+        CUDA_CHECK(cudaEventCreateWithFlags(&done[i], cudaEventDisableTiming));
     }
 
     cudaEvent_t start, stop;
-    cudaEventCreate(&start);
-    cudaEventCreate(&stop);
-    cudaEventRecord(start);
+    CUDA_CHECK(cudaEventCreate(&start));
+    CUDA_CHECK(cudaEventCreate(&stop));
+    CUDA_CHECK(cudaEventRecord(start));
+    for (auto stream : compute_streams) {
+        CUDA_CHECK(cudaStreamWaitEvent(stream, start, 0));
+    }
 
     for (int it = 0; it < iterations; ++it) {
         NVTX_RANGE("transfer_async:h2d");
@@ -50,40 +57,48 @@ void run_optimized(int iterations) {
         const float* src = host_in + static_cast<size_t>(it) * elems_per_chunk;
         float* dst = host_out + static_cast<size_t>(it) * elems_per_chunk;
 
-        cudaMemcpyAsync(device_slot, src, KV_BYTES, cudaMemcpyHostToDevice, st);
+        CUDA_CHECK(cudaMemcpyAsync(device_slot, src, KV_BYTES, cudaMemcpyHostToDevice, st));
         forward_kernel<<<(elems_per_chunk + 255) / 256, 256, 0, st>>>(device_slot, elems_per_chunk);
-        cudaMemcpyAsync(dst, device_slot, KV_BYTES, cudaMemcpyDeviceToHost, st);
+        CUDA_CHECK_LAST_ERROR();
+        CUDA_CHECK(cudaMemcpyAsync(dst, device_slot, KV_BYTES, cudaMemcpyDeviceToHost, st));
     }
 
     for (int i = 0; i < kStreams; ++i) {
-        NVTX_RANGE("iteration");
-        cudaStreamSynchronize(compute_streams[i]);
+        CUDA_CHECK(cudaEventRecord(done[i], compute_streams[i]));
+        CUDA_CHECK(cudaStreamWaitEvent(nullptr, done[i], 0));
     }
 
-    cudaEventRecord(stop);
-    cudaEventSynchronize(stop);
+    CUDA_CHECK(cudaEventRecord(stop));
+    CUDA_CHECK(cudaEventSynchronize(stop));
 
     float ms = 0.0f;
-    cudaEventElapsedTime(&ms, start, stop);
-    printf("optimized_kv_prefetch_overlap: %d iters, %.3f ms\n", iterations, ms);
+    CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
+    printf("optimized_kv_prefetch_overlap: %d chunks, %.6f ms\n", iterations, ms);
+
+    if (aisp_capture::enabled()) {
+        const auto shape = aisp_capture::shape_2d(iterations, elems_per_chunk);
+        aisp_capture::write_host_tensor("input", "x", "float32", shape.c_str(), host_in, elements * sizeof(float));
+        aisp_capture::write_host_tensor("output", "y", "float32", shape.c_str(), host_out, elements * sizeof(float));
+    }
 
 #ifdef VERIFY
     double checksum = 0.0;
-    for (size_t i = 0; i < static_cast<size_t>(iterations) * elems_per_chunk; ++i) {
+    for (size_t i = 0; i < elements; ++i) {
         checksum += std::abs(host_out[i]);
     }
     VERIFY_PRINT_CHECKSUM(static_cast<float>(checksum));
 #endif
 
-    cudaEventDestroy(start);
-    cudaEventDestroy(stop);
+    CUDA_CHECK(cudaEventDestroy(start));
+    CUDA_CHECK(cudaEventDestroy(stop));
     for (int i = 0; i < kStreams; ++i) {
         NVTX_RANGE("cleanup");
-        cudaStreamDestroy(compute_streams[i]);
-        cudaFree(device_slots[i]);
+        CUDA_CHECK(cudaEventDestroy(done[i]));
+        CUDA_CHECK(cudaStreamDestroy(compute_streams[i]));
+        CUDA_CHECK(cudaFree(device_slots[i]));
     }
-    cudaFreeHost(host_in);
-    cudaFreeHost(host_out);
+    CUDA_CHECK(cudaFreeHost(host_in));
+    CUDA_CHECK(cudaFreeHost(host_out));
 }
 }  // namespace
 

@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "dynamic_segments_common.cuh"
+#include "../core/common/headers/cuda_capture.cuh"
 #include "../core/common/headers/cuda_verify.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
@@ -91,7 +92,16 @@ int main() {
     CUDA_CHECK(cudaEventElapsedTime(&elapsed_ms, start, stop));
     std::printf("Dynamic baseline (host launches): %.3f ms\n", elapsed_ms / kIters);
 
+    const auto capture_shape = std::to_string(kElements);
+    if (aisp_capture::enabled()) {
+        static_assert(sizeof(Segment) == 12);
+        const auto segment_shape = aisp_capture::shape_2d(segments.size(), sizeof(Segment));
+        aisp_capture::write_host_tensor("input", "x", "float32", capture_shape.c_str(), h_data.data(), bytes);
+        aisp_capture::write_host_tensor("input", "segments", "uint8", segment_shape.c_str(),
+                                       segments.data(), segments.size() * sizeof(Segment));
+    }
     CUDA_CHECK(cudaMemcpy(h_data.data(), d_data, h_data.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    aisp_capture::write_host_tensor("output", "y", "float32", capture_shape.c_str(), h_data.data(), bytes);
     double checksum = 0.0;
     for (float v : h_data) {
         NVTX_RANGE("verify");

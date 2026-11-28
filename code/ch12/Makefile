@@ -103,3 +103,13 @@ clean:
 
 # Rebuild both graph variants when their workload/reference changes.
 baseline_cuda_graphs$(SUFFIX) baseline_cuda_graphs_verify$(SUFFIX) optimized_cuda_graphs$(SUFFIX) optimized_cuda_graphs_verify$(SUFFIX): cuda_graphs_workload.cuh
+
+# Rebuild the benchmark binaries when their native capture contract changes.
+baseline_cuda_graphs_conditional_enhanced$(SUFFIX) baseline_cuda_graphs_conditional_enhanced_verify$(SUFFIX): ../core/common/headers/cuda_capture.cuh
+optimized_cuda_graphs_conditional_enhanced$(SUFFIX) optimized_cuda_graphs_conditional_enhanced_verify$(SUFFIX): ../core/common/headers/cuda_capture.cuh
+baseline_dynamic_parallelism_host$(SUFFIX) baseline_dynamic_parallelism_host_verify$(SUFFIX): ../core/common/headers/cuda_capture.cuh helper_baseline_dynamic_parallelism.cu dynamic_segments_common.cuh
+optimized_dynamic_parallelism_host$(SUFFIX) optimized_dynamic_parallelism_host_verify$(SUFFIX): ../core/common/headers/cuda_capture.cuh helper_optimized_dynamic_parallelism.cu dynamic_segments_common.cuh
+baseline_uneven_partition$(SUFFIX) baseline_uneven_partition_verify$(SUFFIX): ../core/common/headers/cuda_capture.cuh uneven_partition_common.cuh
+optimized_uneven_partition$(SUFFIX) optimized_uneven_partition_verify$(SUFFIX): ../core/common/headers/cuda_capture.cuh uneven_partition_common.cuh
+baseline_uneven_static$(SUFFIX) baseline_uneven_static_verify$(SUFFIX): ../core/common/headers/cuda_capture.cuh baseline_uneven_partition.cu uneven_partition_common.cuh
+optimized_uneven_static$(SUFFIX) optimized_uneven_static_verify$(SUFFIX): ../core/common/headers/cuda_capture.cuh optimized_uneven_partition.cu uneven_partition_common.cuh

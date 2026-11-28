@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <vector>
+#include "../core/common/headers/cuda_capture.cuh"
 #include "../core/common/headers/cuda_verify.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
@@ -76,7 +77,9 @@ int main() {
     CUDA_CHECK(cudaEventCreate(&start));
     CUDA_CHECK(cudaEventCreate(&stop));
     
-    // Baseline: host-side conditional dispatch with D2H synchronization
+    // The input and expensive transform keep the predicate true.
+    // Check that specialization is valid for every measured dispatch.
+    bool stayed_on_expensive_path = true;
     CUDA_CHECK(cudaEventRecord(start));
     for (int i = 0; i < ITERS; ++i) {
         NVTX_RANGE("transfer_sync:d2h");
@@ -88,17 +91,31 @@ int main() {
         if (h_condition) {
             expensive_kernel<<<grid, block>>>(d_data, N, 1.01f);
         } else {
+            stayed_on_expensive_path = false;
             cheap_kernel<<<grid, block>>>(d_data, N, 0.99f);
         }
     }
     CUDA_CHECK(cudaEventRecord(stop));
     CUDA_CHECK(cudaDeviceSynchronize());
     
+    if (!stayed_on_expensive_path) {
+        std::fprintf(stderr, "Input left the graph specialization\n");
+        return EXIT_FAILURE;
+    }
+
     float ms = 0.0f;
     CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
     
-    std::printf("Baseline (individual kernel launches): %.2f ms (%.3f ms/iter)\n", ms, ms / ITERS);
+    std::printf("Baseline (individual kernel launches): %.2f ms (%.6f ms/iter)\n", ms, ms / ITERS);
     std::printf("Note: Comparing kernel launch overhead vs CUDA graph replay\n");
+
+
+    if (aisp_capture::enabled()) {
+        const auto shape = std::to_string(N);
+        aisp_capture::write_host_tensor("input", "x", "float32", shape.c_str(), h_data.data(), bytes);
+        aisp_capture::copy_device_tensor_to_host_and_write(
+            "output", "y", "float32", shape.c_str(), h_data.data(), d_data, bytes);
+    }
 
 #ifdef VERIFY
     CUDA_CHECK(cudaMemcpy(h_data.data(), d_data, bytes, cudaMemcpyDeviceToHost));

@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "uneven_partition_common.cuh"
+#include "../core/common/headers/cuda_capture.cuh"
 #include "../core/common/headers/cuda_verify.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
@@ -107,6 +108,15 @@ int main() {
     std::printf("Uneven optimized (device work stealing): %.3f ms\n", elapsed_ms / iters);
 
     CUDA_CHECK(cudaMemcpy(h_out.data(), d_out, elems * sizeof(float), cudaMemcpyDeviceToHost));
+    if (aisp_capture::enabled()) {
+        static_assert(sizeof(UnevenSegment) == 2 * sizeof(int));
+        const auto shape = std::to_string(elems);
+        const auto segment_shape = aisp_capture::shape_2d(segments.size(), 2);
+        aisp_capture::write_host_tensor("input", "x", "float32", shape.c_str(), h_in.data(), elems * sizeof(float));
+        aisp_capture::write_host_tensor("input", "segments", "int32", segment_shape.c_str(),
+                                       segments.data(), segments.size() * sizeof(UnevenSegment));
+        aisp_capture::write_host_tensor("output", "y", "float32", shape.c_str(), h_out.data(), elems * sizeof(float));
+    }
     double max_err = 0.0;
 #ifdef VERIFY
     double checksum = 0.0;

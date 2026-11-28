@@ -6,7 +6,11 @@ from typing import Optional
 from pathlib import Path
 
 from core.harness.benchmark_harness import BaseBenchmark
-from core.benchmark.cuda_binary_benchmark import CudaBinaryBenchmark
+from core.benchmark.cuda_binary_benchmark import (
+    CudaBinaryBenchmark,
+    NativeCaptureSpec,
+    NativeTensorCaptureSpec,
+)
 
 
 class BaselineKvPrefetchOverlapBenchmark(CudaBinaryBenchmark):
@@ -14,6 +18,9 @@ class BaselineKvPrefetchOverlapBenchmark(CudaBinaryBenchmark):
 
     def __init__(self) -> None:
         chapter_dir = Path(__file__).parent
+        chunk_bytes = 2 << 20
+        chunks = 16
+        shape = (chunks, chunk_bytes // 4)
         super().__init__(
             chapter_dir=chapter_dir,
             binary_name="baseline_kv_prefetch_overlap",
@@ -22,10 +29,19 @@ class BaselineKvPrefetchOverlapBenchmark(CudaBinaryBenchmark):
             warmup=5,
             timeout_seconds=180,
             workload_params={
-                "KV_BYTES": 2,
-                "dtype": 'float32',
-                "batch_size": 1,
+                "chunk_bytes": chunk_bytes,
+                "chunks": chunks,
+                "dtype": "float32",
             },
+            capture_spec=NativeCaptureSpec(
+                inputs=(NativeTensorCaptureSpec("x", "float32", shape),),
+                outputs=(NativeTensorCaptureSpec("y", "float32", shape),),
+            ),
+        )
+        self.register_workload_metadata(
+            bytes_per_iteration=float(2 * chunks * chunk_bytes),
+            custom_units_per_iteration=float(chunks),
+            custom_unit_name="chunks",
         )
 
     def get_custom_metrics(self) -> Optional[dict]:

@@ -6,6 +6,7 @@
 #include <cfloat>
 #include <cstdlib>
 #include <cstdio>
+#include "../core/common/headers/cuda_capture.cuh"
 #include "../core/common/headers/cuda_verify.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
@@ -141,6 +142,12 @@ int main() {
     CUDA_CHECK(cudaMemcpy(h_out, d_out, N * sizeof(float), cudaMemcpyDeviceToHost));
     std::printf("Launch-bounds baseline kernel time: %.6f ms\n", ms / kTimedKernelRepeats);
     std::printf("First output: %.4f\n", h_out[0]);
+
+    if (aisp_capture::enabled()) {
+        const auto shape = std::to_string(N);
+        aisp_capture::write_host_tensor("input", "x", "float32", shape.c_str(), h_in, N * sizeof(float));
+        aisp_capture::write_host_tensor("output", "y", "float32", shape.c_str(), h_out, N * sizeof(float));
+    }
 
 #ifdef VERIFY
     double checksum = 0.0;

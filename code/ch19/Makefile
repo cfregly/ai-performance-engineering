@@ -73,3 +73,7 @@ profile-all: profile-nsys profile-ncu profile-hta
 clean:
 	rm -f *_sm100 *_sm103 *_sm120 *_sm121 *_sm122 *_sm123 *.o *.so *.a
 	rm -f nsys_* ncu_* hta_* perf_* comprehensive_*
+
+# Rebuild the benchmark binaries when their native capture contract changes.
+baseline_kv_prefetch_overlap$(SUFFIX) baseline_kv_prefetch_overlap_verify$(SUFFIX): ../core/common/headers/cuda_capture.cuh ../core/common/headers/cuda_helpers.cuh
+optimized_kv_prefetch_overlap$(SUFFIX) optimized_kv_prefetch_overlap_verify$(SUFFIX): ../core/common/headers/cuda_capture.cuh ../core/common/headers/cuda_helpers.cuh

@@ -108,3 +108,7 @@ profile-all: all
 clean:
 	rm -f *_sm100 *_sm103 *_sm120 *_sm121 *_sm122 *_sm123 *.o *.so *.a
 	rm -f nsys_profile_* ncu_profile_* hta_profile_* perf.data_* comprehensive_*
+
+# Rebuild the benchmark binaries when their native capture contract changes.
+baseline_launch_bounds_cuda$(SUFFIX) baseline_launch_bounds_cuda_verify$(SUFFIX): ../core/common/headers/cuda_capture.cuh
+optimized_launch_bounds_cuda$(SUFFIX) optimized_launch_bounds_cuda_verify$(SUFFIX): ../core/common/headers/cuda_capture.cuh
