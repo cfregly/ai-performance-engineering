@@ -126,17 +126,7 @@ def test_kv_standard_uses_host_seq_lengths_and_full_written_verification_region(
             assert 'metrics["compression_ratio"] = 2.0 / self.bytes_per_element' in finalize_source
 
 
-def _prepare_cpu_verification_metadata(
-    bench: BaselineKVStandard | OptimizedKVFP8Compressed,
-) -> None:
-    bench._batch_size_tensor = torch.tensor([bench.batch_size], dtype=torch.int64)
-    bench.seq_lengths = torch.full(
-        (bench.batch_size,), bench.num_decode_steps, dtype=torch.int64
-    )
-    bench._seq_lengths_payload = torch.empty_like(bench.seq_lengths)
-
-
-def test_baseline_verification_payload_covers_only_the_full_written_region_on_cpu() -> None:
+def test_baseline_verification_output_covers_only_the_full_written_region_on_cpu() -> None:
     bench = BaselineKVStandard(
         batch_size=2,
         num_layers=4,
@@ -155,11 +145,9 @@ def test_baseline_verification_payload_covers_only_the_full_written_region_on_cp
     expected = expected.reshape(expected_shape).to(torch.bfloat16)
     bench.kv_cache[:, :3, :, :, :4, :].copy_(expected)
     bench.output = bench._written_cache_view()
-    _prepare_cpu_verification_metadata(bench)
 
     assert bench._verify_output_buffer is None
-    bench.capture_verification_payload()
-    output = bench.get_verify_output()
+    output = bench._build_verification_output()
 
     assert output.shape == expected_shape
     assert output.dtype == torch.float32
@@ -194,14 +182,12 @@ def test_optimized_verification_dequantizes_the_full_written_region_on_cpu() -> 
         [[4, 5, 8, 10], [5, 8, 10, 16], [8, 10, 16, 20]], dtype=torch.float32
     )
     bench.output = bench._written_cache_view()
-    _prepare_cpu_verification_metadata(bench)
 
     expected = quantized.clone()
     expected[:, :, 0].div_(bench.k_scales[:3, :4].view(1, 3, 1, 4, 1))
     expected[:, :, 1].div_(bench.v_scales[:3, :4].view(1, 3, 1, 4, 1))
     assert bench._verify_output_buffer is None
-    bench.capture_verification_payload()
-    output = bench.get_verify_output()
+    output = bench._build_verification_output()
 
     assert output.shape == expected_shape
     assert output.dtype == torch.float32

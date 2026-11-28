@@ -21,7 +21,10 @@ from core.harness.benchmark_harness import (
     BenchmarkMode,
 )
 from core.utils.logger import get_logger
-from labs.kv_optimization.verification import FP8_KV_OUTPUT_TOLERANCE
+from labs.kv_optimization.verification import (
+    FP8_KV_OUTPUT_TOLERANCE,
+    require_finite_written_output,
+)
 
 logger = get_logger(__name__)
 
@@ -385,7 +388,19 @@ class OptimizedKVFP8Compressed(VerificationPayloadMixin, BaseBenchmark):
         return self.kv_cache[
             :, self._active_layer_slice, :, :, : self.num_decode_steps, :
         ]
-    
+
+    def prepare_timed_iteration(self) -> None:
+        if self._output_view is None:
+            raise RuntimeError("setup() must initialize the written cache view")
+        self._output_view.zero_()
+        self.k_scales[
+            self._active_layer_slice, : self.num_decode_steps
+        ].fill_(float("nan"))
+        self.v_scales[
+            self._active_layer_slice, : self.num_decode_steps
+        ].fill_(float("nan"))
+        self._synchronize()
+
     def benchmark_fn(self) -> None:
         """Benchmark compressed KV cache."""
         if self._generated_k_steps is None or self._generated_v_steps is None:
@@ -446,15 +461,20 @@ class OptimizedKVFP8Compressed(VerificationPayloadMixin, BaseBenchmark):
             v_scales,
             out=self._verify_output_buffer[:, :, 1],
         )
+        require_finite_written_output(self._verify_output_buffer)
         return self._verify_output_buffer
 
     def capture_verification_payload(self) -> None:
         self.finalize_iteration_metrics()
         if self._batch_size_tensor is None or self._seq_lengths_payload is None:
-            raise RuntimeError("setup() must initialize verification metadata tensors")
+            raise RuntimeError("setup() must initialize verification metadata")
+        if self._generated_k_steps is None or self._generated_v_steps is None:
+            raise RuntimeError("setup() must initialize the live K/V corpus")
         self._seq_lengths_payload.copy_(self.seq_lengths)
         self._set_verification_payload(
             inputs={
+                "k_steps": self._generated_k_steps,
+                "v_steps": self._generated_v_steps,
                 "batch_size": self._batch_size_tensor,
                 "seq_lengths": self._seq_lengths_payload,
             },
