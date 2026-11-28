@@ -36,13 +36,20 @@ def _call_registered_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any
     return response["result"]
 
 
-def _benchmark_row(name: str, speedup: float, status: str = "succeeded") -> dict[str, Any]:
+def _benchmark_row(
+    name: str, speedup: float, status: str = "succeeded", *, comparison_verified: bool = True
+) -> dict[str, Any]:
     return {
         "example": name,
         "status": status,
         "baseline_time_ms": 10.0,
         "best_speedup": speedup,
-        "optimizations": [{"status": status, "time_ms": 10.0 / speedup, "speedup": speedup}],
+        "optimizations": [{
+            "status": "succeeded" if comparison_verified else "failed_verification",
+            "time_ms": 10.0 / speedup,
+            "speedup": speedup,
+            "comparison_verified": comparison_verified,
+        }],
     }
 
 
@@ -321,7 +328,15 @@ def test_mcp_exports_legacy_speedup_with_unavailable_baseline(
                 "results": [
                     {
                         "chapter": "ch_test",
-                        "benchmarks": [{"example": "legacy_case", "best_speedup": 1.2}],
+                        "benchmarks": [
+                            {
+                                "example": "legacy_case",
+                                "best_speedup": 1.2,
+                                "input_verification": {"passed": True},
+                                "verification": {"passed": True},
+                            },
+                            {"example": "unverified_legacy", "best_speedup": 70.0},
+                        ],
                     }
                 ]
             }
@@ -333,12 +348,16 @@ def test_mcp_exports_legacy_speedup_with_unavailable_baseline(
     result = _call_registered_tool("benchmark_export", arguments)
 
     assert result["isError"] is False
-    assert expected_row in output.read_text(encoding="utf-8")
+    content = output.read_text(encoding="utf-8")
+    assert expected_row in content
+    assert "unverified_legacy" not in content
 
     triage = _call_registered_tool("benchmark_triage", {"data_file": str(data)})
     assert triage["isError"] is False
     payload = json.loads(triage["content"][0]["text"])["result"]
-    assert payload["improvements"][0]["baseline_ms"] is None
+    (improvement,) = payload["improvements"]
+    assert improvement["benchmark"] == "ch_test:legacy_case"
+    assert improvement["baseline_ms"] is None
     assert not any(item["tool"] == "profile_nsys" for item in payload["recommended_tools"])
 
 
@@ -354,7 +373,7 @@ def test_mcp_text_exports_show_newer_rejected_attempt(
         latest,
         "later",
         "2026-03-02T00:00:00Z",
-        _benchmark_row("test_case", 99.0, "failed_verification"),
+        _benchmark_row("test_case", 99.0, "failed_verification", comparison_verified=False),
     )
 
     csv_path = tmp_path / "export.csv"
@@ -484,8 +503,15 @@ def test_benchmark_compare_keeps_public_missing_and_malformed_file_errors(
     assert error["error_type"] == "value_error"
 
 
+@pytest.mark.parametrize(
+    ("rejected_status", "comparison_verified"),
+    [("failed_verification", False), ("failed_expectation_invalid", True)],
+)
 def test_benchmark_comparison_tools_keep_rejected_speedups_out_of_deltas(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    rejected_status: str,
+    comparison_verified: bool,
 ) -> None:
     monkeypatch.setattr(mcp_server, "_context_snapshot", lambda: {})
     baseline = tmp_path / "baseline.json"
@@ -502,7 +528,7 @@ def test_benchmark_comparison_tools_keep_rejected_speedups_out_of_deltas(
         "candidate",
         "2026-03-02T00:00:00Z",
         _benchmark_row("qualified_case", 1.5),
-        _benchmark_row("rejected_case", 99.0, "failed_verification"),
+        _benchmark_row("rejected_case", 99.0, rejected_status, comparison_verified=comparison_verified),
     )
     arguments = {"baseline": str(baseline), "candidate": str(candidate)}
     direct = _call_registered_tool("benchmark_compare", arguments)
@@ -513,9 +539,10 @@ def test_benchmark_comparison_tools_keep_rejected_speedups_out_of_deltas(
     assert comparison["regressions"] == []
     (rejected,) = comparison["diagnostics"]["candidate"]
     assert rejected["name"] == "rejected_case"
-    assert rejected["status"] == "failed_verification"
-    assert rejected["recorded_speedup"] == 99.0
+    assert rejected["status"] == rejected_status
+    assert rejected["recorded_speedup"] == (99.0 if comparison_verified else None)
     assert rejected["speedup"] is None
+    assert rejected["optimized_time_ms"] is None
 
     via_cli = _call_registered_tool("benchmark_compare_runs", arguments)
     assert via_cli["isError"] is False
@@ -527,7 +554,7 @@ def test_benchmark_comparison_tools_keep_rejected_speedups_out_of_deltas(
     assert "rejected_case" not in rankings
     assert "99.00x" not in rankings
     assert "rejected_case" in diagnostic_text
-    assert "failed_verification" in diagnostic_text
+    assert rejected_status in diagnostic_text
 
 
 def test_benchmark_overview_keeps_unexpected_processing_errors_generic(
