@@ -16,12 +16,6 @@ Chapter 11 is where concurrency ideas have to prove they are reducing real idle 
 - stream-ordered cache and KV update paths that preserve correctness without full serialization
 - warp-specialized multistream execution where the hardware can support it
 
-The native stream comparisons use pinned host buffers in both arms. Their
-timers cover the same input transfers, compute, and output transfers. Stream
-creation, allocation, warmup, and output verification run outside timing.
-The multistream pair changes transfer scheduling with the same tile kernel.
-The two-pipeline drivers also change how many tiles each launch processes.
-
 ## Measured Delta
 Representative validated results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`:
 
@@ -107,6 +101,7 @@ python -m cli.aisp bench run --targets ch11 --profile minimal
 - Warp-specialized multistream kernels flag unsupported hardware (missing DSMEM) immediately, preventing silent fallbacks.
 
 ## Notes
+- The native stream comparisons use pinned host buffers in both arms. Their timers cover the same input transfers, compute, and output transfers. Stream creation, allocation, warmup, and output verification run outside timing. The multistream pair changes transfer scheduling with the same tile kernel. The two-pipeline drivers also change how many tiles each launch processes.
 - The README calls out the legacy target names explicitly so book-facing labels still point at the actual copy+elementwise overlap workload and runtime-adaptive scheduling pairs.
 - `warp_specialized_triton.py` provides a Triton analogue for the CUDA concurrency demos so you can compare compiler-generated schedules.
 - `kv_prefetch_pipeline_enhanced_demo.cu` builds on the DSMEM kernels bundled in this directory so you can study the entire pipeline locally.

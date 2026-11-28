@@ -128,8 +128,8 @@ python -m cli.aisp bench run --targets ch12 --profile minimal
 - `python optimized_work_queue.py --trace` exposes balanced dequeue times across CTAs when compared to the baseline's stragglers.
 
 ## Notes
-- `cuda_graphs_workload.cuh` holds the standalone graph example's stage parameters and scalar output reference.
 - `cuda_graphs_conditional_enhanced_workload.cuh` holds the public enhanced pair's input, predicate, branch kernels, warmup count, and 5,000-decision workload. Both arms reset after warmup and retain the full output, branch trace, and launch count.
+- `cuda_graphs_workload.cuh` holds the standalone graph example's stage parameters and scalar output reference.
 - `helper_*.cu` files contain host/device glue for the dynamic-parallelism case studies-copy them when bootstrapping new experiments.
 - `graph_conditional_runtime` is the canonical conditional-node benchmark. Keep `cuda_graphs_conditional` as a supplementary demo rather than a canonical speedup target.
 - For a smaller supporting lab that keeps Chapter 12's CUDA Graph story primary while adding fused reduction and padding-aware projection examples, see `labs/training_hotpath`.

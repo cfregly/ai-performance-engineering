@@ -1725,6 +1725,7 @@ ENTRIES["ch05"] = chapter_entry(
         "`python -m ch05.compare` remains useful for inspecting the `ai` overlap/control demo, but canonical chapter claims should come from `vectorization` and `storage_cpu`.",
     ],
     notes=[
+        'The RLE pair expands 256-element runs into the same 1,048,576 values. The CPU path uses the encoded run lengths. The GPU path specializes for that fixed length and times data already on the device. Verification checks every value.',
         "GPUDirect scripts no longer publish host-mediated fallback numbers under the cuFile/GDS names; unsupported hosts receive explicit `SKIPPED:` diagnostics instead.",
         "`requirements.txt` captures the limited extra deps (like `lmdb`) needed for the dataset shims.",
     ],
@@ -1830,6 +1831,7 @@ ENTRIES["ch06"] = chapter_entry(
         "The elementwise and attention ILP pairs repeat the same input on each launch. Both variants run the same per-element arithmetic and launch count, and verification checks the full output. Feeding each result into the next launch would drive the square chain to a constant at FP32 precision.",
     ],
     notes=[
+        '`launch_bounds_cuda` compares 1,024 unbounded threads per block with 512 threads per block and `__launch_bounds__(512, 3)`. Both process the same 1,048,576 elements and report the mean of 48 timed launches. The comparison measures the combined effect of launch geometry and the compiler bound.',
         "`arch_config.py` forces SM-specific compile flags (e.g., disabling pipelines on unsupported GPUs) so targets fail gracefully on older hardware.",
         "The canonical public add targets are `add` and `add_cuda`; the older add-tensors wrapper names were removed instead of kept as legacy aliases.",
         "`launch_bounds` and `launch_bounds_cuda` are small-effect teaching cases with local expectation-backed contracts, not headline Chapter 6 speed claims.",
@@ -1943,6 +1945,7 @@ ENTRIES["ch07"] = chapter_entry(
         "Nsight Compute captures of `optimized_matmul_tiled.cu` hit >80% shared-memory bandwidth utilization with minimal bank conflicts.",
     ],
     notes=[
+        'The lookup timer measures a pass over the prepared layout. Both arms start from the same table and indices. The optimized arm constructs its 256 MiB path table before timing, so its kernel time applies to reuse of that layout.',
         "Toggle `TORCH_COMPILE_MODE` when using the Python matmul wrappers to verify fusion benefits alongside the raw CUDA kernels.",
         "HBM tooling reads real peak numbers from `benchmark_peak_results_*.json` when present, providing realistic reference ceilings.",
     ],
@@ -2050,6 +2053,7 @@ ENTRIES["ch08"] = chapter_entry(
         "`python -m cli.aisp bench run --targets ch08:thresholdtma --profile minimal` exercises the Blackwell-only bridge comparison on the same threshold shape used by the chapter-native threshold pair.",
     ],
     notes=[
+        'The `occupancy_tuning` pair varies CTA size while holding the kernel work fixed. The sweep tool varies shared memory, unrolling, and register caps across presets. It checks the complete measured outputs before comparing presets.',
         "`arch_config.py` exposes toggles for enabling/disabling tcgen05 lowering per GPU so the same scripts work on SM100 and SM121.",
         "`threshold`, `loop_unrolling`, and `ai_optimization` are the chapter-native exemplars. `thresholdtma`, `tiling`, `tiling_tcgen05`, and `nvfp4_mlp` remain real baseline/optimized bridge comparisons and expose `story.comparison_pair=1` plus `story.chapter_native_exemplar=0` in structured metrics.",
         "`tcgen05_custom_vs_cublas` is intentionally named as a custom-versus-library comparison target so the benchmark surface matches the story it is telling.",
@@ -2180,6 +2184,7 @@ ENTRIES["ch09"] = chapter_entry(
         "`python -m ch09.compare --examples fused_l2norm` confirms numerically identical outputs before and after fusion.",
     ],
     notes=[
+        'The FP32 cuBLASLt pair performs 32 GEMMs with the same input matrices per batch and reports device time per matrix. The candidate selects a cuBLASLt algorithm before timing. Both arms retain the complete batch output for verification. ```bash python -m ch09.compare python -m cli.aisp bench list-targets --chapter ch09 python -m cli.aisp bench run --targets ch09 --profile minimal ``` - Override `--profile` or `--iterations` per workload when capturing Nsight traces. - Benchmark validity profile defaults to strict. Virtualization is warning-only; use `--validity-profile portable` for broader compatibility on hardware-limited environments. - Expectation baselines live next to each chapter in `expectations_{hardware_key}.json`; refresh with `--update-expectations` after validating new hardware. In portable mode, add `--allow-portable-expectations-update` to write expectation files explicitly.',
         "`inline_ptx_example.cu` demonstrates how to wrap tcgen05 intrinsics safely with architecture guards.",
         "`requirements.txt` includes the shared source pins for PyTorch 2.14.1 and Triton 3.8.0. Current Linux x86-64 CPython 3.12 installs consume `requirements_torch2141_linux_x86_64.lock`.",
         "`optimized_cublaslt_gemm_fp4` is intentionally capability-gated: if cuBLASLt cannot provide the native block-scaled NVFP4 heuristic, the benchmark reports a clean skip instead of silently falling back to a different FP4 mode.",
@@ -2282,10 +2287,13 @@ ENTRIES["ch10"] = chapter_entry(
     validation=[
         "Cluster-enabled kernels fail fast on hardware without DSMEM support, while DSMEM-free variants still execute-use this to confirm cluster capability flags.",
         "`python -m cli.aisp bench run --targets ch10:flash_attention --profile minimal` produces fewer kernel launches and higher achieved FLOP/s than the baseline script.",
-        "`python -m ch10.analyze_scaling` summarizes the chapter's scaling behavior without relying on path surgery.",
+        "`python -m ch10.analyze_scaling` reports illustrative stored GEMM latencies and throughput scaling.",
         "`python -m ch10.cufile_gds_example` runs the CUDA memory pipeline and GDS demo, highlighting launch amortization and IO overlap.",
     ],
     notes=[
+        'The native CUDA pairs capture every declared input and output tensor after device timing. The legacy `VERIFY_CHECKSUM` supports diagnostic runs. The harness requires measured output to admit timing comparisons.',
+        'The cluster-group reductions use centered dyadic float32 inputs, so the atomic and tree reductions produce stable, exact outputs.',
+        'The four DSMEM reduction arms use the same 64M-element input, four-CTA cluster, 4096 elements per CTA, 4096-element output vector, five internal warmups, and 50 timed repeats.',
         "`cufile_gds_example.py` demonstrates integrating GPUDirect Storage into tensor-core pipelines for IO-heavy training loops.",
         "`requirements_cufile.txt` holds the optional `cufile` wheel; install it only on hosts with GPUDirect Storage enabled.",
         "The CUTLASS-style warp-specialization pair provides a reference implementation aligned with `sm100_mma_array_warpspecialized` for performance comparison.",
@@ -2416,6 +2424,7 @@ ENTRIES["ch11"] = chapter_entry(
         "Warp-specialized multistream kernels flag unsupported hardware (missing DSMEM) immediately, preventing silent fallbacks.",
     ],
     notes=[
+        'The native stream comparisons use pinned host buffers in both arms. Their timers cover the same input transfers, compute, and output transfers. Stream creation, allocation, warmup, and output verification run outside timing. The multistream pair changes transfer scheduling with the same tile kernel. The two-pipeline drivers also change how many tiles each launch processes.',
         "The README calls out the legacy target names explicitly so book-facing labels still point at the actual copy+elementwise overlap workload and runtime-adaptive scheduling pairs.",
         "`warp_specialized_triton.py` provides a Triton analogue for the CUDA concurrency demos so you can compare compiler-generated schedules.",
         "`kv_prefetch_pipeline_enhanced_demo.cu` builds on the DSMEM kernels bundled in this directory so you can study the entire pipeline locally.",
@@ -2559,11 +2568,11 @@ ENTRIES["ch12"] = chapter_entry(
     ],
     contents=[
         ("[`cuda_graph_lifecycle.md`](cuda_graph_lifecycle.md)", "Graph operation families, template/executable lifecycle, capture fork/join, concurrency, flags, updates, and links to implemented examples."),
-        ("`baseline_cuda_graphs.py`, `optimized_cuda_graphs.py`, `baseline_cuda_graphs_conditional*.cu`, `optimized_cuda_graphs_conditional*.cu`", "Graph capture demos that evolve from simple replay to conditional and DSM-aware execution, including a supplementary host-dispatch-versus-device-branching conditional graph demo."),
+        ("`baseline_cuda_graphs.py`, `optimized_cuda_graphs.py`, `baseline_cuda_graphs_conditional*.cu`, `optimized_cuda_graphs_conditional*.cu`", "Graph capture demos that evolve from simple replay to conditional and DSM-aware execution. The enhanced conditional pair runs the same mixed device predicate and branch math for 5,000 decisions. It compares host dispatch with a CUDA Graph IF/ELSE node and retains the complete branch order."),
         ("`baseline_graph_bandwidth.{py,cu}`, `optimized_graph_bandwidth.{py,cu}`, `baseline_kernel_launches.py`, `optimized_kernel_launches.py`", "Launch- and bandwidth-focused studies illustrating how graphs reduce CPU overhead."),
-        ("`baseline_dynamic_parallelism_host.cu`, `baseline_dynamic_parallelism_device.cu`, `optimized_dynamic_parallelism_host.cu`, `optimized_dynamic_parallelism_device.cu`, generated `*_sm100` binaries", "Device-side launch samples showing when dynamic parallelism helps or hurts."),
+        ("`baseline_dynamic_parallelism_host.cu`, `baseline_dynamic_parallelism_device.cu`, `optimized_dynamic_parallelism_host.cu`, `optimized_dynamic_parallelism_device.cu`, generated `*_sm100` binaries", "Host and device dispatch for the same read-only input and segment transforms. The timed device launch includes its child grids."),
         ("`baseline_work_queue.{py,cu}`, `optimized_work_queue.{py,cu}`, `work_queue_common.cuh`", "GPU work queues for irregular batch sizes, including NVTX instrumentation."),
-        ("`baseline_uneven_partition.cu`, `optimized_uneven_partition.cu`, `baseline_uneven_static.cu`, `optimized_uneven_static.cu`", "Uneven workload partitioners that rebalance CTA assignments at runtime."),
+        ("`baseline_uneven_partition.cu`, `optimized_uneven_partition.cu`, `baseline_uneven_static.cu`, `optimized_uneven_static.cu`", "Static partitions and device work stealing for the same uneven segments. The `uneven_static` target builds the same pair with relocatable device code."),
         ("`baseline_kernel_fusion.py`, `optimized_kernel_fusion.py`, `kernel_fusion_cuda_demo.cu`", "Kernel fusion exercises within graph capture so you can remove CPU synchronization entirely. (`kernel_fusion_cuda_demo.cu` is a standalone tool; not a benchmark target.)"),
         ("`compare.py`, `cuda_extensions/`, `expectations_{hardware_key}.json`", "Harness entry, extension stubs, and expectation thresholds."),
     ],
@@ -2573,6 +2582,7 @@ ENTRIES["ch12"] = chapter_entry(
         "`python optimized_work_queue.py --trace` exposes balanced dequeue times across CTAs when compared to the baseline's stragglers.",
     ],
     notes=[
+        "`cuda_graphs_conditional_enhanced_workload.cuh` holds the public enhanced pair's input, predicate, branch kernels, warmup count, and 5,000-decision workload. Both arms reset after warmup and retain the full output, branch trace, and launch count.",
         "`cuda_graphs_workload.cuh` holds the standalone graph example's stage parameters and scalar output reference.",
         "`helper_*.cu` files contain host/device glue for the dynamic-parallelism case studies-copy them when bootstrapping new experiments.",
         "`graph_conditional_runtime` is the canonical conditional-node benchmark. Keep `cuda_graphs_conditional` as a supplementary demo rather than a canonical speedup target.",
@@ -5887,6 +5897,7 @@ ENTRIES["labs/python_concurrency"] = lab_entry(
         ("`hybrid_three_stage_pipeline.py`, `executors_cpu_vs_io.py`, `gil_demo.py`", "Focused experiments for workload classification and executor behavior."),
         ("`ADVANCED_SCENARIOS.md`, `SCENARIO_QA.md`, `QUICK_REFERENCE_GUIDE.md`", "Interview/playbook-oriented docs that explain the patterns and failure modes."),
     ],
+    run_intro="Run the scripted workflow directly. The checked-in sample exercises success, deduplication, retries, poison handling, permanent failures, and a fetch timeout. It records a terminal status for every item and exits with a failure code for the deliberate faults.",
     run=RunSection(
         commands=[
             "python labs/python_concurrency/all_in_one_pipeline.py --input labs/python_concurrency/sample_all_in_one_items.json --stage-a-workers 3 --stage-b-workers 2 --stage-c-workers 2 --queue-size 4 --rps 12 --fetch-inflight 3 --write-inflight 2 --fetch-timeout-ms 200 --write-timeout-ms 200 --cpu-timeout-ms 1200 --fetch-retries 1 --write-retries 1 --cpu-rounds 8000 --seed 7",
@@ -7541,11 +7552,59 @@ ENTRIES["labs/real_world_models"] = lab_entry(
 ENTRIES["labs/train_distributed"] = lab_entry(
     slug="labs/train_distributed",
     title="Lab - Distributed Training Playbook",
-    summary='Collects distributed-training recipes: DDP, FSDP, ZeRO-1/2/3, symmetric memory and flash-attention-aware all-reduce handling. Direct training scripts remain available. Plain DDP and ZeRO-2 have dedicated child-result contracts; wrappers without a contract remain unsupported.',
+    summary='This lab covers DDP, FSDP, ZeRO-1/2/3, symmetric memory, and FlashAttention\ntraining. Plain DDP, ZeRO-1/2/3, and symmetric-memory comparisons publish\nchecked outputs from their training processes.',
     lead_sections=[
         MarkdownSection(
-            'Generic wrapper verification unavailable',
-            'The shared `training_utils/torchrun_harness.py` wrapper formerly verified an unrelated parent-side Linear model before launching the real child. That surrogate has been removed. Factories without a dedicated child-result contract remain discoverable, but their harness execution and verification stop explicitly before launch. Plain DDP publishes complete post-training logits and loss from the actual final batch and a changed input, with separately executed forwards through the same unwrapped trained weights. That checks the forward wrapper; it is not independent proof of the optimizer updates. ZeRO-2 has a separate result adapter. A failed launch-spec getter is propagated rather than replaced with a fallback script. Direct training entrypoints are unchanged; executing them alone is not correctness or performance acceptance. The separate ZeRO training tests do not supply a verification protocol for other wrappers.',
+            'Training process verification',
+            (
+                'The shared launcher requires a child-result contract to admit a comparison.\n'
+                'Plain DDP publishes complete logits and loss after training. It evaluates the\n'
+                'final batch and a changed input through the same trained weights to check the\n'
+                'forward wrapper. Verification of optimizer updates needs its own reference.\n'
+                'ZeRO-2 uses a dedicated result adapter.\n'
+                '\n'
+                'The ZeRO-1 and ZeRO-3 public selectors use one fixed full-size workload. It has\n'
+                'seven width-10,000 linear layers separated by GELUs, a batch of 16 rows per\n'
+                'rank, eager FP32 math with TF32 disabled, fused AdamW at learning rate 1e-4,\n'
+                'the input-derived target `y = 0.25 * x`, gradient clipping at 1.0, one warmup\n'
+                'update, and 100 measured updates. The ZeRO-1 candidate changes replicated\n'
+                'AdamW state ownership to `ZeroRedundancyOptimizer`. The ZeRO-3 candidate\n'
+                'changes replicated DDP to FSDP `FULL_SHARD`. The paired data, model,\n'
+                'optimizer math, and timing boundary otherwise stay fixed.\n'
+                '\n'
+                'Each ZeRO-1/3 child publishes the complete actual final input, target,\n'
+                'prediction, and loss for every rank. A separately instantiated dense replay\n'
+                "reproduces every rank's batches and checks measured losses, every model\n"
+                'parameter, and every AdamW state tensor at `rtol=1e-5, atol=1e-6`. Exact input\n'
+                'and target identity plus a finite nonzero prediction response are separate\n'
+                'requirements. Full state is checked inside the child rather than serialized\n'
+                'as a smaller substitute for the timed model.\n'
+                '\n'
+                "Timing uses the slowest rank's complete measured update interval. The\n"
+                'benchmark checks the 1.05x speed goal separately from output verification.\n'
+                'Use two ranks to measure distributed sharding. One-rank selectors provide\n'
+                'single-device correctness controls.'
+            ),
+        ),
+        MarkdownSection(
+            'Symmetric-memory transport',
+            (
+                'The two symmetric-memory selectors use two ranks. They train the same seeded\n'
+                'model with the same inputs, normalized squared loss, and optimizer updates.\n'
+                'Only the parameter broadcast transport changes. The result includes complete\n'
+                'outputs and compares them with an independent NCCL replay. Reported step time\n'
+                'uses the training interval of the slowest rank.'
+            ),
+        ),
+        MarkdownSection(
+            'Pipeline schedules',
+            (
+                'The direct pipeline scripts keep their schedule and microbatch settings. Each\n'
+                'tested arm matched its independent sequential replay of the same microbatch\n'
+                'schedule. The paired schedules produced different FP32 training results,\n'
+                'including with TF32 disabled. The public selectors withhold speed comparisons\n'
+                'until there is an accepted numerical bound for those differences.'
+            ),
         ),
         MarkdownSection(
             'Training runtime prerequisites',
@@ -7553,7 +7612,56 @@ ENTRIES["labs/train_distributed"] = lab_entry(
         ),
         MarkdownSection(
             'DDP accumulation',
-            "In the optimized DDP and FlashAttention DDP entrypoints, `--steps` caps consumed\nmicrobatches, up to the available data. `--grad-accum` groups them into optimizer\nupdates. A final partial group uses its actual size and still updates the model;\nfor example, `--steps 3 --grad-accum 2` performs two optimizer updates. Both\nforward and backward stay inside the same gradient synchronization context.\n\nThe plain optimized multi-GPU DDP path also accepts the explicit\n`--overlap-optimizer` experiment. It updates fused AdamW parameter buckets on a\ndedicated CUDA stream after each DDP all-reduce. The synchronous optimizer stays\nthe default. The opt-in requires exactly two ranks, `--grad-accum 1`, and no\n`--compile`; requesting it outside that scope fails before model construction.\nThe paired baseline remains synchronous. A three-update exact gate matched all\nparameters and AdamW state. The retained two-B200, full-epoch, two-seed A/B/B/A\nscreen matched complete inputs, logits, and losses, while training-loop speedup\nwas `1.023626x` geometric mean. Whole-process ratios were mixed, so this is a\nscoped loop result rather than an end-to-end speedup claim.\n\nThe DDP result transport retains all four full output/reference mappings.\nAfter full reference checks, byte-identical references share serialized tensor\nstorage; distinct values, including signed zeros, keep their own storage. The\n1 GiB per-rank file limit remains enforced. This avoids redundant full-logit\nfiles without reducing the batch, output coverage, or accuracy requirements.\n\nThe public two-B200 three-update comparison passes full input/output checks\nwith this transport. Its short-run ratio is 0.929x, so it is a correctness\nintegration check, not a new speedup claim. The synchronous path remains the\ndefault. See the [retained result](../../../docs/reviews/2026-09-08-b200-remaining-followthrough.md#ddp-public-integration-bounded-full-output-transport).\n\nFor this target, the harness maps `--iterations 3` to child `--steps 3`; the\nfixed `--grad-accum 1` therefore performs three optimizer updates per rank. Run\nthe public integration check with:\n\n```bash\npython -m cli.aisp bench run --targets labs/train_distributed:ddp_multigpu \\\n  --launch-via torchrun --nproc-per-node 2 --iterations 3 --warmup 0 \\\n  --profile none --validity-profile portable \\\n  --target-extra-arg 'labs/train_distributed:ddp_multigpu=--overlap-optimizer'\n```",
+            (
+                'In the optimized DDP and FlashAttention DDP entrypoints, `--steps` caps consumed\n'
+                'microbatches, up to the available data. `--grad-accum` groups them into optimizer\n'
+                'updates. A final partial group uses its actual size and still updates the model;\n'
+                'for example, `--steps 3 --grad-accum 2` performs two optimizer updates. Both\n'
+                'forward and backward stay inside the same gradient synchronization context.\n'
+                '\n'
+                'The plain optimized multi-GPU DDP path also accepts the explicit\n'
+                '`--overlap-optimizer` experiment. It updates fused AdamW parameter buckets on a\n'
+                'dedicated CUDA stream after each DDP all-reduce. The synchronous optimizer stays\n'
+                'the default. The opt-in requires exactly two ranks, `--grad-accum 1`, and no\n'
+                '`--compile`; requesting it outside that scope fails before model construction.\n'
+                'The paired baseline remains synchronous. A three-update exact gate matched all\n'
+                'parameters and AdamW state. The retained two-B200, full-epoch, two-seed A/B/B/A\n'
+                'screen matched complete inputs, logits, and losses, while training-loop speedup\n'
+                'was `1.023626x` geometric mean. Whole-process ratios were mixed, so this is a\n'
+                'scoped loop result rather than an end-to-end speedup claim.\n'
+                '\n'
+                'The DDP result transport retains all four full output/reference mappings.\n'
+                'After full reference checks, byte-identical references share serialized tensor\n'
+                'storage; distinct values, including signed zeros, keep their own storage. The\n'
+                '1 GiB per-rank file limit remains enforced. This avoids redundant full-logit\n'
+                'files without reducing the batch, output coverage, or accuracy requirements.\n'
+                '\n'
+                'The public two-B200 three-update comparison passes full input/output checks\n'
+                'with this transport. Its short-run ratio is 0.929x, so it is a correctness\n'
+                'integration check, not a new speedup claim. The synchronous path remains the\n'
+                'default. See the [retained result](../../../docs/reviews/2026-09-08-b200-remaining-followthrough.md#ddp-public-integration-bounded-full-output-transport).\n'
+                '\n'
+                'The DDP FlashAttention and gradient-compression direct pairs use one explicit\n'
+                'model, dataset, sampler, and training seed. Direct execution defaults to 1337.\n'
+                'An opted-in child-result launch keeps the harness seed instead. The fallback\n'
+                'corpus and sample order are therefore repeatable across paired entrypoints.\n'
+                "The DDP FlashAttention baseline also uses the candidate's AdamW betas and\n"
+                'weight decay. Its optimizer remains unfused, while the candidate retains the\n'
+                'fused implementation. These controls remove unrelated input and optimizer\n'
+                'hyperparameter changes. They do not provide a child-result contract by\n'
+                'themselves.\n'
+                '\n'
+                'For this target, the harness maps `--iterations 3` to child `--steps 3`; the\n'
+                'fixed `--grad-accum 1` therefore performs three optimizer updates per rank. Run\n'
+                'the public integration check with:\n'
+                '\n'
+                '```bash\n'
+                'python -m cli.aisp bench run --targets labs/train_distributed:ddp_multigpu \\\n'
+                '  --launch-via torchrun --nproc-per-node 2 --iterations 3 --warmup 0 \\\n'
+                '  --profile none --validity-profile portable \\\n'
+                "  --target-extra-arg 'labs/train_distributed:ddp_multigpu=--overlap-optimizer'\n"
+                '```'
+            ),
         ),
         MarkdownSection(
             'FSDP training semantics',
@@ -7573,7 +7681,7 @@ ENTRIES["labs/train_distributed"] = lab_entry(
         ),
         MarkdownSection(
             'Optimized Path',
-            '- overlap-aware pipeline schedules\n- compression-aware DDP variants\n- direct symmetric-memory and sharding scripts; generic harness qualification is unavailable',
+            '- overlap-aware pipeline schedules\n- compression-aware DDP variants\n- symmetric-memory parameter broadcasts and sharding examples',
         ),
         MarkdownSection(
             'Historical Delta (not requalified by this audit)',
@@ -7581,7 +7689,15 @@ ENTRIES["labs/train_distributed"] = lab_entry(
         ),
         MarkdownSection(
             'Profiler workflow status',
-            '```bash\npython -m cli.aisp profile torch --help\npython -m cli.aisp bench run --help\n```\n\nThese commands inspect options only. Generic training wrappers cannot currently produce a qualified harness profile or comparison. Profile a direct script only on an allocated, authorized target, and retain actual training verification separately.',
+            (
+                '```bash\n'
+                'python -m cli.aisp profile torch --help\n'
+                'python -m cli.aisp bench run --help\n'
+                '```\n'
+                '\n'
+                'These commands inspect options. Use an allocated target and keep the profiler\n'
+                'capture tied to the same workload and source as its verification result.'
+            ),
         ),
         MarkdownSection(
             'Repro Commands',
@@ -7632,7 +7748,7 @@ ENTRIES["labs/train_distributed"] = lab_entry(
             "python -m pytest -q tests/test_audit_wave1_zero2_parity.py tests/test_audit_wave1_torchrun_verification.py",
         ),
         notes=(
-            "Generic wrapper setup, verification and launch-spec requests fail explicitly; no speed or memory claim is accepted from them.",
+            "Selectors without a child-result contract stop before benchmark execution.",
             "Canonical or publish-grade GPU results require bare metal. A virtualized current-host rerun requires explicit user approval, locked clocks, recorded provenance and a non-canonical label.",
         ),
     ),

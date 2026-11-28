@@ -27,10 +27,6 @@ Stored results from `artifacts/runs/20260303_163946__bench__profile_minimal_targ
 
 The stored `lookup` optimized time of `0.009 ms` (`45.41x`) is withdrawn. It timed an earlier kernel that read one precomputed sum per output. Commit `b39acf103` replaced that kernel with the current `optimized_lookup.cu`, which reads all 64 path values per output. One launch now moves 260 MiB: 256 MiB of path reads and a 4 MiB output write. The path table is far larger than L2, so at the B200's 8 TB/s HBM peak a launch takes at least `0.034 ms`. The old time cannot describe the current kernel.
 
-The lookup timer measures a pass over the prepared layout. Both arms start
-from the same table and indices. The optimized arm constructs its 256 MiB
-path table before timing, so its kernel time applies to reuse of that layout.
-
 Other source changes after that run include the following. `baseline_tma_bulk_tensor_2d.cu` now uses the optimized kernel's tile shape. `optimized_tma_bulk_tensor_2d.cu` fixed its TMA coordinate order and bounds its tail stores. `baseline_matmul.cu` changed its inner loop.
 
 `tma_copy` now means a strict tensor-map/TMA-capable run only, and unsupported hosts fail fast with `SKIPPED:` instead of publishing an async-pipeline fallback under the TMA name.
@@ -92,5 +88,6 @@ python -m cli.aisp bench run --targets ch07 --profile minimal
 - Nsight Compute captures of `optimized_matmul_tiled.cu` hit >80% shared-memory bandwidth utilization with minimal bank conflicts.
 
 ## Notes
+- The lookup timer measures a pass over the prepared layout. Both arms start from the same table and indices. The optimized arm constructs its 256 MiB path table before timing, so its kernel time applies to reuse of that layout.
 - Toggle `TORCH_COMPILE_MODE` when using the Python matmul wrappers to verify fusion benefits alongside the raw CUDA kernels.
 - HBM tooling reads real peak numbers from `benchmark_peak_results_*.json` when present, providing realistic reference ceilings.

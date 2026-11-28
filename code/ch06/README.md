@@ -83,9 +83,9 @@ python -m cli.aisp bench run --targets ch06 --profile minimal
 - The elementwise and attention ILP pairs repeat the same input on each launch. Both variants run the same per-element arithmetic and launch count, and verification checks the full output. Feeding each result into the next launch would drive the square chain to a constant at FP32 precision.
 
 ## Notes
+- `launch_bounds_cuda` compares 1,024 unbounded threads per block with 512 threads per block and `__launch_bounds__(512, 3)`. Both process the same 1,048,576 elements and report the mean of 48 timed launches. The comparison measures the combined effect of launch geometry and the compiler bound.
 - `arch_config.py` forces SM-specific compile flags (e.g., disabling pipelines on unsupported GPUs) so targets fail gracefully on older hardware.
 - The canonical public add targets are `add` and `add_cuda`; the older add-tensors wrapper names were removed instead of kept as legacy aliases.
 - `launch_bounds` and `launch_bounds_cuda` are small-effect teaching cases with local expectation-backed contracts, not headline Chapter 6 speed claims.
-- `launch_bounds_cuda` compares 1,024 unbounded threads per block with 512 threads per block and `__launch_bounds__(512, 3)`. Both process the same 1,048,576 elements and report the mean of 48 timed launches. The comparison measures the combined effect of launch geometry and the compiler bound.
 - `attention_ilp` is an attention-score preprocessing microbenchmark. It is intentionally not a fused SDPA or multi-stream overlap example.
 - CUDA extensions in `cuda_extensions/` can be imported directly into notebooks for interactive prototyping.

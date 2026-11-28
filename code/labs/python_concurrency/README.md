@@ -35,7 +35,7 @@ with a fixed JSON workload, invariant checks (`one terminal status per item`, or
 | `ADVANCED_SCENARIOS.md`, `SCENARIO_QA.md`, `QUICK_REFERENCE_GUIDE.md` | Interview/playbook-oriented docs that explain the patterns and failure modes. |
 
 ## Running the Benchmarks
-Run the scripted workflow directly. The checked-in sample exercises success, deduplication, retries, poison handling, permanent failures, and a fetch timeout. It records a terminal status for each item and exits with a failure code because the sample includes deliberately failing items.
+Run the scripted workflow directly. The checked-in sample exercises success, deduplication, retries, poison handling, permanent failures, and a fetch timeout. It records a terminal status for every item and exits with a failure code for the deliberate faults.
 ```bash
 python labs/python_concurrency/all_in_one_pipeline.py --input labs/python_concurrency/sample_all_in_one_items.json --stage-a-workers 3 --stage-b-workers 2 --stage-c-workers 2 --queue-size 4 --rps 12 --fetch-inflight 3 --write-inflight 2 --fetch-timeout-ms 200 --write-timeout-ms 200 --cpu-timeout-ms 1200 --fetch-retries 1 --write-retries 1 --cpu-rounds 8000 --seed 7
 python labs/python_concurrency/taskrun_round1_asyncio.py --help

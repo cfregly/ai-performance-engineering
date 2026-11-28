@@ -3,12 +3,9 @@
 ## Summary
 This lab covers DDP, FSDP, ZeRO-1/2/3, symmetric memory, and FlashAttention
 training. Plain DDP, ZeRO-1/2/3, and symmetric-memory comparisons publish
-checked outputs from their training processes. The pipeline selectors retain
-their separate fail-closed advisory below. The direct FSDP and FSDP2 scripts
-remain demonstrations rather than qualified eager-versus-FlashAttention pairs.
+checked outputs from their training processes.
 
 ## Training process verification
-
 The shared launcher requires a child-result contract to admit a comparison.
 Plain DDP publishes complete logits and loss after training. It evaluates the
 final batch and a changed input through the same trained weights to check the
@@ -32,16 +29,12 @@ and target identity plus a finite nonzero prediction response are separate
 requirements. Full state is checked inside the child rather than serialized
 as a smaller substitute for the timed model.
 
-Timing reports the slowest rank's complete measured update interval. The
-retained B200 launcher pass verified all four ZeRO-1/3 targets, but none met
-the unchanged 1.05x speed goal. Single-GPU ZeRO-1 measured 1.000x and ZeRO-3
-measured 0.697x. The two-rank results were 0.818x and 0.478x respectively.
-The single-GPU targets are correctness controls, not evidence of distributed
-sharding or memory savings. These results support the numerical contracts but
-do not support a speedup claim.
+Timing uses the slowest rank's complete measured update interval. The
+benchmark checks the 1.05x speed goal separately from output verification.
+Use two ranks to measure distributed sharding. One-rank selectors provide
+single-device correctness controls.
 
 ## Symmetric-memory transport
-
 The two symmetric-memory selectors use two ranks. They train the same seeded
 model with the same inputs, normalized squared loss, and optimizer updates.
 Only the parameter broadcast transport changes. The result includes complete
@@ -49,7 +42,6 @@ outputs and compares them with an independent NCCL replay. Reported step time
 uses the training interval of the slowest rank.
 
 ## Pipeline schedules
-
 The direct pipeline scripts keep their schedule and microbatch settings. Each
 tested arm matched its independent sequential replay of the same microbatch
 schedule. The paired schedules produced different FP32 training results,

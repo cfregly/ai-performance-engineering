@@ -81,5 +81,6 @@ python -m cli.aisp bench run --targets ch05 --profile minimal
 - `python -m ch05.compare` remains useful for inspecting the `ai` overlap/control demo, but canonical chapter claims should come from `vectorization` and `storage_cpu`.
 
 ## Notes
+- The RLE pair expands 256-element runs into the same 1,048,576 values. The CPU path uses the encoded run lengths. The GPU path specializes for that fixed length and times data already on the device. Verification checks every value.
 - GPUDirect scripts no longer publish host-mediated fallback numbers under the cuFile/GDS names; unsupported hosts receive explicit `SKIPPED:` diagnostics instead.
 - `requirements.txt` captures the limited extra deps (like `lmdb`) needed for the dataset shims.
