@@ -1,59 +1,5 @@
 {
   "examples": {
-    "cudagraph_bucketing": {
-      "example": "cudagraph_bucketing",
-      "metadata": {
-        "best_memory_savings_pct": 0.0,
-        "best_memory_savings_ratio": 1.0,
-        "best_optimization": "optimized_cudagraph_bucketing",
-        "best_optimization_file": "optimized_cudagraph_bucketing.py",
-        "best_optimization_memory_mb": 150.30029296875,
-        "best_optimization_speedup": 11.344258964365192,
-        "best_optimization_technique": "optimized_cudagraph_bucketing",
-        "best_optimization_time_ms": 9.252431829770407,
-        "optimization_goal": "speed"
-      },
-      "metrics": {
-        "baseline_memory_mb": 150.30029296875,
-        "baseline_p75_ms": 104.96198272705078,
-        "baseline_throughput.bytes_per_s": null,
-        "baseline_throughput.custom_unit_name": null,
-        "baseline_throughput.custom_unit_per_s": null,
-        "baseline_throughput.goodput": null,
-        "baseline_throughput.latency_ms": 104.96198272705078,
-        "baseline_throughput.requests_per_s": 9.527259051503037,
-        "baseline_throughput.samples_per_s": null,
-        "baseline_throughput.schemaVersion": "1.0",
-        "baseline_throughput.tokens_per_s": null,
-        "baseline_time_ms": 104.96198272705078,
-        "best_memory_savings_pct": 0.0,
-        "best_memory_savings_ratio": 1.0,
-        "best_optimized_memory_mb": 150.30029296875,
-        "best_optimized_p75_ms": 9.465536117553711,
-        "best_optimized_speedup": 11.344258964365192,
-        "best_optimized_throughput.bytes_per_s": null,
-        "best_optimized_throughput.custom_unit_name": null,
-        "best_optimized_throughput.custom_unit_per_s": null,
-        "best_optimized_throughput.goodput": null,
-        "best_optimized_throughput.latency_ms": 9.252431829770407,
-        "best_optimized_throughput.requests_per_s": 108.07969390084276,
-        "best_optimized_throughput.samples_per_s": null,
-        "best_optimized_throughput.schemaVersion": "1.0",
-        "best_optimized_throughput.tokens_per_s": null,
-        "best_optimized_time_ms": 9.252431829770407,
-        "best_speedup": 11.344258964365192,
-        "is_regression": false
-      },
-      "provenance": {
-        "git_commit": "5d7bc9517fae3fe67d0581ab1380d19a44e6e8fe",
-        "hardware_key": "4x_gb200",
-        "iterations": 20,
-        "profile_name": "none",
-        "timestamp": "2026-02-10T18:52:59.928081",
-        "warmup_iterations": 5
-      },
-      "type": "python"
-    },
     "flexattention_sliding_window": {
       "example": "flexattention_sliding_window",
       "metadata": {

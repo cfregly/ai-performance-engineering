@@ -162,60 +162,6 @@
       },
       "type": "python"
     },
-    "storage_cpu": {
-      "example": "storage_cpu",
-      "metadata": {
-        "best_memory_savings_pct": 0.0,
-        "best_memory_savings_ratio": 1.0,
-        "best_optimization": "optimized_storage_cpu",
-        "best_optimization_file": "optimized_storage_cpu.py",
-        "best_optimization_memory_mb": 278.30078125,
-        "best_optimization_speedup": 9.380115373585747,
-        "best_optimization_technique": "optimized_storage_cpu",
-        "best_optimization_time_ms": 2.7817618636523975,
-        "optimization_goal": "speed"
-      },
-      "metrics": {
-        "baseline_memory_mb": 278.30078125,
-        "baseline_p75_ms": 30.18623924255371,
-        "baseline_throughput.bytes_per_s": 5143772519.129225,
-        "baseline_throughput.custom_unit_name": null,
-        "baseline_throughput.custom_unit_per_s": null,
-        "baseline_throughput.goodput": null,
-        "baseline_throughput.latency_ms": 26.09324722290039,
-        "baseline_throughput.requests_per_s": 38.3240917260142,
-        "baseline_throughput.samples_per_s": null,
-        "baseline_throughput.schemaVersion": "1.0",
-        "baseline_throughput.tokens_per_s": 642971564.8911531,
-        "baseline_time_ms": 26.09324722290039,
-        "best_memory_savings_pct": 0.0,
-        "best_memory_savings_ratio": 1.0,
-        "best_optimized_memory_mb": 278.30078125,
-        "best_optimized_p75_ms": 1.4529600143432617,
-        "best_optimized_speedup": 9.380115373585747,
-        "best_optimized_throughput.bytes_per_s": 24124589842.455963,
-        "best_optimized_throughput.custom_unit_name": null,
-        "best_optimized_throughput.custom_unit_per_s": null,
-        "best_optimized_throughput.goodput": null,
-        "best_optimized_throughput.latency_ms": 2.7817618636523975,
-        "best_optimized_throughput.requests_per_s": 359.48440197789614,
-        "best_optimized_throughput.samples_per_s": null,
-        "best_optimized_throughput.schemaVersion": "1.0",
-        "best_optimized_throughput.tokens_per_s": 6031147460.613991,
-        "best_optimized_time_ms": 2.7817618636523975,
-        "best_speedup": 9.380115373585747,
-        "is_regression": false
-      },
-      "provenance": {
-        "git_commit": "5d7bc9517fae3fe67d0581ab1380d19a44e6e8fe",
-        "hardware_key": "4x_gb200",
-        "iterations": 20,
-        "profile_name": "none",
-        "timestamp": "2026-02-10T16:45:52.791266",
-        "warmup_iterations": 5
-      },
-      "type": "python"
-    },
     "vectorization": {
       "example": "vectorization",
       "metadata": {

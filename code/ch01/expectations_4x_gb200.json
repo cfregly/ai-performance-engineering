@@ -54,60 +54,6 @@
       },
       "type": "cuda"
     },
-    "gemm_cuda": {
-      "example": "gemm",
-      "metadata": {
-        "best_memory_savings_pct": 0.0,
-        "best_memory_savings_ratio": 1.0,
-        "best_optimization": "strided",
-        "best_optimization_file": "optimized_gemm_strided.py",
-        "best_optimization_memory_mb": 150.30029296875,
-        "best_optimization_speedup": 35.14285714285714,
-        "best_optimization_technique": "strided",
-        "best_optimization_time_ms": 0.007,
-        "optimization_goal": "speed"
-      },
-      "metrics": {
-        "baseline_memory_mb": 150.30029296875,
-        "baseline_p75_ms": 0.246,
-        "baseline_throughput.bytes_per_s": 53281300813.008125,
-        "baseline_throughput.custom_unit_name": null,
-        "baseline_throughput.custom_unit_per_s": null,
-        "baseline_throughput.goodput": null,
-        "baseline_throughput.latency_ms": 0.246,
-        "baseline_throughput.requests_per_s": 4065.0406504065036,
-        "baseline_throughput.samples_per_s": null,
-        "baseline_throughput.schemaVersion": "1.0",
-        "baseline_throughput.tokens_per_s": null,
-        "baseline_time_ms": 0.246,
-        "best_memory_savings_pct": 0.0,
-        "best_memory_savings_ratio": 1.0,
-        "best_optimized_memory_mb": 150.30029296875,
-        "best_optimized_p75_ms": 0.007,
-        "best_optimized_speedup": 35.14285714285714,
-        "best_optimized_throughput.bytes_per_s": 1872457142857.1428,
-        "best_optimized_throughput.custom_unit_name": null,
-        "best_optimized_throughput.custom_unit_per_s": null,
-        "best_optimized_throughput.goodput": null,
-        "best_optimized_throughput.latency_ms": 0.007,
-        "best_optimized_throughput.requests_per_s": 142857.14285714287,
-        "best_optimized_throughput.samples_per_s": null,
-        "best_optimized_throughput.schemaVersion": "1.0",
-        "best_optimized_throughput.tokens_per_s": null,
-        "best_optimized_time_ms": 0.007,
-        "best_speedup": 35.14285714285714,
-        "is_regression": false
-      },
-      "provenance": {
-        "git_commit": "5d7bc9517fae3fe67d0581ab1380d19a44e6e8fe",
-        "hardware_key": "4x_gb200",
-        "iterations": 20,
-        "profile_name": "none",
-        "timestamp": "2026-02-10T16:15:16.531173",
-        "warmup_iterations": 5
-      },
-      "type": "cuda"
-    },
     "gemm_strided_cuda": {
       "example": "gemm_strided",
       "metadata": {

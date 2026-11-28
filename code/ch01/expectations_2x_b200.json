@@ -1,36 +1,5 @@
 {
   "examples": {
-    "gemm_cuda": {
-      "example": "gemm",
-      "metadata": {
-        "best_optimization": "strided",
-        "best_optimization_file": "optimized_gemm_strided.cu",
-        "best_optimization_speedup": 41.0,
-        "best_optimization_technique": "strided",
-        "best_optimization_time_ms": 0.006,
-        "optimization_goal": "speed"
-      },
-      "metrics": {
-        "baseline_p75_ms": 0.246,
-        "baseline_p90_ms": 0.246,
-        "baseline_time_ms": 0.246,
-        "best_optimized_p75_ms": 0.006,
-        "best_optimized_p90_ms": 0.006,
-        "best_optimized_speedup": 41.0,
-        "best_optimized_time_ms": 0.006,
-        "best_speedup": 41.0,
-        "is_regression": false
-      },
-      "provenance": {
-        "git_commit": "4fe709b0cf0876851d645e87c589d44dc5a59a91",
-        "hardware_key": "2x_b200",
-        "iterations": 20,
-        "profile_name": "none",
-        "timestamp": "2026-01-03T05:53:04.998918",
-        "warmup_iterations": 5
-      },
-      "type": "cuda"
-    },
     "nvfp4_mlp": {
       "example": "nvfp4_mlp",
       "metadata": {
