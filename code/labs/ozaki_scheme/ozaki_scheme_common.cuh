@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "../../core/common/headers/cuda_verify.cuh"
+#include "../../core/common/headers/cuda_capture.cuh"
 #include "../../core/common/nvtx_utils.cuh"
 #include "accuracy.h"
 
@@ -79,6 +80,7 @@ struct Metrics {
     double time_ms = 0.0;
     double tflops = 0.0;
     double checksum = 0.0;
+    double reference_max_abs = 0.0;
     double max_abs_error = 0.0;
     double mean_abs_error = 0.0;
     double relative_l2_error = 0.0;
@@ -557,6 +559,9 @@ inline Metrics benchmark_variant(Variant variant, const Options& options) {
             launch_matmul(state, variant, options, d_a, d_b, d_c, stream);
         }
         OZAKI_CHECK_CUDA(cudaStreamSynchronize(stream));
+        if (aisp_capture::enabled()) {
+            OZAKI_CHECK_CUDA(cudaMemsetAsync(d_c, 0xff, c_bytes, stream));
+        }
 
         {
             MatmulProfileRange profile_range;
@@ -607,6 +612,7 @@ inline Metrics benchmark_variant(Variant variant, const Options& options) {
             metrics.mean_abs_error = accuracy.mean_abs_error;
             metrics.relative_l2_error = accuracy.relative_l2;
             metrics.normalized_max_abs_error = accuracy.normalized_max_abs;
+            metrics.reference_max_abs = accuracy.reference_max_abs;
             if (!options.accuracy_measure_only) {
                 assert_accuracy(accuracy, options.relative_l2_limit, options.normalized_max_abs_limit);
             }
@@ -620,7 +626,16 @@ inline Metrics benchmark_variant(Variant variant, const Options& options) {
             for (double value : h_c) {
                 if (!std::isfinite(value)) throw std::runtime_error("Non-finite native FP64 result");
                 metrics.checksum += value;
+                metrics.reference_max_abs = std::max(metrics.reference_max_abs, std::abs(value));
             }
+        }
+        if (!options.accuracy_measure_only && aisp_capture::enabled()) {
+            const auto a_shape = aisp_capture::shape_2d(options.m, options.k);
+            const auto b_shape = aisp_capture::shape_2d(options.k, options.n);
+            const auto c_shape = aisp_capture::shape_2d(options.m, options.n);
+            aisp_capture::write_host_tensor("input", "A", "float64", a_shape.c_str(), h_a.data(), a_bytes);
+            aisp_capture::write_host_tensor("input", "B", "float64", b_shape.c_str(), h_b.data(), b_bytes);
+            aisp_capture::write_host_tensor("output", "C", "float64", c_shape.c_str(), h_c.data(), c_bytes);
         }
 
         release_resources(&ref_state, &state, start, stop, workspace, d_ref, d_c, d_b, d_a, stream);
@@ -663,6 +678,7 @@ inline void print_metrics(Variant variant, const Options& options, const Metrics
     std::cout << "MEAN_ABS_ERROR: " << metrics.mean_abs_error << "\n";
     std::cout << "RELATIVE_L2_ERROR: " << metrics.relative_l2_error << "\n";
     std::cout << "NORMALIZED_MAX_ABS_ERROR: " << metrics.normalized_max_abs_error << "\n";
+    std::cout << "REFERENCE_MAX_ABS: " << metrics.reference_max_abs << "\n";
     if (options.accuracy_measure_only) {
         std::cout << "ACCURACY_STATUS: MEASUREMENT_ONLY_NOT_ACCEPTED\n";
         return;
@@ -671,6 +687,7 @@ inline void print_metrics(Variant variant, const Options& options, const Metrics
     std::cout << "TFLOPS: " << metrics.tflops << "\n";
     std::cout << "RESULT_CHECKSUM: " << metrics.checksum << "\n";
     VERIFY_PRINT_CHECKSUM(static_cast<float>(metrics.checksum));
+    std::cout << "AISP_TIMED_REPEATS: " << options.iters << "\n";
     std::cout << "TIME_MS: " << metrics.time_ms << "\n";
 }
 

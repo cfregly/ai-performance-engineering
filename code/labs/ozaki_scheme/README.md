@@ -53,12 +53,11 @@ than FP64. The comparator rejects non-finite values and overlapping reference st
 then reports relative L2 and maximum absolute error normalized by the largest reference
 magnitude.
 
-The harness also compares one signed checksum per binary, but that comparison is not
-accuracy evidence. Its tolerances in `accuracy_policy.json` are worst-case bounds derived
-from the relative L2 ceilings: `2147.48` for dynamic and `16.78` for fixed. At this
-workload the checksum has a standard deviation of only about `0.09`
-(`sqrt(m*n*k) * input_scale^2 / 3` for uniform inputs), so even the fixed bound accepts
-an all-zero output. Only the executable's full-array check gates accuracy.
+The harness compares the complete inputs and output from each measured binary.
+Each candidate keeps its existing relative L2 and normalized maximum error
+checks against a separately computed FP64 result. The harness compares every
+measured output element at the declared normalized maximum error bound,
+scaled by the maximum absolute value in the native reference.
 
 [`ACCURACY_REQUIREMENTS.md`](ACCURACY_REQUIREMENTS.md) records the predeclared policy,
 rationale, nominal and holdout seeds, independent-reference edge cohorts, exact B200

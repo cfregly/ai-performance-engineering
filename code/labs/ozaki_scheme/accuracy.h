@@ -15,6 +15,7 @@ struct AccuracyMetrics {
     double mean_abs_error = 0;
     double relative_l2 = 0;
     double normalized_max_abs = 0;
+    double reference_max_abs = 0;
 };
 
 inline std::vector<double> reference_gemm_long_double(
@@ -82,6 +83,7 @@ inline AccuracyMetrics measure_accuracy(const double* actual, const double* refe
         : (error_squared == 0 ? 0 : std::numeric_limits<double>::infinity());
     result.normalized_max_abs = max_reference > 0 ? max_error / max_reference
         : (max_error == 0 ? 0 : std::numeric_limits<double>::infinity());
+    result.reference_max_abs = max_reference;
     return result;
 }
 

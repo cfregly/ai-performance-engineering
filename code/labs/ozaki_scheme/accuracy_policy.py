@@ -147,3 +147,17 @@ def configured_reference_tolerance() -> tuple[float, float]:
         max((item["checksum_rtol"] for item in limits), default=0.0),
         max((item["checksum_atol"] for item in limits), default=0.0),
     )
+
+
+def configured_reference_normalized_limit() -> float:
+    """Return the largest declared candidate bound for the shared reference."""
+    path = os.environ.get("AISP_OZAKI_ACCURACY_POLICY")
+    if not path:
+        return 0.0
+    policy = load_accuracy_policy(Path(path))
+    variants = policy if policy["schema_version"] == 1 else policy["variants"]
+    return max(
+        (_limits_from_item(variants[name])["normalized_max_abs"]
+         for name in QUALIFICATION_VARIANTS if name in variants),
+        default=0.0,
+    )

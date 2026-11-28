@@ -25,12 +25,10 @@ must remain within one `2^-12` grid step in aggregate and two steps at the worst
 These are acceptance decisions for the declared lab and cohorts, not forward-error
 theorems for arbitrary or ill-conditioned matrices.
 
-The checksum tolerances are secondary harness bounds. They follow from the full-array
-relative-L2 ceiling, Cauchy-Schwarz, and the declared uniform input bound:
-`atol = relative_l2 * m * n * k * input_scale^2`; `rtol` is zero. Candidate results
-cannot pass on the checksum alone because the executable first gates the complete array.
-The native FP64 baseline exposes the largest declared candidate checksum tolerance.
-The runner checks each candidate against its declared tolerance within that bound.
+The runner verifies the measured input arrays and compares the complete output
+against the measured native FP64 baseline. For each candidate it uses
+`atol = normalized_max_abs_limit * max(abs(native_reference))` and zero relative
+tolerance. The native baseline exposes the largest declared candidate bound.
 Each executable also enforces its own full-array limits, including the stricter
 fixed variant limits. Without an explicit policy, the baseline uses exact comparison.
 

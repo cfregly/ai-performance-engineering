@@ -13,7 +13,8 @@ from labs.ozaki_scheme.lab_utils import (
 )
 
 
-def test_ozaki_reference_exposes_declared_secondary_pair_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_ozaki_reference_scales_the_declared_pair_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    from core.benchmark.cuda_binary_benchmark import BinaryRunResult
     from core.benchmark.verification import ToleranceSpec, resolve_global_output_tolerance
     from labs.ozaki_scheme.accuracy_policy import (
         DEFAULT_POLICY_PATH,
@@ -29,8 +30,13 @@ def test_ozaki_reference_exposes_declared_secondary_pair_budget(monkeypatch: pyt
 
     monkeypatch.setenv("AISP_OZAKI_ACCURACY_POLICY", str(DEFAULT_POLICY_PATH))
     policy = json.loads(DEFAULT_POLICY_PATH.read_text())
+    reference_scale = 0.0001
+    result = BinaryRunResult(1.0, f"REFERENCE_MAX_ABS: {reference_scale}\n", "")
     reference = BaselineOzakiSchemeBenchmark()
-    expected = (0.0, max(item["checksum_atol"] for item in policy["variants"].values()))
+    with pytest.raises(RuntimeError, match="measured native reference scale"):
+        reference.get_output_tolerance()
+    reference._last_result = result
+    expected = (0.0, reference_scale * max(item["normalized_max_abs"] for item in policy["variants"].values()))
     assert reference.get_output_tolerance() == expected
     assert expected[1] > 0.0
     for variant, benchmark_type in (
@@ -38,8 +44,11 @@ def test_ozaki_reference_exposes_declared_secondary_pair_budget(monkeypatch: pyt
         ("fixed", OptimizedOzakiSchemeFixedBenchmark),
     ):
         candidate = benchmark_type()
-        native_gate_args, tolerance = configured_accuracy(variant)
+        candidate._last_result = result
+        native_gate_args, _ = configured_accuracy(variant)
+        tolerance = (0.0, reference_scale * policy["variants"][variant]["normalized_max_abs"])
         assert candidate.get_output_tolerance() == tolerance
+        assert candidate.capture_spec == reference.capture_spec
         assert tolerance[1] <= reference.get_output_tolerance()[1]
         accepted = resolve_global_output_tolerance(ToleranceSpec(*expected), ToleranceSpec(*tolerance))
         assert (accepted.rtol, accepted.atol) == tolerance

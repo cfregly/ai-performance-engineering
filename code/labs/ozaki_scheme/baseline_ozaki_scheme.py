@@ -8,7 +8,8 @@ from typing import Optional
 from core.benchmark.cuda_binary_benchmark import CudaBinaryBenchmark
 from core.benchmark.verification import simple_signature
 from core.harness.benchmark_harness import BaseBenchmark
-from labs.ozaki_scheme.accuracy_policy import configured_reference_tolerance
+from labs.ozaki_scheme.accuracy_policy import configured_reference_normalized_limit
+from labs.ozaki_scheme.ozaki_capture import capture_spec, measured_output_tolerance
 
 
 class BaselineOzakiSchemeBenchmark(CudaBinaryBenchmark):
@@ -17,7 +18,7 @@ class BaselineOzakiSchemeBenchmark(CudaBinaryBenchmark):
     ncu_profile_nvtx_include = "compute_kernel:profile"
 
     def __init__(self) -> None:
-        self._checksum_tolerance = configured_reference_tolerance()
+        self._normalized_limit = configured_reference_normalized_limit()
         self._shape = (4096, 4096, 4096)
         self._run_args = [
             "--m", str(self._shape[0]),
@@ -36,13 +37,15 @@ class BaselineOzakiSchemeBenchmark(CudaBinaryBenchmark):
             warmup=5,
             timeout_seconds=240,
             run_args=self._run_args,
+            time_regex=r"(?m)^TIME_MS: ([0-9.eE+-]+)$",
+            capture_spec=capture_spec(self._shape),
             workload_params={
                 "M": self._shape[0],
                 "N": self._shape[1],
                 "K": self._shape[2],
                 "dtype": "float64",
                 "input_scale": 0.001,
-                "matmul_iters": 10,
+                "timed_iterations": 10,
             },
         )
         bytes_per_iteration = float(
@@ -72,9 +75,7 @@ class BaselineOzakiSchemeBenchmark(CudaBinaryBenchmark):
         return None
 
     def get_output_tolerance(self) -> tuple[float, float]:
-        # The shared reference advertises the already-declared pair envelope;
-        # candidate binaries retain their independent full-array gates.
-        return self._checksum_tolerance
+        return measured_output_tolerance(self.last_stdout, self._normalized_limit)
 
 
 def get_benchmark() -> BaseBenchmark:
