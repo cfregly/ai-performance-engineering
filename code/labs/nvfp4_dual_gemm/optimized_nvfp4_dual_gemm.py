@@ -9,12 +9,17 @@ import torch
 
 LAB_DIR = Path(__file__).resolve().parent
 
+from core.benchmark.verification import resolve_verification_input_seed
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig, WorkloadMetadata
 from labs.nvfp4_dual_gemm.local_eval_loader import (
     load_reference_module,
     load_submission_module,
     load_utils_module,
+)
+from labs.nvfp4_dual_gemm.verification_contract import (
+    PACKED_FP4_JITTER_BOUNDS,
+    verification_inputs,
 )
 
 
@@ -32,8 +37,7 @@ class OptimizedNvfp4DualGemmBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._kernel_fn: Optional[Callable[[Any], torch.Tensor]] = None
         self._generate_input: Optional[Callable[..., Any]] = None
         self.output: Optional[torch.Tensor] = None
-        self._shape_signature: Optional[torch.Tensor] = None
-        self._verify_output_buffer: Optional[torch.Tensor] = None
+        self.input_jitter_bounds = PACKED_FP4_JITTER_BOUNDS
         tokens = float(self.m * self.n * self.l)
         self._workload = WorkloadMetadata(
             requests_per_iteration=1.0,
@@ -68,7 +72,7 @@ class OptimizedNvfp4DualGemmBenchmark(VerificationPayloadMixin, BaseBenchmark):
             n=self.n,
             k=self.k,
             l=self.l,
-            seed=self.seed,
+            seed=resolve_verification_input_seed(self.seed),
         )
         module = optimized_mod
         kernel_fn = getattr(module, "custom_kernel", None)
@@ -76,17 +80,6 @@ class OptimizedNvfp4DualGemmBenchmark(VerificationPayloadMixin, BaseBenchmark):
             raise RuntimeError("optimized_submission.py does not expose callable custom_kernel(data)")
         self._kernel_fn = kernel_fn
         self.output = None
-        self._shape_signature = torch.empty(5, dtype=torch.int64)
-        self._shape_signature[0] = self.m
-        self._shape_signature[1] = self.n
-        self._shape_signature[2] = self.k
-        self._shape_signature[3] = self.l
-        self._shape_signature[4] = self.seed
-        self._verify_output_buffer = torch.empty(
-            (min(64, self.m), min(64, self.n), min(1, self.l)),
-            device=self.device,
-            dtype=torch.float32,
-        )
         self._synchronize()
 
     def benchmark_fn(self) -> None:
@@ -98,18 +91,11 @@ class OptimizedNvfp4DualGemmBenchmark(VerificationPayloadMixin, BaseBenchmark):
             raise RuntimeError("benchmark_fn() did not produce output")
 
     def capture_verification_payload(self) -> None:
-        if self.output is None:
+        if self.output is None or self._input_data is None:
             raise RuntimeError("benchmark_fn() must run before capture_verification_payload()")
-        if self._shape_signature is None:
-            raise RuntimeError("setup() must initialize shape signature")
-        if self._verify_output_buffer is None:
-            raise RuntimeError("setup() must initialize verification output buffer")
-        verify_output = self._verify_output_buffer
-        output_slice = self.output[: verify_output.shape[0], : verify_output.shape[1], : verify_output.shape[2]]
-        verify_output.copy_(output_slice)
         self._set_verification_payload(
-            inputs={"shape_signature": self._shape_signature},
-            output=verify_output,
+            inputs=verification_inputs(self._input_data),
+            output=self.output,
             batch_size=1,
             parameter_count=0,
             precision_flags={
@@ -126,8 +112,6 @@ class OptimizedNvfp4DualGemmBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._kernel_fn = None
         self._generate_input = None
         self.output = None
-        self._shape_signature = None
-        self._verify_output_buffer = None
         torch.cuda.empty_cache()
 
     def get_config(self) -> BenchmarkConfig:
