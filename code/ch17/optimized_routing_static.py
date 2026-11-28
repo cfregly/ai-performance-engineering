@@ -8,6 +8,7 @@ from typing import Optional
 import torch
 import torch.nn as nn
 
+from ch17.routing_static_common import make_static_route_scores, verify_static_route_ids
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig, WorkloadMetadata
 
@@ -38,10 +39,8 @@ class OptimizedRoutingStaticBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.num_layers = 24
         self.requests_per_iteration = 512
         self.num_routes = 1024
-        tokens = self.batch_size * self.hidden_dim * self.requests_per_iteration
         self._workload = WorkloadMetadata(
             requests_per_iteration=float(self.requests_per_iteration),
-            tokens_per_iteration=float(tokens),
         )
         self.output: Optional[torch.Tensor] = None
         self._verify_input: Optional[torch.Tensor] = None
@@ -52,7 +51,6 @@ class OptimizedRoutingStaticBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._verification_payload = None
         self.register_workload_metadata(
             requests_per_iteration=float(self.requests_per_iteration),
-            tokens_per_iteration=float(tokens),
         )
 
     def setup(self) -> None:
@@ -78,19 +76,24 @@ class OptimizedRoutingStaticBenchmark(VerificationPayloadMixin, BaseBenchmark):
             dtype=torch.float32,
         )
 
-        self.route_scores = torch.zeros(
+        self.route_scores = make_static_route_scores(
             self.requests_per_iteration,
             self.num_routes,
             device=self.device,
             dtype=dtype,
+            seed=setup_seed,
         )
         self.route_ids = torch.empty(
             self.requests_per_iteration,
             device=self.device,
             dtype=torch.int64,
         )
-        self.route_scores[:, 0] = 1.0  # always select "large"
         self._synchronize()
+
+    def prepare_timed_iteration(self) -> None:
+        if self.route_ids is None:
+            raise RuntimeError("Routing id buffer not initialized")
+        self.route_ids.fill_(-1)
 
     def benchmark_fn(self) -> None:
         assert self.model is not None and self.inputs is not None
@@ -108,18 +111,18 @@ class OptimizedRoutingStaticBenchmark(VerificationPayloadMixin, BaseBenchmark):
                     self.output = self.model(self._verify_input)
         if self.output is None or self._verify_input is None:
             raise RuntimeError("benchmark_fn() must produce output")
-        dtype = torch.float32
-        self._payload_dtype = dtype
 
     def capture_verification_payload(self) -> None:
-        dtype = self._payload_dtype
         if (
             self.output is None
             or self.route_scores is None
+            or self.route_ids is None
             or self._verify_input is None
             or self._verify_output_buffer is None
         ):
             raise RuntimeError("benchmark_fn() must run before capture_verification_payload()")
+        verify_static_route_ids(self.route_scores, self.route_ids)
+        dtype = self._verify_input.dtype
         self._verify_output_buffer.copy_(self.output)
         self._set_verification_payload(
             inputs={
@@ -160,18 +163,11 @@ class OptimizedRoutingStaticBenchmark(VerificationPayloadMixin, BaseBenchmark):
     def get_workload_metadata(self) -> Optional[WorkloadMetadata]:
         return self._workload
 
-    def get_custom_metrics(self) -> Optional[dict]:
-        """Return domain-specific metrics using standardized helper."""
-        from core.benchmark.metrics import compute_inference_metrics
-
-        return compute_inference_metrics(
-            ttft_ms=None,
-            tpot_ms=None,
-            total_tokens=getattr(self, "total_tokens", 256),
-            total_requests=getattr(self, "total_requests", 1),
-            batch_size=getattr(self, "batch_size", 1),
-            max_batch_size=getattr(self, "max_batch_size", 32),
-        )
+    def get_custom_metrics(self) -> dict[str, float]:
+        return {
+            "routing.scored_requests": float(self.requests_per_iteration),
+            "routing.model_vectors": float(self.batch_size),
+        }
 
     def validate_result(self) -> Optional[str]:
         if self.model is None or self.inputs is None:

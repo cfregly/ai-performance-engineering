@@ -39,7 +39,7 @@ python -m cli.aisp bench run --targets ch17:prefill_decode_disagg_ttft --profile
 ```
 
 Those three targets answer different questions:
-- `routing_static`: policy overhead versus routing quality
+- `routing_static`: per-request versus batched scoring with identical route scores and a fixed model forward pass
 - `moe_router_uniform`: topology-aware MoE routing payoff
 - `prefill_decode_disagg_ttft`: queueing and handoff behavior in a split prefill/decode system
 
@@ -72,7 +72,7 @@ model-level experiments. Use it to compare pool allocations on a fixed GPU set.
 | `baseline_moe_router_uniform.py`, `optimized_moe_router_uniform_topology.py` | Comparable MoE router benchmark pair contrasting uniform vs topology-aware routing while keeping outputs invariant via shared expert weights. |
 | `baseline_moe_router_local_capacity.py`, `optimized_moe_router_local_capacity.py` | MoE capacity-reservation pair contrasting topology-aware overflow spill with all-local expert placement. |
 | `moe_router_uniform_demo.py`, `moe_router_topology_demo.py` | MoE routing demos (non-benchmark) contrasting uniform vs topology-aware expert selection. |
-| `baseline_routing_static.py`, `optimized_routing_static.py` | Router variants for static/dynamic sharding decisions (comparable benchmarks). |
+| `baseline_routing_static.py`, `optimized_routing_static.py` | Static route selection with a loop or a batched argmax. Both arms check each route ID and run the same model forward pass. |
 | `baseline_memory.py`, `optimized_memory.py`, `blackwell_profiling_guide.py` | Memory-bound case studies plus profiling guides tailored to routing workloads (use `aisp tools roofline` for roofline analysis). |
 | `compare.py`, `Makefile`, `expectations_{hardware_key}.json`, `dynamo_config.yaml` | Harness entry, build rules, expectation baselines, and Dynamo config knobs. |
 

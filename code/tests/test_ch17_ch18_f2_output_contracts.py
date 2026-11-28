@@ -49,7 +49,7 @@ def _dynamic_snapshot(benchmark_type: type, seed: int = 42) -> dict[str, Any]:
         benchmark.teardown()
 
 
-def _static_snapshot(benchmark_type: type, seed: int = 42) -> dict[str, Any]:
+def _static_snapshot(benchmark_type: type, seed: int = 42, *, force_zero_ids: bool = False) -> dict[str, Any]:
     torch.manual_seed(seed)
     benchmark = benchmark_type()
     benchmark.device = torch.device("cpu")
@@ -60,7 +60,11 @@ def _static_snapshot(benchmark_type: type, seed: int = 42) -> dict[str, Any]:
     benchmark.num_routes = 5
     try:
         benchmark.setup()
+        benchmark.prepare_timed_iteration()
+        assert torch.all(benchmark.route_ids == -1)
         benchmark.benchmark_fn()
+        if force_zero_ids:
+            benchmark.route_ids.zero_()
         benchmark.capture_verification_payload()
         return {
             "inputs": _clone_tree(benchmark.get_verify_inputs()),
@@ -246,12 +250,19 @@ def test_static_routing_captures_route_ids_and_model_output_exactly() -> None:
             atol=0,
         )
 
-    wrong_route_ids = baseline["outputs"]["route_ids"].clone()
-    wrong_route_ids[0] = 1
-    assert not torch.equal(wrong_route_ids, baseline["outputs"]["route_ids"])
+    assert baseline["outputs"]["route_ids"].tolist() == [2, 3, 4, 0, 1, 2, 3]
     model_output = baseline["outputs"]["model_output"]
     assert torch.allclose(torch.zeros_like(model_output), model_output, rtol=0.5, atol=5.0)
     assert not torch.equal(torch.zeros_like(model_output), model_output)
+
+
+@pytest.mark.parametrize("benchmark_type", (
+    BaselineRoutingStaticBenchmark,
+    OptimizedRoutingStaticBenchmark,
+))
+def test_static_routing_rejects_a_constant_router(benchmark_type: type) -> None:
+    with preserve_rng_state(), pytest.raises(RuntimeError, match="selected a route below the maximum score"):
+        _static_snapshot(benchmark_type, force_zero_ids=True)
 
 
 @pytest.mark.parametrize("seed", (42, 1042))
