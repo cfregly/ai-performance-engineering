@@ -101,7 +101,7 @@ def test_ch06_attention_ilp_pair_keeps_math_fixed_and_only_changes_ilp_schedule(
 
     for source in (baseline_text, optimized_text):
         assert "load_ilp_extension" in source
-        assert "self.attention_terms = (query * key * 0.1).contiguous().reshape(-1)" in source
+        assert "self.attention_terms = (query * key * 0.1).clamp_(-0.49, 0.49)" in source
         assert "WORKLOAD" in source
         assert "MultiheadAttention" not in source
         assert "scaled_dot_product_attention" not in source
@@ -128,20 +128,10 @@ def test_ch06_ilp_benchmarks_defer_verification_clone_out_of_hot_path() -> None:
         source_text = _read(relative_path)
         benchmark_text = _benchmark_section(relative_path)
         capture_text = source_text.split("def capture_verification_payload", 1)[1]
-        probe_size = "4096" if "attention" in relative_path else "1024"
-
-        assert "self._output_view0: Optional[torch.Tensor] = None" in source_text
-        assert "self._output_view1: Optional[torch.Tensor] = None" in source_text
         assert "self._verify_output_buffer: Optional[torch.Tensor] = None" in source_text
-        assert f"self._output_view0 = self._buf0[:{probe_size}]" in source_text
-        assert f"self._output_view1 = self._buf1[:{probe_size}]" in source_text
-        assert "self._verify_output_buffer = torch.empty_like(self._output_view0)" in source_text
+        assert "self._verify_output_buffer = torch.empty_like(self._buf0)" in source_text
         assert ".clone()" not in benchmark_text
-        assert "self.output = src[:" not in benchmark_text
-        assert (
-            "self.output = self._output_view0 if src is buf0 else self._output_view1"
-            in benchmark_text
-        )
+        assert "self.output = buf1 if dst is buf0 else buf0" in benchmark_text
         assert "self._verify_output_buffer.copy_(self.output)" in capture_text
         assert "output=self._verify_output_buffer" in capture_text
         assert ".clone()" not in capture_text

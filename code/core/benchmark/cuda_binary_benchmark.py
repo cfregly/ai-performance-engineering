@@ -5,16 +5,10 @@ The chapter Makefiles build architecture-specific executables such as
 needed) and measures it by launching the executable from Python so the result
 can participate in the standardized harness / metrics pipeline.
 
-Verify Mode Support:
-    Opted-in binaries emit complete inputs and outputs from the performance
-    executable after its device timing region. Direct verification captures
-    those tensors from the measured invocation. The older -DVERIFY=1 checksum
-    path remains available to benchmarks that have not migrated.
-    
-    Include cuda_verify.cuh in your CUDA code:
-        #include "cuda_verify.cuh"
-        VERIFY_CHECKSUM(buffer, size, &checksum);
-        VERIFY_PRINT_CHECKSUM(checksum);
+Opted-in binaries emit complete inputs and outputs after their device timing
+region. Direct verification captures those tensors from the measured invocation.
+The separate -DVERIFY=1 build remains available through run_verify() for
+checksum diagnostics.
 """
 
 from __future__ import annotations
@@ -815,8 +809,7 @@ class CudaBinaryBenchmark(VerificationPayloadMixin, BaseBenchmark):
         """Verification tolerance for native CUDA outputs.
 
         Reduced-precision implementations can differ slightly while remaining
-        numerically valid. Use dtype-aware tolerances for complete captured
-        outputs and for older checksum-only benchmarks.
+        numerically valid. Use dtype-aware tolerances for captured outputs.
         """
         dtype = str(self._workload_params.get("dtype", "float32")).lower()
         if dtype in {"fp4", "nvfp4", "cuda_r_4f_e2m1"}:
@@ -837,36 +830,21 @@ class CudaBinaryBenchmark(VerificationPayloadMixin, BaseBenchmark):
         return (1e-5, 1e-5)
     
     def get_verify_output(self) -> "torch.Tensor | dict[str, torch.Tensor]":
-        """Return complete captured outputs, or the legacy checksum tensor."""
+        """Return the complete outputs from the measured invocation."""
         if self._last_result is None:
             raise RuntimeError(
-                "get_verify_output() requires benchmark_fn() to run before verification; "
-                "CUDA binaries emit checksums only when executed."
+                "get_verify_output() requires the CUDA binary to run before verification"
             )
-        if getattr(self, "capture_spec", None) is not None:
-            if getattr(self, "_captured_outputs", None) is None:
-                raise RuntimeError("Native output tensors have not been captured")
-            if len(self._captured_outputs) == 1:
-                return next(iter(self._captured_outputs.values()))
-            return dict(self._captured_outputs)
-        if self._verify_checksum is None:
-            try:
-                self.run_verify()
-            except Exception as e:
-                if str(e).startswith("SKIPPED:"):
-                    raise RuntimeError(str(e)) from e
-                raise RuntimeError(
-                    f"CUDA binary verification failed: {e}. "
-                    "Ensure the binary supports -DVERIFY=1 build mode."
-                ) from e
-        
-        if self._verify_checksum is None:
+        if getattr(self, "capture_spec", None) is None:
             raise RuntimeError(
-                "CUDA binary did not emit VERIFY_CHECKSUM. "
-                "Include cuda_verify.cuh and call VERIFY_PRINT_CHECKSUM()."
+                "SKIPPED: Native benchmark has no measured output capture. "
+                "The separate checksum build provides diagnostics only."
             )
-        
-        return torch.tensor([self._verify_checksum], dtype=torch.float32)
+        if getattr(self, "_captured_outputs", None) is None:
+            raise RuntimeError("Native output tensors have not been captured")
+        if len(self._captured_outputs) == 1:
+            return next(iter(self._captured_outputs.values()))
+        return dict(self._captured_outputs)
     
     def run_verify(self) -> Optional[float]:
         """Build verify binary and run to get checksum.

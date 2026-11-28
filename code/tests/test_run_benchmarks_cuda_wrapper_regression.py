@@ -119,20 +119,18 @@ def test_cuda_binary_verify_preserves_exit_three_skip_reason(
     assert str(exc_info.value) == "SKIPPED: unsupported architecture"
 
 
-def test_cuda_binary_get_verify_output_keeps_skip_prefix(monkeypatch) -> None:
+def test_cuda_binary_checksum_cannot_supply_measured_outputs(monkeypatch) -> None:
     benchmark = object.__new__(cuda_binary_benchmark.CudaBinaryBenchmark)
     benchmark._last_result = object()
-    benchmark._verify_checksum = None
+    benchmark._verify_checksum = 123.0
 
-    def raise_skip() -> None:
-        raise RuntimeError("SKIPPED: unsupported architecture")
+    def reject_checksum_build() -> None:
+        pytest.fail("Timed-output verification must not invoke the checksum build")
 
-    monkeypatch.setattr(benchmark, "run_verify", raise_skip)
+    monkeypatch.setattr(benchmark, "run_verify", reject_checksum_build)
 
-    with pytest.raises(RuntimeError) as exc_info:
+    with pytest.raises(RuntimeError, match="^SKIPPED: Native benchmark has no measured output capture"):
         benchmark.get_verify_output()
-
-    assert str(exc_info.value) == "SKIPPED: unsupported architecture"
 
 
 def test_test_chapter_impl_uses_cuda_wrapper_detector_without_nameerror(tmp_path, monkeypatch):
