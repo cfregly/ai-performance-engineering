@@ -865,7 +865,7 @@ class VerifyRunner:
             actual: Actual output tensors (from optimized)
             tolerance: Optional global tolerance override
             output_tolerances: Optional exact-keyed per-output tolerances
-            require_discriminating_tolerance: Reject tolerances that admit zero for nonzero output
+            require_discriminating_tolerance: Reject tolerances that admit scaled or erased output
             
         Returns:
             ComparisonDetails with comparison results
@@ -941,7 +941,7 @@ class VerifyRunner:
                 # reduce. Keep allclose's dtype contract and custom-comparator
                 # precedence, but avoid max()/argmax() on an empty tensor.
                 if exp_tensor.numel() == 0:
-                    if not torch.allclose(exp_tensor, act_tensor, rtol=tol.rtol, atol=tol.atol):
+                    if not torch.allclose(act_tensor, exp_tensor, rtol=tol.rtol, atol=tol.atol):
                         return _details(passed=False, tolerance_used=tol)
                     continue
                 if require_discriminating_tolerance:
@@ -957,32 +957,31 @@ class VerifyRunner:
                     if magnitude == 0:
                         low, high = torch.aminmax(act_tensor)
                         magnitude = max(abs(float(low)), abs(float(high)))
-                    if magnitude > 0 and tol.atol + tol.rtol * magnitude >= magnitude:
+                    allowance = tol.atol + tol.rtol * magnitude
+                    if magnitude > 0 and allowance >= magnitude:
                         return _details(
                             passed=False,
                             tolerance_used=tol,
                             rejection_reason=f"Tolerance for {name!r} admits an all-zero output",
                         )
-                    if magnitude > 0 and tol.atol + tol.rtol * (magnitude / 2) >= magnitude / 2:
+                    if magnitude > 0 and allowance >= magnitude / 2:
                         return _details(
                             passed=False,
                             tolerance_used=tol,
                             rejection_reason=f"Tolerance for {name!r} admits a half-scale output",
                         )
                     if tol.atol and magnitude > 0:
-                        # An exact zero receives only the absolute allowance
-                        # in the allclose comparison below.
+                        # Relative error is measured against the baseline.
+                        # A value can be replaced by zero below this threshold.
                         nonzero = exp_tensor != 0
-                        zeroable = nonzero & (exp_tensor.abs() <= tol.atol)
+                        zeroable = nonzero & (exp_tensor.abs() <= tol.atol / (1 - tol.rtol))
                         if int(zeroable.sum()) * 2 > int(nonzero.sum()):
                             return _details(
                                 passed=False,
                                 tolerance_used=tol,
                                 rejection_reason=f"Tolerance for {name!r} admits zero for most nonzero values",
                             )
-                # Use allclose with tolerances
                 diff = torch.abs(exp_tensor - act_tensor)
-                rel_diff = diff / (torch.abs(exp_tensor) + 1e-12)
                 
                 max_diff = float(diff.max())
                 if max_diff > max_diff_overall:
@@ -994,7 +993,7 @@ class VerifyRunner:
                     worst_actual = float(act_tensor.flatten()[flat_idx])
                 
                 # Check if passes tolerance
-                if not torch.allclose(exp_tensor, act_tensor, rtol=tol.rtol, atol=tol.atol):
+                if not torch.allclose(act_tensor, exp_tensor, rtol=tol.rtol, atol=tol.atol):
                     return _details(
                         passed=False,
                         max_diff=max_diff_overall,

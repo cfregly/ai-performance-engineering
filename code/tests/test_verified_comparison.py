@@ -249,11 +249,27 @@ def test_tolerance_rejects_an_accepted_half_scale_output(tmp_path) -> None:
     assert "half-scale output" in result.rejection_reason
 
 
+def test_relative_tolerance_uses_the_baseline_magnitude(tmp_path) -> None:
+    reference = torch.tensor([-400.0, 400.0])
+    doubled = reference * 2
+    tolerance = (0.5, 5.0)
+    assert torch.allclose(reference, doubled, rtol=tolerance[0], atol=tolerance[1])
+
+    runner = VerifyRunner(cache_dir=tmp_path)
+    assert not runner.compare_perf_outputs(reference, doubled, tolerance).passed
+    assert not runner.compare_perf_outputs(
+        reference, doubled, tolerance, require_discriminating_tolerance=True,
+    ).passed
+    assert runner.compare_perf_outputs(
+        reference, reference * 1.03, (0.04, 0.0), require_discriminating_tolerance=True,
+    ).passed
+
+
 def test_tolerance_rejects_zeroing_most_nonzero_values(tmp_path) -> None:
-    reference = torch.tensor([0.5, -0.75, 0.25, -0.25, 8.0, -8.0, 0.0])
-    altered = reference.masked_fill(reference.abs() < 1, 0)
+    reference = torch.tensor([1.1, -1.1, 0.25, -0.25, 8.0, -8.0, 0.0])
+    altered = reference.masked_fill(reference.abs() < 1.2, 0)
     tolerance = (0.1, 1.0)
-    assert torch.allclose(reference, altered, rtol=tolerance[0], atol=tolerance[1])
+    assert torch.allclose(altered, reference, rtol=tolerance[0], atol=tolerance[1])
 
     result = VerifyRunner(cache_dir=tmp_path).compare_perf_outputs(
         reference, altered, tolerance, require_discriminating_tolerance=True,
