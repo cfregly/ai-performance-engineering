@@ -205,17 +205,25 @@ def test_regional_compile_tolerance_rejects_all_zero_output(
     module = __import__(benchmark_path, fromlist=[class_name])
     benchmark_type = getattr(module, class_name)
     benchmark = benchmark_type()
+    benchmark.device = torch.device("cpu")
     benchmark.batch_size = 1
-    benchmark._verify_x = torch.ones((1, 1, 1), dtype=torch.bfloat16)
-    benchmark._verify_output = torch.ones((1, 1, 1), dtype=torch.bfloat16)
-    benchmark._verify_output_buffer = torch.empty((1, 1, 1), dtype=torch.float32)
-
+    benchmark.hidden = 8
+    benchmark.sequence_schedule = [4]
+    benchmark.inputs = {4: torch.arange(32, dtype=torch.bfloat16).reshape(1, 4, 8)}
+    benchmark.model = module.TinyTransformerBlock(hidden=8, num_heads=2, mlp_hidden=16).to(dtype=torch.bfloat16).eval()
+    if hasattr(benchmark, "compiled_model"):
+        benchmark.compiled_model = benchmark.model
+    benchmark._verify_output_buffer = torch.empty(32, dtype=torch.float32)
+    benchmark.prepare_timed_iteration()
+    benchmark.benchmark_fn()
+    benchmark.finalize_iteration_metrics()
     benchmark.capture_verification_payload()
     rtol, atol = benchmark.get_output_tolerance()
+    output = benchmark.get_verify_output()
     assert (rtol, atol) == (1e-2, 5e-2)
     assert not torch.allclose(
-        torch.zeros_like(benchmark._verify_output_buffer),
-        benchmark._verify_output_buffer,
+        torch.zeros_like(output),
+        output,
         rtol=rtol,
         atol=atol,
     )

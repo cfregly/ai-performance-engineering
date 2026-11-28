@@ -3141,7 +3141,11 @@ class BenchmarkHarness:
                         stdout=stdout,
                         stderr=stderr,
                     )
-                    if config.capture_input_hashes and getattr(benchmark, "capture_spec", None) is None:
+                    if (
+                        config.capture_input_hashes
+                        and getattr(benchmark, "capture_spec", None) is None
+                        and not getattr(benchmark, "parameter_signature_only", False)
+                    ):
                         benchmark._verification_input_hashes = hash_verification_inputs(
                             benchmark.get_verify_inputs()
                         )
@@ -5129,7 +5133,11 @@ class BenchmarkHarness:
                                 exc=exc,
                             )
 
-                    if config.capture_input_hashes and getattr(benchmark, "capture_spec", None) is None:
+                    if (
+                        config.capture_input_hashes
+                        and getattr(benchmark, "capture_spec", None) is None
+                        and not getattr(benchmark, "parameter_signature_only", False)
+                    ):
                         benchmark._verification_input_hashes = hash_verification_inputs(
                             benchmark.get_verify_inputs()
                         )

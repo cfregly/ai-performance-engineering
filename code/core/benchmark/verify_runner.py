@@ -56,6 +56,7 @@ from core.benchmark.verification import (
     get_output_tolerance,
     get_output_tolerances,
     hash_verification_inputs,
+    normalize_verification_inputs,
     is_verification_enabled,
     get_tolerance_for_dtype,
     normalize_output_tolerances,
@@ -764,26 +765,7 @@ class VerifyRunner:
                 f"{benchmark.__class__.__name__} must implement get_verify_inputs() for aliasing checks"
             )
         
-        inp = benchmark.get_verify_inputs()
-        if inp is None:
-            raise ValueError(f"{benchmark.__class__.__name__}.get_verify_inputs() returned None")
-        
-        inputs: Dict[str, torch.Tensor] = {}
-        if isinstance(inp, torch.Tensor):
-            inputs["input"] = inp
-        elif isinstance(inp, dict):
-            for k, v in inp.items():
-                if isinstance(v, torch.Tensor):
-                    inputs[k] = v
-        else:
-            raise TypeError(
-                f"{benchmark.__class__.__name__}.get_verify_inputs() must return Tensor or Dict[str, Tensor], got {type(inp)}"
-            )
-        
-        if not inputs:
-            raise ValueError(f"{benchmark.__class__.__name__}.get_verify_inputs() returned no tensors")
-        
-        return inputs
+        return normalize_verification_inputs(benchmark.get_verify_inputs())
     
     def _check_input_output_aliasing(
         self,

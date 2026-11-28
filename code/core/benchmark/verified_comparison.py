@@ -167,6 +167,11 @@ def require_matching_python_inputs(baseline: Any, optimized: Any) -> dict[str, A
     """Require input-value evidence from both measured Python executions."""
     hashes_by_side: dict[str, dict[str, str]] = {}
     for side, benchmark in (("baseline", baseline), ("optimized", optimized)):
+        if getattr(benchmark, "parameter_signature_only", False):
+            raise VerifiedComparisonError(
+                "input_values_missing",
+                f"{side.title()} benchmark only declares a parameter signature.",
+            )
         hashes = getattr(benchmark, "_verification_input_hashes", None)
         if not isinstance(hashes, dict) or not hashes or any(
             not isinstance(name, str) or not isinstance(digest, str) or len(digest) != 64

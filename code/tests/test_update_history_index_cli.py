@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from core.benchmark.expectations import COMPARISON_VERIFICATION_VERSION
 
 TEST_REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -23,6 +24,8 @@ def _valid_summary_payload(run_id: str) -> dict[str, object]:
                 "baseline_time_ms": 1.0,
                 "best_speedup": 2.0,
                 "best_optimized_time_ms": 0.5,
+                "comparison_verified": True,
+                "comparison_verification_version": COMPARISON_VERIFICATION_VERSION,
             }
         ],
         "summary": {

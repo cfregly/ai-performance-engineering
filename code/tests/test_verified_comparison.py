@@ -157,6 +157,28 @@ def test_bare_harness_run_clears_a_previous_measured_input_receipt() -> None:
         compare_verified_benchmark_runs(baseline, optimized, baseline_run, optimized_run)
 
 
+def test_parameter_only_signature_cannot_verify_a_measured_comparison() -> None:
+    class ParameterOnlyBenchmark(_CpuComparisonBenchmark):
+        parameter_signature_only = True
+
+        def get_verify_inputs(self) -> dict[str, torch.Tensor]:
+            return {"placeholder": torch.zeros(1)}
+
+    baseline = ParameterOnlyBenchmark(square_input_sign=1)
+    optimized = ParameterOnlyBenchmark(square_input_sign=-1)
+    harness = _cpu_harness()
+    baseline_run = harness.benchmark_with_manifest(baseline, capture_input_hashes=True)
+    optimized_run = harness.benchmark_with_manifest(optimized, capture_input_hashes=True)
+
+    assert not baseline_run.result.errors and not optimized_run.result.errors
+    assert torch.equal(baseline.output, optimized.output)
+    assert not torch.equal(baseline.input_tensor, optimized.input_tensor)
+    assert not hasattr(baseline, "_verification_input_hashes")
+    assert not hasattr(optimized, "_verification_input_hashes")
+    with pytest.raises(VerifiedComparisonError, match="input_values_missing"):
+        compare_verified_benchmark_runs(baseline, optimized, baseline_run, optimized_run)
+
+
 def test_public_compare_benchmarks_rejects_real_execution_failure() -> None:
     baseline = _CpuComparisonBenchmark()
     optimized = _CpuComparisonBenchmark(fail=True)
