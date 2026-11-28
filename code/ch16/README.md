@@ -26,9 +26,8 @@ Representative validated results from `artifacts/runs/20260303_163946__bench__pr
 | --- | ---: | ---: | ---: | --- |
 | `flash_sdp` | `0.322 ms` | `0.198 ms` | `1.63x` | Flash SDP path |
 | `flashinfer_block_sparse` | `0.941 ms` | `0.239 ms` | `3.94x` | block-sparse attention path |
-| `runtime_scheduler` | `112.762 ms` | `63.425 ms` | `1.78x` | scheduler/runtime coordination |
 
-The good chapter-level read is "which serving-path changes help enough to matter?" rather than trying to average these into one generic serving number.
+The earlier `runtime_scheduler` timing is retired. Remeasure both schedules with the actual GEMM, CPU-preparation, and transfer inputs verified.
 
 ## Profiler Evidence
 Use deep-dive runs when you want Nsight-backed evidence for backend selection and scheduling behavior:

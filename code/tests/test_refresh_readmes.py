@@ -238,6 +238,7 @@ def test_superseded_results_are_not_published_in_generated_readmes() -> None:
         ),
         "ch19": ("| `mxfp8_moe` | `16.037 ms` | `2.080 ms` | `7.71x` |",),
         "ch17": ("| `routing_static` | `5.680 ms` | `0.804 ms` | `7.07x` |",),
+        "ch16": ("| `runtime_scheduler` | `112.762 ms` | `63.425 ms` | `1.78x` |",),
         "ch18": ("| `tensor_cores` | `3.805 ms` | `0.243 ms` | `15.65x` |",),
         "labs/moe_cuda": (
             "| `kv_transfer` | `1.224 ms` | `1.085 ms` | `1.13x` |",
@@ -276,9 +277,11 @@ def test_changed_workload_expectations_are_retired_across_hardware_profiles() ->
         "ch12": {"cuda_graphs_router"},
         "ch13": {
             "training_speed", "quantization", "fp4_perchannel", "fp8_perchannel",
-            "torchao_quantization", "precisionmixed",
+            "torchao_quantization", "precisionmixed", "memory_profiling",
         },
         "ch14": {"sliding_window", "model_compile_reduced_precision"},
+        "ch15": {"single_gpu_kv_handoff"},
+        "ch16": {"runtime_scheduler"},
         "ch17": {"routing_static", "dynamic_routing"},
         "ch18": {"tensor_cores", "vllm_decode_graphs"},
         "ch19": {"kv_prefetch_overlap_cuda", "mxfp8_moe", "fp4_weight_quantization"},

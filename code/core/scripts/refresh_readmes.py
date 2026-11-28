@@ -2649,7 +2649,7 @@ ENTRIES["ch13"] = chapter_entry(
                 | Target | Baseline | Optimized | Measured delta | What changed |
                 | --- | ---: | ---: | ---: | --- |
                 | `kv_cache_naive` | `1664.672 ms / 1194.135 MB` | `1739.080 ms / 370.394 MB` | `68.98% less memory` | token-by-token paged allocation preserves the batch contract while cutting KV-cache footprint |
-                | `memory_profiling` | allocator fragmentation baseline | gradient-checkpointed path | memory-goal benchmark | checkpointing is judged by lower peak allocation and cleaner allocator behavior, not by raw speedup |
+                | `memory_profiling` | eager forward and backward | checkpointed forward and backward | awaiting B200 rerun | checkpointing recomputes activations to save memory, with matched predictions, loss, and parameter gradients |
                 | `autograd_standard` | `1.644 ms` | `0.204 ms` | `8.04x` | compiled/optimized autograd path |
 
                 This chapter is one of the easiest places to fool yourself with framework overhead. That is why the benchmark contract and side-by-side baseline/optimized structure matter here more than almost anywhere else.
@@ -3079,9 +3079,8 @@ ENTRIES["ch16"] = chapter_entry(
                 | --- | ---: | ---: | ---: | --- |
                 | `flash_sdp` | `0.322 ms` | `0.198 ms` | `1.63x` | Flash SDP path |
                 | `flashinfer_block_sparse` | `0.941 ms` | `0.239 ms` | `3.94x` | block-sparse attention path |
-                | `runtime_scheduler` | `112.762 ms` | `63.425 ms` | `1.78x` | scheduler/runtime coordination |
 
-                The good chapter-level read is "which serving-path changes help enough to matter?" rather than trying to average these into one generic serving number."""
+                The earlier `runtime_scheduler` timing is retired. Remeasure both schedules with the actual GEMM, CPU-preparation, and transfer inputs verified."""
             ),
         ),
         MarkdownSection(
