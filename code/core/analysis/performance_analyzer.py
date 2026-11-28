@@ -9,7 +9,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional
 
 # Find the repo root
 CODE_ROOT = Path(__file__).parent.parent.parent
-from core.benchmark.expectations import SPEEDUP_TOLERANCE
+from core.benchmark.expectations import SPEEDUP_TOLERANCE, has_verified_comparison
 from core.discovery import get_bench_roots
 
 
@@ -93,7 +93,7 @@ def measured_optimizations(bench: dict) -> List[dict]:
     )
     measured = []
     for opt in optimizations:
-        if not isinstance(opt, dict):
+        if not isinstance(opt, dict) or not has_verified_comparison(opt):
             continue
         if not has_success_status(opt.get("status")) and not (legacy_normalized and "status" not in opt):
             continue
@@ -133,9 +133,13 @@ def _benchmark_rejection_reason(bench: dict, measured: List[dict]) -> Optional[s
     if not _positive_measurement(speedup):
         return "No positive measured speedup"
     if "optimizations" not in bench:
-        return "Current benchmark result is missing its optimization records" if current else None
+        if current:
+            return "Current benchmark result is missing its optimization records"
+        if not has_verified_comparison(bench):
+            return "No verified comparison receipt"
+        return None
     if not measured:
-        return "No successful optimization with measured timings and speedup"
+        return "No verified optimization with measured timings and speedup"
     best_observed = max(opt["speedup"] for opt in measured)
     if abs(speedup - best_observed) > SPEEDUP_TOLERANCE:
         return "Recorded best speedup disagrees with the best successful optimization"
@@ -256,6 +260,7 @@ def _normalize_benchmark(
         "source_file": str(source),
         "source_timestamp": timestamp,
         "run_id": run_id,
+        "comparison_verified": bool(eligible_optimizations) or has_verified_comparison(bench),
     }
     if "status" in bench:
         if not isinstance(bench["status"], str):
@@ -271,6 +276,8 @@ def _normalize_benchmark(
         else:
             row["measurement_source"] = "legacy_speedup_only"
     else:
+        if not row["comparison_verified"]:
+            row["speedup"] = None
         row["status"] = row.get("status") or "unknown"
         if has_success_status(row["status"]):
             row["status"] = "unqualified"
@@ -288,6 +295,7 @@ def _normalize_benchmark(
                 "time_ms": opt.get("time_ms"),
                 "file": opt.get("file", ""),
                 "status": opt.get("status"),
+                "comparison_verified": has_verified_comparison(opt),
                 "story_metadata": opt_story,
                 "story_note": _story_note(opt_story),
             })

@@ -123,9 +123,22 @@ def test_direct_verification_capture_comes_from_measured_invocation(tmp_path: Pa
     assert receipt is not None
     assert receipt["provenance"] == "measured_invocation"
     assert receipt["measured_invocation"] is True
+    assert receipt["timing_reported_before_capture"] is True
     assert receipt["input_bytes"] == 16
     assert receipt["output_bytes"] == 16
     assert len(receipt["binary_sha256"]) == 64
+
+
+def test_native_capture_rejects_timing_reported_after_tensors(tmp_path: Path) -> None:
+    benchmark, _ = _fake_benchmark(tmp_path)
+    script = Path(benchmark.run_args[0])
+    timing = 'print(f"TIME_MS: {count + 0.25}")'
+    script.write_text(script.read_text().replace(timing + "\n", "") + "\n" + timing + "\n")
+
+    benchmark.prepare_timed_iteration()
+    with pytest.raises(RuntimeError, match="Native timing must be reported before capture records"):
+        benchmark.benchmark_fn()
+    assert benchmark.get_native_capture_receipt() is None
 
 
 def test_harness_capture_validates_every_timed_sample(tmp_path: Path) -> None:

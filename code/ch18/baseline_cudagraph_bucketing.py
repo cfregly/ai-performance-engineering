@@ -1,4 +1,4 @@
-"""Baseline decode bucketing demo: unbucketed shapes cause many CUDA graph captures."""
+"""Simulate CUDA Graph cache misses for unbucketed decode requests."""
 
 from __future__ import annotations
 
@@ -19,6 +19,11 @@ from ch18.cudagraph_bucketing_common import (  # noqa: E402
 )
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig  # noqa: E402
+
+
+SIMULATOR_COMPARISON_UNAVAILABLE = (
+    "This CPU simulator models graph-cache policy without capturing or replaying CUDA graphs."
+)
 
 
 class BaselineCUDAGraphBucketing:
@@ -88,6 +93,8 @@ def main(argv: Optional[Iterable[str]] = None) -> None:
 
 class BaselineCUDAGraphBucketingBenchmark(VerificationPayloadMixin, BaseBenchmark):
     """Benchmark wrapper so the simulator can run via aisp bench."""
+
+    comparison_unavailable_reason = SIMULATOR_COMPARISON_UNAVAILABLE
 
     def __init__(self) -> None:
         super().__init__()

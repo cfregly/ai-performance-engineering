@@ -56,6 +56,8 @@ python -m cli.aisp bench run --targets ch18:rope_q_cache --profile deep_dive --s
 
 The vLLM V1 pair uses the same model, prompts, and precision for eager execution and decode graph replay with prefix caching. Both arms repeat the warmup prompts during measurement. The optimized arm measures serving after those prefixes have been warmed.
 
+The CUDA Graph bucketing simulator models bucket selection on the CPU. Use its standalone modes to inspect cache-policy behavior. The vLLM decode-bucketing benchmark executes decode kernels with fixed shapes and reusable workspaces. Its shape and modeled compaction counters describe the host driver.
+
 ## Repro Commands
 ```bash
 python -m ch18.compare

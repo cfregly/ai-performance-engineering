@@ -71,6 +71,13 @@ def _complete_token_output(responses: list[Any], batch_size: int, max_tokens: in
     return tokens
 
 
+def _last_batch_cached_tokens(responses: list[Any]) -> int | None:
+    counts = [getattr(response, "num_cached_tokens", None) for response in responses]
+    if not counts or any(type(count) is not int or count < 0 for count in counts):
+        return None
+    return sum(counts)
+
+
 def _complete_token_signature(batch_size: int, max_prompt_len: int, max_tokens: int) -> InputSignature:
     return InputSignature(
         shapes={

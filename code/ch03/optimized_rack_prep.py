@@ -11,7 +11,6 @@ from typing import List, Optional
 import torch
 import torch.nn as nn
 
-from core.benchmark.verification import verification_input_seed
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.benchmark_harness import (
     BaseBenchmark,
@@ -65,7 +64,6 @@ class OptimizedRackPrepBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.output: Optional[torch.Tensor] = None
         self._verify_output_buffer: Optional[torch.Tensor] = None
         self._last_slot = 0
-        self._verification_run = False
         self._replay_slot: Optional[int] = None
         self._payload_parameter_count = 0
         bytes_per_iter = self.seq_len * self.hidden_size * 4  # float32 bytes (matches baseline)
@@ -122,7 +120,6 @@ class OptimizedRackPrepBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.copy_events = [torch.cuda.Event() for _ in self.device_buffers]
         self.cur_slot = 0
         self.next_slot = 1
-        self._verification_run = verification_input_seed.get() is not None
         self._replay_slot = None
         current_stream = torch.cuda.current_stream()
         self._start_copy(self.cur_slot, wait_stream=current_stream)
@@ -166,11 +163,12 @@ class OptimizedRackPrepBenchmark(VerificationPayloadMixin, BaseBenchmark):
             self._start_copy(slot, wait_stream=current_stream)
             self.cur_slot, self.next_slot = self.next_slot, self.cur_slot
 
+    def refresh_verification_inputs(self) -> None:
+        self._replay_slot = self._last_slot
+
     def capture_verification_payload(self) -> None:
         if self.output is None or self._verify_output_buffer is None:
             raise RuntimeError("benchmark_fn() must produce output before verification")
-        if self._verification_run:
-            self._replay_slot = self._last_slot
         self._verify_output_buffer.copy_(self.output)
         self._set_verification_payload(
             inputs={"host_batch": self.host_buffers[self._last_slot]},

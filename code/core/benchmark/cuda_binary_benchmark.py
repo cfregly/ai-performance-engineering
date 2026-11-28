@@ -586,6 +586,7 @@ class CudaBinaryBenchmark(VerificationPayloadMixin, BaseBenchmark):
             "binary_sha256": binary_sha256,
             "run_args": list(self.run_args),
             "reported_time_ms": float(time_ms),
+            "timing_reported_before_capture": True,
             "output_scope": "final_state_per_invocation",
             "build_mode": "perf",
             "input_bytes": sum(spec.byte_count for spec in capture_spec.inputs),
@@ -649,6 +650,16 @@ class CudaBinaryBenchmark(VerificationPayloadMixin, BaseBenchmark):
         if capture_provenance is not None:
             if capture_dir is None or binary_sha256_before is None:
                 raise RuntimeError("Native capture directory or binary identity was not initialized")
+            capture_start = re.search(r"(?m)^AISP_CAPTURE_V1 ", completed.stdout)
+            if capture_start is not None:
+                try:
+                    time_before_capture = parse_kernel_time_ms(
+                        completed.stdout[:capture_start.start()], self.time_regex,
+                    )
+                except ValueError as exc:
+                    raise RuntimeError("Native timing must be reported before capture records") from exc
+                if time_before_capture != time_ms:
+                    raise RuntimeError("Native timing must be reported before capture records")
             binary_sha256_after = self._sha256_file(self.exec_path)
             if binary_sha256_after != binary_sha256_before:
                 raise RuntimeError(

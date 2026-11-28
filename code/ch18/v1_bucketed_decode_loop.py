@@ -137,7 +137,7 @@ def run_bucketed_loop(
         was_initialized = ws.initialized
         ws.ensure()
 
-        # Drive the real decode kernel on dummy tensors to exercise the graph,
+        # Run the decode kernel on padded inputs,
         # masking inactive rows to keep bucketed shapes stable.
         if ws.tokens is None or ws.kv is None or ws.mask is None:
             raise RuntimeError("workspace not initialized")
@@ -156,7 +156,7 @@ def run_bucketed_loop(
         logits = decode_kernel(tokens_padded, kv_padded, mask)
         shape_key = (logits.shape[0], logits.shape[1])
         if shape_key not in seen_shapes:
-            metrics.graph_recaptures += 1
+            metrics.unique_decode_shapes += 1
             seen_shapes.add(shape_key)
 
         metrics.allocator_bytes += registry.allocator_bytes_once(bucket) if not was_initialized else 0

@@ -475,11 +475,14 @@ class BaselineVLLMV1IntegrationBenchmark(VerificationPayloadMixin, BaseBenchmark
             or self._max_model_len_tensor is None
         ):
             raise RuntimeError("setup() must initialize verification metadata tensors")
-        from ch18.vllm_v1_workload import _complete_token_output
+        from ch18.vllm_v1_workload import _complete_token_output, _last_batch_cached_tokens
 
         self.output = _complete_token_output(
             self.runner._last_responses, self.runner.batch_size, self.runner.max_tokens,
         )
+        cached_tokens = _last_batch_cached_tokens(self.runner._last_responses)
+        if cached_tokens is not None:
+            self._metrics["cached_prompt_tokens_last_batch"] = cached_tokens
         self._set_verification_payload(
             inputs={
                 "prompt_ids": self.runner.prompt_ids,

@@ -82,8 +82,6 @@ class BaselineDataParallelBenchmark(VerificationPayloadMixin, BaseBenchmark):
         assert self.model is not None and self.optimizer is not None
         assert self.data is not None and self.target is not None
         assert self._gpu_data is not None and self._gpu_target is not None
-        if self._verify_state is not None and self.output is not None:
-            self.model.module.load_state_dict(self._verify_state)
         with self._nvtx_range("dataparallel"):
             gpu_data = self._gpu_data
             gpu_target = self._gpu_target
@@ -95,6 +93,10 @@ class BaselineDataParallelBenchmark(VerificationPayloadMixin, BaseBenchmark):
             loss.backward()
             self.optimizer.step()
         self.output = output.detach_()
+
+    def refresh_verification_inputs(self) -> None:
+        if self.model is not None and self._verify_state is not None:
+            self.model.module.load_state_dict(self._verify_state)
 
     def capture_verification_payload(self) -> None:
         if (

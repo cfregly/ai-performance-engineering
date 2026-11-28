@@ -541,6 +541,10 @@ def profile_template(
         if baseline_benchmark is None:
             logger.error(f"Baseline failed to load (missing get_benchmark() function?): {baseline_path.name}")
             continue
+        unavailable = getattr(baseline_benchmark, "comparison_unavailable_reason", None)
+        if unavailable:
+            logger.info(f"Comparison unavailable for {example_name}. {unavailable}")
+            continue
         
         try:
             baseline_run = BenchmarkHarness(
@@ -587,6 +591,10 @@ def profile_template(
             optimized_benchmark = load_benchmark(optimized_path)
             if optimized_benchmark is None:
                 logger.error(f"Failed to load: {opt_name}")
+                continue
+            unavailable = getattr(optimized_benchmark, "comparison_unavailable_reason", None)
+            if unavailable:
+                logger.info(f"Comparison unavailable for {opt_name}. {unavailable}")
                 continue
             
             try:

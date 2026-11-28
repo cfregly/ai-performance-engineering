@@ -1504,6 +1504,16 @@ class VerifyRunner:
         
         # Select dimension to perturb
         jitter_dim = select_jitter_dimension(input_signature)
+        bounds_by_input = getattr(benchmark, "input_jitter_bounds", None)
+        if jitter_dim is None and isinstance(bounds_by_input, Mapping):
+            jitter_dim = next(
+                (
+                    (name, 0)
+                    for name, shape in input_signature.shapes.items()
+                    if len(shape) == 1 and shape[0] > 0 and name in bounds_by_input
+                ),
+                None,
+            )
         if jitter_dim is None:
             return True, "Jitter check skipped because the signature declares no eligible input dimension."
         
@@ -1558,7 +1568,6 @@ class VerifyRunner:
                 integer_dtype = torch.iinfo(input_tensor.dtype)
             except TypeError:
                 integer_dtype = None
-            bounds_by_input = getattr(benchmark, "input_jitter_bounds", None)
             bounds_declared = isinstance(bounds_by_input, Mapping) and tensor_name in bounds_by_input
             bounds = bounds_by_input[tensor_name] if bounds_declared else None
 
@@ -1779,7 +1788,7 @@ class VerifyRunner:
         
         # Check compliance
         issues = check_benchmark_compliance(
-            baseline, defer_workload_metadata=not config.skip_workload_check,
+            baseline, defer_workload_metadata=True,
         )
         if issues:
             reason_obj = issues[0]  # Report first issue
@@ -1927,7 +1936,7 @@ class VerifyRunner:
         
         # Check compliance
         issues = check_benchmark_compliance(
-            optimized, defer_workload_metadata=not config.skip_workload_check,
+            optimized, defer_workload_metadata=True,
         )
         if issues:
             reason_obj = issues[0]

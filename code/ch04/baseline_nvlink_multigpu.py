@@ -77,10 +77,10 @@ class BaselineNVLinkBenchmark(
                 dst.copy_(host_buffer, non_blocking=False)
         self.output = self.dst[0]
 
-    def capture_verification_payload(self) -> None:
+    def _verification_transfers(self) -> list[tuple[torch.Tensor, torch.Tensor]]:
         if not self.src or not self.dst:
-            raise RuntimeError("setup() and benchmark_fn() must be called before capture_verification_payload()")
-        self._capture_complete_transfers(tuple(zip(self.src, self.dst, strict=True)))
+            raise RuntimeError("setup() must initialize transfer buffers")
+        return list(zip(self.src, self.dst, strict=True))
 
     def teardown(self) -> None:
         self.src = []

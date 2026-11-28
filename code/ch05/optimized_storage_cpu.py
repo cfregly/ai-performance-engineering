@@ -9,7 +9,7 @@ from typing import Optional
 import numpy as np
 import torch
 
-from core.benchmark.verification import resolve_verification_input_seed, verification_input_seed
+from core.benchmark.verification import resolve_verification_input_seed
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig, WorkloadMetadata
 
@@ -49,12 +49,8 @@ class OptimizedStorageCpuBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.filepath = f.name
         f.close()
         np.save(self.filepath, host_template)
-        if verification_input_seed.get() is not None:
-            self._mapped_array = np.load(self.filepath, mmap_mode="r+")
-            self._verify_input = torch.from_numpy(self._mapped_array)
-        else:
-            self._mapped_array = np.load(self.filepath, mmap_mode="r")
-            self._verify_input = torch.from_numpy(host_template)
+        self._mapped_array = np.load(self.filepath, mmap_mode="r+")
+        self._verify_input = torch.from_numpy(self._mapped_array)
         self.host_buffer = torch.empty(self.size, device="cpu", dtype=torch.float32, pin_memory=True)
         self._host_buffer_view = self.host_buffer.numpy()
         self.device_buffer = torch.empty(self.size, device=self.device, dtype=torch.float32)
@@ -62,6 +58,11 @@ class OptimizedStorageCpuBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._verify_output_buffer = torch.empty_like(self._output_buffer)
         self._synchronize()
     
+    def prepare_timed_iteration(self) -> None:
+        assert self.device_buffer is not None
+        self.device_buffer.fill_(float("nan"))
+        self._synchronize()
+
     def benchmark_fn(self) -> None:
         """Benchmark: storage read with memory mapping and reusable buffers."""
         assert self.filepath is not None
@@ -78,12 +79,14 @@ class OptimizedStorageCpuBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.output = self._output_buffer
 
     def capture_verification_payload(self) -> None:
-        if self._verify_input is None or self.output is None or self._verify_output_buffer is None:
+        if self._verify_input is None or self.data is None or self.output is None or self._verify_output_buffer is None:
             raise RuntimeError("benchmark_fn() must run before capture_verification_payload()")
+        if torch.isnan(self.data).any().item():
+            raise RuntimeError("Timed storage read left unwritten device values")
         self._verify_output_buffer.copy_(self.output)
         self._set_verification_payload(
             inputs={"data": self._verify_input},
-            output=self._verify_output_buffer,
+            output=self.data,
             batch_size=self.data.shape[0],
             parameter_count=0,
             precision_flags={
@@ -92,8 +95,12 @@ class OptimizedStorageCpuBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 "fp8": False,
                 "tf32": torch.backends.cuda.matmul.allow_tf32 if torch.cuda.is_available() else False,
             },
-            output_tolerance=(1e-3, 1e-3),
+            output_tolerance=(0.0, 0.0),
         )
+
+    def get_verify_output(self) -> dict[str, torch.Tensor]:
+        assert self._verify_output_buffer is not None
+        return {"data": super().get_verify_output(), "sum": self._verify_output_buffer.clone()}
     
     def teardown(self) -> None:
         """Teardown: Clean up resources."""

@@ -60,7 +60,7 @@ python -m cli.aisp tools ch20-ai-kernel-workflow -- --device cpu --seqlen 512
 | `baseline_pipeline_sequential.py`, `optimized_pipeline_sequential.py`, `baseline_end_to_end_bandwidth.py`, `optimized_end_to_end_bandwidth.py` | Pipeline and bandwidth case studies showing how optimizations interact across stages. `pipeline_sequential` currently remains informational after the fairness refresh. |
 | `baseline_integrated_kv_cache.py`, `optimized_integrated_kv_cache.py` | Integrated KV-cache demos contrasting naive per-token cache handling with the restored block-wise paged-cache path used by the end-to-end benchmark. |
 | `baseline_memory_standard.py`, `optimized_memory_standard.py` | Memory-focused harness verifying allocator changes at system level. |
-| `baseline_training_single.py`, `optimized_training_single.py`, `test.cu`, `Makefile` | Single-device training case study plus CUDA kernels used in the final report. |
+| `baseline_training_single.py`, `optimized_training_single.py`, `test.cu`, `Makefile` | Single-device training with eager and compiled FP32 model execution, plus CUDA kernels used in the final report. |
 | `compare.py`, `arch_config.py`, `expectations_{hardware_key}.json` | Harness driver, architecture settings, and expectation baselines. |
 
 ## Running the Benchmarks
@@ -75,10 +75,11 @@ python -m cli.aisp bench run --targets ch20 --profile minimal
 - Expectation baselines live next to each chapter in `expectations_{hardware_key}.json`; refresh with `--update-expectations` after validating new hardware. In portable mode, add `--allow-portable-expectations-update` to write expectation files explicitly.
 
 ## Validation Checklist
-- `python -m ch20.compare` emits per-stage summaries that show each optimized variant meeting or exceeding stored expectations.
+- `python -m ch20.compare` reports ratios for variants with verified timed outputs.
 - `python -m ch20.ai_kernel_generator --emit test.cu` produces CUDA kernels that compile via `nvcc` and integrate into the harness without manual edits.
 - `python -m cli.aisp bench run --targets ch20:integrated_kv_cache --profile deep_dive` is the stronger canonical end-to-end paged-cache proof after restoring block-wise processing in the optimized path.
 
 ## Notes
 - `core/optimization/inductor_guard.py` is the canonical helper for gating Inductor cudagraph features in the compiled chapter 20 paths.
+- `training_single` holds IEEE FP32 and unfused AdamW constant across arms. Verification checks the measured predictions, loss, every parameter, and each AdamW step and moment tensor.
 - `ai_kernel_generator.py` logs generated code to `artifacts/` for reproducibility; capture the log with your proof-of-benefit bundle.

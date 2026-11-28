@@ -46,9 +46,9 @@ class _CpuTransferBenchmark(
         assert self.source is not None and self.destination is not None
         self.destination.copy_(self.source)
 
-    def capture_verification_payload(self) -> None:
+    def _verification_transfers(self) -> list[tuple[torch.Tensor, torch.Tensor]]:
         assert self.source is not None and self.destination is not None
-        self._capture_complete_transfers(((self.source, self.destination),))
+        return [(self.source, self.destination)]
 
     def teardown(self) -> None:
         self.source = None
@@ -113,6 +113,24 @@ def test_ch04_complete_capture_passes_direct_verification_lifecycle(tmp_path) ->
     )
 
     assert result.passed, result.to_dict()
+
+
+def test_ch04_gate_rejects_a_destination_left_over_from_setup(tmp_path) -> None:
+    class UnwrittenTransfer(_CpuTransferBenchmark):
+        def setup(self) -> None:
+            self.source = torch.randn(16)
+            self.destination = self.source.clone()
+
+        def benchmark_fn(self) -> None:
+            pass
+
+    result = VerifyRunner(cache_dir=tmp_path).verify_pair(
+        _CpuTransferBenchmark(),
+        UnwrittenTransfer(),
+    )
+
+    assert not result.passed
+    assert "Timed transfer left unwritten values" in result.reason
 
 
 @pytest.mark.parametrize(
@@ -267,6 +285,10 @@ def test_ch02_memory_transfer_capture_returns_every_moved_element(
     signature = benchmark.get_input_signature()
     assert signature.shapes["host_data"] == (13,)
     assert signature.shapes["output"] == (13,)
+
+    benchmark.prepare_timed_iteration()
+    with pytest.raises(RuntimeError, match="Timed host transfer left unwritten"):
+        benchmark.capture_verification_payload()
 
 
 def test_ch02_memory_transfer_comparison_detects_last_element_corruption(

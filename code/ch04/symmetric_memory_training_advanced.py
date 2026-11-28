@@ -769,6 +769,7 @@ def demo_custom_optimizer(
     )
     dist.all_reduce(max_elapsed_ms, op=dist.ReduceOp.MAX)
     if rank == 0:
+        print("Step time uses the slowest rank's measured training interval.")
         print(
             f"rank0 time_per_iter_ms: {max_elapsed_ms.item() / steps:.9f}",
             flush=True,

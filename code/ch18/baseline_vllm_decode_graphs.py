@@ -1,4 +1,4 @@
-"""Baseline decode loop that triggers CUDA graph churn, allocator growth, and eager KV compaction."""
+"""Decode ragged batches with per-shape workspaces and modeled KV compaction."""
 
 from __future__ import annotations
 
@@ -106,7 +106,7 @@ class NaiveKVLayout:
 class DecodeMetrics:
     steps: int = 0
     tokens: int = 0
-    graph_recaptures: int = 0
+    unique_decode_shapes: int = 0
     allocator_bytes: int = 0
     compactions: int = 0
 
@@ -115,8 +115,7 @@ class BaselineDecodeDriver:
     """
     Decode loop without buckets or preallocation.
 
-    Every ragged batch forces a new graph capture, fresh allocator activity, and
-    aggressive KV compaction.
+    Ragged batches can allocate a new workspace and trigger modeled KV compaction.
     """
 
     def __init__(
@@ -134,7 +133,7 @@ class BaselineDecodeDriver:
         if getattr(self.decode_kernel, "backend", None) != "vllm" or self._vllm_kernel is None:
             raise RuntimeError("FAIL FAST: baseline decode driver requires the vLLM kernel")
         self.kv_layout = NaiveKVLayout(hidden=self.hidden, device=DEVICE, dtype=dtype)
-        self.captured_shapes: set[Tuple[int, int]] = set()
+        self.seen_shapes: set[Tuple[int, int]] = set()
         setup_seed = int(torch.initial_seed()) if input_seed is None else int(input_seed)
         self.input_bank = build_decode_input_bank(
             buckets=DECODE_BUCKETS,
@@ -165,9 +164,9 @@ class BaselineDecodeDriver:
             self._last_logits[step_idx] = logits
 
             shape_key = (logits.shape[0], logits.shape[1])
-            if shape_key not in self.captured_shapes:
-                metrics.graph_recaptures += 1
-                self.captured_shapes.add(shape_key)
+            if shape_key not in self.seen_shapes:
+                metrics.unique_decode_shapes += 1
+                self.seen_shapes.add(shape_key)
 
             metrics.allocator_bytes += logits.numel() * logits.element_size()
             metrics.compactions += self.kv_layout.simulate_step(tokens_written=batch_size)
@@ -199,7 +198,7 @@ def format_metrics(label: str, metrics: DecodeMetrics, backend: str = "torch") -
     mb = metrics.allocator_bytes / (1024 * 1024)
     return (
         f"[{label}] backend={backend}, steps={metrics.steps}, tokens={metrics.tokens}, "
-        f"graph_captures={metrics.graph_recaptures}, allocator_mb={mb:.1f}, "
+        f"new_decode_shapes={metrics.unique_decode_shapes}, allocator_mb={mb:.1f}, "
         f"compactions={metrics.compactions}"
     )
 
@@ -218,9 +217,9 @@ def export_prom_metrics(
         print(f"[warn] prometheus_client unavailable, skipping export: {exc}")
         return
 
-    graph_recaptures = Counter(
-        "vllm:decode_graph_recaptures_total",
-        "Decode graph recaptures (bucket drift) observed by the demo driver.",
+    unique_decode_shapes = Counter(
+        "vllm:decode_unique_decode_shapes_total",
+        "Number of decode output shapes first encountered by the demo driver.",
         ["variant", "backend"],
     )
     allocator_bytes = Gauge(
@@ -230,12 +229,12 @@ def export_prom_metrics(
     )
     kv_compactions = Counter(
         "vllm:decode_kv_compactions_total",
-        "Number of KV compactions triggered by the demo driver.",
+        "Number of modeled KV compaction operations in the demo driver.",
         ["variant", "backend"],
     )
 
     start_http_server(port)
-    graph_recaptures.labels(variant=label, backend=backend).inc(metrics.graph_recaptures)
+    unique_decode_shapes.labels(variant=label, backend=backend).inc(metrics.unique_decode_shapes)
     allocator_bytes.labels(variant=label, backend=backend).set(metrics.allocator_bytes)
     kv_compactions.labels(variant=label, backend=backend).inc(metrics.compactions)
 
@@ -283,7 +282,7 @@ def main() -> None:
 class VLLMDecodeGraphsBenchmark(VerificationPayloadMixin, BaseBenchmark):
     """
     Runs the ragged decode driver under the harness so we capture graph
-    recaptures, allocator growth, and eager KV compaction costs.
+    output shapes, allocator growth, and modeled KV compaction costs.
     """
 
     def __init__(self, steps: int = 32, hidden: int = 192, seed: int = 42) -> None:
@@ -383,7 +382,7 @@ class VLLMDecodeGraphsBenchmark(VerificationPayloadMixin, BaseBenchmark):
         return {
             "vllm_decode_graphs.steps": float(self._last_metrics.steps),
             "vllm_decode_graphs.tokens": float(self._last_metrics.tokens),
-            "vllm_decode_graphs.graph_recaptures": float(self._last_metrics.graph_recaptures),
+            "vllm_decode_graphs.unique_decode_shapes": float(self._last_metrics.unique_decode_shapes),
             "vllm_decode_graphs.allocator_mb": float(self._last_metrics.allocator_bytes) / (1024 * 1024),
             "vllm_decode_graphs.compactions": float(self._last_metrics.compactions),
         }

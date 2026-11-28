@@ -1159,7 +1159,7 @@ def test_ch05_optimized_storage_cpu_opens_mmap_outside_hot_loop() -> None:
     )[0]
 
     assert "self._output_buffer: Optional[torch.Tensor] = None" in source
-    assert 'self._mapped_array = np.load(self.filepath, mmap_mode="r")' in setup_section
+    assert 'self._mapped_array = np.load(self.filepath, mmap_mode="r+")' in setup_section
     assert "self._output_buffer = torch.empty(1, device=self.device, dtype=torch.float32)" in setup_section
     assert 'np.load(self.filepath, mmap_mode="r")' not in benchmark_section
     assert "with torch.inference_mode(), self._nvtx_range(\"storage_cpu_optimized\"):" in benchmark_section
@@ -3285,7 +3285,11 @@ def test_ch05_scalar_verification_outputs_reuse_buffers() -> None:
         assert "self._verify_output_buffer: Optional[torch.Tensor] = None" in source
         assert "self._verify_output_buffer = torch.empty_like(self._output_buffer)" in setup_section
         assert "self._verify_output_buffer.copy_(self.output)" in capture_section
-        assert "output=self._verify_output_buffer" in capture_section
+        if relative_path.endswith("_storage_cpu.py"):
+            assert "output=self.data" in capture_section
+            assert '"sum": self._verify_output_buffer.clone()' in capture_section
+        else:
+            assert "output=self._verify_output_buffer" in capture_section
         assert "output=self.output.detach().clone()" not in capture_section
         assert "self._verify_output_buffer = None" in teardown_section
 
@@ -12459,13 +12463,14 @@ def test_nvlink_offload_copies_directly_between_preallocated_buffers() -> None:
         maxsplit=1,
     )[0]
 
-    assert "self._chunk_views: list[tuple[torch.Tensor, torch.Tensor]] = []" in source
+    assert "self._chunk_views: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []" in source
     assert "self._chunk_count: int = 0" in source
     assert "for start in range(0, self.cfg.max_seq_len, self.cfg.chunk_tokens):" in setup_section
     assert "self.cpu_cache[..., start:end, :]" in setup_section
     assert "self.gpu_cache[..., :slice_len, :]" in setup_section
     assert "self._chunk_count = len(self._chunk_views)" in setup_section
-    assert "cpu_slice, gpu_slice = self._chunk_views[self._next_chunk_idx]" in benchmark_section
+    assert "self.cpu_return_cache[..., start:end, :]" in setup_section
+    assert "cpu_slice, gpu_slice, return_slice = self._chunk_views[self._last_chunk_idx]" in benchmark_section
     assert "copy_stream = self.copy_stream" in benchmark_section
     assert "current_stream = torch.cuda.current_stream() if copy_stream is not None else None" in benchmark_section
     assert "current_stream.wait_stream(copy_stream)" in benchmark_section
@@ -12475,7 +12480,7 @@ def test_nvlink_offload_copies_directly_between_preallocated_buffers() -> None:
     assert '.to("cpu"' not in benchmark_section
     assert "gpu_slice.copy_(cpu_slice, non_blocking=self.cfg.non_blocking)" in benchmark_section
     assert "gpu_slice.mul_(1.0001)" in benchmark_section
-    assert "cpu_slice.copy_(gpu_slice, non_blocking=self.cfg.non_blocking)" in benchmark_section
+    assert "return_slice.copy_(gpu_slice, non_blocking=self.cfg.non_blocking)" in benchmark_section
     assert "self.output = gpu_slice" in benchmark_section
     assert "self._next_chunk_idx = (self._next_chunk_idx + 1) % self._chunk_count" in benchmark_section
     assert "len(self._chunk_views)" not in benchmark_section
@@ -22260,9 +22265,14 @@ def test_ch13_regional_compile_moves_verification_materialization_out_of_hot_loo
         assert "self._verify_output_buffer = torch.empty(" in source
         assert "min(128, max(self.sequence_schedule))" not in source
         assert "if self._verify_x is None:" not in benchmark_section
-        assert "verify_output = self._verify_output_buffer[" in capture_section
-        assert ": self._verify_output.shape[1]" in capture_section
-        assert "verify_output.copy_(self._verify_output)" in capture_section
+        assert "def prepare_timed_iteration" in source
+        assert "def finalize_iteration_metrics" in source
+        assert "self._verify_outputs[seq_len] = self.output" in source
+        assert "self._measured_sequence_lengths.append(seq_len)" in source
+        assert "output_buffer = self._verify_output_buffer.reshape(-1)" in capture_section
+        assert "for seq_len in packed_sequence_lengths:" in capture_section
+        assert "output_buffer[offset:next_offset].copy_(output.reshape(-1))" in capture_section
+        assert 'f"input_{seq_len}": self.inputs[seq_len]' in capture_section
         assert "output=verify_output" in capture_section
         assert "output=self._verify_output.float().clone()" not in capture_section
 
@@ -25030,7 +25040,7 @@ def test_run_benchmarks_reaps_current_run_descendants() -> None:
 
 def test_benchmark_leftover_cleanup_does_not_kill_unmarked_current_descendants() -> None:
     process = subprocess.Popen(
-        ["python", "-c", "import time; time.sleep(60)"],
+        [sys.executable, "-c", "import time; time.sleep(60)"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         start_new_session=True,

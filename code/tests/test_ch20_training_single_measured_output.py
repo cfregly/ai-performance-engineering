@@ -86,10 +86,16 @@ def test_training_single_retains_complete_sixth_step_output_without_replay(
             f"model.{name}": parameter.detach().clone()
             for name, parameter in benchmark.model.named_parameters()
         }
+        expected_optimizer_states = {
+            f"adamw.{name}.{state_name}": benchmark.optimizer.state[parameter][state_name]
+            for name, parameter in benchmark.model.named_parameters()
+            for state_name in ("step", "exp_avg", "exp_avg_sq")
+        }
         assert set(verify_output) == {
             "predictions",
             "loss",
             *expected_parameters,
+            *expected_optimizer_states,
         }
         assert verify_output["predictions"].shape == (
             benchmark.batch_size,
@@ -101,6 +107,9 @@ def test_training_single_retains_complete_sixth_step_output_without_replay(
         assert torch.equal(verify_output["loss"], measured_loss)
         for name, expected_parameter in expected_parameters.items():
             assert torch.equal(verify_output[name], expected_parameter), name
+        for name, expected_state in expected_optimizer_states.items():
+            assert torch.equal(verify_output[name], expected_state), name
+        assert benchmark.get_output_tolerances()["adamw.fc2.bias.step"] == (0.0, 0.0)
         assert benchmark.get_output_tolerance() == (1e-2, 1e-2)
         assert benchmark.get_input_signature().parameter_count == sum(
             parameter.numel() for parameter in benchmark.model.parameters()

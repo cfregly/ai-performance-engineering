@@ -59,10 +59,10 @@ class BaselineNvlinkTopologyAwareBenchmark(
                 host_chunk.copy_(src_chunk, non_blocking=False)
                 dst_chunk.copy_(host_chunk, non_blocking=False)
 
-    def capture_verification_payload(self) -> None:
+    def _verification_transfers(self) -> list[tuple[torch.Tensor, torch.Tensor]]:
         if self.src is None or self.dst is None:
-            raise RuntimeError("setup() and benchmark_fn() must be called before capture_verification_payload()")
-        self._capture_complete_transfers(((self.src, self.dst),))
+            raise RuntimeError("setup() must initialize transfer buffers")
+        return [(self.src, self.dst)]
 
     def teardown(self) -> None:
         self.src = None

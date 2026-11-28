@@ -89,8 +89,6 @@ class OptimizedDdpBenchmark(VerificationPayloadMixin, BaseBenchmark):
 
     def benchmark_fn(self) -> None:
         assert self.model is not None and self.optimizer is not None
-        if self._verify_state is not None and self.output is not None:
-            self.model.load_state_dict(self._verify_state)
         idx = self.batch_idx % self._input_count
         self.batch_idx += 1
         self._last_input = self.inputs[idx]
@@ -104,6 +102,10 @@ class OptimizedDdpBenchmark(VerificationPayloadMixin, BaseBenchmark):
             loss.backward()
             self.optimizer.step()
         self.output = output.detach_()
+
+    def refresh_verification_inputs(self) -> None:
+        if self.model is not None and self._verify_state is not None:
+            self.model.load_state_dict(self._verify_state)
 
     def capture_verification_payload(self) -> None:
         if (

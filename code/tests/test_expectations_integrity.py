@@ -1302,10 +1302,10 @@ class TestSingleBestSelectionConsistency:
         from core.benchmark.expectations import select_best_optimization
 
         optimizations = [
-            {"status": "succeeded", "speedup": 1.5, "file": "opt1.py"},
-            {"status": "succeeded", "speedup": 2.5, "file": "opt2.py"},
+            {"status": "succeeded", "comparison_verified": True, "speedup": 1.5, "file": "opt1.py"},
+            {"status": "succeeded", "comparison_verified": True, "speedup": 2.5, "file": "opt2.py"},
             {"status": "failed", "speedup": 3.5, "file": "opt3.py"},  # Failed, should ignore
-            {"status": "succeeded", "speedup": 2.0, "file": "opt4.py"},
+            {"status": "succeeded", "comparison_verified": True, "speedup": 2.0, "file": "opt4.py"},
         ]
 
         best = select_best_optimization(optimizations)
@@ -1320,7 +1320,7 @@ class TestSingleBestSelectionConsistency:
 
         optimizations = [
             {"status": "failed", "speedup": 10.0, "file": "opt1.py"},
-            {"status": "succeeded", "speedup": 1.5, "file": "opt2.py"},
+            {"status": "succeeded", "comparison_verified": True, "speedup": 1.5, "file": "opt2.py"},
         ]
 
         best = select_best_optimization(optimizations)
@@ -1335,12 +1335,14 @@ class TestSingleBestSelectionConsistency:
         optimizations = [
             {
                 "status": "succeeded",
+                "comparison_verified": True,
                 "speedup": 2.5,
                 "file": "comparison_opt.py",
                 "optimization_goal": "comparison",
             },
             {
                 "status": "succeeded",
+                "comparison_verified": True,
                 "speedup": 2.0,
                 "file": "speed_opt.py",
                 "optimization_goal": "speed",
@@ -1359,12 +1361,14 @@ class TestSingleBestSelectionConsistency:
         optimizations = [
             {
                 "status": "succeeded",
+                "comparison_verified": True,
                 "speedup": 1.1,
                 "file": "comparison_opt_a.py",
                 "optimization_goal": "comparison",
             },
             {
                 "status": "succeeded",
+                "comparison_verified": True,
                 "speedup": 1.3,
                 "file": "comparison_opt_b.py",
                 "optimization_goal": "comparison",
@@ -1588,8 +1592,8 @@ class TestEdgeCases:
         from core.benchmark.expectations import select_best_optimization
 
         optimizations = [
-            {"status": "succeeded", "speedup": None, "file": "opt1.py"},
-            {"status": "succeeded", "speedup": 2.0, "file": "opt2.py"},
+            {"status": "succeeded", "comparison_verified": True, "speedup": None, "file": "opt1.py"},
+            {"status": "succeeded", "comparison_verified": True, "speedup": 2.0, "file": "opt2.py"},
         ]
 
         best = select_best_optimization(optimizations)
@@ -1601,8 +1605,8 @@ class TestEdgeCases:
         from core.benchmark.expectations import select_best_optimization
 
         optimizations = [
-            {"status": "succeeded", "speedup": None, "file": "opt1.py"},
-            {"status": "succeeded", "speedup": None, "file": "opt2.py"},
+            {"status": "succeeded", "comparison_verified": True, "speedup": None, "file": "opt1.py"},
+            {"status": "succeeded", "comparison_verified": True, "speedup": None, "file": "opt2.py"},
         ]
 
         best = select_best_optimization(optimizations)

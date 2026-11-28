@@ -68,6 +68,22 @@ class CompleteTransferVerificationMixin:
             f"{cls._device_label(destination_device)}"
         )
 
+    def _verification_transfers(self) -> Sequence[tuple[torch.Tensor, torch.Tensor]]:
+        """Return the live source and destination tensors for this workload."""
+        raise NotImplementedError
+
+    def prepare_timed_iteration(self) -> None:
+        devices: set[torch.device] = set()
+        for _, destination in self._verification_transfers():
+            destination.fill_(float("nan"))
+            if destination.is_cuda:
+                devices.add(destination.device)
+        for device in sorted(devices, key=str):
+            torch.cuda.synchronize(device)
+
+    def capture_verification_payload(self) -> None:
+        self._capture_complete_transfers(self._verification_transfers())
+
     def _capture_complete_transfers(
         self,
         transfers: Sequence[tuple[torch.Tensor, torch.Tensor]],
@@ -100,6 +116,10 @@ class CompleteTransferVerificationMixin:
 
         for device in sorted(cuda_devices, key=str):
             torch.cuda.synchronize(device)
+
+        for name, destination in outputs.items():
+            if torch.isnan(destination).any().item():
+                raise RuntimeError(f"Timed transfer left unwritten values in {name}")
 
         self._transfer_verify_inputs = inputs
         self._transfer_verify_outputs = outputs

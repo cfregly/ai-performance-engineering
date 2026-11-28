@@ -372,6 +372,11 @@ def compare_verified_benchmark_runs(
 ) -> dict[str, Any]:
     """Compare two completed runs without executing either benchmark again."""
 
+    for benchmark in (baseline, optimized):
+        reason = getattr(benchmark, "comparison_unavailable_reason", None)
+        if reason:
+            raise VerifiedComparisonError("comparison_unavailable", reason)
+
     if not isinstance(baseline_run, BenchmarkRun):
         raise TypeError("baseline_run must be a BenchmarkRun")
     if not isinstance(optimized_run, BenchmarkRun):

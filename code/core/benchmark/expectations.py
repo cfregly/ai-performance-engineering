@@ -474,6 +474,16 @@ class UpdateResult:
 # =============================================================================
 
 
+def has_verified_comparison(record: Dict[str, Any]) -> bool:
+    """Require a verdict or both verification receipts before using a ratio."""
+    if "comparison_verified" in record:
+        return record["comparison_verified"] is True
+    return all(
+        isinstance(receipt, dict) and receipt.get("passed") is True
+        for receipt in (record.get("input_verification"), record.get("verification"))
+    )
+
+
 def select_best_optimization(
     optimizations: Optional[List[Dict[str, Any]]],
     *,
@@ -499,7 +509,7 @@ def select_best_optimization(
 
     for opt in optimizations or []:
         # Only consider successful optimizations
-        if opt.get("status") != "succeeded" or opt.get("comparison_verified") is False:
+        if opt.get("status") != "succeeded" or not has_verified_comparison(opt):
             continue
 
         opt_goal = str(opt.get("optimization_goal") or "").strip().lower()

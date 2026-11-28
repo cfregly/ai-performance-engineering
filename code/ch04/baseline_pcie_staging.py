@@ -68,11 +68,11 @@ class BaselinePcieStagingBenchmark(
             self.host_buffer.copy_(self.data_gpu0, non_blocking=False)
             self.data_gpu1.copy_(self.host_buffer, non_blocking=False)
 
-    def capture_verification_payload(self) -> None:
+    def _verification_transfers(self) -> list[tuple[torch.Tensor, torch.Tensor]]:
         if self.data_gpu0 is None or self.data_gpu1 is None:
-            raise RuntimeError("setup() and benchmark_fn() must be called before capture_verification_payload()")
-        self._capture_complete_transfers(((self.data_gpu0, self.data_gpu1),))
-    
+            raise RuntimeError("setup() must initialize transfer buffers")
+        return [(self.data_gpu0, self.data_gpu1)]
+
     def teardown(self) -> None:
         """Teardown: Clean up resources."""
         self.data_gpu0 = None

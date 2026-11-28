@@ -2952,7 +2952,7 @@ def test_process_group_cleanup_reaps_running_timed_out_leader_after_kill(
             process.wait(timeout=10)
 
     assert signals_sent == ["SIGTERM", "SIGKILL"]
-    assert drained is True
+    assert drained, errors
     assert errors == []
     assert process.returncode == -signal.SIGKILL
 

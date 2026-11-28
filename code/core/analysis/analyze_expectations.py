@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple
 
+from core.benchmark.expectations import has_verified_comparison
+
 
 @dataclass
 class IssueEntry:
@@ -100,26 +102,16 @@ def _should_treat_failure_as_skip(benchmark: Dict, notes: str) -> bool:
 
 
 def _derive_best_speedup(benchmark: Dict) -> Optional[float]:
-    """Derive best_speedup from optimization entries when metadata is missing."""
-    best_speedup = benchmark.get("best_speedup")
+    """Derive the best speedup from verified variant records."""
     optimizations = benchmark.get("optimizations") or []
-    if (best_speedup is None or best_speedup == 1.0) and optimizations:
-        derived_speedups = [
-            float(opt.get("speedup") or 0.0)
-            for opt in optimizations
-            if opt.get("speedup") is not None
-            and opt.get("status", "succeeded") == "succeeded"
-            and opt.get("comparison_verified") is not False
-        ]
-        if derived_speedups:
-            derived_best = max(derived_speedups)
-            # Preserve sub-1.0 speedups so PoB reflects regressions accurately
-            if derived_best or best_speedup is None:
-                best_speedup = derived_best
-    if best_speedup is None:
-        return None
-    speedup = float(best_speedup)
-    return speedup if math.isfinite(speedup) and speedup > 0 else None
+    speedups = [
+        float(opt["speedup"])
+        for opt in optimizations
+        if opt.get("speedup") is not None
+        and opt.get("status", "succeeded") == "succeeded"
+        and has_verified_comparison(opt)
+    ]
+    return max((value for value in speedups if math.isfinite(value) and value > 0), default=None)
 
 
 def _derive_best_memory_ratio(benchmark: Dict) -> Tuple[Optional[float], Optional[float], Optional[float]]:
@@ -130,7 +122,7 @@ def _derive_best_memory_ratio(benchmark: Dict) -> Tuple[Optional[float], Optiona
 
     optimized_candidates: List[float] = []
     for opt in benchmark.get("optimizations", []) or []:
-        if (opt.get("status") or "").lower() != "succeeded" or opt.get("comparison_verified") is False:
+        if (opt.get("status") or "").lower() != "succeeded" or not has_verified_comparison(opt):
             continue
         memory_mb = opt.get("memory_mb")
         if memory_mb is None:
@@ -190,10 +182,13 @@ def classify_entry(
         severity = "fail"
     elif status == "skipped":
         severity = "skipped"
+    elif status == "comparison_unavailable":
+        severity = "unavailable"
     elif benchmark.get("optimizations") and all(
-        opt.get("comparison_verified") is False for opt in benchmark["optimizations"]
+        not has_verified_comparison(opt) for opt in benchmark["optimizations"]
     ):
-        return None
+        severity = "unverified"
+        notes = notes or "No verified comparison receipt"
     elif optimization_goal == "memory":
         if best_memory_ratio is None:
             severity = "fail"
@@ -278,6 +273,8 @@ def aggregate_issues(
         "fail": 0,
         "needs-work": 0,
         "skipped": 0,
+        "unavailable": 0,
+        "unverified": 0,
         "latest_artifact": "",
     })
 
@@ -337,8 +334,8 @@ def write_markdown(
     lines = [
         "# Proof-of-Benefit Gaps",
         "",
-        "| Chapter | Fail | Needs Work | Skipped | Total | Latest Artifact |",
-        "|---------|------|------------|---------|-------|-----------------|",
+        "| Chapter | Fail | Needs Work | Skipped | Unavailable | Unverified | Total | Latest Artifact |",
+        "|---------|------|------------|---------|-------------|------------|-------|-----------------|",
     ]
     for chapter in sorted(chapter_stats):
         stats = chapter_stats[chapter]
@@ -347,6 +344,8 @@ def write_markdown(
             f"{stats.get('fail', 0)} | "
             f"{stats.get('needs-work', 0)} | "
             f"{stats.get('skipped', 0)} | "
+            f"{stats.get('unavailable', 0)} | "
+            f"{stats.get('unverified', 0)} | "
             f"{stats.get('total', 0)} | "
             f"{stats.get('latest_artifact', '')} |"
         )

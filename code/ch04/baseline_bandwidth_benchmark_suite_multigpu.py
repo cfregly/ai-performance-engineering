@@ -149,9 +149,10 @@ class BandwidthSuiteMultiGPU(
 
     def capture_verification_payload(self) -> None:
         self.finalize_iteration_metrics()
-        if not self.pairs:
-            raise RuntimeError("setup() and benchmark_fn() must be called before capture_verification_payload()")
-        self._capture_complete_transfers(self.pairs)
+        super().capture_verification_payload()
+
+    def _verification_transfers(self) -> list[tuple[torch.Tensor, torch.Tensor]]:
+        return self.pairs
 
     def get_config(self) -> BenchmarkConfig:
         return BenchmarkConfig(

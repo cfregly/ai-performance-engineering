@@ -162,7 +162,7 @@ class OptimizedDecodeDriver:
         self.decode_kernel = build_decode_kernel(hidden=self.hidden, max_batch=max(BUCKETS))
         self.kv_layout = LazyKVLayout()
         self.workspaces: Dict[int, BucketWorkspace] = {}
-        self.captured_shapes: set[Tuple[int, int]] = set()
+        self.seen_shapes: set[Tuple[int, int]] = set()
         self._vllm_kernel = self._resolve_vllm_kernel()
         if self._vllm_kernel is None:
             raise RuntimeError("FAIL FAST: optimized decode driver requires the vLLM kernel")
@@ -254,9 +254,9 @@ class OptimizedDecodeDriver:
             self._last_logits[step_idx] = logits
 
             shape_key = (logits.shape[0], logits.shape[1])
-            if shape_key not in self.captured_shapes:
-                metrics.graph_recaptures += 1
-                self.captured_shapes.add(shape_key)
+            if shape_key not in self.seen_shapes:
+                metrics.unique_decode_shapes += 1
+                self.seen_shapes.add(shape_key)
 
             # Count allocator growth only once per workspace instead of every step.
             metrics.allocator_bytes += 0 if was_initialized else ws.bytes
@@ -318,9 +318,8 @@ def main() -> None:
 
 class OptimizedVLLMDecodeGraphsBenchmark(VerificationPayloadMixin, BaseBenchmark):
     """
-    Harness entry point for the bucketed decode loop. Uses the same ragged
-    trace as the baseline so speedups reflect graph reuse and allocator reuse,
-    not synthetic workload changes.
+    Measure bucketed decode on the baseline's request trace. The driver runs
+    with fixed bucket shapes, reusable workspaces, and deferred modeled KV compaction.
     """
 
     def __init__(self, steps: int = 32, hidden: int = 192, seed: int = 42) -> None:
@@ -414,7 +413,7 @@ class OptimizedVLLMDecodeGraphsBenchmark(VerificationPayloadMixin, BaseBenchmark
         return {
             "vllm_decode_graphs.steps": float(self._last_metrics.steps),
             "vllm_decode_graphs.tokens": float(self._last_metrics.tokens),
-            "vllm_decode_graphs.graph_recaptures": float(self._last_metrics.graph_recaptures),
+            "vllm_decode_graphs.unique_decode_shapes": float(self._last_metrics.unique_decode_shapes),
             "vllm_decode_graphs.allocator_mb": float(self._last_metrics.allocator_bytes) / (1024 * 1024),
             "vllm_decode_graphs.compactions": float(self._last_metrics.compactions),
         }

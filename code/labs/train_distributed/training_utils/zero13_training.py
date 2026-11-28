@@ -672,6 +672,7 @@ def run_zero13_training(
             elapsed_ms = torch.tensor(local_elapsed_ms, dtype=torch.float64, device=device)
             dist.all_reduce(elapsed_ms, op=dist.ReduceOp.MAX)
             if rank == 0:
+                print("Step time uses the slowest rank's measured training interval.")
                 print(
                     f"rank0 time_per_iter_ms: {elapsed_ms.item() / args.steps:.9f}",
                     flush=True,

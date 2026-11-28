@@ -63,7 +63,7 @@ python -m ch05.gds_cufile_minimal /tmp/gds_test_file.bin 1048576 --generate
 | `baseline_host_staged_reduction.py`, `optimized_host_staged_reduction.py` | Single-GPU host-staged reduction vs on-device reduction. |
 | `baseline_distributed_multigpu.py`, `optimized_distributed_multigpu.py` | Actual multi-GPU reduction baseline (CPU staging) vs GPU-side reduce_add. |
 | `gds_cufile_minimal.py` | GPUDirect Storage capability probe for the selected mount. |
-| `gpudirect_storage_example.py` | In-memory data loader with verified access order, CUDA transfers, and worker and prefetch controls. |
+| `gpudirect_storage_example.py` | In-memory data loader with warm workers, verified access order, and optional CUDA transfers. |
 | `compare.py`, `requirements.txt`, `expectations_{hardware_key}.json` | Harness entrypoint plus expectation baselines for spotting regressions. |
 
 ## Running the Benchmarks

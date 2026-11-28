@@ -23,6 +23,7 @@ import torch.nn.functional as F
 
 from ch18.baseline_cudagraph_bucketing import (  # noqa: E402
     BaselineCUDAGraphBucketing,
+    SIMULATOR_COMPARISON_UNAVAILABLE,
 )
 from ch18.cudagraph_bucketing_common import (  # noqa: E402
     BucketBands,
@@ -352,12 +353,9 @@ def main(argv: Optional[Iterable[str]] = None) -> None:
 
 
 class OptimizedCUDAGraphBucketingBenchmark(VerificationPayloadMixin, BaseBenchmark):
-    """Benchmark wrapper demonstrating CUDA graph bucketing for inference.
-    
-    Tests both:
-    1. GraphTreeSimulator: Analyzes bucketing behavior
-    2. CUDAGraphBucketing: Actual pre-captured graph execution
-    """
+    """Exercise the bucketed request simulator through the benchmark harness."""
+
+    comparison_unavailable_reason = SIMULATOR_COMPARISON_UNAVAILABLE
 
     def __init__(self) -> None:
         super().__init__()

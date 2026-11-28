@@ -55,9 +55,16 @@ def test_unverified_raw_timing_cannot_rank_or_create_a_speedup_issue(tmp_path: P
 
     assert select_best_optimization([variant]) is None
     assert select_best_optimization([variant], goal="memory") is None
-    assert classify_entry(
+    unverified = classify_entry(
         "ch01", {**baseline, "optimizations": [variant]}, "runs/test", 1.05, tmp_path,
-    ) is None
+    )
+    assert unverified is not None
+    assert unverified.severity == "unverified"
+    assert unverified.best_improvement is None
+
+    legacy = {key: value for key, value in variant.items() if key != "comparison_verified"}
+    legacy["speedup"] = 10.0 / 3.0
+    assert select_best_optimization([legacy]) is None
 
     entry = classify_entry(
         "ch01",
