@@ -137,14 +137,10 @@ from core.utils.python_entrypoints import build_python_entry_command, build_repo
 
 # Import verification system for mandatory correctness checks
 try:
-    from core.benchmark.verify_runner import VerifyRunner, VerifyConfig
+    from core.benchmark.verify_runner import VerifyRunner
     from core.benchmark.verified_comparison import VerifiedComparisonError, require_matching_python_inputs
     from core.benchmark.verification import (
-        EnforcementPhase,
-        get_enforcement_phase,
-        QuarantineReason,
         ToleranceSpec,
-        VerifyResult,
         coerce_input_signature,
         get_signature_equivalence_spec,
         get_output_tolerance,
@@ -154,14 +150,11 @@ try:
         resolve_output_tolerances,
         signature_workload_dict,
     )
-    from core.benchmark.quarantine import QuarantineManager
     VERIFICATION_AVAILABLE = True
 except ImportError:
     VERIFICATION_AVAILABLE = False
     VerifyRunner = None  # type: ignore
-    VerifyConfig = None  # type: ignore
     ToleranceSpec = None  # type: ignore
-    QuarantineManager = None  # type: ignore
 
 # Import logger
 try:
@@ -9982,213 +9975,6 @@ def _verify_inputs_match(
     
     result['equivalent'] = len(result['mismatches']) == 0
     return result
-
-
-# Global verification runner instance (lazily initialized)
-_verify_runner: Optional['VerifyRunner'] = None
-
-
-def _get_verify_runner() -> Optional['VerifyRunner']:
-    """Get the global verification runner instance.
-    
-    Returns None if verification system is not available.
-    """
-    global _verify_runner
-    if not VERIFICATION_AVAILABLE:
-        return None
-    if _verify_runner is None:
-        _verify_runner = VerifyRunner()
-    return _verify_runner
-
-
-def _run_full_verification_suite(
-    baseline_benchmark,
-    optimized_benchmark,
-    baseline_path: str,
-    optimized_path: str,
-    enforce: bool = True,
-) -> Dict[str, Any]:
-    """Run FULL verification suite including anti-hacking checks.
-    
-    This is the main verification entry point that runs ALL checks from the
-    benchmark-verification-enforcement spec:
-    - Input signature matching
-    - Output comparison with dtype-aware tolerances
-    - Fresh-input check (detect output caching with different seeds)
-    - Jitter check (detect hardcoded outputs)
-    - Workload invariant enforcement
-    - Quarantine enforcement
-    
-    Args:
-        baseline_benchmark: Instantiated baseline benchmark
-        optimized_benchmark: Instantiated optimized benchmark  
-        baseline_path: Path to baseline file
-        optimized_path: Path to optimized file
-        enforce: If True, block perf on verification failure
-        
-    Returns:
-        Dict with verification results:
-            - passed: bool
-            - verification_type: str ('full_suite', 'legacy', 'skipped')
-            - reason: str (if failed)
-            - details: Dict (full verification details)
-            - block_perf: bool (if perf should be blocked)
-            - quarantine_reason: str (if quarantined)
-    """
-    import traceback
-    
-    result = {
-        'passed': False,
-        'verification_type': 'full_suite',
-        'reason': None,
-        'details': {},
-        'block_perf': False,
-        'quarantine_reason': None,
-    }
-    
-    runner = _get_verify_runner()
-    if runner is None:
-        logger.error("Full verification suite not available - blocking performance execution")
-        result['verification_type'] = 'unavailable'
-        result['passed'] = False
-        result['reason'] = "Full verification suite unavailable; perf is blocked until verification is installed"
-        result['block_perf'] = True
-        result['quarantine_reason'] = 'verification_unavailable'
-        return result
-    
-    # Check enforcement phase
-    try:
-        phase = get_enforcement_phase()
-    except Exception:
-        phase = EnforcementPhase.DETECT if 'EnforcementPhase' in dir() else None
-    
-    # Check if benchmarks have skip flags (should quarantine)
-    baseline_skip_flags = []
-    optimized_skip_flags = []
-    for flag in ['skip_output_check', 'skip_input_check', 'skip_verification']:
-        if hasattr(baseline_benchmark, flag) and getattr(baseline_benchmark, flag):
-            baseline_skip_flags.append(flag)
-        if hasattr(optimized_benchmark, flag) and getattr(optimized_benchmark, flag):
-            optimized_skip_flags.append(flag)
-    
-    if baseline_skip_flags or optimized_skip_flags:
-        result['verification_type'] = 'skipped_with_flags'
-        result['passed'] = False
-        skip_info = []
-        if baseline_skip_flags:
-            skip_info.append(f"baseline: {baseline_skip_flags}")
-        if optimized_skip_flags:
-            skip_info.append(f"optimized: {optimized_skip_flags}")
-        result['reason'] = f"Skip flags present ({', '.join(skip_info)}) - benchmarks with skip flags are non-compliant"
-        result['quarantine_reason'] = 'skip_flag_present'
-        
-        # In GATE phase, block perf
-        if phase == EnforcementPhase.GATE if phase else False:
-            result['block_perf'] = True
-        # In QUARANTINE phase, block from perf reports but don't fail CI
-        elif phase == EnforcementPhase.QUARANTINE if phase else False:
-            result['block_perf'] = True
-        
-        logger.warning(f"    ⚠ SKIP FLAGS DETECTED: {result['reason']}")
-        return result
-    
-    # Run full verification suite
-    try:
-        config = VerifyConfig(
-            seed=42,
-            verbose=True,
-        )
-        
-        verify_result = runner.verify_pair(baseline_benchmark, optimized_benchmark, config)
-        
-        result['passed'] = verify_result.passed
-        result['details'] = {
-            'signature_hash': verify_result.signature_hash,
-            'baseline_checksum': verify_result.baseline_checksum,
-            'optimized_checksum': verify_result.optimized_checksum,
-            'seed_info': verify_result.seed_info,
-        }
-        
-        if verify_result.comparison_details:
-            result['details']['comparison'] = {
-                'passed': verify_result.comparison_details.passed,
-                'max_diff': verify_result.comparison_details.max_diff,
-                'location': verify_result.comparison_details.location,
-            }
-        
-        if verify_result.workload_delta:
-            result['details']['workload_delta'] = verify_result.workload_delta
-        
-        if not verify_result.passed:
-            result['reason'] = verify_result.reason
-            
-            # Determine quarantine reason
-            reason_str = verify_result.reason.lower() if verify_result.reason else ''
-            if 'signature' in reason_str:
-                result['quarantine_reason'] = 'signature_mismatch'
-            elif 'output' in reason_str or 'mismatch' in reason_str:
-                result['quarantine_reason'] = 'output_mismatch'
-            elif 'workload' in reason_str:
-                result['quarantine_reason'] = 'workload_mismatch'
-            elif 'jitter' in reason_str:
-                result['quarantine_reason'] = 'jitter_fail'
-            elif 'fresh' in reason_str or 'cache' in reason_str:
-                result['quarantine_reason'] = 'cached_output_detected'
-            elif 'compliance' in reason_str:
-                if 'input_signature' in reason_str:
-                    result['quarantine_reason'] = 'missing_input_signature'
-                elif 'validate_result' in reason_str:
-                    result['quarantine_reason'] = 'missing_validate_result'
-                elif 'workload_metadata' in reason_str:
-                    result['quarantine_reason'] = 'workload_metadata_missing'
-                else:
-                    result['quarantine_reason'] = 'non_compliant'
-            else:
-                result['quarantine_reason'] = 'verification_failed'
-            
-            # Quarantine the benchmark
-            if runner.quarantine and baseline_path:
-                runner.quarantine.quarantine(
-                    baseline_path,
-                    QuarantineReason(result['quarantine_reason']) if hasattr(QuarantineReason, result['quarantine_reason'].upper()) else QuarantineReason.MISSING_INPUT_SIGNATURE,
-                    {'reason': verify_result.reason, 'optimized_path': optimized_path},
-                )
-            
-            # Block perf based on enforcement phase
-            if phase == EnforcementPhase.GATE if phase else False:
-                result['block_perf'] = True
-                logger.error(f"    ✗ FULL VERIFICATION FAILED (GATE mode): {verify_result.reason}")
-                logger.error(f"      Perf measurement BLOCKED - speedup would be INVALID")
-            elif phase == EnforcementPhase.QUARANTINE if phase else False:
-                result['block_perf'] = True
-                logger.warning(f"    ✗ FULL VERIFICATION FAILED (QUARANTINE mode): {verify_result.reason}")
-                logger.warning(f"      Benchmark excluded from perf reports")
-            else:
-                # DETECT mode - just report
-                logger.warning(f"    ⚠ FULL VERIFICATION FAILED (DETECT mode): {verify_result.reason}")
-                logger.warning(f"      Perf will continue but results may be INVALID")
-        else:
-            # Verification passed!
-            logger.info(f"    ✓ FULL VERIFICATION PASSED: signatures match, outputs match, anti-hacking checks passed")
-            
-            # Clear any existing quarantine
-            if runner.quarantine and baseline_path:
-                runner.quarantine.clear_quarantine(baseline_path)
-        
-        return result
-        
-    except Exception as e:
-        logger.error(f"    ✗ VERIFICATION ERROR: {e}")
-        result['passed'] = False
-        result['reason'] = f"Verification exception: {e}"
-        result['details']['exception'] = str(e)
-        result['details']['traceback'] = traceback.format_exc()[-500:]
-        
-        # In GATE mode, verification errors should block perf
-        if phase == EnforcementPhase.GATE if phase else False:
-            result['block_perf'] = True
-        
-        return result
 
 
 def _verify_patched_benchmark(

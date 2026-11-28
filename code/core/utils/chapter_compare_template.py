@@ -29,6 +29,7 @@ with suppress_known_cuda_capability_warnings(context="chapter_compare_template t
     import torch
 
 from core.benchmark.runtime_comparison import ExecutedRuntimeComparisonError
+from core.benchmark.skip_reason import extract_benchmark_skip_reason
 from core.benchmark.verified_comparison import VerifiedComparisonError, compare_verified_benchmark_runs
 from core.benchmark.wrapper_utils import attach_benchmark_metadata
 from core.harness.benchmark_harness import (
@@ -553,26 +554,15 @@ def profile_template(
             ).benchmark_with_manifest(baseline_benchmark)
             baseline_result = baseline_run.result
             if baseline_result.errors:
-                raise RuntimeError(" ".join(baseline_result.errors))
+                raise RuntimeError("\n".join(baseline_result.errors))
             baseline_timing = baseline_result.timing
             baseline_time = baseline_timing.mean_ms if baseline_timing else 0.0
             baseline_throughput = getattr(baseline_result, "throughput", None)
-            baseline_mean_for_row = baseline_time if baseline_timing else None
-            example_rows.append(
-                build_perf_row(
-                    baseline_path.name,
-                    baseline_mean_for_row,
-                    baseline_timing,
-                    baseline_throughput,
-                    None,
-                    baseline_result.memory,
-                )
-            )
         except Exception as e:
             error_msg = str(e)
-            # Check for skip warnings
-            if "SKIPPED" in error_msg or "SKIP" in error_msg.upper() or "WARNING: SKIPPED" in error_msg:
-                logger.warning(f"{error_msg}")
+            skip_reason = extract_benchmark_skip_reason([error_msg])
+            if skip_reason is not None:
+                logger.warning(f"Baseline skipped: {skip_reason}")
             else:
                 logger.error(f"Baseline failed to run: {error_msg}")
             continue
@@ -603,7 +593,7 @@ def profile_template(
                 ).benchmark_with_manifest(optimized_benchmark)
                 optimized_result = optimized_run.result
                 if optimized_result.errors:
-                    raise RuntimeError(" ".join(optimized_result.errors))
+                    raise RuntimeError("\n".join(optimized_result.errors))
                 optimized_timing = optimized_result.timing
                 optimized_time = optimized_timing.mean_ms if optimized_timing else 0.0
                 try:
@@ -618,6 +608,16 @@ def profile_template(
                 speedup = comparison["speedup"]
                 if not optimized_results:
                     record_throughput(f"{example_name}_baseline", baseline_throughput, all_metrics)
+                    example_rows.append(
+                        build_perf_row(
+                            baseline_path.name,
+                            baseline_time if baseline_timing else None,
+                            baseline_timing,
+                            baseline_throughput,
+                            None,
+                            baseline_result.memory,
+                        )
+                    )
                 
                 optimized_throughput = getattr(optimized_result, "throughput", None)
                 record_throughput(f"{example_name}_{technique}", optimized_throughput, all_metrics)
@@ -652,17 +652,15 @@ def profile_template(
                 
             except Exception as e:
                 error_msg = str(e)
-                # Check for skip warnings
-                if "SKIPPED" in error_msg or "SKIP" in error_msg.upper():
-                    logger.warning(f"{error_msg}")
+                skip_reason = extract_benchmark_skip_reason([error_msg])
+                if skip_reason is not None:
+                    logger.warning(f"{opt_name} skipped: {skip_reason}")
                 else:
                     logger.error(f"Failed: {error_msg}")
                 continue
         
-        render_example_table(example_name, example_rows)
-
-        # Summary for this example
         if optimized_results:
+            render_example_table(example_name, example_rows)
             summary_data.append({
                 'example': example_name,
                 'baseline': baseline_time,
@@ -672,15 +670,6 @@ def profile_template(
             })
             all_metrics[f"{example_name}_best_speedup"] = best_speedup
         
-        if not optimized_results:
-            summary_data.append({
-                'example': example_name,
-                'baseline': baseline_time,
-                'best_speedup': None,
-                'best_name': None,
-                'num_optimizations': 0
-            })
-    
     if chapter_requests:
         all_metrics['requests_per_s'] = max(chapter_requests)
     if chapter_tokens:

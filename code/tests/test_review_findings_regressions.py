@@ -865,11 +865,11 @@ def test_ch01_training_loop_targets_keep_combined_and_fusion_only_stories_separa
     assert "performance_microbatches: int = 128" in workload_config
 
     assert (
-        "| `performance` | FP16 math + fused microbatches | the combined goodput story |"
+        "| `performance` | FP16 math and fused microbatches against FP32 | on hold until a full-training accuracy policy supports the precision change |"
         in readme_text
     )
     assert (
-        "| `performance_fusion` | fused microbatches only | what launch amortization buys you without changing math precision |"
+        "| `performance_fusion` | fused microbatches in FP32 | isolate launch amortization with FP32 on both sides |"
         in readme_text
     )
 

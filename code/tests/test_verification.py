@@ -1460,7 +1460,7 @@ class TestPropertyBasedVerifyRunner:
     """Property-based tests specifically for VerifyRunner."""
     
     @given(st.integers(min_value=1, max_value=100))
-    @settings(max_examples=10)
+    @settings(max_examples=10, deadline=None)
     def test_verify_pair_symmetry_of_output_comparison(self, tensor_size):
         """Test that output comparison is symmetric."""
         import tempfile

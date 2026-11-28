@@ -5762,6 +5762,8 @@ class BenchmarkHarness:
                     "Harness CUDA Graph timing cannot run this benchmark's per-iteration hooks. "
                     "Use its ordinary custom timing."
                 )
+            if config.enable_cuda_graph and self.device.type != "cuda":
+                raise RuntimeError("SKIPPED: harness CUDA Graph timing requires a CUDA device")
         if timing_mode == "graphed" and config.capture_input_hashes:
             raise RuntimeError(
                 "The graphed timing supplement replays the workload after frame measurement. "
@@ -6099,20 +6101,8 @@ class BenchmarkHarness:
                     torch.cuda.synchronize(self.device)
                     
                     cuda_graph_captured = True
-                except Exception as e:
-                    # CUDA graph capture failed - fall back to normal execution
-                    # This can happen if:
-                    # - The benchmark has dynamic control flow
-                    # - There are CPU-GPU syncs inside benchmark_fn()
-                    # - The benchmark does allocations inside the function
-                    import warnings
-                    warnings.warn(
-                        f"CUDA graph capture failed, falling back to normal execution: {e}. "
-                        "Ensure benchmark_fn() has no dynamic shapes, CPU work, or allocations.",
-                        RuntimeWarning,
-                    )
-                    cuda_graph = None
-                    cuda_graph_captured = False
+                except Exception as exc:
+                    raise RuntimeError(f"Harness CUDA Graph capture failed: {exc}") from exc
             
             audit_streams_enabled = getattr(config, 'audit_stream_sync', True)
             pre_streams: List[int] = []

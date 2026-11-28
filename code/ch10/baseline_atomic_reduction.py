@@ -78,7 +78,7 @@ class BaselineAtomicReductionBenchmark(CudaBinaryBenchmark):
         ).to_dict()
 
     def get_output_tolerance(self) -> tuple[float, float]:
-        # Every group sums 16,384 exact float32 ones, so rounding is impossible.
+        # The input uses multiples of 1/16 and all group sums are exact in float32.
         return (0.0, 0.0)
 
 

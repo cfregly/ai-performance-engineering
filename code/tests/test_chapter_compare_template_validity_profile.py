@@ -61,7 +61,7 @@ def test_parse_compare_cli_args_help_exits() -> None:
 
 
 @pytest.mark.parametrize("verified", [False, True])
-def test_chapter_comparison_requires_a_verified_ratio(monkeypatch, tmp_path, verified) -> None:
+def test_chapter_comparison_requires_a_verified_ratio(monkeypatch, tmp_path, capsys, verified) -> None:
     baseline = tmp_path / "baseline_example.py"
     optimized = tmp_path / "optimized_example_variant.py"
     monkeypatch.setattr(compare.torch.cuda, "is_available", lambda: True)
@@ -71,6 +71,8 @@ def test_chapter_comparison_requires_a_verified_ratio(monkeypatch, tmp_path, ver
     monkeypatch.setattr(compare, "_parse_compare_cli_args", compare._CompareCliArgs)
     monkeypatch.setattr(compare, "discover_benchmarks", lambda _: [(baseline, [optimized], "example")])
     monkeypatch.setattr(compare, "load_benchmark", lambda path: path)
+    logged = []
+    monkeypatch.setattr(compare.logger, "info", lambda message, *_args: logged.append(message))
 
     class Harness:
         def __init__(self, *, mode, config):
@@ -101,3 +103,6 @@ def test_chapter_comparison_requires_a_verified_ratio(monkeypatch, tmp_path, ver
     assert metrics.get("example_baseline_tokens_per_s") == (25.0 if verified else None)
     assert metrics.get("tokens_per_s") == (50.0 if verified else None)
     assert metrics.get("requests_per_s") == (5.0 if verified else None)
+    output = capsys.readouterr().out
+    assert any("baseline_example.py" in message for message in logged) is verified
+    assert ("Summary of verified comparisons" in output) is verified
