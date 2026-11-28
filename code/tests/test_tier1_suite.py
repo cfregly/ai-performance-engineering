@@ -9,6 +9,7 @@ import core.benchmark.bench_commands as bench_commands
 import core.harness.run_benchmarks as run_benchmarks_module
 import pytest
 from cli.aisp import app
+from core.benchmark.expectations import COMPARISON_VERIFICATION_VERSION
 from core.analysis.history_index import resolve_history_entry_path, update_history_index
 from core.analysis.regressions import compare_suite_summaries
 from core.analysis.trends import build_trend_snapshot
@@ -22,7 +23,7 @@ from core.benchmark.suites.tier1 import (
 from typer.testing import CliRunner
 
 
-VERIFIED = {"comparison_verified": True, "comparison_verification_version": 1}
+VERIFIED = {"comparison_verified": True, "comparison_verification_version": COMPARISON_VERIFICATION_VERSION}
 
 
 def _write_result_payload(

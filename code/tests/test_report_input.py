@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from core.benchmark.expectations import COMPARISON_VERIFICATION_VERSION
 from core.analysis.performance_analyzer import PerformanceAnalyzer, load_benchmark_data
 from core.analysis.reporting import BenchmarkData, BenchmarkReport, generate_report
 
@@ -37,7 +38,7 @@ def _write_results(path: Path, timestamp: str, run_id: str | None, rows: list[di
 
 
 def _verified_optimization(speedup: float, time_ms: float) -> dict:
-    return {"status": "succeeded", "speedup": speedup, "time_ms": time_ms, "comparison_verified": True, "comparison_verification_version": 1}
+    return {"status": "succeeded", "speedup": speedup, "time_ms": time_ms, "comparison_verified": True, "comparison_verification_version": COMPARISON_VERIFICATION_VERSION}
 
 
 def test_latest_qualified_measurement_is_selected_and_failures_stay_visible(tmp_path: Path) -> None:
@@ -51,7 +52,7 @@ def test_latest_qualified_measurement_is_selected_and_failures_stay_visible(tmp_
     ])
     legacy = tmp_path / "artifacts" / "legacy" / "benchmark_test_results.json"
     _write_results(legacy, "2026-01-01T00:00:00Z", None, [
-        {"example": "gemm", "type": "cuda", "best_speedup": 1.5, "comparison_verified": True, "comparison_verification_version": 1},
+        {"example": "gemm", "type": "cuda", "best_speedup": 1.5, "comparison_verified": True, "comparison_verification_version": COMPARISON_VERIFICATION_VERSION},
     ])
     failure_statuses = [
         "failed_verification", "failed_profiler", "failed_expectation_invalid",
@@ -137,7 +138,7 @@ def test_explicit_variants_must_back_the_reported_speedup(tmp_path: Path) -> Non
 
 def test_normalized_rows_are_filtered_at_analysis_and_report_boundaries(tmp_path: Path) -> None:
     rows = [
-        {"name": "legacy", "chapter": "ch01", "speedup": 2.0, "comparison_verified": True, "comparison_verification_version": 1},
+        {"name": "legacy", "chapter": "ch01", "speedup": 2.0, "comparison_verified": True, "comparison_verification_version": COMPARISON_VERIFICATION_VERSION},
         {"name": "reject", "chapter": "ch01", "status": "failed_profiler", "speedup": 99.0},
         {"name": "unverified", "chapter": "ch01", "status": "succeeded", "speedup": 70.0},
         {"name": "baseline_only", "chapter": "ch01", "status": "succeeded", "speedup": 1.0, "optimizations": []},
@@ -230,7 +231,7 @@ def test_scanned_malformed_rows_keep_valid_siblings_and_report_errors(tmp_path: 
     path = tmp_path / "benchmark_test_results.json"
     _write_results(path, "2026-01-01T00:00:00Z", None, [
         None,
-        {"example": "legacy", "best_speedup": 2.0, "comparison_verified": True, "comparison_verification_version": 1},
+        {"example": "legacy", "best_speedup": 2.0, "comparison_verified": True, "comparison_verification_version": COMPARISON_VERIFICATION_VERSION},
         {"example": "broken", "best_speedup": "unknown"},
     ])
     with pytest.raises(ValueError, match="Invalid benchmark"):
@@ -300,7 +301,7 @@ def test_cli_triage_surfaces_discovered_ingest_errors_without_discarding_good_ro
 
     path = tmp_path / "benchmark_test_results.json"
     _write_results(path, "2026-01-01T00:00:00Z", None, [
-        {"example": "legacy", "best_speedup": 2.0, "comparison_verified": True, "comparison_verification_version": 1},
+        {"example": "legacy", "best_speedup": 2.0, "comparison_verified": True, "comparison_verification_version": COMPARISON_VERIFICATION_VERSION},
         {"example": "broken", "best_speedup": "unknown"},
     ])
     monkeypatch.setattr(

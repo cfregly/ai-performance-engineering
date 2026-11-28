@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 import mcp.mcp_server as mcp_server
+from core.benchmark.expectations import COMPARISON_VERIFICATION_VERSION
 
 
 @pytest.mark.parametrize("has_qualified_result", [True, False])
@@ -28,7 +29,7 @@ def test_benchmark_triage_counts_diagnostics_without_ranking_them(
                             {
                                 "status": "succeeded", "speedup": 1.20, "time_ms": 10.0 / 1.20,
                                 "comparison_verified": True,
-                                "comparison_verification_version": 1,
+                                "comparison_verification_version": COMPARISON_VERIFICATION_VERSION,
                             }
                         ],
                     },
@@ -44,7 +45,7 @@ def test_benchmark_triage_counts_diagnostics_without_ranking_them(
                         "best_speedup": 5.0,
                         "baseline_time_ms": 10.0,
                         "status": "succeeded",
-                        "optimizations": [{"status": "succeeded", "speedup": 5.0, "comparison_verified": True, "comparison_verification_version": 1}],
+                        "optimizations": [{"status": "succeeded", "speedup": 5.0, "comparison_verified": True, "comparison_verification_version": COMPARISON_VERIFICATION_VERSION}],
                     },
                     {
                         "example": "verify_case",

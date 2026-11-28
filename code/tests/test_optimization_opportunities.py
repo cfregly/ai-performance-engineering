@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
+from core.benchmark.expectations import COMPARISON_VERIFICATION_VERSION
 from core.analysis.optimization_opportunities import (
     analyze_opportunity_file,
     apply_novelty_validation_feedback,
@@ -99,7 +100,7 @@ def _valid_benchmark_result_payload() -> dict:
                                 "status": "succeeded",
                                 "time_ms": 9.0,
                                 "comparison_verified": True,
-                                "comparison_verification_version": 1,
+                                "comparison_verification_version": COMPARISON_VERIFICATION_VERSION,
                                 "input_verification": {"passed": True, "input_values_match": True},
                                 "verification": {"passed": True},
                             }

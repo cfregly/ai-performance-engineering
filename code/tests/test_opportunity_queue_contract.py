@@ -7,6 +7,7 @@ import json
 import subprocess
 from pathlib import Path
 
+from core.benchmark.expectations import COMPARISON_VERIFICATION_VERSION
 from core.analysis.optimization_opportunities import (
     _render_job_plan_shell,
     normalize_candidates,
@@ -44,7 +45,7 @@ def _write_result(path: Path) -> str:
                                         "status": "succeeded",
                                         "time_ms": 9.0,
                                         "comparison_verified": True,
-                                        "comparison_verification_version": 1,
+                                        "comparison_verification_version": COMPARISON_VERIFICATION_VERSION,
                                         "input_verification": {"passed": True, "input_values_match": True},
                                         "verification": {"passed": True},
                                     }

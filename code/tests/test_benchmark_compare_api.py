@@ -5,6 +5,7 @@ from pathlib import Path
 
 from typer.testing import CliRunner
 
+from core.benchmark.expectations import COMPARISON_VERIFICATION_VERSION
 from core.engine import get_engine
 
 
@@ -30,7 +31,7 @@ def test_compare_runs_python_api(tmp_path):
                         "baseline_time_ms": 100.0,
                         "status": "succeeded",
                         "comparison_verified": True,
-                        "comparison_verification_version": 1,
+                        "comparison_verification_version": COMPARISON_VERIFICATION_VERSION,
                     },
                     {
                         "example": "mem",
@@ -56,7 +57,7 @@ def test_compare_runs_python_api(tmp_path):
                         "baseline_time_ms": 100.0,
                         "status": "succeeded",
                         "comparison_verified": True,
-                        "comparison_verification_version": 1,
+                        "comparison_verification_version": COMPARISON_VERIFICATION_VERSION,
                     }
                 ],
             },
@@ -106,7 +107,7 @@ def _measured_row(name: str, speedup: float, *, status: str = "succeeded", kind:
         "optimizations": [{
             "status": "succeeded", "speedup": speedup, "time_ms": 20.0 / speedup,
             "comparison_verified": True,
-            "comparison_verification_version": 1,
+            "comparison_verification_version": COMPARISON_VERIFICATION_VERSION,
         }],
     }
 
@@ -158,12 +159,12 @@ def test_compare_keeps_legacy_name_alias_for_verified_speedup_only_rows(tmp_path
     baseline, candidate = tmp_path / "baseline.json", tmp_path / "candidate.json"
     _write_run(baseline, "2025-01-01 00:00:00", [
         {"chapter": "ch01", "benchmarks": [
-            {"name": "legacy", "best_speedup": 2.0, "comparison_verified": True, "comparison_verification_version": 1},
+            {"name": "legacy", "best_speedup": 2.0, "comparison_verified": True, "comparison_verification_version": COMPARISON_VERIFICATION_VERSION},
         ]},
     ])
     _write_run(candidate, "2025-01-02 00:00:00", [
         {"chapter": "ch01", "benchmarks": [
-            {"example": "legacy", "best_speedup": 1.25, "status": "succeeded", "comparison_verified": True, "comparison_verification_version": 1},
+            {"example": "legacy", "best_speedup": 1.25, "status": "succeeded", "comparison_verified": True, "comparison_verification_version": COMPARISON_VERIFICATION_VERSION},
         ]},
     ])
 

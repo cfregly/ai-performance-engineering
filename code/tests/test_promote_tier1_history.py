@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from core.benchmark.expectations import COMPARISON_VERIFICATION_VERSION
 from core.analysis.regressions import compare_suite_summaries
 from core.scripts.benchmarks.merge_tier1_history import merge_tier1_history_evidence
 from core.scripts.benchmarks.promote_tier1_history import promote_tier1_history_anchor
@@ -63,7 +64,7 @@ def _write_candidate(
                 "target": "ch01:demo",
                 "status": "succeeded",
                 "comparison_verified": True,
-                "comparison_verification_version": 1,
+                "comparison_verification_version": COMPARISON_VERIFICATION_VERSION,
                 "optimization_goal": "performance",
                 "baseline_time_ms": 2.0,
                 "best_speedup": 2.0,
@@ -182,7 +183,7 @@ def _write_candidate(
                                     "time_ms": 1.0,
                                     "speedup": 2.0,
                                     "comparison_verified": True,
-                                    "comparison_verification_version": 1,
+                                    "comparison_verification_version": COMPARISON_VERIFICATION_VERSION,
                                 }],
                             }
                         ],

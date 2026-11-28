@@ -57,6 +57,7 @@ except ImportError:
 
 
 from core.benchmark.expectations import (
+    COMPARISON_VERIFICATION_VERSION,
     SPEEDUP_TOLERANCE,
     ExpectationEntry,
     ExpectationsStore,
@@ -64,8 +65,16 @@ from core.benchmark.expectations import (
     UpdateResult,
     ValidationIssue,
     ValidationReport,
+    has_verified_comparison,
 )
 from core.harness.run_benchmarks import _allow_mixed_provenance_for_expectation_writes
+
+
+def test_comparison_receipt_before_measured_input_enforcement_is_ineligible() -> None:
+    receipt = {"comparison_verified": True, "comparison_verification_version": 1}
+    assert not has_verified_comparison(receipt)
+    receipt["comparison_verification_version"] = COMPARISON_VERIFICATION_VERSION
+    assert has_verified_comparison(receipt)
 
 
 # =============================================================================
@@ -1302,10 +1311,10 @@ class TestSingleBestSelectionConsistency:
         from core.benchmark.expectations import select_best_optimization
 
         optimizations = [
-            {"status": "succeeded", "comparison_verified": True, "comparison_verification_version": 1, "speedup": 1.5, "file": "opt1.py"},
-            {"status": "succeeded", "comparison_verified": True, "comparison_verification_version": 1, "speedup": 2.5, "file": "opt2.py"},
+            {"status": "succeeded", "comparison_verified": True, "comparison_verification_version": COMPARISON_VERIFICATION_VERSION, "speedup": 1.5, "file": "opt1.py"},
+            {"status": "succeeded", "comparison_verified": True, "comparison_verification_version": COMPARISON_VERIFICATION_VERSION, "speedup": 2.5, "file": "opt2.py"},
             {"status": "failed", "speedup": 3.5, "file": "opt3.py"},  # Failed, should ignore
-            {"status": "succeeded", "comparison_verified": True, "comparison_verification_version": 1, "speedup": 2.0, "file": "opt4.py"},
+            {"status": "succeeded", "comparison_verified": True, "comparison_verification_version": COMPARISON_VERIFICATION_VERSION, "speedup": 2.0, "file": "opt4.py"},
         ]
 
         best = select_best_optimization(optimizations)
@@ -1320,7 +1329,7 @@ class TestSingleBestSelectionConsistency:
 
         optimizations = [
             {"status": "failed", "speedup": 10.0, "file": "opt1.py"},
-            {"status": "succeeded", "comparison_verified": True, "comparison_verification_version": 1, "speedup": 1.5, "file": "opt2.py"},
+            {"status": "succeeded", "comparison_verified": True, "comparison_verification_version": COMPARISON_VERIFICATION_VERSION, "speedup": 1.5, "file": "opt2.py"},
         ]
 
         best = select_best_optimization(optimizations)
@@ -1336,7 +1345,7 @@ class TestSingleBestSelectionConsistency:
             {
                 "status": "succeeded",
                 "comparison_verified": True,
-                "comparison_verification_version": 1,
+                "comparison_verification_version": COMPARISON_VERIFICATION_VERSION,
                 "speedup": 2.5,
                 "file": "comparison_opt.py",
                 "optimization_goal": "comparison",
@@ -1344,7 +1353,7 @@ class TestSingleBestSelectionConsistency:
             {
                 "status": "succeeded",
                 "comparison_verified": True,
-                "comparison_verification_version": 1,
+                "comparison_verification_version": COMPARISON_VERIFICATION_VERSION,
                 "speedup": 2.0,
                 "file": "speed_opt.py",
                 "optimization_goal": "speed",
@@ -1364,7 +1373,7 @@ class TestSingleBestSelectionConsistency:
             {
                 "status": "succeeded",
                 "comparison_verified": True,
-                "comparison_verification_version": 1,
+                "comparison_verification_version": COMPARISON_VERIFICATION_VERSION,
                 "speedup": 1.1,
                 "file": "comparison_opt_a.py",
                 "optimization_goal": "comparison",
@@ -1372,7 +1381,7 @@ class TestSingleBestSelectionConsistency:
             {
                 "status": "succeeded",
                 "comparison_verified": True,
-                "comparison_verification_version": 1,
+                "comparison_verification_version": COMPARISON_VERIFICATION_VERSION,
                 "speedup": 1.3,
                 "file": "comparison_opt_b.py",
                 "optimization_goal": "comparison",
@@ -1596,8 +1605,8 @@ class TestEdgeCases:
         from core.benchmark.expectations import select_best_optimization
 
         optimizations = [
-            {"status": "succeeded", "comparison_verified": True, "comparison_verification_version": 1, "speedup": None, "file": "opt1.py"},
-            {"status": "succeeded", "comparison_verified": True, "comparison_verification_version": 1, "speedup": 2.0, "file": "opt2.py"},
+            {"status": "succeeded", "comparison_verified": True, "comparison_verification_version": COMPARISON_VERIFICATION_VERSION, "speedup": None, "file": "opt1.py"},
+            {"status": "succeeded", "comparison_verified": True, "comparison_verification_version": COMPARISON_VERIFICATION_VERSION, "speedup": 2.0, "file": "opt2.py"},
         ]
 
         best = select_best_optimization(optimizations)
@@ -1609,8 +1618,8 @@ class TestEdgeCases:
         from core.benchmark.expectations import select_best_optimization
 
         optimizations = [
-            {"status": "succeeded", "comparison_verified": True, "comparison_verification_version": 1, "speedup": None, "file": "opt1.py"},
-            {"status": "succeeded", "comparison_verified": True, "comparison_verification_version": 1, "speedup": None, "file": "opt2.py"},
+            {"status": "succeeded", "comparison_verified": True, "comparison_verification_version": COMPARISON_VERIFICATION_VERSION, "speedup": None, "file": "opt1.py"},
+            {"status": "succeeded", "comparison_verified": True, "comparison_verification_version": COMPARISON_VERIFICATION_VERSION, "speedup": None, "file": "opt2.py"},
         ]
 
         best = select_best_optimization(optimizations)

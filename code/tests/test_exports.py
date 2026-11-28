@@ -2,6 +2,7 @@ import csv
 import io
 import json
 from pathlib import Path
+from core.benchmark.expectations import COMPARISON_VERIFICATION_VERSION
 
 
 def test_export_csv_html_pdf_minimal():
@@ -31,8 +32,8 @@ def test_legacy_speedup_only_exports_keep_missing_timings_blank(tmp_path: Path, 
     source = tmp_path / "benchmark_test_results.json"
     source.write_text(json.dumps({
         "results": [{"chapter": "ch01", "benchmarks": [
-            {"example": "legacy_cuda", "type": "cuda", "best_speedup": 1.5, "comparison_verified": True, "comparison_verification_version": 1},
-            {"example": "with_baseline", "baseline_time_ms": 10.0, "best_speedup": 2.0, "comparison_verified": True, "comparison_verification_version": 1},
+            {"example": "legacy_cuda", "type": "cuda", "best_speedup": 1.5, "comparison_verified": True, "comparison_verification_version": COMPARISON_VERIFICATION_VERSION},
+            {"example": "with_baseline", "baseline_time_ms": 10.0, "best_speedup": 2.0, "comparison_verified": True, "comparison_verification_version": COMPARISON_VERIFICATION_VERSION},
             {"example": "unverified", "best_speedup": 70.0},
         ]}],
     }), encoding="utf-8")
@@ -60,7 +61,7 @@ def test_compile_analysis_keeps_legacy_compile_speedup_without_inventing_compile
     source = tmp_path / "benchmark_test_results.json"
     source.write_text(json.dumps({
         "results": [{"chapter": "ch01", "benchmarks": [
-            {"example": "model_compile", "best_speedup": 1.5, "comparison_verified": True, "comparison_verification_version": 1},
+            {"example": "model_compile", "best_speedup": 1.5, "comparison_verified": True, "comparison_verification_version": COMPARISON_VERIFICATION_VERSION},
         ]}],
     }), encoding="utf-8")
     core = PerfCore(data_file=source, bench_root=tmp_path)
@@ -97,7 +98,7 @@ def test_csv_and_html_exports_label_a_later_rejection(tmp_path: Path) -> None:
                     "speedup": 2.0,
                     "time_ms": 10.0,
                     "comparison_verified": outcome == "succeeded",
-                        "comparison_verification_version": 1 if outcome == "succeeded" else None,
+                        "comparison_verification_version": COMPARISON_VERIFICATION_VERSION if outcome == "succeeded" else None,
                 }],
             }]}],
         }), encoding="utf-8")

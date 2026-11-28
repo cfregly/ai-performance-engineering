@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from core.benchmark.expectations import COMPARISON_VERIFICATION_VERSION
 from core.analysis.refresh_expectations_from_run import refresh_expectations_from_run
 
 TEST_REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -20,7 +21,7 @@ def _verified_optimization(time_ms: float) -> dict:
         "status": "succeeded",
         "time_ms": time_ms,
         "comparison_verified": True,
-        "comparison_verification_version": 1,
+        "comparison_verification_version": COMPARISON_VERIFICATION_VERSION,
         "input_verification": {"passed": True, "input_values_match": True},
         "verification": {"passed": True},
     }

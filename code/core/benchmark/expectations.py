@@ -474,7 +474,7 @@ class UpdateResult:
 # =============================================================================
 
 
-COMPARISON_VERIFICATION_VERSION = 1
+COMPARISON_VERIFICATION_VERSION = 2
 
 
 def has_verified_comparison(record: Dict[str, Any]) -> bool:

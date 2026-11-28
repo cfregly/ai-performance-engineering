@@ -4,6 +4,7 @@ import re
 from pathlib import Path
 from urllib.parse import unquote
 
+from core.benchmark.expectations import COMPARISON_VERIFICATION_VERSION
 from core.harness.run_benchmarks import generate_markdown_report
 
 
@@ -47,7 +48,7 @@ def test_profiler_links_are_report_relative_and_url_escaped(tmp_path: Path) -> N
                             "file": "optimized_example.py",
                             "status": "succeeded",
                             "comparison_verified": True,
-                            "comparison_verification_version": 1,
+                            "comparison_verification_version": COMPARISON_VERIFICATION_VERSION,
                             "time_ms": 1.0,
                             "speedup": 2.0,
                             "optimized_nsys_rep": str(optimized_paths[0].relative_to(bench_root)),
@@ -99,7 +100,7 @@ def test_report_treats_profiler_rejection_as_diagnostic(tmp_path: Path) -> None:
             "optimizations": [
                 {
                     "file": f"optimized_{name}.py", "status": "succeeded", "time_ms": time_ms,
-                    "speedup": speedup, "comparison_verified": True, "comparison_verification_version": 1,
+                    "speedup": speedup, "comparison_verified": True, "comparison_verification_version": COMPARISON_VERIFICATION_VERSION,
                 }
             ],
         }
@@ -151,7 +152,7 @@ def test_markdown_report_excludes_speedups_that_disagree_with_observed_pairs(tmp
     valid = {
         "file": "valid.py", "status": "succeeded", "time_ms": 5.0, "speedup": 2.0,
         "comparison_verified": True,
-        "comparison_verification_version": 1,
+        "comparison_verification_version": COMPARISON_VERIFICATION_VERSION,
     }
     incomplete = {"file": "incomplete.py", "status": "succeeded", "speedup": 99.0}
     results = [{

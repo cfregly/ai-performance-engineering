@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 
 import core.cluster
+from core.benchmark.expectations import COMPARISON_VERIFICATION_VERSION
 from core.analysis import performance_analyzer
 from core.api import handlers
 from core.api.redaction import redact_sensitive_data
@@ -49,7 +50,7 @@ def _benchmark_row(
             "time_ms": 10.0 / speedup,
             "speedup": speedup,
             "comparison_verified": comparison_verified,
-            "comparison_verification_version": 1 if comparison_verified else None,
+            "comparison_verification_version": COMPARISON_VERIFICATION_VERSION if comparison_verified else None,
         }],
     }
 
@@ -334,7 +335,7 @@ def test_mcp_exports_legacy_speedup_with_unavailable_baseline(
                                 "example": "legacy_case",
                                 "best_speedup": 1.2,
                                 "comparison_verified": True,
-                                "comparison_verification_version": 1,
+                                "comparison_verification_version": COMPARISON_VERIFICATION_VERSION,
                                 "input_verification": {"passed": True, "input_values_match": True},
                                 "verification": {"passed": True},
                             },
