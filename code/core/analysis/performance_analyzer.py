@@ -415,10 +415,11 @@ def _reported_cohort(
     model_keys = set()
     for entry in manifests:
         filename = entry.get("file")
-        if isinstance(filename, str):
-            if isinstance(baseline_file, str) and Path(filename).name != Path(baseline_file).name:
+        if isinstance(baseline_file, str) and baseline_file:
+            if not isinstance(filename, str) or Path(filename).name != Path(baseline_file).name:
                 continue
-            if Path(filename).suffix in {".py", ".cu"} and Path(filename).suffix != expected_suffix:
+        elif isinstance(filename, str) and Path(filename).suffix in {".py", ".cu"}:
+            if Path(filename).suffix != expected_suffix:
                 continue
         measurement = _object(entry.get("manifest"))
         config = _object(measurement.get("config"))
@@ -427,13 +428,28 @@ def _reported_cohort(
             profiles.add(profile)
         if (key := _recorded_hardware_key(hardware.get("hardware_key"))) is not None:
             hardware_keys.add(key)
-        model = "cpu" if config.get("device") == "cpu" else _recorded_hardware_key(hardware.get("gpu_model"))
+        model = None
+        single_gpu = not (
+            config.get("multi_gpu_required")
+            or (config.get("launch_via") == "torchrun" and config.get("nproc_per_node") != 1)
+            or any(
+                type(config.get(field)) is int and config[field] > 1
+                for field in ("minimum_visible_gpus", "required_world_size", "nproc_per_node")
+            )
+        )
+        if config.get("device") == "cpu":
+            model = "cpu"
+        elif single_gpu:
+            model = _recorded_hardware_key(hardware.get("gpu_model"))
         if model is not None:
             model_keys.add(model)
 
-    # A recorded key can include device count. A model name alone has no such information.
     keys = model_keys if "cpu" in model_keys else hardware_keys or model_keys
     hardware_key = next(iter(keys)) if len(keys) == 1 else None
+    if isinstance(bench.get("baseline_device"), str):
+        # A new producer records the selected arm even when its model is unknown.
+        # The initial manifest may instead describe the launcher's GPU.
+        hardware_key = _recorded_hardware_key(bench.get("hardware_key"))
     validity_profile = next(iter(profiles)) if len(profiles) == 1 else None
     return hardware_key, validity_profile
 

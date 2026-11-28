@@ -26,6 +26,7 @@ from core.utils.chapter_compare_template import load_benchmark
     ("Benchmark execution failed: setup crashed\nTraceback: Traceback (most recent call last):\n"
      "RuntimeError: SKIPPED: previous optional device probe", None),
     ("Benchmark execution failed: setup crashed\nTraceback: Triton is missing required TMA", None),
+    ("SKIPPED: missing peer access\nTraceback: raise RuntimeError('FAIL FAST: setup failed')", "missing peer access"),
     ("WARNING: SKIPPED: optional setup probe", None),
     ("capture_verification_payload() failed: FAIL FAST: paged_attn verification buffers are not initialized", None),
     ("Subprocess exited with code -11\nStderr: WARNING: SKIPPED: optional probe\nSegmentation fault", None),
@@ -37,6 +38,12 @@ from core.utils.chapter_compare_template import load_benchmark
 def test_hardware_skip_requires_a_canonical_marker(message: str, expected: str | None) -> None:
     assert extract_benchmark_skip_reason([message]) == expected
     assert check_hardware_limitation(message) == expected
+
+
+def test_hardware_skip_fallback_checks_related_worker_errors() -> None:
+    first_error = "Triton version is missing required TMA features"
+    assert check_hardware_limitation(first_error) is not None
+    assert check_hardware_limitation(first_error, related_errors=["FAIL FAST: measured delivery failed"]) is None
 
 
 @pytest.mark.parametrize("action", ["crash", "nested_skip", "genuine_skip"])

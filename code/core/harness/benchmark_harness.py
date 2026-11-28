@@ -2872,10 +2872,10 @@ class BenchmarkHarness:
         module_name = spec.module_name if spec else None
         if bool(script_path) == bool(module_name):
             raise RuntimeError(
-                "SKIPPED: Torchrun launch requires exactly one of script_path or module_name."
+                "Torchrun launch requires exactly one of script_path or module_name."
             )
         if script_path is not None and not script_path.exists():
-            raise RuntimeError("SKIPPED: Torchrun launch requested but script_path does not exist.")
+            raise RuntimeError("Torchrun launch requested but script_path does not exist.")
 
         world_size_hint = self._world_size_hint(config)
         multi_gpu_required = bool(spec.multi_gpu_required or getattr(config, "multi_gpu_required", False))
@@ -2883,7 +2883,7 @@ class BenchmarkHarness:
             multi_gpu_required and getattr(config, "minimum_visible_gpus", None) is None
             and world_size_hint is not None and world_size_hint < 2
         ):
-            message = "SKIPPED: Multi-GPU benchmark requires nproc_per_node>=2."
+            message = "Multi-GPU torchrun launch requires nproc_per_node >= 2."
             errors.append(message)
             raise RuntimeError(message)
 
@@ -4003,6 +4003,11 @@ class BenchmarkHarness:
         if not isinstance(measurement_timeout, (int, float)) or measurement_timeout <= 0:
             raise ValueError(f"Invalid measurement timeout: {measurement_timeout!r}")
         measurement_timeout = float(measurement_timeout)
+        subprocess_timeout = (
+            measurement_timeout + _RUNTIME_PROVENANCE_TIMEOUT_SECONDS
+            if config.get_effective_timeout("setup") is not None
+            else None
+        )
 
         try:
             fd, verify_output_path = tempfile.mkstemp(prefix="aisp_verify_output_", suffix=".pt")
@@ -4014,9 +4019,21 @@ class BenchmarkHarness:
         start_time = time.time()
         process: Optional[subprocess.Popen[str]] = None
         child_pgid: Optional[int] = None
+        child_streams = ExitStack()
         
         try:
             import signal
+            stdout_file = child_streams.enter_context(tempfile.TemporaryFile())
+            stderr_file = child_streams.enter_context(tempfile.TemporaryFile())
+
+            def read_worker_output() -> tuple[str, str]:
+                stdout_file.seek(0)
+                stderr_file.seek(0)
+                return (
+                    stdout_file.read().decode("utf-8", errors="replace"),
+                    stderr_file.read().decode("utf-8", errors="replace"),
+                )
+
             repo_root = Path(__file__).resolve().parents[2]
             env = build_repo_python_env(repo_root, base_env=os.environ.copy())
             owner_run_id = os.environ.get("AISP_BENCHMARK_OWNER_RUN_ID", str(os.getpid()))
@@ -4038,8 +4055,8 @@ class BenchmarkHarness:
                     owner_pid,
                 ],
                 stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stdout=stdout_file,
+                stderr=stderr_file,
                 text=True,
                 env=env,
                 preexec_fn=_benchmark_child_preexec,
@@ -4059,9 +4076,9 @@ class BenchmarkHarness:
             input_json = json.dumps(input_data)
             subprocess_failed = False
             try:
-                stdout, stderr = process.communicate(
+                process.communicate(
                     input=input_json,
-                    timeout=measurement_timeout + _RUNTIME_PROVENANCE_TIMEOUT_SECONDS,
+                    timeout=subprocess_timeout,
                 )
             except BrokenPipeError as exc:
                 subprocess_failed = True
@@ -4072,17 +4089,14 @@ class BenchmarkHarness:
                 except Exception as close_exc:
                     errors.append(f"Failed to close subprocess stdin after broken pipe: {close_exc}")
                 try:
-                    stdout, stderr = process.communicate(timeout=5)
+                    process.communicate(timeout=5)
                 except Exception as follow_exc:
                     errors.append(f"Failed to read subprocess output after broken pipe: {follow_exc}")
-                    stdout = stdout or ""
-                    stderr = stderr or ""
-                if stderr:
-                    _maybe_write_subprocess_stderr(stderr, benchmark_name, config)
                 _cleanup_process_group(child_pgid)
             else:
                 _cleanup_process_group(child_pgid)
 
+            stdout, stderr = read_worker_output()
             _maybe_write_subprocess_stream(stdout, benchmark_name, config, stream="stdout")
             if subprocess_failed or process.returncode != 0:
                 error_msg = f"Subprocess exited with code {process.returncode}"
@@ -4311,7 +4325,8 @@ class BenchmarkHarness:
             if process is not None:
                 _terminate_process_group(process, child_pgid, grace_seconds=2.0)
                 try:
-                    stdout, stderr = process.communicate()
+                    process.communicate()
+                    stdout, stderr = read_worker_output()
                     _maybe_write_subprocess_stream(stdout, benchmark_name, config, stream="stdout")
                     _maybe_write_subprocess_stderr(stderr, benchmark_name, config)
                 except (subprocess.SubprocessError, OSError, ValueError) as exc:
@@ -4349,6 +4364,9 @@ class BenchmarkHarness:
             logger.error("=" * 80)
             
             _terminate_process_group(process, child_pgid, grace_seconds=2.0)
+            stdout, stderr = read_worker_output()
+            _maybe_write_subprocess_stream(stdout, benchmark_name, config, stream="stdout")
+            _maybe_write_subprocess_stderr(stderr, benchmark_name, config)
             
             timeout_error_msg = (
                 f"TIMEOUT: Benchmark measurement stage exceeded timeout of {measurement_timeout} seconds "
@@ -4378,6 +4396,7 @@ class BenchmarkHarness:
             times_ms = cast(List[float], [])
             child_timing = None
         finally:
+            child_streams.close()
             try:
                 Path(verify_output_path).unlink(missing_ok=True)
             except OSError as exc:
@@ -4680,6 +4699,7 @@ class BenchmarkHarness:
         # Use a lock to prevent teardown from running while benchmark is executing
         execution_lock = threading.Lock()
         execution_complete = threading.Event()
+        measurement_ready = threading.Event()
         provenance_started = threading.Event()
         provenance_start_time: List[float] = []
         teardown_called = threading.Event()  # Track if teardown has been called
@@ -4698,6 +4718,8 @@ class BenchmarkHarness:
         def start_stage(stage: str) -> None:
             stage_start_times[stage] = time.time()
             stage_watchdog[stage] = {'status': 'running'}
+            if stage == "measurement":
+                measurement_ready.set()
 
         def finish_stage(stage: str, status: str = "completed") -> None:
             start = stage_start_times.get(stage)
@@ -5264,8 +5286,15 @@ class BenchmarkHarness:
         future = self._thread_executor.submit(run_benchmark_internal)
         timeout_result: Optional[PydanticBenchmarkResult] = None
         try:
+            measurement_wait = measurement_timeout
+            if config.get_effective_timeout("setup") is None:
+                # Let an explicitly unbounded setup finish before starting the measurement limit.
+                future.add_done_callback(lambda _: measurement_ready.set())
+                measurement_ready.wait()
+                thread_start_time = stage_start_times.get("measurement", time.time())
+                measurement_wait = max(0.0, measurement_timeout - (time.time() - thread_start_time))
             try:
-                future.result(timeout=measurement_timeout)
+                future.result(timeout=measurement_wait)
             except _FuturesTimeoutError:
                 if not provenance_started.is_set():
                     raise
@@ -5618,6 +5647,7 @@ class BenchmarkHarness:
                     # Create events once, reuse across iterations
                     start_event = torch.cuda.Event(enable_timing=True)
                     end_event = torch.cuda.Event(enable_timing=True)
+                    stream = torch.cuda.current_stream(self.device)
                     torch.cuda.synchronize(self.device)  # Sync once before loop
                     
                     for _ in range(config.iterations):
@@ -5626,9 +5656,9 @@ class BenchmarkHarness:
                                 prepare()
                         with torch.profiler.record_function("compute_kernel:profile"):
                             wall_start = time.perf_counter()
-                            start_event.record()
+                            start_event.record(stream)
                             result = fn()
-                            end_event.record()
+                            end_event.record(stream)
                         torch.cuda.synchronize(self.device)
                         wall_ms = (time.perf_counter() - wall_start) * 1000
                         elapsed_ms = start_event.elapsed_time(end_event)

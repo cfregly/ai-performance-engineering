@@ -687,6 +687,7 @@ try:
             generate_markdown_report,
             BenchmarkEventLogger,
             emit_event,
+            observed_run_hardware,
             _preflight_target_coverage_and_assets,
         )
 
@@ -1158,6 +1159,10 @@ def _execute_benchmarks(
             defaults = replace(defaults, **clock_overrides)
             set_defaults(defaults)
         gpu_state = get_gpu_state(allow_telemetry_failures=portable_mode)
+        run_environment = {
+            "validity_profile": validity_profile,
+            "hardware_inventory": observed_run_hardware(),
+        }
         emit_event(
             event_logger,
             logger,
@@ -1169,7 +1174,7 @@ def _execute_benchmarks(
             timeout_multiplier=timeout_multiplier,
             nsys_timeout_seconds=nsys_timeout_seconds,
             ncu_timeout_seconds=ncu_timeout_seconds,
-            validity_profile=validity_profile,
+            **run_environment,
             allow_virtualization=allow_virtualization,
             allow_foreign_gpu_processes=allow_foreign_gpu_processes,
             update_expectations=update_expectations,
@@ -1470,6 +1475,7 @@ def _execute_benchmarks(
                         {
                             "run_id": artifact_manager.run_id,
                             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                            **run_environment,
                             "results": all_results,
                         },
                         f,
@@ -1624,6 +1630,7 @@ def _execute_benchmarks(
                     {
                         "run_id": artifact_manager.run_id,
                         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                        **run_environment,
                         "results": all_results,
                     },
                     f,

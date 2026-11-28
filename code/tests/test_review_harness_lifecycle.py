@@ -56,8 +56,15 @@ class _TermResistantDescendantBenchmark(_CpuTransportBenchmark):
     """Spawn a same-group descendant that ignores SIGTERM, then block."""
 
     pid_path = ""
+    measuring = False
+
+    def prepare_timed_iteration(self) -> None:
+        self.measuring = True
 
     def benchmark_fn(self) -> None:
+        if not self.measuring:
+            super().benchmark_fn()
+            return
         child_code = (
             "import os,pathlib,signal,sys,time;"
             "signal.signal(signal.SIGTERM, signal.SIG_IGN);"
@@ -66,8 +73,6 @@ class _TermResistantDescendantBenchmark(_CpuTransportBenchmark):
         )
         subprocess.Popen(
             [sys.executable, "-c", child_code, self.pid_path],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
         )
         time.sleep(60)
 
@@ -186,10 +191,11 @@ def test_isolated_subprocess_removes_verify_output_tempfile(tmp_path, monkeypatc
     assert list(tmp_path.glob("aisp_verify_output_*.pt")) == []
 
 
-def _write_worker_probe(path: Path) -> None:
+def _write_worker_probe(path: Path, *, setup_delay: float = 0.0) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(dedent("""
         from pathlib import Path
+        import time
 
         import torch
 
@@ -202,6 +208,7 @@ def _write_worker_probe(path: Path) -> None:
             def setup(self):
                 self.values = torch.arange(1, 9, dtype=torch.float32)
                 Path(__file__).with_suffix(".setup").write_text(str(self._config.setup_timeout_seconds))
+                time.sleep(__setup_delay__)
 
             def benchmark_fn(self):
                 self.output = self.values.square()
@@ -219,7 +226,7 @@ def _write_worker_probe(path: Path) -> None:
 
         def get_benchmark():
             return WorkerProbe()
-    """))
+    """).replace("__setup_delay__", repr(setup_delay)))
 
 
 def test_isolated_subprocess_loads_the_selected_factory_path_when_module_names_match(tmp_path):
@@ -252,6 +259,27 @@ def test_isolated_subprocess_transports_a_locked_no_limit_setup_setting(tmp_path
     assert path.with_suffix(".setup").read_text() == "None"
 
 
+@pytest.mark.parametrize("isolated", [False, True])
+def test_unbounded_setup_does_not_spend_the_measurement_budget(tmp_path, monkeypatch, isolated):
+    path = tmp_path / "worker_slow_setup.py"
+    _write_worker_probe(path, setup_delay=1.25)
+    benchmark = load_benchmark(path)
+    assert benchmark is not None
+    harness, config = _cpu_harness(
+        setup_timeout_seconds=None, locked_fields=["setup_timeout_seconds"], measurement_timeout_seconds=1,
+    )
+    if isolated:
+        # Exercise the old parent deadline without waiting for its full provenance grace period.
+        monkeypatch.setattr(harness_module, "_RUNTIME_PROVENANCE_TIMEOUT_SECONDS", 0.25)
+        result = harness._benchmark_with_subprocess(benchmark, config)
+    else:
+        result = harness.benchmark(benchmark)
+
+    assert not result.errors, result.errors
+    assert result.timing.iterations > 0
+    assert path.with_suffix(".setup").read_text() == "None"
+
+
 def test_isolated_subprocess_preserves_a_skip_before_device_execution():
     harness, config = _cpu_harness()
 
@@ -260,11 +288,12 @@ def test_isolated_subprocess_preserves_a_skip_before_device_execution():
 
 
 @pytest.mark.skipif(os.name != "posix", reason="process-group lifecycle requires POSIX")
-def test_subprocess_timeout_reaps_term_resistant_descendant(tmp_path):
+@pytest.mark.parametrize("setup_timeout_seconds", [300, None])
+def test_subprocess_timeout_reaps_term_resistant_descendant(tmp_path, setup_timeout_seconds):
     pid_path = tmp_path / "descendant.pid"
     benchmark = _TermResistantDescendantBenchmark()
     benchmark.pid_path = str(pid_path)
-    harness, config = _cpu_harness(measurement_timeout_seconds=5)
+    harness, config = _cpu_harness(measurement_timeout_seconds=5, setup_timeout_seconds=setup_timeout_seconds)
     child_pid = None
 
     try:

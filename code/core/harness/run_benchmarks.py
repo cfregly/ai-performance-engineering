@@ -67,6 +67,7 @@ from core.harness.benchmark_harness import (
     BenchmarkHarness,
     BenchmarkMode,
     BenchmarkConfig,
+    LaunchVia,
     TorchrunLaunchSpec,
     _benchmark_config_receipt,
     _lookup_target_extra_args,
@@ -118,6 +119,7 @@ from core.harness.llm_patch_worker import (
 )
 from core.benchmark.expectations import (
     COMPARISON_VERIFICATION_VERSION,
+    _slugify,
     ExpectationsStore,
     ExpectationEntry,
     RunProvenance,
@@ -1909,7 +1911,7 @@ def is_distributed_benchmark(file_path: Path) -> bool:
         return False
 
 
-def check_hardware_limitation(error_msg: str) -> Optional[str]:
+def check_hardware_limitation(error_msg: str, *, related_errors: Sequence[str] = ()) -> Optional[str]:
     """Check if error is due to hardware/software limitation and return skip reason.
     
     Only skips for TRUE hardware/software limitations that cannot be fixed in code:
@@ -1922,11 +1924,12 @@ def check_hardware_limitation(error_msg: str) -> Optional[str]:
     - torch.compile timeouts: Should reduce model size, not skip
     - Device-side asserts: Already handled with reset_cuda_state()
     """
-    if has_benchmark_failure_marker([error_msg]):
+    errors = (error_msg, *related_errors)
+    if has_benchmark_failure_marker(errors):
         return None
     
     # Treat explicit SKIPPED markers as hardware limitations.
-    explicit_skip = extract_benchmark_skip_reason([error_msg])
+    explicit_skip = extract_benchmark_skip_reason(errors)
     if explicit_skip:
         return explicit_skip
 
@@ -5355,6 +5358,65 @@ def _merge_benchmark_config(
     return merged
 
 
+def observed_run_hardware() -> Dict[str, Any]:
+    """Describe the launcher's visible CUDA devices without assigning them to a benchmark."""
+    count = torch.cuda.device_count() if torch.cuda.is_available() else 0
+    return {
+        "visible_cuda_device_count": count,
+        "visible_cuda_models": [_observed_cuda_model(index) for index in range(count)],
+    }
+
+
+def _observed_cuda_model(device: int) -> Optional[str]:
+    try:
+        return torch.cuda.get_device_properties(device).name
+    except (AssertionError, RuntimeError, ValueError):
+        return None
+
+
+def _record_baseline_device(
+    result: Dict[str, Any],
+    benchmark: BaseBenchmark,
+    harness_device: torch.device,
+    config: BenchmarkConfig,
+    *,
+    single_device: bool,
+) -> None:
+    """Bind an attempted baseline to its selected device before setup can fail."""
+    device = torch.device(getattr(benchmark, "_device", None) or harness_device)
+    if device.type == harness_device.type == "cuda" and device.index is None and harness_device.index is not None:
+        device = harness_device
+    result["baseline_device"] = str(device)
+    result["validity_profile"] = config.validity_profile
+    result["hardware_key"] = None
+    if device.type == "cpu":
+        result["hardware_key"] = "cpu"
+    elif device.type == "cuda" and single_device and torch.cuda.is_available():
+        if config.use_subprocess and config.single_gpu:
+            # The subprocess keeps the first visible GPU and renumbers it to zero.
+            if device.index not in (None, 0):
+                return
+            index = 0
+        else:
+            try:
+                index = device.index if device.index is not None else torch.cuda.current_device()
+            except (AssertionError, RuntimeError):
+                return
+        if model := _observed_cuda_model(index):
+            result["hardware_key"] = _slugify(model).removeprefix("nvidia_")
+    elif device.type == "cuda" and config.launch_via == LaunchVia.TORCHRUN and torch.cuda.is_available():
+        if config.nnodes not in (None, 1, "1", "1:1"):
+            return
+        visible_count = torch.cuda.device_count()
+        count = config.nproc_per_node or visible_count
+        if not 1 <= count <= visible_count:
+            return
+        models = {_observed_cuda_model(index) for index in range(visible_count)}
+        if len(models) == 1 and (model := next(iter(models))):
+            key = _slugify(model).removeprefix("nvidia_")
+            result["hardware_key"] = f"{count}x_{key}" if count > 1 else key
+
+
 def _canonicalize_optimized_variants_for_full_sweep(
     python_pairs: List[Tuple[Path, List[Path], str]],
 ) -> Tuple[List[Tuple[Path, List[Path], str]], int]:
@@ -6125,7 +6187,12 @@ def _test_chapter_impl(
         except Exception:
             return False
 
-    def _run_with_config(benchmark_obj, run_id: str, target_label: Optional[str] = None):
+    def _run_with_config(
+        benchmark_obj,
+        run_id: str,
+        target_label: Optional[str] = None,
+        baseline_result_entry: Optional[Dict[str, Any]] = None,
+    ):
         configured = copy.deepcopy(base_config)
         if target_label and getattr(configured, "target_label", None) is None:
             configured.target_label = target_label
@@ -6135,19 +6202,35 @@ def _test_chapter_impl(
             defaults_obj=_defaults_obj,
             locked_fields=locked_fields,
         )
-        if getattr(merged, "use_subprocess", False):
+        single_device = False
+        if merged.use_subprocess or baseline_result_entry is not None:
             required, exact = _resolve_required_world_size(benchmark_obj, merged)
-            if (
+            single_device = (
                 exact and required == 1 and merged.minimum_visible_gpus is None
                 and not _is_multi_gpu_benchmark(benchmark_obj)
-            ):
+            )
+            if merged.use_subprocess and single_device:
                 merged.single_gpu = True
                 merged.locked_fields = sorted(set(merged.locked_fields) | {"single_gpu"})
         merged.capture_input_hashes = verify_input
         merged.capture_verify_output = verify_output
         logger.info("merged config launch_via=%s execution_mode=%s", merged.launch_via, merged.execution_mode)
         local_harness = BenchmarkHarness(mode=BenchmarkMode.CUSTOM, config=merged)
-        return local_harness.benchmark_with_manifest(benchmark_obj, run_id=run_id), merged
+        if baseline_result_entry is None:
+            return local_harness.benchmark_with_manifest(benchmark_obj, run_id=run_id), merged
+        declared_device = getattr(benchmark_obj, "_device", None)
+        single_device = single_device and merged.launch_via != LaunchVia.TORCHRUN
+        _record_baseline_device(
+            baseline_result_entry, benchmark_obj, local_harness.device, merged, single_device=single_device,
+        )
+        try:
+            return local_harness.benchmark_with_manifest(benchmark_obj, run_id=run_id), merged
+        finally:
+            setup_device = getattr(benchmark_obj, "_device", None)
+            if setup_device is not None and setup_device != declared_device:
+                _record_baseline_device(
+                    baseline_result_entry, benchmark_obj, local_harness.device, merged, single_device=single_device,
+                )
 
     # ---------------------------------------------------------------------
     # Post-timing verification helpers (no re-execution)
@@ -6506,12 +6589,13 @@ def _test_chapter_impl(
                     baseline_benchmark,
                     run_id=run_id,
                     target_label=f"{chapter_name}:{example_name}",
+                    baseline_result_entry=result_entry,
                 )
                 baseline_result = baseline_run.result
                 baseline_errors = list(getattr(baseline_result, "errors", None) or [])
                 if baseline_errors:
                     error_message = baseline_errors[0].strip()
-                    skip_reason = extract_benchmark_skip_reason(baseline_errors) or check_hardware_limitation(error_message)
+                    skip_reason = check_hardware_limitation(error_message, related_errors=baseline_errors[1:])
                     if skip_reason:
                         logger.warning(f"    WARNING: SKIPPED: {skip_reason}")
                         result_entry["status"] = "skipped"
@@ -7351,7 +7435,7 @@ def _test_chapter_impl(
                     optimized_errors = list(getattr(optimized_result, "errors", None) or [])
                     if optimized_errors:
                         error_message = optimized_errors[0].strip()
-                        skip_reason = extract_benchmark_skip_reason(optimized_errors) or check_hardware_limitation(error_message)
+                        skip_reason = check_hardware_limitation(error_message, related_errors=optimized_errors[1:])
                         if skip_reason:
                             logger.warning(f"    Testing: {opt_name}... SKIPPED: {skip_reason}")
                             result_entry["optimizations"].append({
@@ -11779,6 +11863,10 @@ def main():
     event_logger = BenchmarkEventLogger(event_log_path, event_run_id, logger)
     defaults = get_defaults() or BenchmarkDefaults()
     gpu_state = get_gpu_state(allow_telemetry_failures=args.validity_profile == "portable")
+    run_environment = {
+        "validity_profile": args.validity_profile,
+        "hardware_inventory": observed_run_hardware(),
+    }
     emit_event(
         event_logger,
         logger,
@@ -11789,7 +11877,7 @@ def main():
         timeout_multiplier=args.timeout_multiplier,
         nsys_timeout_seconds=args.nsys_timeout_seconds,
         ncu_timeout_seconds=args.ncu_timeout_seconds,
-        validity_profile=args.validity_profile,
+        **run_environment,
         allow_foreign_gpu_processes=bool(args.allow_foreign_gpu_processes),
         update_expectations=args.update_expectations,
         allow_portable_expectations_update=bool(args.allow_portable_expectations_update),
@@ -11989,7 +12077,9 @@ def main():
         if args.format in ['json', 'both']:
             with open(args.output, 'w') as f:
                 json.dump({
+                    'run_id': event_run_id,
                     'timestamp': datetime.now().isoformat(),
+                    **run_environment,
                     'results': all_results,
                 }, f, indent=2)
             logger.info(f"\nJSON results checkpoint saved to: {args.output}")
@@ -12001,7 +12091,9 @@ def main():
     if args.format in ['json', 'both']:
         with open(output_json, 'w') as f:
             json.dump({
+                'run_id': event_run_id,
                 'timestamp': datetime.now().isoformat(),
+                **run_environment,
                 'results': all_results,
             }, f, indent=2)
         logger.info(f"\nJSON results saved to: {output_json}")

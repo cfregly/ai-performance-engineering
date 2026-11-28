@@ -26,6 +26,7 @@ from typing import Literal, Optional, Sequence
 import torch
 
 from core.benchmark.detect_sm import SM_MAP
+from core.benchmark.skip_reason import extract_native_skip_reason
 from core.benchmark.timing_parser import parse_kernel_time_ms
 from core.benchmark.tma_checks import require_tma_instructions
 from core.benchmark.verification import simple_signature
@@ -112,14 +113,8 @@ def _run_subprocess_capture(
 
 def _extract_binary_skip_message(completed: subprocess.CompletedProcess[str]) -> Optional[str]:
     """Return a canonical skip message for the binary exit-code contract."""
-    if completed.returncode != 3:
-        return None
-    for output in (completed.stdout, completed.stderr):
-        for line in output.splitlines():
-            marker_index = line.find("SKIPPED:")
-            if marker_index >= 0:
-                return line[marker_index:].strip()
-    return None
+    reason = extract_native_skip_reason(completed.stdout, completed.stderr, exit_code=completed.returncode)
+    return f"SKIPPED: {reason}" if reason is not None else None
 
 
 def detect_supported_arch() -> str:

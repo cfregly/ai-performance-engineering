@@ -413,6 +413,7 @@ def run_benchmark(input_data: Dict[str, Any]) -> Dict[str, Any]:
                     "success": False,
                     "result_json": bench_result.model_dump_json(),
                     "errors": bench_result.errors,
+                    "timeout_stage": bench_result.timeout_stage,
                 }
 
             if not capture_state["captured"]:
@@ -621,7 +622,12 @@ def main() -> None:
         result = run_benchmark(input_data)
         
         # Write result JSON to stdout
-        print(json.dumps(result))
+        print(json.dumps(result), flush=True)
+        if result.get("timeout_stage") is not None:
+            # The timed-out executor may still have a running thread. The parent
+            # reaps this process group after the worker publishes its result.
+            sys.stderr.flush()
+            os._exit(0)
         
     except json.JSONDecodeError as e:
         error_result = _make_error_response([f"Failed to parse input JSON: {e}"])

@@ -24,7 +24,10 @@ _TORCHRUN_FAILURE = re.compile(
 
 def has_benchmark_failure_marker(messages: Iterable[str]) -> bool:
     """Identify explicit execution failures that take priority over capability messages."""
-    return any(_FAILURE_MARKER.search(message) is not None for message in messages)
+    return any(
+        _FAILURE_MARKER.search(message.lstrip().partition("\n")[0]) is not None
+        for message in messages
+    )
 
 
 def extract_benchmark_skip_reason(messages: Iterable[str]) -> str | None:
@@ -38,6 +41,16 @@ def extract_benchmark_skip_reason(messages: Iterable[str]) -> str | None:
         if match:
             return match[1].strip() or "Benchmark reported SKIPPED"
     return None
+
+
+def extract_native_skip_reason(stdout: str, stderr: str, *, exit_code: int) -> str | None:
+    """Read a capability record from a native process that used the reserved exit code."""
+    if exit_code != 3:
+        return None
+    lines = stdout.splitlines() + stderr.splitlines()
+    if any(line.lstrip().startswith("ERROR:") for line in lines) or has_benchmark_failure_marker(lines):
+        return None
+    return extract_benchmark_skip_reason(line for line in lines if line.lstrip().startswith("SKIPPED:"))
 
 
 def torchrun_skip_record(rank: int, reason: str) -> str:

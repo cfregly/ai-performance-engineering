@@ -12,12 +12,11 @@ import shutil
 import subprocess
 from typing import Any
 
-from core.benchmark.skip_reason import extract_benchmark_skip_reason
+from core.benchmark.skip_reason import extract_native_skip_reason
 
 
 LAB_DIR = Path(__file__).resolve().parent
 SCHEMA = "multi_gpu_communication.v1"
-_NATIVE_UNAVAILABLE_EXIT_CODE = 3
 NATIVE_METRIC_FIELDS = (
     "setup_ms",
     "allocation_ms",
@@ -258,10 +257,9 @@ def invoke_native(
         env=environment,
     )
     if completed.returncode != 0:
-        if completed.returncode == _NATIVE_UNAVAILABLE_EXIT_CODE:
-            reason = extract_benchmark_skip_reason((completed.stdout, completed.stderr))
-            if reason is not None:
-                raise NativeUnavailable(f"SKIPPED: {reason}")
+        reason = extract_native_skip_reason(completed.stdout, completed.stderr, exit_code=completed.returncode)
+        if reason is not None:
+            raise NativeUnavailable(f"SKIPPED: {reason}")
         raise RuntimeError(
             f"Native MPI subprocess exited with code {completed.returncode}\n"
             f"{completed.stdout}\n{completed.stderr}"

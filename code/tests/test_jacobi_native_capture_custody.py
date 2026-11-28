@@ -397,9 +397,11 @@ int main(int argc, char** argv) {
     ("exit_code", "message", "should_skip"),
     [
         (3, "SKIPPED: rank 0: unsupported capability", True),
+        (3, "UCX warning from MPI launcher\nSKIPPED: rank 0: unsupported capability", True),
         (3, "WARNING: SKIPPED: optional probe", False),
         (1, "SKIPPED: optional probe", False),
         (3, "SKIPPED: optional probe\nFAIL FAST: native setup failed", False),
+        (3, "SKIPPED: rank 0: unsupported capability\nERROR: rank 1: CUDA copy failed", False),
     ],
 )
 def test_mpi_exit_must_bind_a_canonical_capability_skip(
@@ -428,7 +430,7 @@ def test_mpi_exit_must_bind_a_canonical_capability_skip(
 
     assert not json_out.exists()
     if should_skip:
-        assert str(error.value) == message
+        assert str(error.value) == message.splitlines()[-1]
     else:
         assert type(error.value) is RuntimeError
         assert f"subprocess exited with code {exit_code}" in str(error.value)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import urllib.request
 from pathlib import Path
 
@@ -46,10 +47,14 @@ def _verified_optimization(speedup: float, time_ms: float) -> dict:
 def _write_cohort_run(
     root: Path, run_id: str, date: str, *, model: str | None, profile: str | None,
     status: str, sidecar: bool = False, event_run_id: str | None = None,
+    native_wrapper: bool = False,
 ) -> None:
     run_dir = root / "artifacts" / "runs" / run_id
     results = run_dir / "results" / "benchmark_test_results.json"
-    row = {"example": "gemm", "type": "python", "status": status, "baseline_file": "baseline_gemm.py"}
+    row = {
+        "example": "gemm", "type": "cuda" if native_wrapper else "python",
+        "status": status, "baseline_file": "baseline_gemm.py",
+    }
     if status == "succeeded":
         row.update(baseline_time_ms=12.0, best_speedup=2.0, optimizations=[_verified_optimization(2.0, 6.0)])
     _write_results(results, date, run_id, [row])
@@ -135,6 +140,198 @@ def test_report_retains_two_proven_cohorts_and_ignores_an_unbound_profile(tmp_pa
     assert {(row["name"], row["hardware_key"], row["validity_profile"]) for row in entries} == {
         ("ch01:gemm", "b200", "strict"), ("ch01:gemm", "h100", "portable"),
     }
+
+
+def test_native_wrapper_report_uses_the_exact_python_baseline_file(tmp_path: Path) -> None:
+    _write_cohort_run(
+        tmp_path, "b200", "2026-01-01", model="NVIDIA B200", profile="strict",
+        status="succeeded", native_wrapper=True,
+    )
+    _write_cohort_run(
+        tmp_path, "h100", "2026-01-02", model="NVIDIA H100", profile="strict",
+        status="failed_error", native_wrapper=True,
+    )
+    data = load_benchmark_data(bench_roots=[tmp_path])
+    assert [(row["type"], row["hardware_key"]) for row in data["benchmarks"]] == [("cuda", "b200")]
+    assert data["superseded_benchmarks"] == []
+
+    _write_cohort_run(
+        tmp_path, "b200_failure", "2026-01-03", model="NVIDIA B200", profile="strict",
+        status="failed_error", native_wrapper=True,
+    )
+    data = load_benchmark_data(bench_roots=[tmp_path])
+    assert data["benchmarks"] == []
+    (superseded,) = data["superseded_benchmarks"]
+    assert superseded["hardware_key"] == "b200"
+    assert superseded["newer_diagnostic"]["run_id"] == "b200_failure"
+
+
+def test_unidentified_selected_device_does_not_borrow_the_manifest_gpu(tmp_path: Path) -> None:
+    _write_cohort_run(tmp_path, "known", "2026-01-01", model="NVIDIA B200", profile="strict", status="succeeded")
+    _write_cohort_run(tmp_path, "unidentified", "2026-01-02", model="NVIDIA B200", profile="strict", status="failed_error")
+    path = tmp_path / "artifacts/runs/unidentified/results/benchmark_test_results.json"
+    rejected = json.loads(path.read_text(encoding="utf-8"))
+    rejected["results"][0]["benchmarks"][0].update(baseline_device="cuda:1", hardware_key=None)
+    path.write_text(json.dumps(rejected), encoding="utf-8")
+
+    data = load_benchmark_data(bench_roots=[tmp_path])
+
+    (current,) = data["benchmarks"]
+    (diagnostic,) = data["diagnostics"]
+    assert current["hardware_key"] == "b200"
+    assert "hardware_key" not in diagnostic
+    assert data["superseded_benchmarks"] == []
+
+
+def test_dispatched_hardware_uses_the_selected_device_index(monkeypatch) -> None:
+    import torch
+
+    from core.harness import run_benchmarks
+    from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig
+
+    inspected_devices = []
+    config = BenchmarkConfig(use_subprocess=False)
+
+    def observed_model(index: int) -> str:
+        inspected_devices.append(index)
+        return "NVIDIA H100"
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(run_benchmarks, "_observed_cuda_model", observed_model)
+    benchmark = BaseBenchmark()
+    benchmark.device = torch.device("cuda:1")
+    result = {}
+
+    run_benchmarks._record_baseline_device(
+        result, benchmark, torch.device("cuda:0"), config, single_device=True
+    )
+
+    assert inspected_devices == [1]
+    assert result["baseline_device"] == "cuda:1"
+    assert result["hardware_key"] == "h100"
+
+
+@pytest.mark.parametrize(("models", "expected"), [
+    (("NVIDIA B200", "NVIDIA B200", "NVIDIA B200"), "2x_b200"),
+    (("NVIDIA B200", "NVIDIA H100", "NVIDIA B200"), None),
+])
+def test_dispatched_torchrun_hardware_records_the_selected_gpu_count(monkeypatch, models, expected) -> None:
+    import torch
+
+    from core.harness import run_benchmarks
+    from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig, LaunchVia
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: len(models))
+    monkeypatch.setattr(run_benchmarks, "_observed_cuda_model", lambda index: models[index])
+    config = BenchmarkConfig(launch_via=LaunchVia.TORCHRUN, nnodes="1", nproc_per_node=2)
+    result = {}
+
+    run_benchmarks._record_baseline_device(
+        result, BaseBenchmark(), torch.device("cuda:0"), config, single_device=False,
+    )
+
+    assert result["hardware_key"] == expected
+
+
+def test_report_rejection_preserves_success_at_a_different_gpu_count(tmp_path: Path) -> None:
+    for name, key in (("single", "b200"), ("double", "2x_b200")):
+        _write_results(
+            tmp_path / "artifacts" / name / "benchmark_test_results.json", "2026-01-01", name, [{
+                "example": "gemm", "status": "succeeded", "baseline_time_ms": 12.0,
+                "best_speedup": 2.0, "optimizations": [_verified_optimization(2.0, 6.0)],
+            }], hardware_key=key, validity_profile="strict",
+        )
+    _write_results(
+        tmp_path / "artifacts" / "later" / "benchmark_test_results.json", "2026-01-02", "later",
+        [{"example": "gemm", "status": "failed_error", "baseline_device": "cuda:0", "hardware_key": "2x_b200"}],
+        validity_profile="strict",
+    )
+
+    data = load_benchmark_data(bench_roots=[tmp_path])
+
+    assert [item["run_id"] for item in data["benchmarks"]] == ["single"]
+    assert [item["run_id"] for item in data["superseded_benchmarks"]] == ["double"]
+
+
+def test_normal_producer_keeps_an_early_selection_failure_in_its_own_cohort(tmp_path: Path, monkeypatch) -> None:
+    import torch
+
+    from core.benchmark import bench_commands
+    from core.harness import run_benchmarks
+
+    for run_id, model, profile in (
+        ("prior_cpu", "cpu", "strict"), ("prior_gpu", "NVIDIA B200", "strict"), ("unknown", None, None),
+    ):
+        _write_cohort_run(tmp_path, run_id, "2026-01-01", model=model, profile=profile, status="succeeded")
+
+    chapter = tmp_path / "ch01"
+    chapter.mkdir()
+    source = '''\
+import torch
+from core.benchmark.verification_mixin import VerificationPayloadMixin
+from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig
+
+class CpuSetupFailure(VerificationPayloadMixin, BaseBenchmark):
+    allow_cpu = True
+
+    def __init__(self):
+        super().__init__()
+        self.device = torch.device("cpu")
+
+    def get_config(self):
+        return BenchmarkConfig(device=self.device)
+
+    def setup(self):
+        raise RuntimeError("Intentional cohort test setup error")
+
+    def benchmark_fn(self):
+        raise AssertionError("The failing fixture must never be timed")
+
+def get_benchmark():
+    return CpuSetupFailure()
+'''
+    for arm in ("baseline", "optimized"):
+        (chapter / f"{arm}_gemm.py").write_text(source, encoding="utf-8")
+
+    # A launcher inventory is not evidence that this CPU arm executed on a GPU.
+    inventory = {"visible_cuda_device_count": 1, "visible_cuda_models": ["NVIDIA B200"]}
+    monkeypatch.setattr(bench_commands, "observed_run_hardware", lambda: inventory)
+    actual_cuda_available = torch.cuda.is_available
+
+    def admit_cpu_fixture_to_chapter() -> bool:
+        # Bypass only the suite's chapter gate. The actual CPU harness still
+        # performs its own environment and device checks.
+        if sys._getframe(1).f_code is run_benchmarks._test_chapter_impl.__code__:
+            return True
+        return actual_cuda_available()
+
+    monkeypatch.setattr(torch.cuda, "is_available", admit_cpu_fixture_to_chapter)
+    monkeypatch.setenv("AISP_BENCHMARK_OWNER_RUN_ID", "before_test")
+    monkeypatch.setenv("AISP_BENCHMARK_OWNER_PID", "before_test")
+    execution = bench_commands._execute_benchmarks(
+        targets=["ch01:gemm"], bench_root=tmp_path, output_format="json", profile_type="none",
+        run_id="early_cpu_failure", validity_profile="strict", exit_on_failure=False,
+    )
+
+    written = json.loads(Path(execution["output_json"]).read_text(encoding="utf-8"))
+    assert written["hardware_inventory"] == inventory
+    assert written["validity_profile"] == "strict"
+    (row,) = written["results"][0]["benchmarks"]
+    assert row["status"] == "failed_error"
+    assert row["baseline_device"] == row["hardware_key"] == "cpu"
+    assert written["results"][0]["manifests"] == []
+    events_path = Path(execution["artifact_root"]) / "logs" / "benchmark_events.jsonl"
+    events = [json.loads(line) for line in events_path.read_text(encoding="utf-8").splitlines()]
+    run_start = next(event for event in events if event["event_type"] == "run_start")
+    assert run_start["hardware_inventory"] == inventory
+    assert any(event.get("phase") == "baseline_timing" and event["event_type"] == "phase_start" for event in events)
+
+    data = load_benchmark_data(bench_roots=[tmp_path])
+    assert {row["run_id"] for row in data["benchmarks"]} == {"prior_gpu", "unknown"}
+    (superseded,) = data["superseded_benchmarks"]
+    assert superseded["run_id"] == "prior_cpu"
+    assert superseded["newer_diagnostic"]["run_id"] == "early_cpu_failure"
 
 
 def test_report_cannot_use_expectation_provenance_to_attach_a_skip_to_an_actual_cohort(tmp_path: Path) -> None:

@@ -106,3 +106,16 @@ def test_chapter_comparison_requires_a_verified_ratio(monkeypatch, tmp_path, cap
     output = capsys.readouterr().out
     assert any("baseline_example.py" in message for message in logged) is verified
     assert ("Summary of verified comparisons" in output) is verified
+
+
+def test_chapter_speedup_average_counts_each_verified_technique_once() -> None:
+    metrics = {
+        "example_default_speedup": 2.0,
+        "example_other_speedup": 1.0,
+        "example_best_speedup": 2.0,
+    }
+
+    for _ in range(2):
+        result = compare.create_standard_metrics("ch06", metrics)
+        assert result["speedup"] == 2.0
+        assert result["average_speedup"] == 1.5

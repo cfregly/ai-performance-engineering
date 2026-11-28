@@ -104,13 +104,18 @@ def _run_profile_iteration(
         ), _record_range("prepare_timed_iteration:profile"):
             _prepare()
 
+    _profile_stream = (
+        torch.cuda.current_stream(profile_device)
+        if start_event is not None or end_event is not None
+        else None
+    )
     _wall_start = _time.perf_counter()
     if start_event is not None:
-        start_event.record()
+        start_event.record(_profile_stream)
     with nvtx_range(workload_range, enable=_nvtx_enabled), _record_range(workload_range):
         _result = benchmark.benchmark_fn()
     if end_event is not None:
-        end_event.record()
+        end_event.record(_profile_stream)
     if profile_device.type == "cuda":
         torch.cuda.synchronize(profile_device)
     _wall_elapsed_ms = (_time.perf_counter() - _wall_start) * 1000.0

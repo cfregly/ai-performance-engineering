@@ -236,10 +236,6 @@ def create_standard_metrics(
     Args:
         chapter: Chapter identifier (e.g., 'ch01', 'ch16')
         all_metrics: Dictionary of collected metrics (will be modified in place)
-        default_tokens_per_s: Default throughput if not calculated
-        default_requests_per_s: Default request rate if not calculated
-        default_goodput: Default efficiency metric if not calculated
-        default_latency_s: Default latency if not calculated
         
     Returns:
         Standardized metrics dictionary
@@ -249,8 +245,12 @@ def create_standard_metrics(
     
     # Calculate speedups from collected metrics
     speedups = [
-        v for k, v in all_metrics.items() 
-        if k.endswith('_speedup') and isinstance(v, (int, float)) and v > 0
+        value for name, value in all_metrics.items()
+        if name.endswith("_speedup")
+        and not name.endswith("_best_speedup")
+        and name != "average_speedup"
+        and isinstance(value, (int, float))
+        and value > 0
     ]
     
     if speedups:
