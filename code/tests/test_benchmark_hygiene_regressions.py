@@ -3050,28 +3050,22 @@ def test_custom_vs_cublas_timing_helpers_use_cuda_events() -> None:
     assert "time.perf_counter()" not in autotune_section
 
 
-def test_custom_vs_cublas_tcgen05_wrappers_sample_verification_outputs() -> None:
-    for filename in ("baseline_tcgen05_matmul.py", "optimized_tcgen05_matmul.py"):
-        source = (REPO_ROOT / "labs" / "custom_vs_cublas" / filename).read_text(
-            encoding="utf-8"
-        )
-        setup_section = source.split("def setup", maxsplit=1)[1].split(
-            "def benchmark_fn",
-            maxsplit=1,
-        )[0]
-        capture_section = source.split("def capture_verification_payload", maxsplit=1)[1].split(
-            "def validate_result",
-            maxsplit=1,
-        )[0]
+def test_custom_vs_cublas_tcgen05_wrappers_capture_complete_witness() -> None:
+    for variant in ("baseline", "optimized"):
+        module = importlib.import_module(f"labs.custom_vs_cublas.{variant}_tcgen05_matmul")
+        benchmark = module.get_benchmark()
+        benchmark.a = torch.ones((129, 4), dtype=torch.float16)
+        benchmark.b = torch.ones((4, 257), dtype=torch.float16)
+        benchmark.output = (benchmark.a @ benchmark.b).float()
+        benchmark.output[-1, -1] = 19
 
-        assert "self._verify_output_buffer: Optional[torch.Tensor] = None" in source
-        assert "self._verify_output_buffer = torch.empty(" in setup_section
-        assert "min(128, self.size)" in setup_section
-        assert "min(256, self.size)" in setup_section
-        assert "output_slice = self.output[" in capture_section
-        assert "self._verify_output_buffer.copy_(output_slice)" in capture_section
-        assert "output=self._verify_output_buffer" in capture_section
-        assert "output=self.output.detach().float().clone()" not in capture_section
+        benchmark.capture_verification_payload()
+
+        signature = coerce_input_signature(benchmark.get_input_signature())
+        assert signature.shapes == {"A": (129, 4), "B": (4, 257), "output": (129, 257)}
+        assert benchmark.get_verify_inputs()["A"] is benchmark.a
+        assert benchmark.get_verify_inputs()["B"] is benchmark.b
+        torch.testing.assert_close(benchmark.get_verify_output(), benchmark.output)
 
 
 def test_ch14_tma_config_benchmark_avoids_zero_filling_output() -> None:
@@ -25218,8 +25212,9 @@ def test_ch12_kernel_fusion_variants_publish_static_input_signatures_without_exe
         signature = coerce_input_signature(benchmark.get_input_signature())
 
         assert signature.batch_size == 16_000_000
-        assert signature.dtypes["workload"] == "float32"
-        assert signature.shapes["workload"] == (16_000_000, 10)
+        assert signature.dtypes == {"data": "float32", "output": "float32"}
+        assert signature.shapes == {"data": (16_000_000,), "output": (16_000_000,)}
+        assert benchmark.get_workload_metadata().tokens_per_iteration == 160_000_000
 
 
 def test_timeout_prone_pairs_publish_static_input_signatures_without_execution() -> None:

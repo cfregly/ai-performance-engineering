@@ -8,7 +8,7 @@ import torch
 from typing import Optional
 
 from core.benchmark.verification_mixin import VerificationPayloadMixin
-from core.benchmark.verification import simple_signature
+from core.benchmark.verification import InputSignature, PrecisionFlags, verification_input_seed
 from core.harness.benchmark_harness import (  # noqa: E402
     BaseBenchmark,
     BenchmarkConfig,
@@ -17,7 +17,7 @@ from core.harness.benchmark_harness import (  # noqa: E402
 from core.profiling.nvtx_helper import get_nvtx_enabled, nvtx_range
 
 # Import CUDA extension
-from ch12.cuda_extensions import load_kernel_fusion_extension
+from ch12.cuda_extensions import create_kernel_fusion_input, load_kernel_fusion_extension
 
 
 class OptimizedKernelFusionReuseStaticTensorBenchmark(VerificationPayloadMixin, BaseBenchmark):
@@ -27,6 +27,7 @@ class OptimizedKernelFusionReuseStaticTensorBenchmark(VerificationPayloadMixin, 
         super().__init__()
         self.data = None
         self._verify_input: Optional[torch.Tensor] = None
+        self._reset_verification_input = False
         self.N = 16_000_000  # Larger size to be memory-bound
         self.iterations = 10
         self._extension = None
@@ -51,8 +52,10 @@ class OptimizedKernelFusionReuseStaticTensorBenchmark(VerificationPayloadMixin, 
         self._enable_nvtx = get_nvtx_enabled(config) if config else False
 
         # Initialize data once; we keep this buffer layout stable
-        self.data = torch.arange(self.N, dtype=torch.float32, device=self.device)
+        self.data = create_kernel_fusion_input(self.N, self.device)
         self._verify_input = self.data.detach().clone()
+        self._reset_verification_input = verification_input_seed.get() is not None
+        self.input_jitter_bounds = {"data": (0.0, float(self.N))}
         torch.cuda.synchronize(self.device)
 
         # Warmup fused kernel so any one-time costs (JIT, caches) are paid up front.
@@ -64,13 +67,15 @@ class OptimizedKernelFusionReuseStaticTensorBenchmark(VerificationPayloadMixin, 
         # Reset data contents deterministically without reallocating the tensor
         # to keep memory addresses and layout stable.
         # Refill the existing storage instead of allocating a new tensor
-        self.data.copy_(torch.arange(self.N, dtype=torch.float32, device=self.device))
+        self.data.copy_(self._verify_input)
         self._verify_output_buffer = torch.empty_like(self.data)
         torch.cuda.synchronize(self.device)
 
     
     def benchmark_fn(self) -> None:
         """Benchmark: Fused kernel (single memory round trip)."""
+        if self._reset_verification_input:
+            self.data.copy_(self._verify_input)
         with nvtx_range("kernel_fusion", enable=self._enable_nvtx):
             # Call CUDA extension with fused kernel
             self._extension.fused_kernel(self.data, self.iterations)
@@ -117,11 +122,13 @@ class OptimizedKernelFusionReuseStaticTensorBenchmark(VerificationPayloadMixin, 
         return self._workload
 
     def get_input_signature(self) -> dict:
-        return simple_signature(
+        tf32_enabled = torch.cuda.is_available() and torch.backends.cuda.matmul.allow_tf32
+        return InputSignature(
+            shapes={"data": (self.N,), "output": (self.N,)},
+            dtypes={"data": "float32", "output": "float32"},
             batch_size=self.N,
-            dtype="float32",
-            elements=self.N,
-            iterations=self.iterations,
+            parameter_count=0,
+            precision_flags=PrecisionFlags(tf32=tf32_enabled),
         ).to_dict()
     
     def get_custom_metrics(self) -> Optional[dict]:

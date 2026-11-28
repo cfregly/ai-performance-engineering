@@ -9,7 +9,7 @@ from typing import Callable, Optional
 
 import torch
 
-from core.benchmark.verification import PrecisionFlags, simple_signature
+from core.benchmark.verification import InputSignature, PrecisionFlags
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig, WorkloadMetadata
 from labs.memory_bandwidth_patterns.bandwidth_patterns_extension import (
@@ -225,11 +225,14 @@ class BandwidthPatternsBenchmarkBase(VerificationPayloadMixin, BaseBenchmark):
         return dict(self._custom_metrics)
 
     def get_input_signature(self) -> dict:
-        return simple_signature(
+        return InputSignature(
+            shapes={
+                "src": (self.config.rows, self.config.cols),
+                "output": (self.config.cols, self.config.rows),
+            },
+            dtypes={"src": "float32", "output": "float32"},
             batch_size=self.config.rows,
-            dtype="float32",
-            rows=self.config.rows,
-            cols=self.config.cols,
+            parameter_count=0,
             precision_flags=PrecisionFlags(tf32=False),
         ).to_dict()
 

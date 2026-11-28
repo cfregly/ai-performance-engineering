@@ -7,6 +7,28 @@ import torch.nn.functional as F
 from labs.moe_optimization_journey.level4_triton import GroupedMoEExperts
 
 
+def test_moe_journey_verifier_uses_live_token_inputs(tmp_path):
+    from core.benchmark.verify_runner import VerifyRunner
+    from labs.moe_optimization_journey.moe_benchmark import MoEJourneyBenchmark
+
+    class SmallMoE(MoEJourneyBenchmark):
+        BATCH_SIZE = 2
+        SEQ_LEN = 4
+        VOCAB_SIZE = 32
+        HIDDEN_SIZE = 16
+        INTERMEDIATE_SIZE = 32
+        NUM_HEADS = 4
+        NUM_EXPERTS = 3
+
+    class BatchedMoE(SmallMoE):
+        LEVEL = 1
+
+    baseline, optimized = SmallMoE(), BatchedMoE()
+    baseline.device = optimized.device = torch.device("cpu")
+    result = VerifyRunner(cache_dir=tmp_path).verify_pair(baseline, optimized)
+    assert result.passed, result.reason
+
+
 @pytest.mark.parametrize("module,level", [
     ("optimized_moe_fp8", 2), ("optimized_moe_streams", 2),
     ("optimized_moe_sorted", 2), ("optimized_moe_permuted", 2),

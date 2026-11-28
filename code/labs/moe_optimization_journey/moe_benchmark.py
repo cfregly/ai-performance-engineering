@@ -11,7 +11,7 @@ from typing import Any, Dict, Optional
 
 import torch
 
-from core.benchmark.verification import PrecisionFlags, simple_signature
+from core.benchmark.verification import InputSignature, PrecisionFlags
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.benchmark_harness import (
     BaseBenchmark,
@@ -71,6 +71,7 @@ class MoEJourneyBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.output: Optional[torch.Tensor] = None
         self._verify_output_buffer: Optional[torch.Tensor] = None
         self.parameter_count: int = 0
+        self.input_jitter_bounds = {"input_ids": (0, self.VOCAB_SIZE)}
         
         total_tokens = self.BATCH_SIZE * self.SEQ_LEN
         self._workload = WorkloadMetadata(
@@ -236,17 +237,14 @@ class MoEJourneyBenchmark(VerificationPayloadMixin, BaseBenchmark):
 
     def get_input_signature(self) -> dict:
         tf32_enabled = torch.cuda.is_available() and bool(torch.backends.cuda.matmul.allow_tf32)
-        return simple_signature(
+        return InputSignature(
+            shapes={
+                "input_ids": (self.BATCH_SIZE, self.SEQ_LEN),
+                "output": (self.BATCH_SIZE, self.SEQ_LEN, self.VOCAB_SIZE),
+            },
+            dtypes={"input_ids": "int64", "output": "float32"},
             batch_size=self.BATCH_SIZE,
-            dtype="int64",
-            seq_len=self.SEQ_LEN,
-            vocab_size=self.VOCAB_SIZE,
-            hidden_size=self.HIDDEN_SIZE,
-            intermediate_size=self.INTERMEDIATE_SIZE,
-            num_layers=self.NUM_LAYERS,
-            num_heads=self.NUM_HEADS,
-            num_experts=self.NUM_EXPERTS,
-            num_experts_per_tok=self.NUM_EXPERTS_PER_TOK,
+            parameter_count=self.parameter_count,
             precision_flags=PrecisionFlags(bf16=True, tf32=tf32_enabled),
         ).to_dict()
 

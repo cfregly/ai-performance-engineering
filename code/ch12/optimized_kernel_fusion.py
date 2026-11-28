@@ -8,7 +8,7 @@ import torch
 from typing import Optional
 
 from core.benchmark.verification_mixin import VerificationPayloadMixin
-from core.benchmark.verification import simple_signature
+from core.benchmark.verification import InputSignature, PrecisionFlags, verification_input_seed
 from core.harness.benchmark_harness import (  # noqa: E402
     BaseBenchmark,
     BenchmarkConfig,
@@ -16,7 +16,7 @@ from core.harness.benchmark_harness import (  # noqa: E402
 )
 
 # Import CUDA extension
-from ch12.cuda_extensions import load_kernel_fusion_extension
+from ch12.cuda_extensions import create_kernel_fusion_input, load_kernel_fusion_extension
 
 
 class OptimizedKernelFusionBenchmark(VerificationPayloadMixin, BaseBenchmark):
@@ -27,6 +27,7 @@ class OptimizedKernelFusionBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.data = None
         self._verify_input = None
         self._verify_output_buffer: Optional[torch.Tensor] = None
+        self._reset_verification_input = False
         self.N = 16_000_000  # Larger size to be memory-bound
         self.iterations = 10
         self._extension = None
@@ -41,18 +42,22 @@ class OptimizedKernelFusionBenchmark(VerificationPayloadMixin, BaseBenchmark):
         # Load CUDA extension (will compile on first call)
         self._extension = load_kernel_fusion_extension()
         
-        self.data = torch.arange(self.N, dtype=torch.float32, device=self.device)
+        self.data = create_kernel_fusion_input(self.N, self.device)
         self._verify_input = self.data.detach().clone()
+        self._reset_verification_input = verification_input_seed.get() is not None
+        self.input_jitter_bounds = {"data": (0.0, float(self.N))}
         torch.cuda.synchronize(self.device)
         # Dry run so first-launch kernel fusion overhead is prepaid
         self._extension.fused_kernel(self.data, 1)
         torch.cuda.synchronize()
-        self.data = torch.arange(self.N, dtype=torch.float32, device=self.device)
+        self.data = self._verify_input.clone()
         self._verify_output_buffer = torch.empty_like(self.data)
         torch.cuda.synchronize()
     
     def benchmark_fn(self) -> None:
         """Benchmark: Fused kernel (single memory round trip)."""
+        if self._reset_verification_input:
+            self.data.copy_(self._verify_input)
         with torch.inference_mode(), self._nvtx_range("kernel_fusion"):
             # Call CUDA extension with fused kernel
             self._extension.fused_kernel(self.data, self.iterations)
@@ -99,11 +104,13 @@ class OptimizedKernelFusionBenchmark(VerificationPayloadMixin, BaseBenchmark):
         return self._workload
 
     def get_input_signature(self) -> dict:
-        return simple_signature(
+        tf32_enabled = torch.cuda.is_available() and torch.backends.cuda.matmul.allow_tf32
+        return InputSignature(
+            shapes={"data": (self.N,), "output": (self.N,)},
+            dtypes={"data": "float32", "output": "float32"},
             batch_size=self.N,
-            dtype="float32",
-            elements=self.N,
-            iterations=self.iterations,
+            parameter_count=0,
+            precision_flags=PrecisionFlags(tf32=tf32_enabled),
         ).to_dict()
     
     def get_custom_metrics(self) -> Optional[dict]:

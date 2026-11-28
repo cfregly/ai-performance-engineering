@@ -1,4 +1,4 @@
-"""Focused CPU contracts for declared discrete-input jitter domains."""
+"""Focused CPU contracts for declared input jitter domains."""
 
 from __future__ import annotations
 
@@ -50,6 +50,24 @@ def _run_jitter(tmp_path, work: _DiscreteWork) -> tuple[bool, str | None]:
     work.benchmark_fn()
     runner = VerifyRunner(cache_dir=tmp_path / "cache")
     return runner._run_jitter_check(work, work.get_input_signature(), VerifyConfig())
+
+
+def test_float_jitter_samples_a_declared_domain_for_a_threshold_workload(tmp_path):
+    class ThresholdWork(_DiscreteWork):
+        def benchmark_fn(self) -> None:
+            self.observed_inputs.append(self.token_ids.clone())
+            self.output.copy_(self.token_ids > 0.5)
+
+    original = torch.zeros((1, 32), dtype=torch.float32)
+    work = ThresholdWork(original.clone(), (0.0, 1.0))
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(9)
+        passed, reason = _run_jitter(tmp_path, work)
+
+    assert passed, reason
+    assert bool((work.output > 0).any())
+    assert bool(((work.observed_inputs[-1] >= 0) & (work.observed_inputs[-1] < 1)).all())
+    assert torch.equal(work.token_ids, original)
 
 
 def test_integer_jitter_uses_declared_domain_and_restores_exactly(

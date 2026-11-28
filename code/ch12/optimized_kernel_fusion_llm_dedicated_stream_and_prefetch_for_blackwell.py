@@ -8,7 +8,7 @@ import torch
 from typing import Optional
 
 from core.benchmark.verification_mixin import VerificationPayloadMixin
-from core.benchmark.verification import simple_signature
+from core.benchmark.verification import InputSignature, PrecisionFlags, verification_input_seed
 from core.harness.benchmark_harness import (  # noqa: E402
     BaseBenchmark,
     BenchmarkConfig,
@@ -17,7 +17,7 @@ from core.harness.benchmark_harness import (  # noqa: E402
 from core.profiling.nvtx_helper import get_nvtx_enabled, nvtx_range
 
 # Import CUDA extension
-from ch12.cuda_extensions import load_kernel_fusion_extension
+from ch12.cuda_extensions import create_kernel_fusion_input, load_kernel_fusion_extension
 
 
 class OptimizedKernelFusionDedicatedStreamBenchmark(VerificationPayloadMixin, BaseBenchmark):
@@ -27,6 +27,7 @@ class OptimizedKernelFusionDedicatedStreamBenchmark(VerificationPayloadMixin, Ba
         super().__init__()
         self.data = None
         self._verify_input: Optional[torch.Tensor] = None
+        self._reset_verification_input = False
         self.N = 16_000_000  # Larger size to be memory-bound
         self.iterations = 10
         self._extension = None
@@ -56,13 +57,16 @@ class OptimizedKernelFusionDedicatedStreamBenchmark(VerificationPayloadMixin, Ba
             self._stream = torch.cuda.Stream(device=self.device, priority=0)
 
         # Initialize deterministic input on the device.
-        self.data = torch.arange(self.N, dtype=torch.float32, device=self.device)
+        self.data = create_kernel_fusion_input(self.N, self.device)
         self._prefetch_touch = torch.empty((), device=self.device, dtype=self.data.dtype)
         self._verify_input = self.data.detach().clone()
+        self._reset_verification_input = verification_input_seed.get() is not None
+        self.input_jitter_bounds = {"data": (0.0, float(self.N))}
 
         # Perform a dry run on the dedicated stream to pay compilation and
         # any internal setup costs up front so later benchmark iterations
         # run from a stable first-launch state.
+        self._stream.wait_stream(torch.cuda.current_stream(device=self.device))
         with torch.cuda.stream(self._stream):
             self._extension.fused_kernel(self.data, 1)
 
@@ -70,11 +74,12 @@ class OptimizedKernelFusionDedicatedStreamBenchmark(VerificationPayloadMixin, Ba
         self._stream.synchronize()
 
         # Reset data so benchmark iterations always start from same values.
-        self.data = torch.arange(self.N, dtype=torch.float32, device=self.device)
+        self.data = self._verify_input.clone()
         self._verify_output_buffer = torch.empty_like(self.data)
 
         # Prefetch-style touch on the same stream to fault in pages and
         # encourage the driver to keep this region resident.
+        self._stream.wait_stream(torch.cuda.current_stream(device=self.device))
         with torch.cuda.stream(self._stream):
             torch.sum(self.data, dim=0, out=self._prefetch_touch)
 
@@ -90,12 +95,18 @@ class OptimizedKernelFusionDedicatedStreamBenchmark(VerificationPayloadMixin, Ba
         """
         stream = self._stream if self._stream is not None else torch.cuda.current_stream(device=self.device)
 
+        current_stream = torch.cuda.current_stream(device=self.device)
+        if self._reset_verification_input:
+            stream.wait_stream(current_stream)
+            with torch.cuda.stream(stream):
+                self.data.copy_(self._verify_input)
+
         with nvtx_range("kernel_fusion", enable=self._enable_nvtx):
             # Enqueue the fused kernel on our dedicated stream.
             with torch.cuda.stream(stream):
                 self._extension.fused_kernel(self.data, self.iterations)
 
-        torch.cuda.current_stream(device=self.device).wait_stream(stream)
+        current_stream.wait_stream(stream)
 
         if self.data is None:
             raise RuntimeError("benchmark_fn() must produce output for verification")
@@ -144,11 +155,13 @@ class OptimizedKernelFusionDedicatedStreamBenchmark(VerificationPayloadMixin, Ba
         return self._workload
 
     def get_input_signature(self) -> dict:
-        return simple_signature(
+        tf32_enabled = torch.cuda.is_available() and torch.backends.cuda.matmul.allow_tf32
+        return InputSignature(
+            shapes={"data": (self.N,), "output": (self.N,)},
+            dtypes={"data": "float32", "output": "float32"},
             batch_size=self.N,
-            dtype="float32",
-            elements=self.N,
-            iterations=self.iterations,
+            parameter_count=0,
+            precision_flags=PrecisionFlags(tf32=tf32_enabled),
         ).to_dict()
     
     def get_custom_metrics(self) -> Optional[dict]:

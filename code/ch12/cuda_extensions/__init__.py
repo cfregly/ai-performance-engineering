@@ -2,6 +2,9 @@
 
 from pathlib import Path
 
+import torch
+
+from core.benchmark.verification import verification_input_seed
 from core.profiling.nvtx_stub import ensure_nvtx_stub
 from core.utils.extension_loader_template import load_cuda_extension_v2
 
@@ -30,6 +33,15 @@ def load_kernel_fusion_extension():
         extra_cuda_cflags=_cuda_flags(),
         extra_ldflags=_nvtx_ldflags(),
     )
+
+
+def create_kernel_fusion_input(size: int, device: torch.device) -> torch.Tensor:
+    """Keep the benchmark ramp and sample the same value range during verification."""
+    seed = verification_input_seed.get()
+    if seed is None:
+        return torch.arange(size, dtype=torch.float32, device=device)
+    generator = torch.Generator(device=device).manual_seed(seed)
+    return torch.empty(size, dtype=torch.float32, device=device).uniform_(0, size, generator=generator)
 
 
 def load_graph_bandwidth_extension():

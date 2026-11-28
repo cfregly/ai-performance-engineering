@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import pickle
 import subprocess
@@ -1360,27 +1361,47 @@ class VerifyRunner:
             if not tensor_indices:
                 return True, "Jitter check skipped: output contains no tensor leaves"
 
-            # Floating inputs retain the existing small-noise behavior. Integer
-            # inputs require an explicit valid domain because arbitrary numeric
-            # noise can create invalid token IDs, class labels, or indices.
+            # A declared input domain supports resampling without changing
+            # the workload shape. Other floats retain the small-noise probe.
             try:
                 integer_dtype = torch.iinfo(input_tensor.dtype)
             except TypeError:
                 integer_dtype = None
+            bounds_by_input = getattr(benchmark, "input_jitter_bounds", None)
+            bounds_declared = isinstance(bounds_by_input, Mapping) and tensor_name in bounds_by_input
+            bounds = bounds_by_input[tensor_name] if bounds_declared else None
 
             with torch.no_grad():
-                if integer_dtype is None:
+                if input_tensor.is_floating_point() and bounds_declared:
+                    if (
+                        not isinstance(bounds, (tuple, list))
+                        or len(bounds) != 2
+                        or any(isinstance(value, bool) or not isinstance(value, (float, int)) for value in bounds)
+                    ):
+                        return False, f"Jitter check failed: input_jitter_bounds['{tensor_name}'] must be numeric bounds"
+                    low, high = map(float, bounds)
+                    dtype_limits = torch.finfo(input_tensor.dtype)
+                    if not (math.isfinite(low) and math.isfinite(high) and dtype_limits.min <= low < high <= dtype_limits.max):
+                        return False, f"Jitter check failed: input_jitter_bounds['{tensor_name}'] must be a finite range within the dtype"
+                    if bool(((input_tensor < low) | (input_tensor >= high) | ~torch.isfinite(input_tensor)).any()):
+                        return False, f"Jitter check failed: input '{tensor_name}' contains values outside [{low}, {high})"
+                    replacement = torch.empty_like(input_tensor).uniform_(low, high)
+                    if bool(((replacement < low) | (replacement >= high) | ~torch.isfinite(replacement)).any()):
+                        return False, f"Jitter check failed: resampling '{tensor_name}' left the declared range"
+                    if torch.equal(replacement, original_input):
+                        return False, f"Jitter check failed: resampling '{tensor_name}' did not change any values"
+                    input_tensor.copy_(replacement)
+                    perturbation_started = True
+                elif integer_dtype is None:
                     noise = torch.randn_like(input_tensor) * 0.01
                     input_tensor.add_(noise)
                     perturbation_started = True
                 else:
-                    bounds_by_input = getattr(benchmark, "input_jitter_bounds", None)
-                    if not isinstance(bounds_by_input, Mapping) or tensor_name not in bounds_by_input:
+                    if not bounds_declared:
                         return True, (
                             f"Jitter check skipped: integer input '{tensor_name}' requires "
                             "input_jitter_bounds[name] = (inclusive_low, exclusive_high)"
                         )
-                    bounds = bounds_by_input[tensor_name]
                     if (
                         not isinstance(bounds, (tuple, list))
                         or len(bounds) != 2
