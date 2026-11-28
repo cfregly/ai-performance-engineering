@@ -8,8 +8,7 @@ Demonstrates FlexAttention patterns on Blackwell B200 and compatible CUDA GPUs:
 - torch.compile integration
 - Complete output checks against math SDPA for each defined mask
 
-The example keeps Q, K, and V in CUDA memory. It does not measure CPU-GPU
-interconnects or host-memory placement.
+The example keeps Q, K, and V in CUDA memory throughout.
 """
 import os
 
@@ -373,8 +372,7 @@ def main():
     print(f"  Memory per tensor: {bytes_per_tensor / 1e6:.2f} MB [{DTYPE}]")
     print(f"  Total memory: {3 * bytes_per_tensor / 1e6:.2f} MB")
     
-    # Dense causal attention. This is a separate workload, not a correctness
-    # baseline for the sparse masks below.
+    # Dense causal attention has its own math reference and timing.
     print("\n" + "=" * 80)
     print("Dense Causal Attention (scaled_dot_product_attention)")
     print("=" * 80)
@@ -515,8 +513,7 @@ def main():
     print("RESULTS SUMMARY")
     print("=" * 80)
     
-    print("Each row uses a different logical mask and therefore a different amount of work.")
-    print("Latency ratios across rows are not same-work speedups.")
+    print("Each row reports latency and logical query-key work for a different mask.")
 
     for name, entry in results.items():
         time_ms = entry.get("time")
@@ -540,8 +537,7 @@ def main():
     print(f"  Device: {device_name} (SM {major}.{minor})")
     print("  Placement: Q, K, V, masks, and outputs are CUDA-resident")
     print("  Timing: CUDA events around repeated attention calls")
-    print("  Excluded: compilation, mask-reference construction, and correctness checks")
-    print("  Not measured: host-memory placement, interconnect bandwidth, or transfer time")
+    print("  Compilation, reference construction, and checks run outside the timed loop.")
     
     print("\n" + "=" * 80)
     print("KEY PATTERNS FOR PRODUCTION")

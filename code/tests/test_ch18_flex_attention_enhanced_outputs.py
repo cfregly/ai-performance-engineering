@@ -134,6 +134,6 @@ def test_benchmark_retains_timed_output_and_reports_distinct_work() -> None:
     assert "(h < first_group_end) & (distance <= self.base_window)" in source
     assert "(h >= third_group_end)" in source
     assert "CUDA device {device_index}: {device_name}" in source
-    assert "Latency ratios across rows are not same-work speedups." in source
+    assert "Each row reports latency and logical query-key work for a different mask." in source
     assert "Speedup vs baseline" not in source
     assert "NVLink-C2C" not in source
