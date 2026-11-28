@@ -113,11 +113,19 @@ class OptimizedRoutingStaticBenchmark(VerificationPayloadMixin, BaseBenchmark):
 
     def capture_verification_payload(self) -> None:
         dtype = self._payload_dtype
-        if self.output is None or self._verify_input is None or self._verify_output_buffer is None:
+        if (
+            self.output is None
+            or self.route_scores is None
+            or self._verify_input is None
+            or self._verify_output_buffer is None
+        ):
             raise RuntimeError("benchmark_fn() must run before capture_verification_payload()")
         self._verify_output_buffer.copy_(self.output)
         self._set_verification_payload(
-            inputs={"verify_input": self._verify_input},
+            inputs={
+                "verify_input": self._verify_input,
+                "route_scores": self.route_scores,
+            },
             output=self._verify_output_buffer,
             batch_size=self._verify_input.shape[0],
             parameter_count=self.parameter_count,
@@ -127,12 +135,21 @@ class OptimizedRoutingStaticBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 "fp8": False,
                 "tf32": torch.backends.cuda.matmul.allow_tf32,
             },
-            output_tolerance=(0.5, 5.0),
+            output_tolerance=(0.0, 0.0),
         )
+
+    def get_verify_output(self) -> dict[str, torch.Tensor]:
+        if self.route_ids is None or self._verify_output_buffer is None:
+            raise RuntimeError("capture_verification_payload() must run before get_verify_output()")
+        return {
+            "route_ids": self.route_ids.detach().clone(),
+            "model_output": self._verify_output_buffer.detach().clone(),
+        }
 
     def teardown(self) -> None:
         self.model = None
         self.inputs = None
+        self.route_scores = None
         self.route_ids = None
         self._verify_output_buffer = None
         super().teardown()

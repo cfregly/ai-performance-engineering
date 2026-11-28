@@ -42,9 +42,14 @@ class _DynamicRoutingBenchmark(VerificationPayloadMixin, BaseBenchmark):
         }
         self._verification_payload = None
         self._output_tensor: Optional[torch.Tensor] = None
+        self._decision_output: Optional[torch.Tensor] = None
+        self._decision_codes: list[int] = [0] * batch_size
+        self._request_features: Optional[torch.Tensor] = None
+        self._routing_policy: Optional[torch.Tensor] = None
         self._iteration = 0
         self._queue_length_table: Optional[torch.Tensor] = None
         self._queue_length_rows: Optional[list[list[int]]] = None
+        self.input_jitter_bounds: dict[str, tuple[int, int]] = {}
         self.register_workload_metadata(
             requests_per_iteration=float(batch_size),
             tokens_per_iteration=float(batch_size * 128),
@@ -80,6 +85,36 @@ class _DynamicRoutingBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._request_count = len(self._cached_requests)
         self._request_count_float = float(self._request_count)
         self._cached_request_groups = list(enumerate(self._cached_requests))
+        priority_values = [
+            0
+            if request.priority is Priority.LOW
+            else (2 if request.priority is Priority.HIGH else 1)
+            for request in self._cached_requests
+        ]
+        self._request_features = torch.tensor(
+            [
+                (prompt_length, request.prefix_cached_length, priority)
+                for prompt_length, request, priority in zip(
+                    self._cached_prompt_lengths,
+                    self._cached_requests,
+                    priority_values,
+                    strict=True,
+                )
+            ],
+            dtype=torch.int32,
+        )
+        self._routing_policy = torch.tensor(
+            [
+                self.router.PREFILL_LENGTH_THRESHOLD,
+                self.router.PREFILL_QUEUE_MAX,
+                self.router.TTFT_SLO_MAX,
+                self.router.get_current_prefill_queue_length(),
+                self.router.get_current_decode_queue_length(),
+                self.router.avg_prefill_time_per_req,
+                self.router.avg_decode_time_per_req,
+            ],
+            dtype=torch.float64,
+        )
         
         # Pre-allocate tensors for vectorized routing (avoids allocation in hot path)
         if self.vectorized:
@@ -91,8 +126,8 @@ class _DynamicRoutingBenchmark(VerificationPayloadMixin, BaseBenchmark):
             )
             self._queue_lengths = torch.empty(self.batch_size, dtype=torch.int32)
             self._priorities = torch.tensor(
-                [0 if r.priority is Priority.LOW else (2 if r.priority is Priority.HIGH else 1) 
-                 for r in self._cached_requests], dtype=torch.int32
+                priority_values,
+                dtype=torch.int32,
             )
             self._remaining_lengths = torch.empty_like(self._prompt_lengths)
             self._long_prefill = torch.empty_like(self._priorities, dtype=torch.bool)
@@ -111,11 +146,14 @@ class _DynamicRoutingBenchmark(VerificationPayloadMixin, BaseBenchmark):
             dtype=torch.int32,
         )
         self._queue_length_rows = self._queue_length_table.tolist()
+        self.input_jitter_bounds = {"queue_length_table": (0, high)}
         self._iteration = 0
         self._output_values[0] = 0.0
         self._output_values[1] = 0.0
         self._output_values[2] = 0.0
         self._output_tensor = torch.empty(len(self._output_values), dtype=torch.float32)
+        self._decision_output = torch.empty(self.batch_size, dtype=torch.int8)
+        self._decision_codes = [0] * self.batch_size
         self._output_values_ready = False
 
     def _make_metrics(self, queue: int, now: float):
@@ -222,6 +260,7 @@ class _DynamicRoutingBenchmark(VerificationPayloadMixin, BaseBenchmark):
             reject_low_priority = est_ttft > self.router.TTFT_SLO_MAX
             for idx, req in self._cached_request_groups:
                 if reject_low_priority and req.priority is Priority.LOW:
+                    self._decision_codes[idx] = 0
                     rejects += 1
                     continue
                 if queue_lengths is None:
@@ -231,7 +270,10 @@ class _DynamicRoutingBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 queue_depth = queue_lengths_host[idx % self.batch_size]
                 prompt_length = prompt_lengths[idx]
                 if self.router.should_offload_prefill(prompt_length, req.prefix_cached_length, queue_depth):
+                    self._decision_codes[idx] = 2
                     offloaded += 1
+                else:
+                    self._decision_codes[idx] = 1
 
         elapsed_ms = self._record_stop(start)
         if count_values_ready:
@@ -263,17 +305,42 @@ class _DynamicRoutingBenchmark(VerificationPayloadMixin, BaseBenchmark):
             raise RuntimeError("benchmark_fn() must run before capture_verification_payload()")
         if self._output_tensor is None:
             raise RuntimeError("setup() must initialize verification tensors")
+        if self._decision_output is None:
+            raise RuntimeError("setup() must initialize routing-decision output")
+        if self._request_features is None or self._routing_policy is None:
+            raise RuntimeError("setup() must initialize routing verification inputs")
+        if self._queue_length_table is None:
+            raise RuntimeError("setup() must initialize the routing input plan")
         for idx, value in enumerate(self._output_values):
             self._output_tensor[idx] = value
         self.output = self._output_tensor
+        if self.vectorized:
+            if self._admit_mask is None or self._served_offload_mask is None:
+                raise RuntimeError("Vectorized routing decisions are unavailable")
+            self._decision_output.fill_(1)
+            self._decision_output.masked_fill_(torch.logical_not(self._admit_mask), 0)
+            self._decision_output.masked_fill_(self._served_offload_mask, 2)
+        else:
+            for idx, decision in enumerate(self._decision_codes):
+                self._decision_output[idx] = decision
         self._set_verification_payload(
-            inputs={"queue_lengths": input_snapshot},
-            output=self.output,
+            inputs={
+                "queue_length_table": self._queue_length_table,
+                "active_queue_lengths": input_snapshot,
+                "request_features": self._request_features,
+                "routing_policy": self._routing_policy,
+            },
+            output=self._decision_output,
             batch_size=self.batch_size,
             parameter_count=0,
             precision_flags={"fp16": False, "bf16": False, "fp8": False, "tf32": False},
-            output_tolerance=(0.1, 10.0),
+            output_tolerance=(0.0, 0.0),
         )
+
+    def refresh_verification_inputs(self) -> None:
+        if self._queue_length_table is None:
+            raise RuntimeError("setup() must initialize the routing input plan")
+        self._queue_length_rows = self._queue_length_table.tolist()
 
     def get_config(self) -> BenchmarkConfig:
         return BenchmarkConfig(iterations=8, warmup=5)
@@ -309,8 +376,13 @@ class _DynamicRoutingBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._served_offload_mask = None
         self._count_values = None
         self._output_tensor = None
+        self._decision_output = None
+        self._decision_codes = [0] * self.batch_size
+        self._request_features = None
+        self._routing_policy = None
         self._queue_length_table = None
         self._queue_length_rows = None
+        self.input_jitter_bounds = {}
         self._latency_total_ms = 0.0
         self._latency_count = 0
         self._output_values[0] = 0.0

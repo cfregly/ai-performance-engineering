@@ -23,6 +23,10 @@ from core.harness.benchmark_harness import (
 class OptimizedTensorCoresBenchmark(VerificationPayloadMixin, BaseBenchmark):
     """Optimized: Tensor core accelerated matrix operations."""
 
+    comparison_unavailable_reason = (
+        "The FP32 and BF16 tensor-core outputs need matched B200 calibration "
+        "before reporting a speedup."
+    )
     signature_equivalence_group = "ch18_tensor_cores_precision"
     signature_equivalence_ignore_fields = ("precision_flags",)
     
