@@ -86,15 +86,6 @@ class TopKKernelWorkload:
     def cuda_q_tile(self) -> int:
         return 1024 if self.q_len >= 1024 else max(64, self.q_len)
 
-    @property
-    def cuda_tensorop_compatible(self) -> bool:
-        return (
-            self.dtype == torch.float16
-            and self.head_dim % 8 == 0
-            and self.num_blocks % 8 == 0
-        )
-
-
 @dataclass
 class TopKKernelInputs:
     q: torch.Tensor
@@ -544,8 +535,6 @@ def _run_cutlass_reduced_group_block_scores(
 
     extension = load_top_k_kernel_extension()
 
-    q_sum_half = q_sum.to(dtype=torch.float16)
-    block_k_half = block_k.to(dtype=torch.float16)
     scores = torch.empty(
         workload.batch_size,
         workload.kv_heads,
@@ -555,12 +544,12 @@ def _run_cutlass_reduced_group_block_scores(
         dtype=torch.float32,
     )
 
-    q_groups = q_sum_half.reshape(
+    q_groups = q_sum.reshape(
         workload.batch_size * workload.kv_heads,
         workload.q_len,
         workload.head_dim,
     )
-    block_groups = block_k_half.reshape(
+    block_groups = block_k.reshape(
         workload.batch_size * workload.kv_heads,
         workload.num_blocks,
         workload.head_dim,
@@ -609,18 +598,6 @@ def _validate_cuda_backend_workload(workload: TopKKernelWorkload) -> None:
         raise ValueError(
             "CUDA Top-K kernel currently supports fp16 only; "
             f"got dtype={workload.dtype}."
-        )
-    if workload.head_dim % 8 != 0:
-        raise ValueError(
-            "CUDA Top-K kernel requires head_dim to be divisible by 8 for the "
-            f"CUTLASS tensor-op path; got head_dim={workload.head_dim}."
-        )
-    if workload.num_blocks % 8 != 0:
-        raise ValueError(
-            "CUDA Top-K kernel requires num_blocks to be divisible by 8 for the "
-            "CUTLASS tensor-op path; "
-            f"got num_blocks={workload.num_blocks}. "
-            "Increase compressed_k_len or adjust selection_block_size/compress_stride."
         )
 
 
@@ -910,7 +887,7 @@ class TopKKernelBenchmark(VerificationPayloadMixin, BaseBenchmark):
             "topk.cuda_q_tile": float(
                 self.workload.cuda_q_tile if self.backend == "cuda" else 0
             ),
-            "topk.cuda_tensorop_compatible": float(self.workload.cuda_tensorop_compatible),
+            "topk.cuda_score_dtype.fp32": 1.0 if self.backend == "cuda" else 0.0,
         }
         self._synchronize()
 

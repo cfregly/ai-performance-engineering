@@ -233,6 +233,67 @@ def test_cuda_reduced_group_scores_match_dense_grouped_baseline() -> None:
     assert torch.equal(actual_indices, expected_indices)
 
 
+def test_cutlass_scores_preserve_fp32_rank_and_selection_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workload = TopKKernelWorkload(
+        batch_size=2,
+        heads=1,
+        kv_heads=1,
+        q_len=1,
+        compressed_k_len=4,
+        head_dim=2,
+        top_k=2,
+        selection_block_size=1,
+        mode="forward",
+        dtype=torch.float16,
+    )
+    q_sum = torch.tensor(
+        [
+            [[[13.715036, 8.508054]]],
+            [[[0.7704526, -18.984076]]],
+        ],
+        dtype=torch.float32,
+    )
+    block_k = torch.tensor(
+        [
+            [[
+                [18.495701, -17.905348],
+                [-5.7566261, -18.740683],
+                [-28.500557, 6.1001120],
+                [10.429161, -4.8956709],
+            ]],
+            [[
+                [-14.522253, 1.3937563],
+                [16.026527, 2.6336253],
+                [-32.750984, 15.559925],
+                [29.188196, -8.1854630],
+            ]],
+        ],
+        dtype=torch.float32,
+    )
+    seen_dtypes: list[tuple[torch.dtype, torch.dtype]] = []
+
+    class ReferenceExtension:
+        @staticmethod
+        def matmul_cutlass_topk(a: torch.Tensor, b_rows: torch.Tensor) -> torch.Tensor:
+            seen_dtypes.append((a.dtype, b_rows.dtype))
+            return a @ b_rows.T
+
+    monkeypatch.setattr(
+        "labs.top_k_kernel.top_k_kernel_extension.load_top_k_kernel_extension",
+        lambda: ReferenceExtension,
+    )
+
+    scores = topk_common._run_cutlass_reduced_group_block_scores(q_sum, block_k, workload)
+    expected_scores = torch.matmul(q_sum, block_k.transpose(-1, -2)) * workload.scale
+    _probs, indices = topk_common._finalize_topk_from_block_scores(scores, workload)
+
+    assert seen_dtypes == [(torch.float32, torch.float32)] * 2
+    torch.testing.assert_close(scores, expected_scores, rtol=1e-6, atol=1e-6)
+    assert indices[:, 0, 0].tolist() == [[3, 0], [3, 0]]
+
+
 def test_cuda_top_k_forward_scores_reduced_query_tiles(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -248,7 +309,8 @@ def test_cuda_top_k_forward_scores_reduced_query_tiles(
         maxsplit=1,
     )[0]
 
-    assert "q_groups = q_sum_half.reshape(" in cutlass_section
+    assert "q_groups = q_sum.reshape(" in cutlass_section
+    assert ".to(dtype=torch.float16)" not in cutlass_section
     assert "block_k_tile = block_groups[group_idx].contiguous()" in cutlass_section
     assert "block_k_tile.contiguous()" not in cutlass_section
     assert "torch.mul(dense_chunk, workload.scale, out=group_scores[q_start:q_end])" in cutlass_section

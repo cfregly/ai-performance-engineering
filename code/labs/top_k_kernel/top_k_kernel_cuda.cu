@@ -1,11 +1,13 @@
 /**
- * CUTLASS GEMM helper for the grouped Top-K selection lab.
+ * CUTLASS FP32 GEMM helper for the grouped Top-K selection lab.
  *
  * Exposes one GEMM primitive:
  *   A[M, K] x B_rows[N, K]^T -> C[M, N]
  *
  * The Python benchmark uses this to score reduced grouped query rows against
- * block-compressed K tiles. The grouped backward GEMMs run through torch.matmul.
+ * block-compressed K tiles. Keeping both reductions in FP32 avoids changing
+ * Top-K rank or membership when close scores round to FP16. The grouped
+ * backward GEMMs run through torch.matmul.
  */
 
 #include <torch/extension.h>
@@ -15,10 +17,8 @@
 #include <cutlass/cutlass.h>
 #include <cutlass/gemm/device/gemm.h>
 #include <cutlass/gemm/threadblock/threadblock_swizzle.h>
-#include <cutlass/epilogue/thread/linear_combination.h>
 #include <cutlass/arch/arch.h>
 #include <cutlass/layout/matrix.h>
-#include <cutlass/numeric_types.h>
 
 #define CUDA_CHECK(call)                                                      \
     do {                                                                      \
@@ -31,22 +31,11 @@
 
 namespace {
 
-using ElementInput = cutlass::half_t;
+using ElementInput = float;
 using LayoutInput = cutlass::layout::RowMajor;
 using ElementOutput = float;
 using LayoutOutput = cutlass::layout::RowMajor;
 using ElementAccumulator = float;
-using ElementCompute = float;
-
-using ThreadblockShape = cutlass::gemm::GemmShape<128, 128, 64>;
-using WarpShape = cutlass::gemm::GemmShape<64, 64, 64>;
-using InstructionShape = cutlass::gemm::GemmShape<16, 8, 16>;
-using EpilogueOp = cutlass::epilogue::thread::LinearCombination<
-    ElementOutput,
-    128 / cutlass::sizeof_bits<ElementOutput>::value,
-    ElementAccumulator,
-    ElementCompute
->;
 
 using Gemm = cutlass::gemm::device::Gemm<
     ElementInput,
@@ -56,21 +45,15 @@ using Gemm = cutlass::gemm::device::Gemm<
     ElementOutput,
     LayoutOutput,
     ElementAccumulator,
-    cutlass::arch::OpClassTensorOp,
-    cutlass::arch::Sm80,
-    ThreadblockShape,
-    WarpShape,
-    InstructionShape,
-    EpilogueOp,
-    cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>,
-    3
+    cutlass::arch::OpClassSimt,
+    cutlass::arch::Sm80
 >;
 
 void validate_inputs(const torch::Tensor& a, const torch::Tensor& b_rows) {
     TORCH_CHECK(a.is_cuda(), "Input A must be on CUDA device");
     TORCH_CHECK(b_rows.is_cuda(), "Input B must be on CUDA device");
-    TORCH_CHECK(a.dtype() == torch::kFloat16, "Input A must be float16");
-    TORCH_CHECK(b_rows.dtype() == torch::kFloat16, "Input B must be float16");
+    TORCH_CHECK(a.dtype() == torch::kFloat32, "Input A must be float32");
+    TORCH_CHECK(b_rows.dtype() == torch::kFloat32, "Input B must be float32");
     TORCH_CHECK(a.dim() == 2, "Input A must be 2D");
     TORCH_CHECK(b_rows.dim() == 2, "Input B must be 2D");
     TORCH_CHECK(
@@ -96,16 +79,16 @@ torch::Tensor matmul_cutlass_topk(const torch::Tensor& a, const torch::Tensor& b
 
     cutlass::gemm::GemmCoord problem_size(m, n, k);
 
-    ElementInput const* ptr_a = reinterpret_cast<ElementInput const*>(a.data_ptr<at::Half>());
-    ElementInput const* ptr_b = reinterpret_cast<ElementInput const*>(b_rows.data_ptr<at::Half>());
+    ElementInput const* ptr_a = a.data_ptr<float>();
+    ElementInput const* ptr_b = b_rows.data_ptr<float>();
     ElementOutput* ptr_out = out.data_ptr<float>();
 
     int lda = static_cast<int>(a.stride(0));
     int ldb = static_cast<int>(b_rows.stride(0));
     int ldc = static_cast<int>(out.stride(0));
 
-    ElementCompute alpha = 1.0f;
-    ElementCompute beta = 0.0f;
+    ElementAccumulator alpha = 1.0f;
+    ElementAccumulator beta = 0.0f;
 
     typename Gemm::Arguments args(
         problem_size,

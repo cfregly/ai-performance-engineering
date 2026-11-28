@@ -42,7 +42,8 @@ This refactor makes that grouping explicit:
 - explicit grouped-query workload
 - pre-aggregate each selection block into one block-key vector
 - reduce each GQA query-head group before scoring
-- CUTLASS-backed GEMM helper scores reduced query tiles against block keys
+- CUTLASS scores FP32 query reductions against FP32 block-key reductions to
+  preserve Top-K order and the rank-weighted backward objective
 - grouped backward reuses the saved per-group `q_sum` and block-key reductions, then computes `dQ` / `dK` from the reduced block-score graph
 
 ## Targets

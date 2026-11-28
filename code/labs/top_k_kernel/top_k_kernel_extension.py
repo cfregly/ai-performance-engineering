@@ -12,7 +12,7 @@ _EXTENSION_DIR = Path(__file__).parent
 
 @lru_cache()
 def load_top_k_kernel_extension():
-    """Load the CUTLASS SM80 tensor-op GEMM helper that scores the forward CUDA Top-K path."""
+    """Load the CUTLASS SM80 FP32 GEMM helper for the CUDA Top-K score path."""
 
     return load_cuda_extension(
         extension_name="top_k_kernel_cutlass_ext",
@@ -20,7 +20,6 @@ def load_top_k_kernel_extension():
         extra_cuda_cflags=[
             "-O3",
             "-lineinfo",
-            "--use_fast_math",
             "--expt-relaxed-constexpr",
             "--expt-extended-lambda",
             "-std=c++20",
