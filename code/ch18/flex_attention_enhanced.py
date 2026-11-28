@@ -22,6 +22,10 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 from typing import Tuple
 
+from core.benchmark.numerical_accuracy import (
+    assert_low_precision_attention_accuracy,
+    low_precision_attention_limits,
+)
 from core.utils.compile_utils import enable_tf32, compile_model
 
 QUICK_MODE = any(
@@ -294,7 +298,8 @@ def check_full_output_against_math_sdpa(
 
     if not bool(torch.isfinite(actual).all()) or not bool(torch.isfinite(reference).all()):
         raise AssertionError(f"{name} produced nonfinite attention output")
-    torch.testing.assert_close(actual, reference)
+    accuracy_limits = low_precision_attention_limits(actual.dtype)
+    scale_errors = assert_low_precision_attention_accuracy(actual, reference)
 
     absolute_error = (actual.float() - reference.float()).abs()
     if dense_mask is None:
@@ -307,11 +312,17 @@ def check_full_output_against_math_sdpa(
         "allowed_fraction": allowed_fraction,
         "max_abs_error": float(absolute_error.max()),
         "mean_abs_error": float(absolute_error.mean()),
+        **scale_errors,
+        "relative_l2_limit": accuracy_limits.relative_l2,
+        "normalized_max_abs_limit": accuracy_limits.normalized_max_abs,
     }
     print(
         f"  Full-output check: PASS ({receipt['checked_elements']:,} elements, "
         f"logical allowed pairs {100 * allowed_fraction:.2f}%, "
-        f"max abs error {receipt['max_abs_error']:.6g})"
+        f"relative L2 {receipt['relative_l2']:.6g} <= "
+        f"{receipt['relative_l2_limit']:.6g}, "
+        f"normalized max error {receipt['normalized_max_abs']:.6g} <= "
+        f"{receipt['normalized_max_abs_limit']:.6g})"
     )
     return receipt
 

@@ -54,9 +54,9 @@ def test_dense_reference_masks_match_each_defined_attention_pattern() -> None:
 
 def test_full_output_check_validates_every_element_against_math_sdpa() -> None:
     generator = torch.Generator().manual_seed(1042)
-    query = torch.randn((1, 2, 5, 3), generator=generator)
-    key = torch.randn((1, 2, 5, 3), generator=generator)
-    value = torch.randn((1, 2, 5, 3), generator=generator)
+    query = torch.randn((1, 2, 5, 3), generator=generator, dtype=torch.bfloat16)
+    key = torch.randn((1, 2, 5, 3), generator=generator, dtype=torch.bfloat16)
+    value = torch.randn((1, 2, 5, 3), generator=generator, dtype=torch.bfloat16)
     model = SlidingWindowCausalAttention(window_size=2)
     mask = build_dense_attention_mask(model.mask_fn, query)
     with torch.inference_mode(), sdpa_kernel([SDPBackend.MATH]):
@@ -77,6 +77,11 @@ def test_full_output_check_validates_every_element_against_math_sdpa() -> None:
     )
 
     assert receipt["checked_elements"] == output.numel()
+    epsilon = float(torch.finfo(torch.bfloat16).eps)
+    assert receipt["relative_l2"] <= epsilon
+    assert receipt["normalized_max_abs"] <= epsilon
+    assert receipt["relative_l2_limit"] == epsilon
+    assert receipt["normalized_max_abs_limit"] == epsilon
     with torch.inference_mode(), sdpa_kernel([SDPBackend.MATH]):
         unmasked_output = F.scaled_dot_product_attention(
             query.double(),
@@ -94,7 +99,7 @@ def test_full_output_check_validates_every_element_against_math_sdpa() -> None:
 
     corrupted = output.clone()
     corrupted.flatten()[-1] += 1.0
-    with pytest.raises(AssertionError):
+    with pytest.raises(AssertionError, match="attention accuracy failed"):
         check_full_output_against_math_sdpa(
             "corrupted sliding window",
             corrupted,
@@ -124,7 +129,7 @@ def test_benchmark_retains_timed_output_and_reports_distinct_work() -> None:
     assert "K.double()" in source
     assert "V.double()" in source
     assert "sdpa_kernel([SDPBackend.MATH])" in source
-    assert "torch.testing.assert_close(actual, reference)" in source
+    assert "assert_low_precision_attention_accuracy(actual, reference)" in source
     assert "CUDA device {device_index}: {device_name}" in source
     assert "Latency ratios across rows are not same-work speedups." in source
     assert "Speedup vs baseline" not in source
