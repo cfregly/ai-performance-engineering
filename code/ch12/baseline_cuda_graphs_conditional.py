@@ -16,6 +16,12 @@ CONDITIONAL_KERNEL_ITERS, CONDITIONAL_ITERATIONS = 1024, 5000
 
 
 class _CudaGraphsConditionalBinaryBenchmark(CudaBinaryBenchmark):
+    comparison_unavailable_reason = (
+        "The plain conditional graph always takes the expensive branch. Its convergent output "
+        "does not verify all measured updates. Use cuda_graphs_conditional_enhanced for a measured "
+        "comparison that checks both branches and the full workload."
+    )
+
     def __init__(self, *, binary_name: str, friendly_name: str) -> None:
         super().__init__(
             chapter_dir=Path(__file__).parent,

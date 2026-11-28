@@ -20,6 +20,11 @@ class NvshmemDeviceBenchmark(CudaBinaryBenchmark):
     """Require measured input custody before admitting the signal exchange pair."""
 
     multi_gpu_required = True
+    comparison_unavailable_reason = (
+        "Verified NVSHMEM timing needs the actual outgoing input for every epoch. "
+        "The timed kernels overwrite the outgoing buffer and the current capture retains only received "
+        "history. Use run_lab_nvshmem_device.py for standalone output validation."
+    )
 
     def __init__(self, *, persistent: bool) -> None:
         super().__init__(
@@ -38,11 +43,7 @@ class NvshmemDeviceBenchmark(CudaBinaryBenchmark):
 
     def setup(self) -> None:
         self.workload.validate()
-        raise NativeUnavailable(
-            "SKIPPED: Verified NVSHMEM timing needs the actual outgoing input for every epoch. "
-            "The timed kernels overwrite the outgoing buffer and the current capture retains only received "
-            "history. Use run_lab_nvshmem_device.py for standalone output validation."
-        )
+        raise NativeUnavailable(f"SKIPPED: {self.comparison_unavailable_reason}")
 
     def get_output_tolerance(self) -> tuple[float, float]:
         return 0.0, 0.0

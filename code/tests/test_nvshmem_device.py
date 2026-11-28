@@ -254,6 +254,7 @@ def test_signal_wrapper_requires_inputs_from_the_timed_epochs(persistent: bool) 
     from labs.nvshmem_device.run_lab_nvshmem_device import NativeUnavailable
 
     benchmark = NvshmemDeviceBenchmark(persistent=persistent)
+    assert "actual outgoing input for every epoch" in benchmark.comparison_unavailable_reason
     with pytest.raises(NativeUnavailable, match="SKIPPED: Verified NVSHMEM timing needs"):
         benchmark.setup()
     assert benchmark.exec_path is None

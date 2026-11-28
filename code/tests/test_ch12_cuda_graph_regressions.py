@@ -83,6 +83,7 @@ def test_cuda_graph_output_counts_every_iteration_in_both_launch_paths() -> None
 )
 def test_conditional_binary_declares_both_full_buffers_and_timed_count(benchmark_type) -> None:
     benchmark = benchmark_type()
+    assert "always takes the expensive branch" in benchmark.comparison_unavailable_reason
     initial, = benchmark.capture_spec.inputs
     final, = benchmark.capture_spec.outputs
     assert (initial.name, final.name) == ("initial_values", "final_values")
