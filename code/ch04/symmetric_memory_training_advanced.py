@@ -84,6 +84,9 @@ from core.optimization.symmetric_memory_patch import (
     symmetric_memory_available as _symmetric_memory_available,
 )
 from core.benchmark.gpu_requirements import require_min_gpus
+from labs.train_distributed.training_utils.symmem_child_result import (
+    publish_symmem_child_result,
+)
 import torch.nn as nn
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP, ShardingStrategy
 
@@ -618,6 +621,12 @@ class _MomentumOptimizer:
                 param.grad.zero_()
 
 
+def _optimizer_training_loss(outputs: torch.Tensor) -> torch.Tensor:
+    """Use a normalized, bounded objective for the transport comparison."""
+
+    return outputs.float().square().mean()
+
+
 class NCCLBroadcastOptimizer(_MomentumOptimizer):
     """Baseline optimizer that synchronizes rank-0 parameters with NCCL."""
 
@@ -683,6 +692,16 @@ def demo_custom_optimizer(
     """
     if transport not in {"nccl-broadcast", "symmetric-memory"}:
         raise ValueError(f"unsupported optimizer transport: {transport}")
+    for label, value in (
+        ("steps", steps),
+        ("batch_size", batch_size),
+        ("hidden_dim", hidden_dim),
+        ("output_dim", output_dim),
+        ("sync_interval", sync_interval),
+        ("num_layers", num_layers),
+    ):
+        if value <= 0:
+            raise ValueError(f"{label} must be positive")
     rank, world_size, device = init_distributed(
         require_symmetric_memory=transport == "symmetric-memory"
     )
@@ -691,9 +710,10 @@ def demo_custom_optimizer(
     # optimizer update is shared; only parameter synchronization differs.
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
+    torch.set_float32_matmul_precision("highest")
 
     # Create model with multiple small parameter groups to amplify broadcast overhead.
-    depth = max(1, int(num_layers))
+    depth = int(num_layers)
     layers = []
     for _ in range(depth):
         layers.append(nn.Linear(hidden_dim, hidden_dim))
@@ -707,14 +727,30 @@ def demo_custom_optimizer(
         else SymmetricMemoryOptimizer
     )
     optimizer = optimizer_type(list(model.parameters()), lr=0.01, world_size=world_size)
-    
-    # Training loop
-    sync_every = max(1, int(sync_interval))
+
+    # A transport-independent generator keeps the model and per-rank training
+    # stream fixed even when one transport allocates additional CUDA objects.
+    input_generator = torch.Generator(device=next(model.parameters()).device)
+    input_generator.manual_seed(seed)
+
+    # Time the same complete training window on every rank. Result publication
+    # and the max-rank reduction happen after this interval.
+    sync_every = int(sync_interval)
+    final_training_input: torch.Tensor | None = None
+    dist.barrier()
+    torch.cuda.synchronize(device)
+    start_time = time.perf_counter()
     for step in range(steps):
         # Forward + backward
-        inputs = torch.randn(batch_size, hidden_dim, device=device)
+        inputs = torch.randn(
+            batch_size,
+            hidden_dim,
+            device=device,
+            generator=input_generator,
+        )
+        final_training_input = inputs
         outputs = model(inputs)
-        loss = outputs.sum()
+        loss = _optimizer_training_loss(outputs)
         loss.backward()
         
         # Both transports use _MomentumOptimizer.step().
@@ -724,8 +760,26 @@ def demo_custom_optimizer(
         if step % sync_every == 0 or step == steps - 1:
             optimizer.synchronize_parameters(rank)
 
+    torch.cuda.synchronize(device)
+    elapsed_ms = (time.perf_counter() - start_time) * 1000.0
+    max_elapsed_ms = torch.tensor(
+        elapsed_ms,
+        dtype=torch.float64,
+        device=next(model.parameters()).device,
+    )
+    dist.all_reduce(max_elapsed_ms, op=dist.ReduceOp.MAX)
     if rank == 0:
+        print(
+            f"rank0 time_per_iter_ms: {max_elapsed_ms.item() / steps:.9f}",
+            flush=True,
+        )
         print(f"[optimizer] Completed {steps} steps with transport={transport}")
+
+    publish_symmem_child_result(
+        model=model,
+        final_training_input=final_training_input,
+        completed_iterations=steps,
+    )
 
 
 # ============================================================================

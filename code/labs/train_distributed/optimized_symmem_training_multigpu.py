@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from labs.train_distributed.training_utils.symmem_child_result import (
+    make_symmem_child_result_contract,
+)
 from labs.train_distributed.training_utils.torchrun_harness import TorchrunScriptBenchmark
 
 
@@ -15,8 +18,6 @@ def get_benchmark():
             "optimizer",
             "--transport",
             "symmetric-memory",
-            "--steps",
-            "80",
             "--batch-size",
             "1",
             "--hidden-dim",
@@ -27,11 +28,12 @@ def get_benchmark():
             "256",
             "--sync-interval",
             "1",
-            "--seed",
-            "42",
         ],
+        config_arg_map={"iterations": "--steps", "seed": "--seed"},
         target_label="labs/train_distributed:symmem_training_multigpu",
         multi_gpu_required=True,
         default_nproc_per_node=2,
+        default_iterations=80,
         name="optimized_symmem_training_multigpu",
+        child_result_contract=make_symmem_child_result_contract(multigpu=True),
     )

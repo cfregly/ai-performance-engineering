@@ -10,6 +10,7 @@ import pytest
 import torch
 
 from ch04 import symmetric_memory_training_advanced as training
+from labs.train_distributed.training_utils import symmem_child_result
 
 CODE_ROOT = Path(__file__).resolve().parents[1]
 CHILD = CODE_ROOT / "ch04" / "symmetric_memory_training_advanced.py"
@@ -62,8 +63,22 @@ def test_symmem_factories_select_only_the_transport(
     baseline_args[baseline_transport] = "TRANSPORT"
     optimized_args[optimized_transport] = "TRANSPORT"
     assert baseline_args == optimized_args
-    assert baseline_args[baseline_args.index("--steps") + 1] == steps
-    assert baseline_args[baseline_args.index("--seed") + 1] == "42"
+    assert "--steps" not in baseline_args
+    assert "--seed" not in baseline_args
+    assert baseline._config_arg_map == optimized._config_arg_map == {
+        "iterations": "--steps",
+        "seed": "--seed",
+    }
+    assert baseline._default_iterations == optimized._default_iterations == int(steps)
+    assert baseline._child_result_contract == optimized._child_result_contract
+    assert baseline._child_result_contract.input_names == ("probe_input",)
+    assert baseline._child_result_contract.output_names == (
+        "probe_output",
+        "first_hidden",
+    )
+    assert baseline._child_result_contract.parameter_count == 269_222_400
+    assert baseline._child_result_contract.output_tolerance == (0.0, 0.0)
+    assert baseline._child_result_contract.collective_type == "parameter_broadcast"
 
 
 def _run_child(*args: str) -> subprocess.CompletedProcess[str]:
@@ -140,6 +155,38 @@ def test_transport_variants_share_the_exact_momentum_update() -> None:
     optimizer.step(rank=0)
     torch.testing.assert_close(optimizer.momentum_buffers[0], torch.tensor([1.45, 1.1]))
     torch.testing.assert_close(parameter, torch.tensor([0.805, -2.01]))
+
+
+def test_optimizer_transport_comparison_uses_normalized_bounded_loss() -> None:
+    outputs = torch.tensor([[1.0, -2.0]], requires_grad=True)
+
+    loss = training._optimizer_training_loss(outputs)
+    loss.backward()
+
+    torch.testing.assert_close(loss, torch.tensor(2.5))
+    torch.testing.assert_close(outputs.grad, torch.tensor([[1.0, -2.0]]))
+
+
+def test_symmem_child_reference_returns_full_exact_outputs() -> None:
+    torch.manual_seed(42)
+    model = torch.nn.Sequential(
+        torch.nn.Linear(4, 4),
+        torch.nn.ReLU(inplace=True),
+        torch.nn.Linear(4, 2),
+    )
+    inputs = torch.randn(1, 4)
+    changed_inputs = inputs.clone()
+    changed_inputs[0, 0].add_(1.0)
+
+    with torch.inference_mode():
+        outputs = symmem_child_result._module_mlp_outputs(model, inputs)
+        references = symmem_child_result._functional_mlp_outputs(model, inputs)
+        changed_outputs = symmem_child_result._module_mlp_outputs(model, changed_inputs)
+
+    assert outputs.keys() == references.keys() == {"probe_output", "first_hidden"}
+    for name in outputs:
+        torch.testing.assert_close(outputs[name], references[name], rtol=0.0, atol=0.0)
+    assert not torch.equal(outputs["first_hidden"], changed_outputs["first_hidden"])
 
 
 def test_nccl_baseline_broadcasts_every_updated_parameter(monkeypatch: pytest.MonkeyPatch) -> None:
