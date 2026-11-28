@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -12,7 +13,10 @@ from ch02.baseline_grace_coherent_memory import GraceCoherentMemoryBenchmark
 from ch02.baseline_memory_transfer import BaselineMemoryTransferBenchmark
 from ch02.optimized_grace_coherent_memory import OptimizedGraceCoherentMemoryBenchmark
 from ch02.optimized_memory_transfer import OptimizedMemoryTransferBenchmark
-from ch04.transfer_verification import CompleteTransferVerificationMixin
+from ch04.transfer_verification import (
+    CompleteTransferVerificationMixin,
+    create_device_distinct_transfer_source,
+)
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.benchmark.verify_runner import VerifyRunner
 from core.harness.benchmark_harness import BaseBenchmark
@@ -131,6 +135,183 @@ def test_ch04_gate_rejects_a_destination_left_over_from_setup(tmp_path) -> None:
 
     assert not result.passed
     assert "Timed transfer left unwritten values" in result.reason
+
+
+def test_ch04_device_markers_expose_wrong_source_delivery(tmp_path) -> None:
+    runner = VerifyRunner(cache_dir=tmp_path)
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(20261128)
+        unmarked_zero = torch.randn(16)
+        torch.manual_seed(20261128)
+        unmarked_one = torch.randn(16)
+
+        unmarked_expected = {
+            "device_0": unmarked_zero,
+            "device_1": unmarked_one,
+        }
+        unmarked_misrouted = {
+            "device_0": unmarked_one,
+            "device_1": unmarked_zero,
+        }
+        assert runner.compare_perf_outputs(
+            unmarked_expected,
+            unmarked_misrouted,
+            (0.0, 0.0),
+        ).passed
+
+        torch.manual_seed(20261128)
+        marked_zero = create_device_distinct_transfer_source(
+            16,
+            device="cpu",
+            dtype=torch.float32,
+            source_device_id=0,
+        )
+        torch.manual_seed(20261128)
+        marked_one = create_device_distinct_transfer_source(
+            16,
+            device="cpu",
+            dtype=torch.float32,
+            source_device_id=1,
+        )
+
+    assert marked_zero[0].item() == 0.0
+    assert marked_one[0].item() == 1.0
+    assert torch.equal(marked_zero[1:], marked_one[1:])
+    marked_result = runner.compare_perf_outputs(
+        {"device_0": marked_zero, "device_1": marked_one},
+        {"device_0": marked_one, "device_1": marked_zero},
+        (0.0, 0.0),
+    )
+    assert not marked_result.passed
+    assert marked_result.max_diff == 1.0
+
+
+@pytest.mark.parametrize(
+    ("module_name", "class_name"),
+    (
+        ("ch04.baseline_nvlink_multigpu", "BaselineNVLinkBenchmark"),
+        ("ch04.optimized_nvlink_multigpu", "OptimizedNVLinkBenchmark"),
+        (
+            "ch04.baseline_nvlink_topology_aware_multigpu",
+            "BaselineNvlinkTopologyAwareBenchmark",
+        ),
+        (
+            "ch04.optimized_nvlink_topology_aware_multigpu",
+            "OptimizedNvlinkTopologyAwareBenchmark",
+        ),
+        (
+            "ch04.baseline_bandwidth_benchmark_suite_multigpu",
+            "BandwidthSuiteMultiGPU",
+        ),
+        (
+            "ch04.optimized_bandwidth_benchmark_suite_multigpu",
+            "OptimizedBandwidthSuiteMultiGPU",
+        ),
+    ),
+)
+def test_ch04_multigpu_transfers_mark_sources_and_complete_every_device(
+    module_name: str,
+    class_name: str,
+    monkeypatch,
+) -> None:
+    class FakeStream:
+        def __init__(self, device=None) -> None:
+            self.device = device
+
+    class FakeCurrentStream:
+        def wait_stream(self, stream) -> None:
+            assert isinstance(stream, FakeStream)
+
+    class FakeEvent:
+        def __init__(self, enable_timing: bool = False) -> None:
+            self.enable_timing = enable_timing
+
+        def record(self, stream=None) -> None:
+            return None
+
+        def synchronize(self) -> None:
+            return None
+
+        def elapsed_time(self, end_event) -> float:
+            assert isinstance(end_event, FakeEvent)
+            return 1.0
+
+    real_empty = torch.empty
+    real_empty_like = torch.empty_like
+    real_full = torch.full
+    sync_calls: list[int] = []
+
+    def fake_empty(*size, device=None, dtype=None, **kwargs):
+        return real_empty(*size, dtype=dtype, **kwargs)
+
+    def fake_empty_like(tensor, *, device=None, **kwargs):
+        return real_empty_like(tensor, **kwargs)
+
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 4)
+    monkeypatch.setattr(
+        torch.cuda,
+        "can_device_access_peer",
+        lambda source, destination: source != destination,
+    )
+    monkeypatch.setattr(torch.cuda, "synchronize", sync_calls.append)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.cuda, "Stream", FakeStream)
+    monkeypatch.setattr(torch.cuda, "Event", FakeEvent)
+    monkeypatch.setattr(torch.cuda, "device", lambda device=None: nullcontext())
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
+    monkeypatch.setattr(
+        torch.cuda,
+        "current_stream",
+        lambda device=None: FakeCurrentStream(),
+    )
+    monkeypatch.setattr(
+        torch,
+        "randn",
+        lambda numel, *, device, dtype: real_full((numel,), 7.0, dtype=dtype),
+    )
+    monkeypatch.setattr(torch, "empty", fake_empty)
+    monkeypatch.setattr(torch, "empty_like", fake_empty_like)
+
+    module = importlib.import_module(module_name)
+    monkeypatch.setattr(module, "require_min_gpus", lambda *args: None)
+    benchmark = getattr(module, class_name)()
+    benchmark._nvtx_range = lambda name: nullcontext()
+    if hasattr(benchmark, "numel"):
+        benchmark.numel = 64
+    if hasattr(benchmark, "size_mb"):
+        benchmark.size_mb = 1.0 / 1024.0
+        benchmark.inner_iterations = 1
+    benchmark.setup()
+
+    if hasattr(benchmark, "src"):
+        sources = benchmark.src
+        source_device_ids = [source for source, _ in benchmark.pairs]
+    else:
+        sources = [source for source, _ in benchmark.pairs]
+        source_device_ids = list(range(len(sources)))
+
+    assert [source[0].item() for source in sources] == [
+        float(device_id) for device_id in source_device_ids
+    ]
+    assert all(torch.equal(source[1:], sources[0][1:]) for source in sources[1:])
+
+    sync_calls.clear()
+    benchmark.prepare_timed_iteration()
+    benchmark.benchmark_fn()
+    assert sync_calls == [0, 1, 2, 3]
+
+    benchmark.capture_verification_payload()
+    captured_inputs = benchmark.get_verify_inputs()
+    captured_outputs = benchmark.get_verify_output()
+    assert len(captured_inputs) == len(captured_outputs) == 4
+    assert all(
+        torch.equal(source, destination)
+        for source, destination in zip(
+            captured_inputs.values(),
+            captured_outputs.values(),
+            strict=True,
+        )
+    )
 
 
 @pytest.mark.parametrize(

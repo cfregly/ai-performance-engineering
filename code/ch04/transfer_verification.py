@@ -9,6 +9,33 @@ import torch
 from core.benchmark.verification import InputSignature, PrecisionFlags, coerce_input_signature
 
 
+def create_device_distinct_transfer_source(
+    numel: int,
+    *,
+    device: torch.device | str,
+    dtype: torch.dtype,
+    source_device_id: int,
+) -> torch.Tensor:
+    """Create a random source whose first element identifies its source device."""
+    if numel <= 0:
+        raise ValueError("Transfer sources must be non-empty")
+    if source_device_id < 0:
+        raise ValueError("Source device IDs must be non-negative")
+
+    source = torch.randn(numel, device=device, dtype=dtype)
+    source.reshape(-1)[0] = source_device_id
+    return source
+
+
+def synchronize_transfer_devices(device_ids: Sequence[int]) -> None:
+    """Wait for all participating CUDA devices before timed work returns."""
+    devices = tuple(sorted({int(device_id) for device_id in device_ids}))
+    if not devices:
+        raise ValueError("At least one transfer device is required")
+    for device_id in devices:
+        torch.cuda.synchronize(device_id)
+
+
 def build_peer_cycle_pairs(
     device_ids: Sequence[int],
     can_access_peer: Callable[[int, int], bool],

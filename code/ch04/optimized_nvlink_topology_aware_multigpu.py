@@ -15,6 +15,8 @@ from core.benchmark.verification_mixin import VerificationPayloadMixin
 from ch04.transfer_verification import (
     CompleteTransferVerificationMixin,
     build_peer_cycle_pairs,
+    create_device_distinct_transfer_source,
+    synchronize_transfer_devices,
 )
 
 
@@ -26,6 +28,8 @@ class OptimizedNvlinkTopologyAwareBenchmark(
     """Topology-aware P2P copies across all visible GPUs."""
 
     multi_gpu_required = True
+    # The harness times one device, so every transfer device must finish here.
+    allowed_benchmark_fn_antipatterns = ("sync",)
 
     def __init__(self):
         super().__init__()
@@ -44,8 +48,7 @@ class OptimizedNvlinkTopologyAwareBenchmark(
         )
 
     def _sync_all(self) -> None:
-        for device_id in self.device_ids:
-            torch.cuda.synchronize(device_id)
+        synchronize_transfer_devices(self.device_ids)
 
     def setup(self) -> None:
         require_min_gpus(2, "optimized_nvlink_topology_aware_multigpu.py")
@@ -57,7 +60,12 @@ class OptimizedNvlinkTopologyAwareBenchmark(
         )
 
         self.src = [
-            torch.randn(self.numel, device=f"cuda:{src}", dtype=torch.float16)
+            create_device_distinct_transfer_source(
+                self.numel,
+                device=f"cuda:{src}",
+                dtype=torch.float16,
+                source_device_id=src,
+            )
             for src, _ in self.pairs
         ]
         self.dst = [
@@ -93,6 +101,7 @@ class OptimizedNvlinkTopologyAwareBenchmark(
             for stream, dst_id in self._wait_groups:
                 with torch.cuda.device(dst_id):
                     torch.cuda.current_stream(dst_id).wait_stream(stream)
+            self._sync_all()
         self.output = self.dst[0]
 
     def _verification_transfers(self) -> list[tuple[torch.Tensor, torch.Tensor]]:

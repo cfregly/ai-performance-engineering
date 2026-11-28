@@ -11,7 +11,11 @@ from core.benchmark.cuda_event_timing import max_elapsed_ms
 from core.benchmark.gpu_requirements import require_min_gpus
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig
-from ch04.transfer_verification import CompleteTransferVerificationMixin
+from ch04.transfer_verification import (
+    CompleteTransferVerificationMixin,
+    create_device_distinct_transfer_source,
+    synchronize_transfer_devices,
+)
 
 
 def measure_peer_bandwidth_pipelined(
@@ -52,6 +56,8 @@ class OptimizedBandwidthSuiteMultiGPU(
     BaseBenchmark,
 ):
     multi_gpu_required = True
+    # The harness times one device, so every transfer device must finish here.
+    allowed_benchmark_fn_antipatterns = ("sync",)
 
     def __init__(self) -> None:
         super().__init__()
@@ -60,6 +66,7 @@ class OptimizedBandwidthSuiteMultiGPU(
         self.inner_iterations = 12
         self._inner_iteration_range = range(self.inner_iterations)
         self.num_chunks = 8
+        self.device_ids: list[int] = []
         self.pairs: list[tuple[torch.Tensor, torch.Tensor]] = []
         self.chunk_pairs: list[list[tuple[torch.Tensor, torch.Tensor]]] = []
         self.streams: list[torch.cuda.Stream] = []
@@ -77,6 +84,7 @@ class OptimizedBandwidthSuiteMultiGPU(
         bytes_per_iter = int(self.size_mb * 1024 * 1024)
         numel = bytes_per_iter // 4  # float32
         device_count = torch.cuda.device_count()
+        self.device_ids = list(range(device_count))
         self._inner_iteration_range = range(self.inner_iterations)
         self.pairs = []
         self.chunk_pairs = []
@@ -88,8 +96,13 @@ class OptimizedBandwidthSuiteMultiGPU(
         self._stream_timing_pair_count = 0
         self._expected_stream_timing_pair_count = 0
         src_buffers = [
-            torch.randn(numel, device=f"cuda:{idx}", dtype=torch.float32)
-            for idx in range(device_count)
+            create_device_distinct_transfer_source(
+                numel,
+                device=f"cuda:{device_id}",
+                dtype=torch.float32,
+                source_device_id=device_id,
+            )
+            for device_id in self.device_ids
         ]
         for idx, src in enumerate(src_buffers):
             dst_device = f"cuda:{(idx + 1) % device_count}"
@@ -135,6 +148,7 @@ class OptimizedBandwidthSuiteMultiGPU(
         for stream, (_, end_event) in self._stream_timing_pairs:
             with torch.cuda.stream(stream):
                 end_event.record()
+        synchronize_transfer_devices(self.device_ids)
 
     def finalize_iteration_metrics(self) -> Optional[dict]:
         if not self._pending_timing_pairs:

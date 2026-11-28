@@ -9,7 +9,11 @@ from core.benchmark.gpu_requirements import require_min_gpus
 
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig, WorkloadMetadata
 from core.benchmark.verification_mixin import VerificationPayloadMixin
-from ch04.transfer_verification import CompleteTransferVerificationMixin
+from ch04.transfer_verification import (
+    CompleteTransferVerificationMixin,
+    create_device_distinct_transfer_source,
+    synchronize_transfer_devices,
+)
 
 
 class OptimizedNVLinkBenchmark(
@@ -20,6 +24,8 @@ class OptimizedNVLinkBenchmark(
     """Optimized: direct P2P copies with peer access enabled."""
 
     multi_gpu_required = True
+    # The harness times one device, so every transfer device must finish here.
+    allowed_benchmark_fn_antipatterns = ("sync",)
 
     def __init__(self):
         super().__init__()
@@ -38,8 +44,7 @@ class OptimizedNVLinkBenchmark(
         )
 
     def _sync_all(self) -> None:
-        for device_id in self.device_ids:
-            torch.cuda.synchronize(device_id)
+        synchronize_transfer_devices(self.device_ids)
 
     def setup(self) -> None:
         require_min_gpus(2, "optimized_nvlink_multigpu.py")
@@ -48,7 +53,12 @@ class OptimizedNVLinkBenchmark(
         self.pairs = [(idx, (idx + 1) % len(self.device_ids)) for idx in self.device_ids]
 
         self.src = [
-            torch.randn(self.numel, device=f"cuda:{src}", dtype=torch.float32)
+            create_device_distinct_transfer_source(
+                self.numel,
+                device=f"cuda:{src}",
+                dtype=torch.float32,
+                source_device_id=src,
+            )
             for src, _ in self.pairs
         ]
         self.dst = [
@@ -84,6 +94,7 @@ class OptimizedNVLinkBenchmark(
             for stream, dst_id in self._wait_groups:
                 with torch.cuda.device(dst_id):
                     torch.cuda.current_stream(dst_id).wait_stream(stream)
+            self._sync_all()
         self.output = self.dst[0]
 
     def _verification_transfers(self) -> list[tuple[torch.Tensor, torch.Tensor]]:
