@@ -513,6 +513,42 @@ def test_dense_rank_refinement_matches_full_dense_duplicate_block_ties(
     torch.testing.assert_close(actual_probs, expected_probs, rtol=0.0, atol=0.0)
 
 
+@pytest.mark.parametrize("device", ("cpu", pytest.param("cuda", marks=CUDA_REQUIRED)))
+def test_dense_rank_refinement_uses_full_batch_and_heads_for_last_group_tie(monkeypatch, device):
+    workload = TopKKernelWorkload(
+        batch_size=2,
+        heads=4,
+        kv_heads=2,
+        q_len=33,
+        compressed_k_len=8,
+        head_dim=32,
+        top_k=2,
+        selection_block_size=1,
+        mode="forward",
+        dtype=torch.float16,
+    )
+    q = torch.ones((2, 4, workload.q_len, workload.head_dim), device=device, dtype=torch.float16)
+    k = torch.zeros((2, 2, 8, workload.head_dim), device=device, dtype=torch.float16)
+    k[..., 0] = torch.tensor([4, 3, 2, 1, -1, -2, -3, -4], device=device, dtype=k.dtype)
+    k[1, 1, 2].copy_(k[1, 1, 1])
+    block_scores, _, _ = topk_common._run_cuda_reduced_group_block_scores(q, k, workload)
+    dense_select = topk_common.baseline_top_k_select
+    expected_probs, expected_indices = dense_select(q, k, workload)
+    calls = []
+
+    def capture_dense_attempt(query, key, shape):
+        calls.append((query.shape, key.shape, shape))
+        return dense_select(query, key, shape)
+
+    monkeypatch.setattr(topk_common, "baseline_top_k_select", capture_dense_attempt)
+    actual_probs, actual_indices = topk_common._finalize_topk_with_dense_rank_refinement(
+        q, k, block_scores, workload,
+    )
+    assert calls == [(q.shape, k.shape, workload)]
+    assert torch.equal(actual_indices, expected_indices)
+    torch.testing.assert_close(actual_probs, expected_probs, rtol=0.0, atol=0.0)
+
+
 @CUDA_REQUIRED
 @pytest.mark.parametrize("ambiguous_rows", (1, 7, 64, 1000))
 def test_cuda_dense_rank_refinement_matches_full_dense_duplicate_block_ties(

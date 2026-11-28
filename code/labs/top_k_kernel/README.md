@@ -46,9 +46,10 @@ This refactor makes that grouping explicit:
   block-key reductions with CUTLASS
 - compute one ranked `K+1` result and a conservative FP32 association-error
   interval that covers every selected rank and the first excluded candidate
-- publish the first `K` entries only for certified rows; recompute ambiguous
-  rows, including exact ties, with the dense formulation so rank and membership
-  follow the baseline's `torch.topk` semantics
+- use the first `K` entries from the reduced scorer for rows with a certified order.
+  If any row is ambiguous, compute the full dense baseline at the original batch,
+  head, and sequence shape. The timed run includes that fallback, which supplies
+  the ordered indices and probabilities for ambiguous rows, including exact ties.
 - grouped backward reuses the saved per-group `q_sum` and block-key reductions, then computes `dQ` / `dK` from the reduced block-score graph
 
 ## Targets

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 import math
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Optional
 
 import torch
@@ -681,47 +681,13 @@ def _finalize_topk_with_dense_rank_refinement(
     topk_indices = ranked_indices[..., : workload.top_k]
     probs = torch.softmax(selected_values, dim=-1)
 
-    for batch_idx in range(workload.batch_size):
-        for kv_idx in range(workload.kv_heads):
-            row_indices = refine_rows[batch_idx, kv_idx].nonzero(as_tuple=False).flatten()
-            if row_indices.numel() == 0:
-                continue
-            head_start = kv_idx * workload.gqa_size
-            head_end = head_start + workload.gqa_size
-            # Keep the dense fallback's query dimension independent of how many
-            # rows the reduced scorer marked ambiguous. Exact ties can otherwise
-            # select a different GEMM or reduction kernel from the full dense
-            # baseline and change its ordered torch.topk result.
-            q_group = q[
-                batch_idx : batch_idx + 1,
-                head_start:head_end,
-                :,
-                :,
-            ].contiguous()
-            k_group = k[
-                batch_idx : batch_idx + 1,
-                kv_idx : kv_idx + 1,
-                :,
-                :,
-            ].contiguous()
-            refined_workload = replace(
-                workload,
-                batch_size=1,
-                heads=workload.gqa_size,
-                kv_heads=1,
-                q_len=workload.q_len,
-            )
-            refined_probs, refined_indices = baseline_top_k_select(
-                q_group,
-                k_group,
-                refined_workload,
-            )
-            probs[batch_idx, kv_idx, row_indices] = refined_probs[0, 0, row_indices]
-            topk_indices[batch_idx, kv_idx, row_indices] = refined_indices[
-                0,
-                0,
-                row_indices,
-            ]
+    if refine_rows.any():
+        # Match the baseline's batch, head and query dimensions so tied topk
+        # indices use the same kernel and ordering. This fallback is timed.
+        refined_probs, refined_indices = baseline_top_k_select(q, k, workload)
+        mask = refine_rows.unsqueeze(-1)
+        probs = torch.where(mask, refined_probs, probs)
+        topk_indices = torch.where(mask, refined_indices, topk_indices)
 
     return probs, topk_indices
 
