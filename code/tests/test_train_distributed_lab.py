@@ -61,11 +61,14 @@ def test_ddp_compression_logs_loss_through_reused_buffer() -> None:
         "elapsed = perf_counter() - start",
         maxsplit=1,
     )[0]
-    logging_section = loop_section.split("if is_main and step % 10 == 0:", maxsplit=1)[1]
+    loss_check_section = loop_section.split("if step % 10 == 0:", maxsplit=1)[1]
+    logging_section = loss_check_section.split("if is_main:", maxsplit=1)[1]
 
     assert "loss.item()" not in loop_section
     assert "loss_value_buffer = torch.empty(1, dtype=torch.float64, device=device)" in source
-    assert "loss_value_buffer[0].copy_(loss.detach())" in logging_section
+    assert "last_loss = loss.detach()" in loop_section
+    assert "finite_loss_flag.mul_(torch.isfinite(last_loss).to(dtype=torch.int32))" in loss_check_section
+    assert "loss_value_buffer[0].copy_(last_loss)" in logging_section
     assert "loss_value = float(loss_value_buffer.detach().cpu()[0])" in logging_section
     assert "loss_value_buffer.detach().cpu().tolist()" not in logging_section
 

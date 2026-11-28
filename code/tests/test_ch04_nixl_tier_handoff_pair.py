@@ -60,7 +60,10 @@ def test_ch04_nixl_tier_handoff_optimized_reuses_pack_buffer() -> None:
     assert "torch.index_select(self.dst, 0, self.selected_idx, out=self._output_buffer)" in benchmark_section
     assert "selected_source = self.src.index_select(0, self.selected_idx)" not in capture_section
     assert "expected = self.src.index_select(0, self.selected_idx)" not in validate_section
-    assert "torch.index_select(self.src, 0, self.selected_idx, out=self._expected_buffer)" in capture_section
+    assert "torch.index_select(self.src, 0, self.selected_idx, out=self._expected_buffer)" not in capture_section
+    assert '"src": self.src' in capture_section
+    assert '"selected_idx": self.selected_idx' in capture_section
+    assert "output=self.output" in capture_section
     assert "torch.index_select(self.src, 0, self.selected_idx, out=self._expected_buffer)" in validate_section
     assert "self.selected_idx.cpu().tolist()" not in source
     assert ".cpu().tolist()" not in benchmark_section

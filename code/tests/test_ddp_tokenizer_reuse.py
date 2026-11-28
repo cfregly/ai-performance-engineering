@@ -61,8 +61,10 @@ def _install_fake_hugging_face(monkeypatch):
     transformers.AutoModelForCausalLM = FakeAutoModelForCausalLM
     monkeypatch.setitem(sys.modules, "transformers", transformers)
 
-    def load_dataset(name, subset):
-        assert (name, subset) == ("glue", "mrpc")
+    def load_dataset(name, subset, *, revision, cache_dir):
+        assert (name, subset) == (utils.MRPC_DATASET_ID, utils.MRPC_DATASET_CONFIG)
+        assert revision == utils.MRPC_DATASET_REVISION
+        assert cache_dir == "/tmp/fake-mrpc-cache"
         dataset = _FakeDatasetDict()
         datasets.append(dataset)
         return dataset
@@ -71,6 +73,8 @@ def _install_fake_hugging_face(monkeypatch):
     datasets_module.load_dataset = load_dataset
     monkeypatch.setitem(sys.modules, "datasets", datasets_module)
     monkeypatch.setattr(utils, "_ensure_writable_hf_cache", lambda: "/tmp/fake-hf-cache")
+    monkeypatch.delenv(utils.MRPC_LOCAL_DATA_DIR_ENV, raising=False)
+    monkeypatch.setenv("HF_DATASETS_CACHE", "/tmp/fake-mrpc-cache")
 
     return tokenizer_calls, model_calls, tokenizer_uses, datasets
 

@@ -2785,34 +2785,24 @@ def test_ch14_attention_examples_split_qkv_without_full_axis_permute() -> None:
         assert "q, k, v = qkv[0], qkv[1], qkv[2]" not in source
 
 
-def test_ch14_flex_attention_sparse_samples_verification_outputs() -> None:
+def test_ch14_flex_attention_sparse_captures_complete_verification_outputs() -> None:
     for filename in (
         "baseline_flex_attention_sparse.py",
         "optimized_flex_attention_sparse.py",
     ):
         source = (REPO_ROOT / "ch14" / filename).read_text(encoding="utf-8")
-        setup_section = source.split("def setup", maxsplit=1)[1].split(
-            "def benchmark_fn",
-            maxsplit=1,
-        )[0]
         capture_section = source.split("def capture_verification_payload", maxsplit=1)[1].split(
             "def teardown",
             maxsplit=1,
         )[0]
-        teardown_section = source.split("def teardown", maxsplit=1)[1].split(
-            "def get_config",
-            maxsplit=1,
-        )[0]
-
-        assert "self._verify_output_buffer: Optional[torch.Tensor] = None" in source
-        assert "self._verify_output_buffer = torch.empty(" in setup_section
-        assert "min(128, self.seq_len)" in setup_section
-        assert "min(256," in setup_section
-        assert "output_slice = self.output[" in capture_section
-        assert "self._verify_output_buffer.copy_(output_slice)" in capture_section
-        assert "output=self._verify_output_buffer" in capture_section
-        assert "self.output.detach().float().clone()" not in capture_section
-        assert "self._verify_output_buffer = None" in teardown_section
+        assert "_verify_output_buffer" not in source
+        assert "_verify_rows" not in source
+        assert "verification_row_slice" not in source
+        assert "output_slice = self.output[" not in capture_section
+        assert '"input": self.x' in capture_section
+        assert '"qkv_weight":' in capture_section
+        assert '"out_proj_weight":' in capture_section
+        assert "output=self.output" in capture_section
 
 
 def test_ch14_triton_persistent_demo_batches_correctness_error_reads() -> None:
@@ -5485,16 +5475,12 @@ def test_attention_baselines_cache_causal_masks_outside_forward() -> None:
             assert "self.out_proj.weight.t()" not in benchmark_section
         assert "self._payload_parameter_count = 0" in source
         assert "self._payload_parameter_count = self.out_proj.weight.numel()" in setup_section
-        assert "self._verify_output_buffer: Optional[torch.Tensor] = None" in source
-        assert "self._verify_output_buffer = torch.empty(" in setup_section
-        assert "min(128, self.seq_len)" in setup_section
-        assert "min(128, self.hidden_size)" in setup_section
+        assert "self._verify_output_buffer" not in source
+        assert "self.output.shape != (self.seq_len, self.hidden_size)" in capture_section
         assert "parameter_count = self.out_proj.weight.numel()" not in capture_section
         assert "parameter_count=self._payload_parameter_count" in capture_section
-        assert "verify_output = self._verify_output_buffer" in capture_section
-        assert "verify_output.copy_(self.output[: verify_output.shape[0], : verify_output.shape[1]])" in capture_section
-        assert "output=verify_output" in capture_section
-        assert "verify_output.detach().clone()" not in capture_section
+        assert '"projection_weight_t": self._proj_weight_t' in capture_section
+        assert "output=self.output" in capture_section
 
     for trtllm_filename in (
         "baseline_trtllm_phi_3_5_moe.py",
@@ -5517,13 +5503,21 @@ def test_attention_baselines_cache_causal_masks_outside_forward() -> None:
         )[0]
         assert "self._verify_output_buffer: Optional[torch.Tensor] = None" in trtllm_source
         assert "self._verify_output_buffer = torch.empty(" in trtllm_setup
-        assert "verification_token_prefix_length(self.max_new_tokens)" in trtllm_setup
+        assert "self.batch_size," in trtllm_setup
+        assert "self.max_new_tokens," in trtllm_setup
+        assert "verification_token_prefix_length" not in trtllm_source
         assert "with torch.inference_mode():" in trtllm_benchmark
         assert "torch.no_grad()" not in trtllm_benchmark
         assert "outputs.sequences.detach()" not in trtllm_benchmark
-        assert "generated_prefix = slice_generated_token_ids(" in trtllm_capture
-        assert ")[:, : self._verify_output_buffer.shape[1]]" in trtllm_capture
-        assert "self._verify_output_buffer.copy_(generated_prefix, non_blocking=False)" in trtllm_capture
+        assert "generated_tokens = slice_generated_token_ids(" in trtllm_capture
+        assert "self._generated_output_ids[:1]" not in trtllm_capture
+        assert "prompt_lengths=self.prompt_lengths" in trtllm_capture
+        assert '"input_ids": self.input_ids' in trtllm_capture
+        assert '"attention_mask": self.attention_mask' in trtllm_capture
+        assert '"prompt_lengths": prompt_lengths' in trtllm_capture
+        assert "output_tolerance=(0.0, 0.0)" in trtllm_capture
+        assert ")[:, : self._verify_output_buffer.shape[1]]" not in trtllm_capture
+        assert "self._verify_output_buffer.copy_(generated_tokens, non_blocking=False)" in trtllm_capture
         assert "output=self._verify_output_buffer" in trtllm_capture
         assert ".detach().cpu().clone()" not in trtllm_capture
         assert "verify_output.detach().clone()" not in trtllm_capture
@@ -8103,18 +8097,18 @@ def test_ch19_vectorization_memory_preconverts_fp16_outside_hot_loop() -> None:
         assert "self._repeat_range = range(self.repeats)" in setup
         assert "for _ in self._repeat_range:" in benchmark
         assert "for _ in range(self.repeats):" not in benchmark
-        assert "self._verify_probe_a = torch.empty(1024, dtype=torch.float32, pin_memory=True)" in setup
-        assert "self._verify_probe_b = torch.empty(1024, dtype=torch.float32, pin_memory=True)" in setup
-        assert "self._verify_probe_a.copy_(" in setup
-        assert "self.tensor_a[: self._verify_probe_a.numel()]" in setup
-        assert "self._verify_probe_b.copy_(" in setup
-        assert "self.tensor_b[: self._verify_probe_b.numel()]" in setup
+        assert 'inputs={"tensor_a": self.tensor_a, "tensor_b": self.tensor_b}' in capture
+        assert "_verify_probe_" not in setup
         assert ".detach().cpu()" not in setup
-        assert "self._verify_output_buffer = torch.empty(4096, dtype=torch.float32)" in setup
-        assert "output_slice = self.output[: self._verify_output_buffer.numel()].detach()" in capture
-        assert "self._verify_output_buffer.copy_(output_slice, non_blocking=False)" in capture
-        assert "output=self._verify_output_buffer" in capture
+        assert "self.output[" not in capture
         assert ".cpu().float().clone()" not in capture
+    assert "output=self.output" in baseline_capture
+    assert "self._verify_output_buffer = torch.empty_like(self.tensor_a)" in setup_section
+    assert "self._verify_output_buffer.copy_(self.output)" in capture_section
+    assert "output=self._verify_output_buffer" in capture_section
+    refresh = source.split("def refresh_verification_inputs", maxsplit=1)[1].split("def benchmark_fn", maxsplit=1)[0]
+    assert "self._tensor_a_fp16.copy_(self.tensor_a)" in refresh
+    assert "self._tensor_b_fp16.copy_(self.tensor_b)" in refresh
 
 
 def test_ch19_optimized_mxfp8_moe_builds_topk_assignments_without_stack() -> None:
@@ -17622,7 +17616,7 @@ def test_ch13_precisionfp8_defers_verification_forwards_and_casts_outside_hot_lo
         assert "self._verify_output_buffer = None" in teardown_section
 
 
-def test_ch13_quantization_wrappers_preserve_declared_verification_extent() -> None:
+def test_ch13_quantization_wrappers_capture_complete_outputs() -> None:
     for name in (
         "baseline_quantization.py",
         "optimized_quantization.py",
@@ -17649,15 +17643,10 @@ def test_ch13_quantization_wrappers_preserve_declared_verification_extent() -> N
 
         assert "self._verify_output_buffer: Optional[torch.Tensor] = None" in source
         assert "self._verify_output_buffer = torch.empty(" in setup_section
-        if "torchao" in name:
-            assert "min(128, self.batch_size)" not in setup_section
-            assert "min(256, self.out_features)" not in setup_section
-            assert "self._verify_output_buffer.copy_(self.output)" in capture_section
-            assert "output_slice" not in capture_section
-        else:
-            assert "min(128, self.batch_size)" in setup_section
-            assert "min(256, self.out_features)" in setup_section
-            assert "self._verify_output_buffer.copy_(output_slice)" in capture_section
+        assert "min(128, self.batch_size)" not in setup_section
+        assert "min(256, self.out_features)" not in setup_section
+        assert "self._verify_output_buffer.copy_(self.output)" in capture_section
+        assert "output_slice" not in capture_section
         assert "output=self._verify_output_buffer" in capture_section
         assert "self.output.detach().float().clone()" not in capture_section
         assert ".detach().float().clone()" not in benchmark_section
@@ -18353,7 +18342,7 @@ def test_fp8_demo_and_moe_lab_defer_verification_clones_outside_hot_loop() -> No
     assert "self.demo_benchmark.per_channel_linear(self._verify_input)" not in perchannel_benchmark
     assert "self._per_channel_linear = None" in perchannel_source
     assert "self.output = output" in perchannel_benchmark
-    assert "self._verify_output_buffer.copy_(output_slice)" in perchannel_capture
+    assert "self._verify_output_buffer.copy_(self.output)" in perchannel_capture
     assert "output=self._verify_output_buffer" in perchannel_capture
     assert "output=self.output.detach().float().clone()" not in perchannel_capture
     assert "device=device" in perchannel_source
@@ -18690,7 +18679,7 @@ def test_ch13_baseline_precisionfp8_te_reuses_output_buffers() -> None:
     assert "self._verify_output_buffer = None" in teardown_section
 
 
-def test_ch13_fp8_perchannel_wrappers_sample_verification_outputs() -> None:
+def test_ch13_fp8_perchannel_wrappers_capture_complete_outputs() -> None:
     for filename in (
         "baseline_fp8_perchannel.py",
         "optimized_fp8_perchannel.py",
@@ -18720,12 +18709,9 @@ def test_ch13_fp8_perchannel_wrappers_sample_verification_outputs() -> None:
         assert "dtype=torch.float32" in setup_section
         if filename.startswith(("baseline_", "optimized_")):
             assert "self._verify_input = self.x.detach()" in setup_section
-            assert "min(128, self.seq_len)" not in setup_section
-            assert "self._verify_output_buffer.copy_(self.output)" in capture_section
-        else:
-            assert "min(128, self.seq_len)" in setup_section
-            assert "output_slice = self.output[" in capture_section
-            assert "self._verify_output_buffer.copy_(output_slice)" in capture_section
+        assert "min(128, self.seq_len)" not in setup_section
+        assert "self._verify_output_buffer.copy_(self.output)" in capture_section
+        assert "output_slice = self.output[" not in capture_section
         assert "output=self._verify_output_buffer" in capture_section
         assert "output=self.output.detach().clone()" not in capture_section
         assert "output=self.output.detach().to(torch.float32).clone()" not in capture_section
@@ -18737,7 +18723,7 @@ def test_ch13_fp8_perchannel_wrappers_sample_verification_outputs() -> None:
         assert "self._verify_output_buffer = None" in teardown_section
 
 
-def test_ch13_static_fp8_wrappers_sample_verification_outputs() -> None:
+def test_ch13_static_fp8_wrappers_capture_complete_outputs() -> None:
     for filename in ("baseline_fp8_static.py", "optimized_fp8_static.py", "fp8_static_demo.py"):
         source = (REPO_ROOT / "ch13" / filename).read_text(encoding="utf-8")
         setup_section = source.split("def setup", maxsplit=1)[1].split(
@@ -18759,10 +18745,10 @@ def test_ch13_static_fp8_wrappers_sample_verification_outputs() -> None:
 
         assert "self._verify_output_buffer: Optional[torch.Tensor] = None" in source
         assert "self._verify_output_buffer = torch.empty(" in setup_section
-        assert "min(128, self.seq_len)" in setup_section
+        assert "min(128, self.seq_len)" not in setup_section
         assert "dtype=torch.float32" in setup_section
-        assert "output_slice = self.output[" in capture_section
-        assert "self._verify_output_buffer.copy_(output_slice)" in capture_section
+        assert "output_slice = self.output[" not in capture_section
+        assert "self._verify_output_buffer.copy_(self.output)" in capture_section
         assert "output=self._verify_output_buffer" in capture_section
         assert "output=self.output.detach().clone()" not in capture_section
         assert ".detach().clone()" not in benchmark_section
@@ -22362,7 +22348,7 @@ def test_ch13_inference_precision_benchmarks_use_inference_mode() -> None:
         assert "torch.no_grad()" not in setup_section
 
 
-def test_ch13_warp_specialization_samples_verification_output() -> None:
+def test_ch13_warp_specialization_captures_complete_output() -> None:
     source = (REPO_ROOT / "ch13" / "baseline_warp_specialization_training.py").read_text(
         encoding="utf-8"
     )
@@ -22384,17 +22370,17 @@ def test_ch13_warp_specialization_samples_verification_output() -> None:
     )[0]
 
     assert "self._verify_output_buffer: Optional[torch.Tensor] = None" in source
-    assert "(min(128, self.rows), min(256, self.cols))" in setup_section
+    assert "(self.rows, self.cols)" in setup_section
     assert "dtype=torch.float32" in setup_section
-    assert "output_slice = self.output[" in capture_section
-    assert "self._verify_output_buffer.copy_(output_slice)" in capture_section
+    assert "output_slice = self.output[" not in capture_section
+    assert "self._verify_output_buffer.copy_(self.output)" in capture_section
     assert "output=self._verify_output_buffer" in capture_section
     assert "output=self.output.detach().float().clone()" not in capture_section
     assert ".detach().float().clone()" not in benchmark_section
     assert "self._verify_output_buffer = None" in teardown_section
 
 
-def test_ch13_attention_wrappers_sample_verification_outputs() -> None:
+def test_ch13_attention_wrappers_capture_complete_outputs() -> None:
     for filename in (
         "baseline_attention_standard.py",
         "optimized_attention_standard.py",
@@ -22421,9 +22407,9 @@ def test_ch13_attention_wrappers_sample_verification_outputs() -> None:
 
         assert "self._verify_output_buffer: Optional[torch.Tensor] = None" in source
         assert "self._verify_output_buffer = torch.empty(" in setup_section
-        assert "min(128, self.seq_len)" in setup_section
+        assert "min(128, self.seq_len)" not in setup_section
         assert "dtype=torch.float32" in setup_section
-        assert "self._verify_output_buffer.copy_(output_slice)" in capture_section
+        assert "self._verify_output_buffer.copy_(self.output)" in capture_section
         assert "output=self._verify_output_buffer" in capture_section
         assert "self.output.detach().float().clone()" not in capture_section
         assert ".detach().float().clone()" not in benchmark_section
@@ -23247,7 +23233,7 @@ def test_ch10_optimized_tcgen05_vs_cublas_reuses_output_buffer() -> None:
     assert "self._output_buffer = None" in teardown_section
 
 
-def test_ch10_matmul_wrappers_sample_verification_outputs() -> None:
+def test_ch10_matmul_wrappers_capture_complete_outputs() -> None:
     for relative_path in (
         "ch10/baseline_matmul_tcgen05_vs_cublas.py",
         "ch10/optimized_matmul_tcgen05_vs_cublas.py",
@@ -23259,10 +23245,6 @@ def test_ch10_matmul_wrappers_sample_verification_outputs() -> None:
         "ch10/optimized_persistent_matmul_tma.py",
     ):
         source = (REPO_ROOT / relative_path).read_text(encoding="utf-8")
-        setup_section = source.split("def setup", maxsplit=1)[1].split(
-            "def benchmark_fn",
-            maxsplit=1,
-        )[0]
         capture_section = source.split("def capture_verification_payload", maxsplit=1)[1].split(
             "def teardown",
             maxsplit=1,
@@ -23272,16 +23254,11 @@ def test_ch10_matmul_wrappers_sample_verification_outputs() -> None:
             maxsplit=1,
         )[0]
 
-        assert "_verify_output_buffer" in source
-        assert "self._verify_output_buffer = torch.empty(" in setup_section
-        assert "min(128," in setup_section
-        assert "min(256," in setup_section
-        assert "output_slice = self.output[" in capture_section
-        assert "self._verify_output_buffer.copy_(output_slice)" in capture_section
-        assert "output=self._verify_output_buffer" in capture_section
+        assert "_verify_output_buffer" not in source
+        assert "output_slice" not in capture_section
+        assert "output=self.output" in capture_section
         assert ".detach().float().clone()" not in capture_section
         assert "self.output = None" in teardown_section
-        assert "self._verify_output_buffer = None" in teardown_section
 
 
 def test_ch10_tcgen05_base_uses_dtype_metadata_for_element_size() -> None:

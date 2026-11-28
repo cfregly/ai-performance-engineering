@@ -1,4 +1,4 @@
-"""Audit fix r09: the Ozaki README must describe the pair checksum comparison as it behaves.
+"""Keep the Ozaki acceptance rules and historical checksum explanation aligned.
 
 These checks run the real policy loader, benchmark wrappers and harness comparator on CPU.
 They do not run the CUDA executable, so they do not qualify GPU accuracy.
@@ -31,7 +31,8 @@ def test_checksum_std_formula_matches_sampled_uniform_gemms() -> None:
     assert sampled == pytest.approx(_checksum_std(m, n, k, scale), rel=0.1)
 
 
-def test_ozaki_readme_states_pair_checksum_is_not_accuracy_evidence(monkeypatch, tmp_path) -> None:
+def test_ozaki_pair_uses_full_outputs_and_measured_reference_scale(monkeypatch, tmp_path) -> None:
+    from core.benchmark.cuda_binary_benchmark import BinaryRunResult
     from core.benchmark.quarantine import QuarantineManager
     from core.benchmark.verify_runner import VerifyRunner
     from labs.ozaki_scheme.accuracy_policy import (
@@ -45,38 +46,42 @@ def test_ozaki_readme_states_pair_checksum_is_not_accuracy_evidence(monkeypatch,
 
     monkeypatch.setenv("AISP_OZAKI_ACCURACY_POLICY", str(DEFAULT_POLICY_PATH))
     policy = load_accuracy_policy(DEFAULT_POLICY_PATH)
-    tolerances = {
-        "baseline": baseline_benchmark().get_output_tolerance(),
-        "dynamic": dynamic_benchmark().get_output_tolerance(),
-        "fixed": fixed_benchmark().get_output_tolerance(),
-    }
-    for variant in ("dynamic", "fixed"):
-        limits = policy["variants"][variant]
-        assert tolerances[variant] == (limits["checksum_rtol"], limits["checksum_atol"])
-
-    expected_std = _checksum_std(WORKLOAD["m"], WORKLOAD["n"], WORKLOAD["k"], WORKLOAD["input_scale"])
-    smallest_atol = min(atol for _rtol, atol in tolerances.values())
-    assert smallest_atol > 100 * expected_std
-
     runner = VerifyRunner(
         cache_dir=tmp_path / "golden",
         quarantine_manager=QuarantineManager(cache_dir=tmp_path),
     )
-    native_checksum = torch.tensor([3 * expected_std], dtype=torch.float32)
-    zero_checksum = torch.zeros(1, dtype=torch.float32)
-    for name, tolerance in tolerances.items():
-        comparison = runner.compare_perf_outputs(native_checksum, zero_checksum, tolerance)
-        assert comparison.passed, f"{name} tolerance {tolerance} rejected an all-zero checksum"
-    # Negative control: the same comparator does reject the zero checksum under a tight bound.
-    assert not runner.compare_perf_outputs(native_checksum, zero_checksum, (0.0, expected_std)).passed
+    variants = policy["variants"]
+    reference_scale = 0.25
+    reference = torch.tensor([[reference_scale, -reference_scale]], dtype=torch.float64)
+    incorrect = torch.zeros_like(reference)
+    assert reference.sum() == incorrect.sum()
+
+    max_reference_bound = max(variants[name]["normalized_max_abs"] for name in ("dynamic", "fixed"))
+    expected_std = _checksum_std(WORKLOAD["m"], WORKLOAD["n"], WORKLOAD["k"], WORKLOAD["input_scale"])
+    factories = (
+        (baseline_benchmark, max_reference_bound),
+        (dynamic_benchmark, variants["dynamic"]["normalized_max_abs"]),
+        (fixed_benchmark, variants["fixed"]["normalized_max_abs"]),
+    )
+    for factory, limit in factories:
+        benchmark = factory()
+        with pytest.raises(RuntimeError, match="measured native reference scale"):
+            benchmark.get_output_tolerance()
+        benchmark._last_result = BinaryRunResult(None, f"REFERENCE_MAX_ABS: {reference_scale}\n", "")
+        tolerance = benchmark.get_output_tolerance()
+        assert tolerance == (0.0, limit * reference_scale)
+        assert not runner.compare_perf_outputs(reference, incorrect, tolerance).passed
+
+    for variant in ("dynamic", "fixed"):
+        limits = variants[variant]
+        legacy_tolerance = (limits["checksum_rtol"], limits["checksum_atol"])
+        assert limits["checksum_atol"] > 100 * expected_std
+        assert runner.compare_perf_outputs(reference.sum()[None], incorrect.sum()[None], legacy_tolerance).passed
 
     readme = " ".join((OZAKI_DIR / "README.md").read_text(encoding="utf-8").split())
-    assert "that comparison is not accuracy evidence" in readme
-    assert f"`{tolerances['dynamic'][1]:.2f}` for dynamic" in readme
-    assert f"`{tolerances['fixed'][1]:.2f}` for fixed" in readme
-    assert f"standard deviation of only about `{expected_std:.2f}`" in readme
-    assert "accepts an all-zero output" in readme
-    assert "Only the executable's full-array check gates accuracy." in readme
+    assert "even zero output could pass" in readme
+    assert "compares every measured output element" in readme
+    assert "scaled by the maximum absolute value in the native reference" in readme
 
 
 def test_env_preset_collective_math_matches_the_plan_evaluator() -> None:
