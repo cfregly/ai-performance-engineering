@@ -21,12 +21,19 @@ from labs.moe_cuda.optimized_kv_transfer_graphs import GraphedKVTransferBenchmar
 
 
 class _GraphExtension:
-    def __init__(self, *, write_output: bool) -> None:
+    def __init__(self, *, write_output: bool, iteration_delta: int = 0) -> None:
         self.write_output = write_output
+        self.iteration_delta = iteration_delta
 
-    def _run(self, source: torch.Tensor, output: torch.Tensor) -> None:
+    def _run(
+        self,
+        source: torch.Tensor,
+        output: torch.Tensor,
+        iterations: int,
+    ) -> None:
         if self.write_output:
             output.copy_(source).add_(1.0)
+            output.reshape(-1)[0] = float(iterations + self.iteration_delta)
 
     def separate_kernel_launches(
         self,
@@ -34,7 +41,7 @@ class _GraphExtension:
         output: torch.Tensor,
         iterations: int,
     ) -> None:
-        self._run(source, output)
+        self._run(source, output, iterations)
 
     def graph_replay(
         self,
@@ -42,7 +49,7 @@ class _GraphExtension:
         output: torch.Tensor,
         iterations: int,
     ) -> None:
-        self._run(source, output)
+        self._run(source, output, iterations)
 
 
 @pytest.mark.parametrize(
@@ -123,12 +130,44 @@ def test_ch12_capture_keeps_the_complete_measured_output(
 
     output = benchmark.get_verify_output()
     assert output.numel() == benchmark._verify_input.numel()
+    expected = benchmark._verify_input + 1.0
+    expected[0] = float(benchmark.iterations)
     torch.testing.assert_close(
         output,
-        benchmark._verify_input + 1.0,
+        expected,
         rtol=0.0,
         atol=0.0,
     )
+
+
+@pytest.mark.parametrize(
+    "benchmark_type",
+    (
+        BaselineCudaGraphsBenchmark,
+        OptimizedCudaGraphsBenchmark,
+        CUDAGraphRouterBenchmark,
+    ),
+)
+def test_ch12_capture_rejects_a_missing_measured_iteration(
+    benchmark_type: type,
+) -> None:
+    benchmark = benchmark_type()
+    benchmark.device = torch.device("cpu")
+    benchmark.iterations = 4
+    benchmark._verify_input = torch.arange(12, dtype=torch.float32)
+    benchmark.data = torch.empty_like(benchmark._verify_input)
+    benchmark._verify_output_buffer = torch.empty_like(benchmark.data)
+    benchmark._extension = _GraphExtension(write_output=True, iteration_delta=-1)
+    benchmark._nvtx_range = lambda name: nullcontext()
+
+    benchmark.prepare_timed_iteration()
+    benchmark.benchmark_fn()
+
+    with pytest.raises(
+        RuntimeError,
+        match="completed 3 of 4 iterations",
+    ):
+        benchmark.capture_verification_payload()
 
 
 @pytest.mark.parametrize(

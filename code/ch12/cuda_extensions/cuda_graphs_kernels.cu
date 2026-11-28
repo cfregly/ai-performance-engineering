@@ -44,19 +44,30 @@ static GraphCache g_graph_cache;
                     cudaGetErrorString(_status));                              \
     } while (0)
 
-__global__ void kernel_a_kernel(const float* input, float* data, int n) {
+__global__ void kernel_a_kernel(
+    const float* input,
+    float* data,
+    int n,
+    int iteration
+) {
   int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx < n) data[idx] = input[idx] * 1.1f + 0.1f;
+  if (idx >= n) return;
+  if (idx == 0) {
+    // Preserve an exact count of the iteration launches that reached the output.
+    data[0] = iteration == 0 ? 1.0f : data[0] + 1.0f;
+    return;
+  }
+  data[idx] = input[idx] * 1.1f + 0.1f;
 }
 
 __global__ void kernel_b_kernel(float* data, int n) {
   int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx < n) data[idx] = sqrtf(data[idx] * data[idx] + 1.0f);
+  if (idx > 0 && idx < n) data[idx] = sqrtf(data[idx] * data[idx] + 1.0f);
 }
 
 __global__ void kernel_c_kernel(float* data, int n) {
   int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx < n) data[idx] = sinf(data[idx] * 0.1f);
+  if (idx > 0 && idx < n) data[idx] = sinf(data[idx] * 0.1f);
 }
 
 static void validate_buffers(const torch::Tensor& input, const torch::Tensor& data) {
@@ -69,6 +80,7 @@ static void validate_buffers(const torch::Tensor& input, const torch::Tensor& da
 
 void separate_kernel_launches(torch::Tensor input, torch::Tensor data, int iterations) {
     validate_buffers(input, data);
+    TORCH_CHECK(iterations > 0 && iterations <= (1 << 24), "iterations must fit exactly in float32");
     const c10::cuda::CUDAGuard guard(data.device());
     
     int n = data.size(0);
@@ -81,7 +93,7 @@ void separate_kernel_launches(torch::Tensor input, torch::Tensor data, int itera
         PROFILE_KERNEL_LAUNCH("separate_kernel_launches");
         for (int i = 0; i < iterations; ++i) {
             kernel_a_kernel<<<num_blocks, threads_per_block, 0, stream>>>(
-                input.data_ptr<float>(), data.data_ptr<float>(), n);
+                input.data_ptr<float>(), data.data_ptr<float>(), n, i);
             kernel_b_kernel<<<num_blocks, threads_per_block, 0, stream>>>(data.data_ptr<float>(), n);
             kernel_c_kernel<<<num_blocks, threads_per_block, 0, stream>>>(data.data_ptr<float>(), n);
         }
@@ -92,6 +104,7 @@ void separate_kernel_launches(torch::Tensor input, torch::Tensor data, int itera
 
 void graph_replay(torch::Tensor input, torch::Tensor data, int iterations) {
     validate_buffers(input, data);
+    TORCH_CHECK(iterations > 0 && iterations <= (1 << 24), "iterations must fit exactly in float32");
     const c10::cuda::CUDAGuard guard(data.device());
     const int device_id = data.get_device();
     const auto current_stream = at::cuda::getCurrentCUDAStream(device_id);
@@ -119,7 +132,8 @@ void graph_replay(torch::Tensor input, torch::Tensor data, int iterations) {
         try {
             CHECK_CUDA(cudaStreamBeginCapture(g_graph_cache.stream, cudaStreamCaptureModeGlobal));
             for (int i = 0; i < iterations; ++i) {
-                kernel_a_kernel<<<num_blocks, threads_per_block, 0, g_graph_cache.stream>>>(input_ptr, data_ptr, n);
+                kernel_a_kernel<<<num_blocks, threads_per_block, 0, g_graph_cache.stream>>>(
+                    input_ptr, data_ptr, n, i);
                 kernel_b_kernel<<<num_blocks, threads_per_block, 0, g_graph_cache.stream>>>(data_ptr, n);
                 kernel_c_kernel<<<num_blocks, threads_per_block, 0, g_graph_cache.stream>>>(data_ptr, n);
             }

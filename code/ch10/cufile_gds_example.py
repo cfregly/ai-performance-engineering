@@ -79,6 +79,11 @@ def _verify_read(output: torch.Tensor, expected_digest: bytes) -> None:
         raise CuFileError("The complete GPU buffer differs from the input file")
 
 
+def _poison_warmup_bytes(buffer: torch.Tensor) -> None:
+    """Replace every warmup byte with a value guaranteed to differ from it."""
+    buffer.bitwise_not_()
+
+
 def _timing(size: int, seconds: float) -> tuple[float, float]:
     return size / seconds / 1e9, seconds * 1000
 
@@ -210,6 +215,8 @@ class GPUDirectStorageDemo:
                     torch.cuda.synchronize(cuda_device)
                     _require_complete_transfer(warmup_count, size, "POSIX warmup read")
                     os.lseek(fd, 0, os.SEEK_SET)
+                    _poison_warmup_bytes(host_tensor)
+                    _poison_warmup_bytes(target)
 
                     torch.cuda.synchronize(cuda_device)
                     start = time.perf_counter()
@@ -242,6 +249,7 @@ class GPUDirectStorageDemo:
                     warmup_count = cufile.read(handle, target.data_ptr(), size, 0, 0)
                     torch.cuda.synchronize(cuda_device)
                     _require_complete_transfer(warmup_count, size, "cuFile warmup read")
+                    _poison_warmup_bytes(target)
 
                     torch.cuda.synchronize(cuda_device)
                     start = time.perf_counter()

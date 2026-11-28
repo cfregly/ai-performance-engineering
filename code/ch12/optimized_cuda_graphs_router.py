@@ -14,6 +14,7 @@ import torch
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig, WorkloadMetadata  # noqa: E402
 from ch12.cuda_extensions import load_cuda_graphs_extension  # noqa: E402
+from ch12.cuda_graphs_verification import require_measured_iteration_count
 
 
 class CUDAGraphRouterBenchmark(VerificationPayloadMixin, BaseBenchmark):
@@ -70,6 +71,7 @@ class CUDAGraphRouterBenchmark(VerificationPayloadMixin, BaseBenchmark):
             raise RuntimeError("benchmark_fn() must produce output for verification")
         if torch.isnan(self.data).any().item():
             raise RuntimeError("Timed CUDA-graph workload left unwritten output values")
+        require_measured_iteration_count(self.data, self.iterations)
         self._verify_output_buffer.copy_(self.data)
         self._set_verification_payload(
             inputs={"input": self._verify_input},

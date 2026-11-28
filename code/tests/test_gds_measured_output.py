@@ -1,4 +1,5 @@
 from contextlib import contextmanager, nullcontext
+import ctypes
 import errno
 import mmap
 from types import SimpleNamespace
@@ -211,3 +212,68 @@ def test_both_readers_warm_their_reused_buffers_before_timing(tmp_path, monkeypa
     monkeypatch.setattr(storage, "cufile", SimpleNamespace(read=direct_read))
     demo._read_gds(str(path), 0)
     assert events == ["register", "gds_read", "gds_read", "deregister", "close"]
+
+
+def test_both_readers_poison_warmup_bytes_before_a_lost_timed_read(
+    tmp_path,
+    monkeypatch,
+):
+    path = tmp_path / "payload.bin"
+    payload = bytes(range(16))
+    path.write_bytes(payload)
+    expected_poison = torch.tensor(
+        [value ^ 0xFF for value in payload],
+        dtype=torch.uint8,
+    )
+    demo = storage.GPUDirectStorageDemo()
+    real_empty = torch.empty
+
+    monkeypatch.setattr(
+        storage.torch,
+        "empty",
+        lambda size, *, dtype, device: real_empty(size, dtype=dtype),
+    )
+    monkeypatch.setattr(storage.torch.cuda, "synchronize", lambda device=None: None)
+    monkeypatch.setattr(storage, "_open_direct", lambda *args, **kwargs: 7)
+    monkeypatch.setattr(storage.os, "close", lambda fd: None)
+    monkeypatch.setattr(storage.os, "lseek", lambda *args: None)
+
+    host_reads = 0
+
+    def host_read(fd, buffer, filepath):
+        nonlocal host_reads
+        host_reads += 1
+        if host_reads == 1:
+            buffer[:] = payload
+        return len(buffer)
+
+    monkeypatch.setattr(storage, "_readv_direct", host_read)
+    host_output, _ = demo._read_traditional(str(path), 0)
+    assert host_reads == 2
+    assert torch.equal(host_output, expected_poison)
+    with pytest.raises(storage.CuFileError, match="complete GPU buffer"):
+        storage._verify_read(host_output, storage._file_digest(path))
+
+    monkeypatch.setattr(storage.torch.cuda, "device", lambda device: nullcontext())
+    monkeypatch.setattr(demo, "require_direct_gds", lambda: None)
+
+    @contextmanager
+    def direct_handle(fd):
+        yield 11
+
+    direct_reads = 0
+
+    def direct_read(handle, pointer, size, file_offset, buffer_offset):
+        nonlocal direct_reads
+        direct_reads += 1
+        if direct_reads == 1:
+            ctypes.memmove(pointer, payload, size)
+        return size
+
+    monkeypatch.setattr(demo, "_file_handle", direct_handle)
+    monkeypatch.setattr(storage, "cufile", SimpleNamespace(read=direct_read))
+    gds_output, _ = demo._read_gds(str(path), 0)
+    assert direct_reads == 2
+    assert torch.equal(gds_output, expected_poison)
+    with pytest.raises(storage.CuFileError, match="complete GPU buffer"):
+        storage._verify_read(gds_output, storage._file_digest(path))

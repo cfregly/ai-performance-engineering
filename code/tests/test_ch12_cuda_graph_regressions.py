@@ -63,9 +63,20 @@ def test_cuda_graph_cache_keys_capture_on_both_tensor_pointers() -> None:
     assert "(g_graph_cache.data_ptr!=data_ptr)" in compact
     assert "(g_graph_cache.input_ptr!=input_ptr)" in compact
     assert compact.count(">(data_ptr,n);") == 2
-    assert ">(input_ptr,data_ptr,n);" in compact
+    assert ">(input_ptr,data_ptr,n,i);" in compact
     assert "g_graph_cache.data_ptr=data_ptr;" in compact
     assert "g_graph_cache.input_ptr=input_ptr;" in compact
+
+
+def test_cuda_graph_output_counts_every_iteration_in_both_launch_paths() -> None:
+    text = source("ch12/cuda_extensions/cuda_graphs_kernels.cu")
+    compact = "".join(text.split())
+
+    assert "data[0]=iteration==0?1.0f:data[0]+1.0f;" in compact
+    assert compact.count("if(idx>0&&idx<n)") == 2
+    assert "input.data_ptr<float>(),data.data_ptr<float>(),n,i);" in compact
+    assert "input_ptr,data_ptr,n,i);" in compact
+    assert compact.count('iterations>0&&iterations<=(1<<24)') == 2
 
 
 @pytest.mark.parametrize(
