@@ -31,10 +31,13 @@ $(TARGETS): %$(SUFFIX): %.cu $(CUDA_NVTX_DEPS)
 	@echo "Compiling $@..."
 	$(NVCC) $(NVCC_FLAGS) -o $@ $< -lcuda $(CUDA_NVTX_LDFLAGS)
 
-# Verify binaries build with -DVERIFY=1 for harness checksum parsing
+# Build separate executables for checksum diagnostics.
 $(VERIFY_TARGETS): %_verify$(SUFFIX): %.cu $(CUDA_NVTX_DEPS)
 	@echo "Compiling verify binary $@..."
 	$(NVCC) $(NVCC_FLAGS) -DVERIFY=1 -o $@ $< -lcuda $(CUDA_NVTX_LDFLAGS)
+
+CAPTURE_TARGETS = baseline_hbm_cuda optimized_hbm_cuda_vectorized occupancy_tuning
+$(addsuffix $(SUFFIX),$(CAPTURE_TARGETS)) $(addsuffix _verify$(SUFFIX),$(CAPTURE_TARGETS)): ../core/common/headers/cuda_capture.cuh
 
 compare: clean
 	@echo "========================================"

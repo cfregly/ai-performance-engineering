@@ -24,7 +24,7 @@ __global__ void hbm_naive_kernel(
     }
 
     float sum = 0.0f;
-    // Intentional column-major stride to simulate poor HBM utilization.
+    // Each thread follows one strided row. Threads in a warp read adjacent rows.
     for (int col = 0; col < cols; ++col) {
         const int idx = col * rows + row;
         const float value = col_major[idx];

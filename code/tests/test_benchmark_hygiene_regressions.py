@@ -1454,13 +1454,13 @@ def test_ch07_and_ch08_sources_do_not_ship_artificial_baseline_penalties() -> No
     assert "const volatile float* volatile_inputs" not in threshold_source
     assert "volatile float redundant_eval" not in threshold_source
     assert "expensive_transform(-value" not in threshold_source
-    assert "count = max(runs, 1)" in occupancy_mean_section
-    assert "total_ms += _run_once(exe, preset)" in occupancy_mean_section
-    assert "return total_ms / count" in occupancy_mean_section
+    assert "range(max(runs, 1))" in occupancy_mean_section
+    assert "benchmark.prepare_timed_iteration()" in occupancy_mean_section
+    assert 'return fmean(receipt["measured_times_ms"])' in occupancy_mean_section
     assert "times = [_run_once" not in occupancy_tool_source
     assert "sum(times)" not in occupancy_tool_source
-    assert "avg_ms = _mean_runtime_ms(exe_default, preset, args.runs)" in occupancy_main_section
-    assert "avg_ms = _mean_runtime_ms(exe, preset, args.runs)" in occupancy_main_section
+    assert "avg_ms = _mean_runtime_ms(exe_default, preset, args.runs, reference_outputs)" in occupancy_main_section
+    assert "avg_ms = _mean_runtime_ms(exe, preset, args.runs, reference_outputs)" in occupancy_main_section
 
 
 def test_ch07_tma_copy_surfaces_scalar_vs_strict_descriptor_tma_story() -> None:

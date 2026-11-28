@@ -9,11 +9,14 @@
 #include <iostream>
 
 #include "cuda_verify.cuh"
+#include "../core/common/headers/cuda_capture.cuh"
+#include "../core/common/headers/cuda_helpers.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
 constexpr int N = 1 << 21;  // Moderate workload to surface occupancy effects without long runs.
+constexpr int kMaxBlockSize = 256;
 
-__global__ __launch_bounds__(256, 4)
+__global__ __launch_bounds__(kMaxBlockSize, 4)
 void kernel(const float* in, float* out, int n, int smem_bytes, int unroll, int inner_iters) {
   int idx = blockIdx.x * blockDim.x + threadIdx.x;
   extern __shared__ unsigned char smem[];
@@ -74,25 +77,28 @@ int main(int argc, char** argv) {
       return 0;
     }
   }
-  if (block_size <= 0 || block_size > 1024) {
-    fprintf(stderr, "Invalid block size %d (must be 1..1024)\n", block_size);
+  if (block_size <= 0 || block_size > kMaxBlockSize) {
+    fprintf(stderr, "Invalid block size %d (must be 1..%d)\n", block_size, kMaxBlockSize);
     return 1;
   }
   unroll = std::min(unroll, 8);
   inner_iters = std::min(inner_iters, 16);
 
   float *h_in, *h_out;
-  cudaMallocHost(&h_in, N * sizeof(float));
-  cudaMallocHost(&h_out, N * sizeof(float));
+  CUDA_CHECK(cudaMallocHost(&h_in, N * sizeof(float)));
+  CUDA_CHECK(cudaMallocHost(&h_out, N * sizeof(float)));
   for (int i = 0; i < N; ++i) {
       NVTX_RANGE("setup");
       h_in[i] = static_cast<float>(i);
   }
 
   float *d_in, *d_out;
-  cudaMalloc(&d_in, N * sizeof(float));
-  cudaMalloc(&d_out, N * sizeof(float));
-  cudaMemcpy(d_in, h_in, N * sizeof(float), cudaMemcpyHostToDevice);
+  CUDA_CHECK(cudaMalloc(&d_in, N * sizeof(float)));
+  CUDA_CHECK(cudaMalloc(&d_out, N * sizeof(float)));
+  CUDA_CHECK(cudaMemcpy(d_in, h_in, N * sizeof(float), cudaMemcpyHostToDevice));
+  if (aisp_capture::enabled()) {
+    CUDA_CHECK(cudaMemset(d_out, 0xff, N * sizeof(float)));
+  }
 
   dim3 block(block_size);
   // Grid-stride accounts for unroll
@@ -105,17 +111,18 @@ int main(int argc, char** argv) {
       NVTX_RANGE("compute_kernel:kernel:smem");
     kernel<<<grid, block, smem_bytes>>>(d_in, d_out, N, smem_bytes, unroll, inner_iters);
   }
-  cudaEventRecord(stop);
-  cudaEventSynchronize(stop);
+  CUDA_CHECK(cudaEventRecord(stop));
+  CUDA_CHECK(cudaGetLastError());
+  CUDA_CHECK(cudaEventSynchronize(stop));
   float total_ms = 0.0f;
   cudaEventElapsedTime(&total_ms, start, stop);
   cudaEventDestroy(start);
   cudaEventDestroy(stop);
   float avg_kernel_ms = total_ms / static_cast<float>(reps);
 
-  cudaMemcpy(h_out, d_out, N * sizeof(float), cudaMemcpyDeviceToHost);
+  CUDA_CHECK(cudaMemcpy(h_out, d_out, N * sizeof(float), cudaMemcpyDeviceToHost));
   printf(
-      "out[0]=%.1f (block=%d, smem=%d bytes, unroll=%d, inner_iters=%d, reps=%d) avg_kernel_ms=%.6f total_ms=%.3f\n",
+      "out[0]=%.1f (block=%d, smem=%d bytes, unroll=%d, inner_iters=%d, reps=%d) avg_kernel_ms=%.9f total_ms=%.3f\n",
       h_out[0],
       block_size,
       smem_bytes,
@@ -124,6 +131,12 @@ int main(int argc, char** argv) {
       reps,
       avg_kernel_ms,
       total_ms);
+  std::printf("AISP_TIMED_REPEATS: %d\n", reps);
+  if (aisp_capture::enabled()) {
+    const std::string shape = std::to_string(N);
+    aisp_capture::write_host_tensor("input", "x", "float32", shape.c_str(), h_in, N * sizeof(float));
+    aisp_capture::write_host_tensor("output", "y", "float32", shape.c_str(), h_out, N * sizeof(float));
+  }
 #ifdef VERIFY
   float checksum = 0.0f;
   VERIFY_CHECKSUM(h_out, N, &checksum);

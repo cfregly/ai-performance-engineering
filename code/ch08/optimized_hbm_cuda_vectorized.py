@@ -6,7 +6,7 @@ from typing import Optional
 from pathlib import Path
 
 from core.harness.benchmark_harness import BaseBenchmark
-from core.benchmark.cuda_binary_benchmark import CudaBinaryBenchmark
+from core.benchmark.cuda_binary_benchmark import CudaBinaryBenchmark, NativeCaptureSpec, NativeTensorCaptureSpec
 
 
 class OptimizedHBMCudaVectorizedBenchmark(CudaBinaryBenchmark):
@@ -24,11 +24,17 @@ class OptimizedHBMCudaVectorizedBenchmark(CudaBinaryBenchmark):
             iterations=5,
             warmup=5,
             timeout_seconds=120,
+            time_regex=r"(?m)^TIME_MS: ([0-9.]+)$",
             workload_params={
                 "rows": rows,
                 "cols": cols,
                 "dtype": "float32",
+                "timed_iterations": 30,
             },
+            capture_spec=NativeCaptureSpec(
+                inputs=(NativeTensorCaptureSpec("x", "float32", (rows, cols)),),
+                outputs=(NativeTensorCaptureSpec("y", "float32", (rows,)),),
+            ),
         )
         self.register_workload_metadata(bytes_per_iteration=float(bytes_per_iter))
 

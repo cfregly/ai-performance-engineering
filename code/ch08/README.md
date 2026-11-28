@@ -70,6 +70,10 @@ python -m cli.aisp bench run --targets ch08:threshold --profile deep_dive --sing
 
 ## Running the Benchmarks
 Use the benchmark harness for quick comparisons or drive the Typer CLI when you need repeatable artifact capture.
+The `occupancy_tuning` pair varies CTA size while holding the kernel work fixed.
+The sweep tool varies shared memory, unrolling, and register caps across presets.
+It checks the complete measured outputs before comparing presets.
+
 ```bash
 python -m ch08.compare
 python -m cli.aisp bench list-targets --chapter ch08

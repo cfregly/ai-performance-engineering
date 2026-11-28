@@ -13,14 +13,20 @@ from __future__ import annotations
 
 import argparse
 import os
-import re
 import shutil
 import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from statistics import fmean
+from typing import Optional, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from torch import Tensor
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 
 @dataclass(frozen=True)
@@ -79,9 +85,6 @@ PRESETS: dict[str, Preset] = {
 }
 
 
-AVG_KERNEL_RE = re.compile(r"avg_kernel_ms=([0-9]+\.?[0-9]*)")
-
-
 def _detect_arch_suffix() -> tuple[str, str]:
     try:
         import torch
@@ -111,7 +114,7 @@ def _build_binary(chapter_dir: Path, arch: str, suffix: str, maxrregcount: Optio
 
     target = f"occupancy_tuning{suffix}"
     subprocess.run(
-        ["make", f"ARCH={arch}", target],
+        ["make", f"ARCH={arch}", "NVTX_ENABLED=0", target],
         cwd=chapter_dir,
         env=env,
         check=True,
@@ -124,9 +127,17 @@ def _build_binary(chapter_dir: Path, arch: str, suffix: str, maxrregcount: Optio
     return exe
 
 
-def _run_once(exe: Path, preset: Preset) -> float:
-    cmd = [
-        str(exe),
+def _mean_runtime_ms(
+    exe: Path,
+    preset: Preset,
+    runs: int,
+    reference_outputs: dict[int, tuple[Tensor, Tensor]],
+) -> float:
+    import torch
+
+    from ch08.baseline_occupancy_tuning import OccupancyBinaryBenchmark
+
+    run_args = [
         "--block-size",
         str(preset.block_size),
         "--smem-bytes",
@@ -138,19 +149,27 @@ def _run_once(exe: Path, preset: Preset) -> float:
         "--reps",
         str(preset.reps),
     ]
-    completed = subprocess.run(cmd, check=True, capture_output=True, text=True)
-    match = AVG_KERNEL_RE.search(completed.stdout)
-    if not match:
-        raise RuntimeError(f"Could not parse avg_kernel_ms from stdout:\n{completed.stdout}")
-    return float(match.group(1))
-
-
-def _mean_runtime_ms(exe: Path, preset: Preset, runs: int) -> float:
-    count = max(runs, 1)
-    total_ms = 0.0
-    for _ in range(count):
-        total_ms += _run_once(exe, preset)
-    return total_ms / count
+    benchmark = OccupancyBinaryBenchmark(friendly_name=preset.name, run_args=run_args)
+    benchmark.exec_path = exe
+    try:
+        for _ in range(max(runs, 1)):
+            benchmark.prepare_timed_iteration()
+            benchmark.benchmark_fn()
+        inputs = benchmark.get_verify_inputs()["x"]
+        output = benchmark.get_verify_output()
+        if not isinstance(output, torch.Tensor) or not torch.isfinite(output).all():
+            raise RuntimeError(f"{preset.name} needs one finite output tensor")
+        reference_input, reference_output = reference_outputs.setdefault(
+            preset.inner_iters, (inputs, output)
+        )
+        torch.testing.assert_close(inputs, reference_input, rtol=0, atol=0)
+        torch.testing.assert_close(output, reference_output, rtol=0, atol=0)
+        receipt = benchmark.get_native_capture_receipt()
+        if receipt is None:
+            raise RuntimeError(f"{preset.name} has no measured capture receipt")
+        return fmean(receipt["measured_times_ms"])
+    finally:
+        benchmark.teardown()
 
 
 def main(argv: list[str]) -> int:
@@ -180,6 +199,8 @@ def main(argv: list[str]) -> int:
         by_maxrreg.setdefault(preset.maxrregcount, []).append(preset)
 
     baseline_ms: Optional[float] = None
+    baseline_inner_iters = PRESETS["baseline"].inner_iters
+    reference_outputs: dict[int, tuple[Tensor, Tensor]] = {}
     default_group = by_maxrreg.pop(None, [])
 
     exe_default = _build_binary(chapter_dir, arch, suffix, maxrregcount=None)
@@ -192,10 +213,10 @@ def main(argv: list[str]) -> int:
 
     try:
         for preset in default_group:
-            avg_ms = _mean_runtime_ms(exe_default, preset, args.runs)
+            avg_ms = _mean_runtime_ms(exe_default, preset, args.runs, reference_outputs)
             if preset.name == "baseline":
                 baseline_ms = avg_ms
-            speedup = (baseline_ms / avg_ms) if baseline_ms else None
+            speedup = baseline_ms / avg_ms if baseline_ms and preset.inner_iters == baseline_inner_iters else None
             if speedup is None:
                 print(f"{preset.name:>10} (maxrreg={'default':>7}): {avg_ms:8.4f} ms")
             else:
@@ -204,17 +225,17 @@ def main(argv: list[str]) -> int:
         for maxrregcount, group in sorted(by_maxrreg.items(), key=lambda item: item[0] or 0):
             exe = _build_binary(chapter_dir, arch, suffix, maxrregcount=maxrregcount)
             for preset in group:
-                avg_ms = _mean_runtime_ms(exe, preset, args.runs)
-                speedup = (baseline_ms / avg_ms) if baseline_ms else None
+                avg_ms = _mean_runtime_ms(exe, preset, args.runs, reference_outputs)
+                speedup = baseline_ms / avg_ms if baseline_ms and preset.inner_iters == baseline_inner_iters else None
                 maxrreg_str = str(maxrregcount)
                 if speedup is None:
                     print(f"{preset.name:>10} (maxrreg={maxrreg_str:>7}): {avg_ms:8.4f} ms")
                 else:
                     print(f"{preset.name:>10} (maxrreg={maxrreg_str:>7}): {avg_ms:8.4f} ms  ({speedup:5.2f}x)")
 
-            if restore_path is not None:
-                shutil.copy2(restore_path, exe_default)
     finally:
+        if restore_path is not None and restore_path.is_file():
+            shutil.copy2(restore_path, exe_default)
         if tempdir is not None:
             tempdir.cleanup()
 

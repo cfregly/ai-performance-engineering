@@ -9,8 +9,12 @@ from pathlib import Path
 from core.benchmark.cuda_binary_benchmark import (  # noqa: E402
     ARCH_SUFFIX,
     CudaBinaryBenchmark,
+    NativeCaptureSpec,
+    NativeTensorCaptureSpec,
     detect_supported_arch,
 )
+
+OCCUPANCY_ELEMENTS = 1 << 21
 
 
 class OccupancyBinaryBenchmark(CudaBinaryBenchmark):
@@ -37,7 +41,8 @@ class OccupancyBinaryBenchmark(CudaBinaryBenchmark):
             "60",
         ]
         params = self._parse_run_args(args)
-        signature_params = {k: params[k] for k in ("inner_iters", "reps") if k in params}
+        inner_iters = min(16, max(1, params.get("inner_iters", 2)))
+        timed_iterations = max(1, params.get("reps", 50))
         super().__init__(
             chapter_dir=chapter_dir,
             binary_name="occupancy_tuning",
@@ -46,7 +51,15 @@ class OccupancyBinaryBenchmark(CudaBinaryBenchmark):
             warmup=5,
             timeout_seconds=90,
             run_args=args,
-            workload_params={"batch_size": 1, **signature_params},
+            workload_params={
+                "N": OCCUPANCY_ELEMENTS,
+                "inner_iters": inner_iters,
+                "timed_iterations": timed_iterations,
+            },
+            capture_spec=NativeCaptureSpec(
+                inputs=(NativeTensorCaptureSpec("x", "float32", (OCCUPANCY_ELEMENTS,)),),
+                outputs=(NativeTensorCaptureSpec("y", "float32", (OCCUPANCY_ELEMENTS,)),),
+            ),
             time_regex=r"avg_kernel_ms=([0-9]+\.?[0-9]*)",  # Parse kernel time from binary output.
         )
         self.build_env = build_env or {}
@@ -69,11 +82,13 @@ class OccupancyBinaryBenchmark(CudaBinaryBenchmark):
         return params
 
     def get_output_tolerance(self) -> tuple:
-        """Return tolerance for numerical comparison."""
-        return (0.1, 1.0)
+        """Require the same per-element result at both launch sizes."""
+        return (0.0, 0.0)
 
-    def _build_binary(self, verify_mode: bool = False) -> None:
-        """Compile the executable with optional env overrides (e.g., MAXRREGCOUNT)."""
+    def _build_binary(self, verify_mode: bool = False, *, profile_mode: bool = False) -> Path:
+        """Compile the executable using the optional register cap."""
+        if not self.build_env or profile_mode:
+            return super()._build_binary(verify_mode=verify_mode, profile_mode=profile_mode)
         self.arch = detect_supported_arch()
         suffix = ARCH_SUFFIX[self.arch]
         target = f"{self.binary_name}_verify{suffix}" if verify_mode else f"{self.binary_name}{suffix}"
@@ -82,8 +97,10 @@ class OccupancyBinaryBenchmark(CudaBinaryBenchmark):
         build_cmd = ["make", f"ARCH={self.arch}", target]
         if verify_mode:
             build_cmd.append("VERIFY=1")
+        else:
+            build_cmd.append("NVTX_ENABLED=0")
 
-        completed = self._run_make(build_cmd, env)
+        self._run_make(build_cmd, env)
         path = self.chapter_dir / target
         if not path.exists():
             raise FileNotFoundError(f"Built binary not found at {path}")
@@ -91,6 +108,7 @@ class OccupancyBinaryBenchmark(CudaBinaryBenchmark):
             self._verify_exec_path = path
         else:
             self.exec_path = path
+        return path
 
     def _run_make(self, build_cmd, env):
         import subprocess
