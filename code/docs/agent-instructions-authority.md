@@ -933,49 +933,21 @@ def get_verify_output(self):
     return self.output
 ```
 
-### Training Benchmarks: Capture Output at END with `_verify_input`
+### Training benchmarks
 
-For training benchmarks, both baseline and optimized train for N iterations. To verify they produce
-equivalent results, we need to test the TRAINED MODELS with the SAME input. Use `_verify_input`:
+Use the harness seed. Bind every measured training batch and label, the model
+and optimizer state at the start of measurement, and the completed updates.
+Keep the timed loss, gradients, updated parameters, and optimizer state
+where they are part of the workload. The verification capture reads the
+result that the timed steps produced. Test a changed later batch and a
+missing update so that equal forward outputs cannot conceal different
+training work.
 
-```python
-def __init__(self):
-    super().__init__()
-    self.output = None
-    self._verify_input = None  # Fixed input for verification
-    # ... other init
-
-def setup(self):
-    torch.manual_seed(42)
-    # ... model and training data setup
-
-    # Create fixed verification input (same seed state for both baseline/optimized)
-    self._verify_input = torch.randn(self.batch_size, self.seq_len, self.hidden_dim, device=self.device)
-    # ... warmup
-
-def benchmark_fn(self):
-    # Training loop (timed)
-    for data, target in zip(self.batches, self.targets):
-        logits = self.model(data)
-        loss = F.cross_entropy(logits, target)
-        loss.backward()
-        self.optimizer.step()
-
-    # Capture output AFTER training completes using fixed verify input
-    with torch.no_grad():
-        self.model.eval()
-        self.output = self.model(self._verify_input).float().clone()  # .float() for FP16 models
-        self.model.train()
-
-def get_verify_output(self):
-    if self.output is None:
-        raise RuntimeError("benchmark_fn() must be called before verification")
-    return self.output.detach().clone()
-
-def get_output_tolerance(self):
-    # Training with different optimizations may diverge slightly
-    return (1e-2, 1e-2)
-```
+Require matched batches, precision, and update schedules. When precision is
+the intended variable, calibrate a numerical policy for each affected output
+and show what errors it rejects. See [Chapter 1 training
+receipts](../ch01/performance_common.py) and [Chapter 13 measured SGD
+state](../ch13/autograd_standard_common.py).
 
 ### Wrapper/Impl Pattern Benchmarks
 
@@ -1042,20 +1014,13 @@ def get_verify_output(self) -> torch.Tensor:
     raise RuntimeError("VERIFICATION_SKIP: Config generation benchmark - writes files, no GPU computation")
 ```
 
-### Cop-out Fix Status: COMPLETE
+### Comparisons with restricted coverage
 
-All cop-outs (hash/zero/metrics-only) have been eliminated:
-
-| Chapter Range | Status | Notes |
-|--------------|--------|-------|
-| ch01-ch03 | ✅ Fixed | Proper output capture |
-| ch04 | ⏭️ Multi-GPU | Legitimate skip |
-| ch05-ch16 | ✅ Fixed | All cop-outs replaced with real outputs |
-| ch17-ch20 | ✅ Fixed | Nested harness refactored, simulations converted to tensor |
-
-**CUDA Binary benchmarks:** Declare a complete capture of the measured inputs and outputs.
-**Simulations:** Metrics converted to tensors for deterministic verification
-**Config generation (4 files):** Only legitimate non-GPU benchmarks - use `verification_not_applicable_reason`
+Declare measured input and output captures for native CUDA pairs. A CPU
+simulator can verify its own policy decisions. Give unavailable comparisons
+an explicit reason and preserve any independent standalone correctness
+checks. Use `verification_not_applicable_reason` for configuration generators
+whose deliverable is a file.
 
 ### Fixing Cop-out Patterns
 
@@ -1067,20 +1032,14 @@ When fixing `torch.tensor([hash(...)])` or `torch.tensor([0.0])` cop-outs:
 4. **If no tensor output**: Use explicit `RuntimeError` with reason
 5. **Never use hash/zero cop-outs**
 
-### Data Loading / Prefetching Benchmarks: Wide Tolerances
+### Data loading and prefetching benchmarks
 
-For benchmarks where the optimization is in data loading (prefetching, pinned memory,
-double-buffering), baseline and optimized may process different batches in different
-orders. Use wide tolerances since we're primarily testing timing, not exact output matching.
-
-```python
-def get_output_tolerance(self) -> tuple:
-    """Wide tolerance for data loading benchmarks.
-
-    Primary checks are: no NaN, shapes match, reasonable values.
-    """
-    return (1.0, 10.0)
-```
+Match the input corpus and item counts. If scheduling may change the delivery
+order, join the results by item identity and verify every expected delivery.
+Require exact equality for copies. For preprocessing that changes arithmetic
+precision, set the tolerance from the measured output and test missing,
+duplicated, and wrong-source items. Include I/O and transfer costs if the
+comparison claims end-to-end delivery.
 
 ## ALWAYS MAKE THE LONG_TERM CHOICE
 - DO NOT MAKE CHOICES BASED ON IMMEDIATE CONVENIENCE
