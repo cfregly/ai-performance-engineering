@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import inspect
 from contextlib import nullcontext
 
@@ -8,11 +9,23 @@ import torch
 import torch.nn as nn
 
 from ch13.baseline_training_speed import BaselineTrainingSpeedBenchmark
-from ch13.baseline_training_standard import BaselineTrainingBenchmark
+from ch13.baseline_training_standard import (
+    TRAINING_STANDARD_OUTPUT_TOLERANCES as BASELINE_STANDARD_TOLERANCES,
+)
+from ch13.baseline_training_standard import (
+    BaselineTrainingBenchmark,
+    TransformerModel,
+)
 from ch13.optimized_training_speed import OptimizedTrainingSpeedBenchmark
-from ch13.optimized_training_standard import OptimizedTrainingBenchmark
+from ch13.optimized_training_standard import (
+    TRAINING_STANDARD_OUTPUT_TOLERANCES as OPTIMIZED_STANDARD_TOLERANCES,
+)
+from ch13.optimized_training_standard import (
+    CheckpointedTransformerModel,
+    OptimizedTrainingBenchmark,
+)
 from ch13.training_speed_common import TrainingSpeedConfig
-
+from core.benchmark.verify_runner import VerifyRunner
 
 TRAINING_BENCHMARK_TYPES = (
     BaselineTrainingSpeedBenchmark,
@@ -35,6 +48,70 @@ class _CountingTokenModel(nn.Module):
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
         self.forward_calls += 1
         return torch.nn.functional.embedding(input_ids, self.weight)
+
+
+def _canonical_standard_state(model: nn.Module) -> dict[str, torch.Tensor]:
+    state: dict[str, torch.Tensor] = {}
+    for name, tensor in model.state_dict().items():
+        canonical_name = name.replace("transformer.layers.", "layers.")
+        state[canonical_name] = tensor.detach().cpu()
+    return state
+
+
+def _state_fingerprint(state: dict[str, torch.Tensor]) -> str:
+    digest = hashlib.sha256()
+    for name, tensor in sorted(state.items()):
+        contiguous = tensor.contiguous()
+        digest.update(name.encode("utf-8"))
+        digest.update(str(contiguous.dtype).encode("ascii"))
+        digest.update(str(tuple(contiguous.shape)).encode("ascii"))
+        digest.update(contiguous.numpy().tobytes())
+    return digest.hexdigest()
+
+
+def test_standard_training_models_start_from_exactly_the_same_full_state() -> None:
+    model_kwargs = {
+        "hidden_dim": 8,
+        "num_layers": 3,
+        "num_heads": 2,
+        "seq_len": 4,
+        "vocab_size": 11,
+    }
+    torch.manual_seed(314159)
+    baseline = TransformerModel(**model_kwargs)
+    torch.manual_seed(314159)
+    optimized = CheckpointedTransformerModel(
+        **model_kwargs,
+        checkpoint_interval=2,
+    )
+
+    baseline_state = _canonical_standard_state(baseline)
+    optimized_state = _canonical_standard_state(optimized)
+
+    assert baseline_state.keys() == optimized_state.keys()
+    for name in baseline_state:
+        assert torch.equal(baseline_state[name], optimized_state[name]), name
+    assert _state_fingerprint(baseline_state) == _state_fingerprint(optimized_state)
+
+    for layer_index in range(model_kwargs["num_layers"]):
+        baseline_layer = baseline.transformer.layers[layer_index].state_dict()
+        optimized_layer = optimized.layers[layer_index].state_dict()
+        assert baseline_layer.keys() == optimized_layer.keys()
+        for name in baseline_layer:
+            assert torch.equal(baseline_layer[name], optimized_layer[name]), (
+                layer_index,
+                name,
+            )
+
+
+@pytest.mark.parametrize(
+    "benchmark_type",
+    [BaselineTrainingBenchmark, OptimizedTrainingBenchmark],
+)
+def test_standard_training_uses_strict_fp32_backend_policy(benchmark_type) -> None:
+    config = benchmark_type().get_config()
+
+    assert config.backend_policy == "fp32_strict"
 
 
 @pytest.mark.parametrize("benchmark_type", TRAINING_BENCHMARK_TYPES)
@@ -61,7 +138,7 @@ def test_training_capture_retains_complete_measured_predictions_loss_and_data(
         benchmark.seq_len = seq_len
         benchmark.vocab_size = vocab_size
         prediction_dtype = torch.float32
-        expected_tolerance = (0.5, 10.0)
+        expected_tolerance = (1e-5, 2e-5)
 
     benchmark.input_ids = torch.tensor([[0, 1, 2], [2, 3, 4]], dtype=torch.long)
     benchmark.targets = torch.tensor([[1, 2, 3], [3, 4, 0]], dtype=torch.long)
@@ -90,6 +167,8 @@ def test_training_capture_retains_complete_measured_predictions_loss_and_data(
     assert verify_output["loss"].dtype is torch.float32
     assert torch.equal(verify_output["loss"], benchmark.loss)
     assert benchmark.get_output_tolerance() == expected_tolerance
+    if isinstance(benchmark, BaselineTrainingBenchmark | OptimizedTrainingBenchmark):
+        assert benchmark.get_output_tolerances() == BASELINE_STANDARD_TOLERANCES
 
     changed_output = benchmark.output.clone()
     changed_output[-1, -1, -1].add_(1)
@@ -113,6 +192,39 @@ def test_standard_training_capture_does_not_replay_model_forward(benchmark_type)
     assert "output_slice" not in source
     assert 'inputs={"input_ids": self.input_ids, "targets": self.targets}' in source
     assert "output=self.output" in source
+
+
+@pytest.mark.parametrize(
+    "benchmark_type",
+    [BaselineTrainingBenchmark, OptimizedTrainingBenchmark],
+)
+def test_standard_training_rejects_one_unit_logit_corruption(benchmark_type) -> None:
+    benchmark = benchmark_type()
+    benchmark.batch_size = 1
+    benchmark.seq_len = 2
+    benchmark.vocab_size = 3
+    benchmark.input_ids = torch.tensor([[0, 1]], dtype=torch.long)
+    benchmark.targets = torch.tensor([[1, 2]], dtype=torch.long)
+    benchmark.output = torch.tensor(
+        [[[-1.5, 0.25, 2.0], [0.5, -0.75, 1.25]]],
+        dtype=torch.float32,
+    )
+    benchmark.loss = torch.tensor(1.75, dtype=torch.float32)
+    benchmark.parameter_count = 0
+    benchmark.capture_verification_payload()
+
+    expected = benchmark.get_verify_output()
+    corrupted = {name: tensor.clone() for name, tensor in expected.items()}
+    corrupted["predictions"].add_(1.0)
+    runner = VerifyRunner()
+
+    assert runner.compare_perf_outputs(expected, corrupted, (0.5, 10.0)).passed
+    assert not runner.compare_perf_outputs(
+        expected,
+        corrupted,
+        benchmark.get_output_tolerances(),
+    ).passed
+    assert BASELINE_STANDARD_TOLERANCES == OPTIMIZED_STANDARD_TOLERANCES
 
 
 def test_training_speed_graph_publishes_replay_owned_output() -> None:

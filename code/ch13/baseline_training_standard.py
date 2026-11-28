@@ -18,6 +18,15 @@ from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig, WorkloadMetadata
 
 
+# The strict-FP32 B200 run differed by at most 9.059906005859375e-06 in
+# predictions after the full 15-update schedule. Cross entropy is 2-Lipschitz
+# in the logits' infinity norm, so the scalar loss gets twice that absolute bound.
+TRAINING_STANDARD_OUTPUT_TOLERANCES = {
+    "predictions": (1e-5, 1e-5),
+    "loss": (1e-5, 2e-5),
+}
+
+
 class TransformerModel(nn.Module):
     """Transformer model - stores all attention weights and activations during forward."""
     
@@ -205,7 +214,8 @@ class BaselineTrainingBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 "fp8": False,
                 "tf32": torch.backends.cuda.matmul.allow_tf32 if torch.cuda.is_available() else False,
             },
-            output_tolerance=(0.5, 10.0),
+            output_tolerance=(1e-5, 2e-5),
+            output_tolerances=TRAINING_STANDARD_OUTPUT_TOLERANCES,
         )
 
     def get_verify_output(self) -> dict[str, torch.Tensor]:
@@ -250,6 +260,7 @@ class BaselineTrainingBenchmark(VerificationPayloadMixin, BaseBenchmark):
             iterations=10,
             warmup=5,
             enable_memory_tracking=True,
+            backend_policy="fp32_strict",
         )
     
     def get_workload_metadata(self) -> Optional[WorkloadMetadata]:

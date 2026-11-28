@@ -15,6 +15,7 @@ Memory savings come from not storing:
 """
 from __future__ import annotations
 
+import copy
 from typing import Optional
 
 import torch
@@ -23,6 +24,15 @@ from torch.utils.checkpoint import checkpoint
 
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig, WorkloadMetadata
+
+
+# The strict-FP32 B200 run differed by at most 9.059906005859375e-06 in
+# predictions after the full 15-update schedule. Cross entropy is 2-Lipschitz
+# in the logits' infinity norm, so the scalar loss gets twice that absolute bound.
+TRAINING_STANDARD_OUTPUT_TOLERANCES = {
+    "predictions": (1e-5, 1e-5),
+    "loss": (1e-5, 2e-5),
+}
 
 
 class CheckpointedTransformerModel(nn.Module):
@@ -52,19 +62,21 @@ class CheckpointedTransformerModel(nn.Module):
             persistent=False,
         )
         
-        # Individual transformer layers (for checkpointing on a fixed interval)
-        self.layers = nn.ModuleList([
-            nn.TransformerEncoderLayer(
-                d_model=hidden_dim,
-                nhead=num_heads,
-                dim_feedforward=hidden_dim * 4,
-                dropout=0.0,
-                activation='gelu',
-                batch_first=True,
-                norm_first=True,
-            )
-            for _ in range(num_layers)
-        ])
+        # Match nn.TransformerEncoder's initialization exactly. It constructs
+        # one layer and deep-copies it, so checkpoint placement remains the
+        # only material difference between the two benchmark arms.
+        encoder_layer = nn.TransformerEncoderLayer(
+            d_model=hidden_dim,
+            nhead=num_heads,
+            dim_feedforward=hidden_dim * 4,
+            dropout=0.0,
+            activation="gelu",
+            batch_first=True,
+            norm_first=True,
+        )
+        self.layers = nn.ModuleList(
+            [copy.deepcopy(encoder_layer) for _ in range(num_layers)]
+        )
         
         # Output head
         self.ln_f = nn.LayerNorm(hidden_dim)
@@ -75,8 +87,7 @@ class CheckpointedTransformerModel(nn.Module):
         
         # Embeddings (not checkpointed - small memory footprint)
         pos_ids = self._position_ids[:, :seq_len].expand(batch_size, -1)
-        x = self.embedding(input_ids)
-        x.add_(self.pos_embedding(pos_ids))
+        x = self.embedding(input_ids) + self.pos_embedding(pos_ids)
         
         # Apply transformer layers with checkpointing on a fixed interval.
         # This discards activations after forward, recomputes them in backward.
@@ -234,7 +245,8 @@ class OptimizedTrainingBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 "fp8": False,
                 "tf32": torch.backends.cuda.matmul.allow_tf32 if torch.cuda.is_available() else False,
             },
-            output_tolerance=(0.5, 10.0),
+            output_tolerance=(1e-5, 2e-5),
+            output_tolerances=TRAINING_STANDARD_OUTPUT_TOLERANCES,
         )
 
     def get_verify_output(self) -> dict[str, torch.Tensor]:
@@ -279,6 +291,7 @@ class OptimizedTrainingBenchmark(VerificationPayloadMixin, BaseBenchmark):
             iterations=10,
             warmup=5,
             enable_memory_tracking=True,
+            backend_policy="fp32_strict",
         )
     
     def get_workload_metadata(self) -> Optional[WorkloadMetadata]:
