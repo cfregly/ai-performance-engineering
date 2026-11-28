@@ -832,6 +832,7 @@ def test_full_vllm_pair_verification_uses_live_generated_outputs(
     )
 
     assert result.passed, result.reason
+    assert result.details["input_checks"]["input_values_match"] is True
 
 
 def test_v1_direct_loop_completes_required_engine_post_step(

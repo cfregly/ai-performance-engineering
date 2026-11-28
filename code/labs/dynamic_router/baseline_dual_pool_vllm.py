@@ -115,10 +115,7 @@ class BaselineDualPoolVllmBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._metric_values = metric_values
         self.output = metric_row_buffer(self, metric_values)
         self._set_verification_payload(
-            inputs={
-                "prompt_token_ids": self._prompt_token_ids,
-                "mode": scalar_int_buffer(self, "_mode_input", 0),
-            },  # shared
+            inputs={"prompt_token_ids": self._prompt_token_ids},
             output=self.output,
             batch_size=1,
             parameter_count=0,

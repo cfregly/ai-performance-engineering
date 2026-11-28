@@ -14,7 +14,7 @@ from core.benchmark.evaluation_provenance import (
     FeatureLineage,
 )
 from core.benchmark.quarantine import QuarantineManager
-from core.benchmark.verification import InputSignature, PrecisionFlags
+from core.benchmark.verification import InputSignature, PrecisionFlags, hash_verification_inputs
 from core.benchmark.verify_runner import VerifyRunner
 
 
@@ -142,4 +142,4 @@ def test_ordinary_verification_does_not_require_dataset_contract(tmp_path):
     benchmark.contract = None
     result = runner.verify_baseline(benchmark)
     assert result.passed, result.reason
-    assert result.details is None
+    assert result.details == {"input_hashes": hash_verification_inputs({"input": benchmark.inputs})}
