@@ -477,7 +477,6 @@ class FP8PerChannelDemoBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._last = 0.0
         self.output = None
         self._verify_input = None
-        self._payload_verify_input = None
         self._verify_output_buffer: Optional[torch.Tensor] = None
         self._per_channel_linear: Optional[FP8PerChannelLinear] = None
         
@@ -505,10 +504,9 @@ class FP8PerChannelDemoBenchmark(VerificationPayloadMixin, BaseBenchmark):
             device=self.device,
             dtype=torch.float32,
         )
-        self._payload_verify_input = self._verify_input.detach().clone()
         self._verify_output_buffer = torch.empty(
             self.batch_size,
-            min(128, self.seq_len),
+            self.seq_len,
             self.out_features,
             device=self.device,
             dtype=torch.float32,
@@ -529,15 +527,12 @@ class FP8PerChannelDemoBenchmark(VerificationPayloadMixin, BaseBenchmark):
             self.output = output
 
     def capture_verification_payload(self) -> None:
-        verify_input = self._payload_verify_input
+        verify_input = self._verify_input
         if self.output is None or verify_input is None or self._verify_output_buffer is None:
             raise RuntimeError("benchmark_fn() must run before verification capture")
-        output_slice = self.output[
-            : self._verify_output_buffer.shape[0],
-            : self._verify_output_buffer.shape[1],
-            :,
-        ]
-        self._verify_output_buffer.copy_(output_slice)
+        if self.output.shape != self._verify_output_buffer.shape:
+            raise RuntimeError("The measured output shape differs from the full workload")
+        self._verify_output_buffer.copy_(self.output)
         self._set_verification_payload(
             inputs={"input": verify_input},
             output=self._verify_output_buffer,
@@ -556,7 +551,6 @@ class FP8PerChannelDemoBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._per_channel_linear = None
         self.demo_benchmark = None
         self._verify_input = None
-        self._payload_verify_input = None
         self.output = None
         self._verify_output_buffer = None
         torch.cuda.empty_cache()

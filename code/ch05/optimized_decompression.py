@@ -46,7 +46,7 @@ class GPUDecompressionBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._output_matrix = torch.empty((num_runs, run_len), device=self.device, dtype=self.values.dtype)
         self._output_flat = self._output_matrix.reshape(-1)
         self._values_column = self.values.unsqueeze(1)
-        self._verify_output_buffer = torch.empty(4096, device=self.device, dtype=self.values.dtype)
+        self._verify_output_buffer = torch.empty_like(self._output_flat)
 
     def benchmark_fn(self) -> Optional[dict]:
         if (
@@ -77,9 +77,13 @@ class GPUDecompressionBenchmark(VerificationPayloadMixin, BaseBenchmark):
         values = self._payload_values
         if counts is None or values is None:
             raise RuntimeError("benchmark_fn() must stash inputs for verification")
-        self._verify_output_buffer.copy_(self.output[: self._verify_output_buffer.numel()])
+        if not bool((counts == self._run_len).all()):
+            raise RuntimeError("The GPU decoder requires the fixed run length used by the timed kernel")
+        if self.output.shape != self._verify_output_buffer.shape:
+            raise RuntimeError("Decompression did not produce the full output")
+        self._verify_output_buffer.copy_(self.output)
         self._set_verification_payload(
-            inputs={"counts": counts, "values": values},
+            inputs={"values": values, "counts": counts},
             output=self._verify_output_buffer,
             batch_size=1,
             parameter_count=0,

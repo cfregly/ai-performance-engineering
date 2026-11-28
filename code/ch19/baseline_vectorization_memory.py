@@ -23,9 +23,6 @@ class VectorizationBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.tensor_a: Optional[torch.Tensor] = None
         self.tensor_b: Optional[torch.Tensor] = None
         self._work: Optional[torch.Tensor] = None
-        self._verify_probe_a: Optional[torch.Tensor] = None
-        self._verify_probe_b: Optional[torch.Tensor] = None
-        self._verify_output_buffer: Optional[torch.Tensor] = None
         self._enable_nvtx = False
 
         # Use a large tensor that exceeds L2 so the kernel is HBM bandwidth bound.
@@ -35,12 +32,12 @@ class VectorizationBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.N = 67_108_864
         self._workload = WorkloadMetadata(
             requests_per_iteration=float(self.repeats),
-            tokens_per_iteration=float(self.N * (self.repeats + 1)),
+            tokens_per_iteration=float(self.N * self.repeats),
         )
         self._verification_payload = None
         self.register_workload_metadata(
             requests_per_iteration=float(self.repeats),
-            tokens_per_iteration=float(self.N * (self.repeats + 1)),
+            tokens_per_iteration=float(self.N * self.repeats),
         )
 
     def setup(self) -> None:
@@ -49,17 +46,6 @@ class VectorizationBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.tensor_a = torch.randn(self.N, device=self.device, dtype=torch.float32)
         self.tensor_b = torch.randn(self.N, device=self.device, dtype=torch.float32)
         self._work = torch.empty(self.N, device=self.device, dtype=torch.float32)
-        self._verify_probe_a = torch.empty(1024, dtype=torch.float32, pin_memory=True)
-        self._verify_probe_b = torch.empty(1024, dtype=torch.float32, pin_memory=True)
-        self._verify_probe_a.copy_(
-            self.tensor_a[: self._verify_probe_a.numel()],
-            non_blocking=False,
-        )
-        self._verify_probe_b.copy_(
-            self.tensor_b[: self._verify_probe_b.numel()],
-            non_blocking=False,
-        )
-        self._verify_output_buffer = torch.empty(4096, dtype=torch.float32)
         self._repeat_range = range(self.repeats)
         torch.cuda.synchronize(self.device)
 
@@ -75,18 +61,11 @@ class VectorizationBenchmark(VerificationPayloadMixin, BaseBenchmark):
             self.output = self._work
 
     def capture_verification_payload(self) -> None:
-        if (
-            self.output is None
-            or self._verify_probe_a is None
-            or self._verify_probe_b is None
-            or self._verify_output_buffer is None
-        ):
+        if self.output is None or self.tensor_a is None or self.tensor_b is None:
             raise RuntimeError("benchmark_fn() must run before capture_verification_payload()")
-        output_slice = self.output[: self._verify_output_buffer.numel()].detach()
-        self._verify_output_buffer.copy_(output_slice, non_blocking=False)
         self._set_verification_payload(
-            inputs={"probe_a": self._verify_probe_a, "probe_b": self._verify_probe_b},
-            output=self._verify_output_buffer,
+            inputs={"tensor_a": self.tensor_a, "tensor_b": self.tensor_b},
+            output=self.output,
             batch_size=self.N,
             parameter_count=0,
             output_tolerance=(0.1, 1.0),
@@ -96,9 +75,8 @@ class VectorizationBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.tensor_a = None
         self.tensor_b = None
         self._work = None
-        self._verify_probe_a = None
-        self._verify_probe_b = None
-        self._verify_output_buffer = None
+        self.output = None
+        self._verification_payload = None
         torch.cuda.empty_cache()
 
     def get_config(self) -> BenchmarkConfig:

@@ -42,7 +42,6 @@ class OptimizedFlashInferAttentionLab(VerificationPayloadMixin, BaseBenchmark):
         self._proj_weight_t: Optional[torch.Tensor] = None
         self.output: Optional[torch.Tensor] = None
         self._output_buffer: Optional[torch.Tensor] = None
-        self._verify_output_buffer: Optional[torch.Tensor] = None
         self.wrapper: Optional[flashinfer.BlockSparseAttentionWrapper] = None
         self.sparsity_ratio = 0.0
         self._payload_parameter_count = 0
@@ -91,12 +90,6 @@ class OptimizedFlashInferAttentionLab(VerificationPayloadMixin, BaseBenchmark):
             device=self.device,
             dtype=torch.float16,
         )
-        self._verify_output_buffer = torch.empty(
-            min(128, self.seq_len),
-            min(128, self.hidden_size),
-            device=self.device,
-            dtype=torch.float16,
-        )
         self._payload_parameter_count = self.out_proj.weight.numel()
         self._synchronize()
 
@@ -125,14 +118,19 @@ class OptimizedFlashInferAttentionLab(VerificationPayloadMixin, BaseBenchmark):
             or self.k is None
             or self.v is None
             or self.output is None
-            or self._verify_output_buffer is None
+            or self._proj_weight_t is None
         ):
             raise RuntimeError("setup() and benchmark_fn() must run before capture_verification_payload()")
-        verify_output = self._verify_output_buffer
-        verify_output.copy_(self.output[: verify_output.shape[0], : verify_output.shape[1]])
+        if self.output.shape != (self.seq_len, self.hidden_size):
+            raise RuntimeError("Attention projection did not produce the full output")
         self._set_verification_payload(
-            inputs={"q": self.q, "k": self.k, "v": self.v},
-            output=verify_output,
+            inputs={
+                "q": self.q,
+                "k": self.k,
+                "v": self.v,
+                "projection_weight_t": self._proj_weight_t,
+            },
+            output=self.output,
             batch_size=self.seq_len,
             parameter_count=self._payload_parameter_count,
             precision_flags={
@@ -155,7 +153,6 @@ class OptimizedFlashInferAttentionLab(VerificationPayloadMixin, BaseBenchmark):
         self._proj_weight_t = None
         self.output = None
         self._output_buffer = None
-        self._verify_output_buffer = None
         self.wrapper = None
         torch.cuda.empty_cache()
 

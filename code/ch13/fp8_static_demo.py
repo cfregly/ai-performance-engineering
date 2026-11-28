@@ -652,10 +652,10 @@ class FP8StaticDemoBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.model.calibrate(SimpleDataLoader(calibration_data), num_batches=10, device=self.device)
         
         self.x = torch.randn(self.batch_size, self.seq_len, self.dim, device=self.device)
-        self._verify_input = self.x.detach().clone()
+        self._verify_input = self.x
         self._verify_output_buffer = torch.empty(
             self.batch_size,
-            min(128, self.seq_len),
+            self.seq_len,
             self.dim,
             device=self.device,
             dtype=torch.float32,
@@ -677,12 +677,9 @@ class FP8StaticDemoBenchmark(VerificationPayloadMixin, BaseBenchmark):
     def capture_verification_payload(self) -> None:
         if self._verify_input is None or self.output is None or self._verify_output_buffer is None:
             raise RuntimeError("benchmark_fn() must run before capture_verification_payload()")
-        output_slice = self.output[
-            : self._verify_output_buffer.shape[0],
-            : self._verify_output_buffer.shape[1],
-            :,
-        ]
-        self._verify_output_buffer.copy_(output_slice)
+        if self.output.shape != self._verify_output_buffer.shape:
+            raise RuntimeError("The measured output shape differs from the full workload")
+        self._verify_output_buffer.copy_(self.output)
         self._set_verification_payload(
             inputs={"input": self._verify_input},
             output=self._verify_output_buffer,

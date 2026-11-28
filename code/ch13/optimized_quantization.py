@@ -167,8 +167,8 @@ class OptimizedQuantizationBenchmark(VerificationPayloadMixin, BaseBenchmark):
         )
         self.data = self.data_fp32
         self._verify_output_buffer = torch.empty(
-            min(128, self.batch_size),
-            min(256, self.out_features),
+            self.batch_size,
+            self.out_features,
             device=self.device,
             dtype=torch.float32,
         )
@@ -197,11 +197,9 @@ class OptimizedQuantizationBenchmark(VerificationPayloadMixin, BaseBenchmark):
     def capture_verification_payload(self) -> None:
         if self.data is None or self.data_fp32 is None or self.output is None or self._verify_output_buffer is None:
             raise RuntimeError("FP32 verification input not initialized")
-        output_slice = self.output[
-            : self._verify_output_buffer.shape[0],
-            : self._verify_output_buffer.shape[1],
-        ]
-        self._verify_output_buffer.copy_(output_slice)
+        if self.output.shape != self._verify_output_buffer.shape:
+            raise RuntimeError("The measured output shape differs from the full workload")
+        self._verify_output_buffer.copy_(self.output)
         self._set_verification_payload(
             inputs={"input": self.data_fp32},
             output=self._verify_output_buffer,

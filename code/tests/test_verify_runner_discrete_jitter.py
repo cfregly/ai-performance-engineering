@@ -52,6 +52,29 @@ def _run_jitter(tmp_path, work: _DiscreteWork) -> tuple[bool, str | None]:
     return runner._run_jitter_check(work, work.get_input_signature(), VerifyConfig())
 
 
+def test_jitter_refreshes_prepared_inputs_for_the_run_and_restore(tmp_path):
+    class PreparedWork(_DiscreteWork):
+        def __init__(self, token_ids):
+            super().__init__(token_ids)
+            self.prepared = token_ids.to(torch.float16)
+
+        def refresh_verification_inputs(self) -> None:
+            self.prepared.copy_(self.token_ids)
+
+        def benchmark_fn(self) -> None:
+            self.observed_inputs.append(self.prepared.clone())
+            self.output.copy_(self.prepared)
+
+    original = torch.ones((1, 8), dtype=torch.int64)
+    work = PreparedWork(original.clone())
+    passed, reason = _run_jitter(tmp_path, work)
+
+    assert passed, reason
+    assert not torch.equal(work.observed_inputs[-1], original.to(torch.float16))
+    assert torch.equal(work.token_ids, original)
+    assert torch.equal(work.prepared, original.to(torch.float16))
+
+
 def test_float_jitter_samples_a_declared_domain_for_a_threshold_workload(tmp_path):
     class ThresholdWork(_DiscreteWork):
         def benchmark_fn(self) -> None:

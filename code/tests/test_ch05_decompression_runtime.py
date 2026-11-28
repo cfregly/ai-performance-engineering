@@ -23,7 +23,8 @@ def _assert_decompression_clone_deferred(bench) -> None:
 
         bench.capture_verification_payload()
         payload = bench._verification_payload
-        assert payload.output.numel() == 4096
+        assert payload.output.numel() == result["decompressed_len"]
+        torch.testing.assert_close(payload.output, bench.output, rtol=0, atol=0)
         assert bench._verify_output_buffer is not None
         assert payload.output.data_ptr() == bench._verify_output_buffer.data_ptr()
         assert payload.output.data_ptr() != output_ptr
@@ -50,8 +51,8 @@ def test_cpu_decompression_defers_full_output_clone_to_capture() -> None:
     assert "counts_i64" not in source
     assert "torch.repeat_interleave(self.values, self.counts)" in source
     assert "self._verify_output_buffer: Optional[torch.Tensor] = None" in source
-    assert "self._verify_output_buffer = torch.empty(4096, dtype=torch.float32)" in setup_section
-    assert "self._verify_output_buffer.copy_(self.output[: self._verify_output_buffer.numel()])" in capture_section
+    assert "self._verify_output_buffer = torch.empty(total_len, dtype=torch.float32)" in setup_section
+    assert "self._verify_output_buffer.copy_(self.output)" in capture_section
     assert "output=self._verify_output_buffer" in capture_section
     assert "self.output[:4096].detach().clone()" not in capture_section
     assert '"counts": counts' in capture_section
@@ -94,11 +95,11 @@ def test_gpu_decompression_reuses_preallocated_broadcast_output() -> None:
     assert "self._output_matrix = torch.empty((num_runs, run_len)" in setup_section
     assert "self._output_flat = self._output_matrix.reshape(-1)" in setup_section
     assert "self._values_column = self.values.unsqueeze(1)" in setup_section
-    assert "self._verify_output_buffer = torch.empty(4096, device=self.device, dtype=self.values.dtype)" in setup_section
-    assert "self._verify_output_buffer.copy_(self.output[: self._verify_output_buffer.numel()])" in capture_section
+    assert "self._verify_output_buffer = torch.empty_like(self._output_flat)" in setup_section
+    assert "self._verify_output_buffer.copy_(self.output)" in capture_section
     assert "output=self._verify_output_buffer" in capture_section
     assert "self.output[:4096].detach().clone()" not in capture_section
-    assert 'inputs={"counts": counts, "values": values}' in capture_section
+    assert 'inputs={"values": values, "counts": counts}' in capture_section
     assert "counts.detach().clone()" not in capture_section
     assert "values.detach().clone()" not in capture_section
     assert "counts_i64" not in source

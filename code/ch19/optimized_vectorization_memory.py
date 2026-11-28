@@ -35,8 +35,6 @@ class OptimizedVectorizationMemoryBenchmark(VerificationPayloadMixin, BaseBenchm
         self._tensor_a_fp16: Optional[torch.Tensor] = None
         self._tensor_b_fp16: Optional[torch.Tensor] = None
         self._work: Optional[torch.Tensor] = None
-        self._verify_probe_a: Optional[torch.Tensor] = None
-        self._verify_probe_b: Optional[torch.Tensor] = None
         self._verify_output_buffer: Optional[torch.Tensor] = None
         self._enable_nvtx = False
 
@@ -45,12 +43,12 @@ class OptimizedVectorizationMemoryBenchmark(VerificationPayloadMixin, BaseBenchm
         self.N = 67_108_864
         self._workload = WorkloadMetadata(
             requests_per_iteration=float(self.repeats),
-            tokens_per_iteration=float(self.N * (self.repeats + 1)),
+            tokens_per_iteration=float(self.N * self.repeats),
         )
         self._verification_payload = None
         self.register_workload_metadata(
             requests_per_iteration=float(self.repeats),
-            tokens_per_iteration=float(self.N * (self.repeats + 1)),
+            tokens_per_iteration=float(self.N * self.repeats),
         )
 
     def setup(self) -> None:
@@ -61,19 +59,21 @@ class OptimizedVectorizationMemoryBenchmark(VerificationPayloadMixin, BaseBenchm
         self._tensor_a_fp16 = self.tensor_a.to(self._compute_dtype)
         self._tensor_b_fp16 = self.tensor_b.to(self._compute_dtype)
         self._work = torch.empty(self.N, device=self.device, dtype=self._compute_dtype)
-        self._verify_probe_a = torch.empty(1024, dtype=torch.float32, pin_memory=True)
-        self._verify_probe_b = torch.empty(1024, dtype=torch.float32, pin_memory=True)
-        self._verify_probe_a.copy_(
-            self.tensor_a[: self._verify_probe_a.numel()],
-            non_blocking=False,
-        )
-        self._verify_probe_b.copy_(
-            self.tensor_b[: self._verify_probe_b.numel()],
-            non_blocking=False,
-        )
-        self._verify_output_buffer = torch.empty(4096, dtype=torch.float32)
+        self._verify_output_buffer = torch.empty_like(self.tensor_a)
         self._repeat_range = range(self.repeats)
         torch.cuda.synchronize(self.device)
+
+    def refresh_verification_inputs(self) -> None:
+        """Cast the changed canonical tensors for the verifier's real FP16 run."""
+        if (
+            self.tensor_a is None
+            or self.tensor_b is None
+            or self._tensor_a_fp16 is None
+            or self._tensor_b_fp16 is None
+        ):
+            raise RuntimeError("setup() must prepare the FP16 operands")
+        self._tensor_a_fp16.copy_(self.tensor_a)
+        self._tensor_b_fp16.copy_(self.tensor_b)
 
     def benchmark_fn(self) -> None:
         if self._work is None or self._tensor_a_fp16 is None or self._tensor_b_fp16 is None:
@@ -91,15 +91,16 @@ class OptimizedVectorizationMemoryBenchmark(VerificationPayloadMixin, BaseBenchm
     def capture_verification_payload(self) -> None:
         if (
             self.output is None
-            or self._verify_probe_a is None
-            or self._verify_probe_b is None
+            or self.tensor_a is None
+            or self.tensor_b is None
             or self._verify_output_buffer is None
         ):
             raise RuntimeError("benchmark_fn() must run before capture_verification_payload()")
-        output_slice = self.output[: self._verify_output_buffer.numel()].detach()
-        self._verify_output_buffer.copy_(output_slice, non_blocking=False)
+        if self.output.shape != self._verify_output_buffer.shape:
+            raise RuntimeError("Vector addition did not produce the full output")
+        self._verify_output_buffer.copy_(self.output)
         self._set_verification_payload(
-            inputs={"probe_a": self._verify_probe_a, "probe_b": self._verify_probe_b},
+            inputs={"tensor_a": self.tensor_a, "tensor_b": self.tensor_b},
             output=self._verify_output_buffer,
             batch_size=self.N,
             parameter_count=0,
@@ -113,9 +114,9 @@ class OptimizedVectorizationMemoryBenchmark(VerificationPayloadMixin, BaseBenchm
         self._tensor_a_fp16 = None
         self._tensor_b_fp16 = None
         self._work = None
-        self._verify_probe_a = None
-        self._verify_probe_b = None
+        self.output = None
         self._verify_output_buffer = None
+        self._verification_payload = None
         torch.cuda.empty_cache()
 
     def get_config(self) -> BenchmarkConfig:

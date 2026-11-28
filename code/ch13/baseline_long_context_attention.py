@@ -59,7 +59,7 @@ class BaselineLongContextAttentionBenchmark(VerificationPayloadMixin, BaseBenchm
         self._verify_output_buffer = torch.empty(
             self.batch_size,
             self.num_heads,
-            min(128, self.seq_len),
+            self.seq_len,
             self.head_dim,
             device=self.device,
             dtype=torch.float32,
@@ -87,13 +87,9 @@ class BaselineLongContextAttentionBenchmark(VerificationPayloadMixin, BaseBenchm
             or self._verify_output_buffer is None
         ):
             raise RuntimeError("benchmark_fn() must run before capture_verification_payload()")
-        output_slice = self.output[
-            : self._verify_output_buffer.shape[0],
-            : self._verify_output_buffer.shape[1],
-            : self._verify_output_buffer.shape[2],
-            : self._verify_output_buffer.shape[3],
-        ]
-        self._verify_output_buffer.copy_(output_slice)
+        if self.output.shape != self._verify_output_buffer.shape:
+            raise RuntimeError("The measured output shape differs from the full workload")
+        self._verify_output_buffer.copy_(self.output)
         self._set_verification_payload(
             inputs={"q": self.q, "k": self.k, "v": self.v},
             output=self._verify_output_buffer,

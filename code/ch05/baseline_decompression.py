@@ -37,7 +37,7 @@ class CPUDecompressionBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._run_len = int(run_len)
         self._decompressed_len = int(total_len)
         self.output = None
-        self._verify_output_buffer = torch.empty(4096, dtype=torch.float32)
+        self._verify_output_buffer = torch.empty(total_len, dtype=torch.float32)
 
     def benchmark_fn(self) -> Optional[dict]:
         if self.counts is None or self.values is None:
@@ -61,11 +61,13 @@ class CPUDecompressionBenchmark(VerificationPayloadMixin, BaseBenchmark):
         values = self._payload_values
         if counts is None or values is None:
             raise RuntimeError("benchmark_fn() must stash inputs for verification")
-        self._verify_output_buffer.copy_(self.output[: self._verify_output_buffer.numel()])
+        if self.output.shape != self._verify_output_buffer.shape:
+            raise RuntimeError("Decompression did not produce the full output")
+        self._verify_output_buffer.copy_(self.output)
         self._set_verification_payload(
             inputs={
-                "counts": counts,
                 "values": values,
+                "counts": counts,
             },
             output=self._verify_output_buffer,
             batch_size=1,

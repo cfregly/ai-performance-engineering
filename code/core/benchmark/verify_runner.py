@@ -1527,6 +1527,7 @@ class VerifyRunner:
         # Save original input
         original_input = input_tensor.clone()
         perturbation_started = False
+        refresh_inputs = getattr(benchmark, "refresh_verification_inputs", None)
         
         try:
             # A legitimate benchmark may write into the same output storage on
@@ -1637,7 +1638,9 @@ class VerifyRunner:
                     input_tensor.copy_(replacement)
                     perturbation_started = True
             
-            # Re-run benchmark
+            # Refresh packed or cast buffers derived from the mutated input.
+            if callable(refresh_inputs):
+                refresh_inputs()
             benchmark.benchmark_fn()
 
             # Post-run payload refresh for benchmarks using capture_verification_payload().
@@ -1657,6 +1660,8 @@ class VerifyRunner:
             # Restore original input
             with torch.no_grad():
                 input_tensor.copy_(original_input)
+            if callable(refresh_inputs):
+                refresh_inputs()
             
             # Losing the output contract cannot establish input dependence.
             if perturbed_output is None:
@@ -1690,6 +1695,8 @@ class VerifyRunner:
             try:
                 with torch.no_grad():
                     input_tensor.copy_(original_input)
+                if perturbation_started and callable(refresh_inputs):
+                    refresh_inputs()
             except Exception as restore_exc:
                 restore_error = f" Input restore also failed: {restore_exc}"
             # Once inputs were perturbed, an execution/refresh/comparison error
