@@ -1,11 +1,5 @@
 #!/usr/bin/env python3
-"""Baseline: vLLM v1 integration without optimization.
-
-Demonstrates basic vLLM v1 usage without advanced features like:
-- Bucketed CUDA graphs
-- Optimized KV cache management
-- Prefix caching
-"""
+"""Serve the matched workload with eager vLLM and prefix caching disabled."""
 
 from __future__ import annotations
 

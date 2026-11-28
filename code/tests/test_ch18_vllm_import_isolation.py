@@ -285,6 +285,12 @@ def test_vllm_benchmark_accepts_offline_model_and_context_overrides(
     benchmark.runner._new_llm()
     assert captured["model"] == "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
     assert captured["max_model_len"] == 2048
+    optimized = module_name.startswith("ch18.optimized_")
+    assert captured["enforce_eager"] is not optimized
+    assert captured["enable_prefix_caching"] is optimized
+    assert captured["enable_chunked_prefill"] is True
+    if optimized:
+        assert captured["compilation_config"] == {"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY"}
 
 
 @pytest.mark.parametrize("module_name", MODULES)

@@ -1,12 +1,5 @@
 #!/usr/bin/env python3
-"""Optimized: vLLM v1 with CUDA graphs and prefix caching.
-
-Demonstrates optimized vLLM v1 usage with:
-- Bucketed CUDA graphs for common shapes
-- Prefix caching for repeated prompts
-- Optimized KV cache management
-- Chunked prefill for long contexts
-"""
+"""Serve the matched workload with CUDA Graph decode and prefix caching."""
 
 from __future__ import annotations
 
@@ -242,6 +235,9 @@ class OptimizedVLLMV1Integration:
             enforce_eager=False,
             enable_prefix_caching=True,
             enable_chunked_prefill=self.enable_chunked_prefill,
+            # Replay the same model operators as the eager arm during decode.
+            # Mode 0 is vLLM CompilationMode.NONE.
+            compilation_config={"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY"},
             # Keep headroom for shared GPU environments; vLLM hard-gates init on this ratio.
             gpu_memory_utilization=0.15,
             kv_cache_memory_bytes=_fixed_kv_cache_memory_bytes(),
