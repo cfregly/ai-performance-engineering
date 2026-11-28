@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+from pathlib import Path
 
 import pytest
 import torch
@@ -13,7 +14,7 @@ from ch14.baseline_sliding_window import BaselineSlidingWindowBenchmark, NaiveAt
 from ch14.optimized_graph_break_control_flow import OptimizedGraphBreakControlFlowBenchmark
 from ch14.optimized_regional_triton import OptimizedRegionalTritonBenchmark
 from ch14.optimized_sliding_window import OptimizedAttentionModule, OptimizedSlidingWindowBenchmark
-from core.benchmark.verify_runner import VerifyRunner
+from core.benchmark.verify_runner import VerifyConfig, VerifyRunner
 
 
 REGIONAL_BENCHMARK_TYPES = (
@@ -183,6 +184,36 @@ def _configure_regional_contract_control(benchmark_type):
     return benchmark
 
 
+def _small_cpu_regional_triton(benchmark_type):
+    benchmark = benchmark_type()
+    benchmark.device = torch.device("cpu")
+    benchmark.batch_size = 2
+    benchmark.hidden = 16
+    benchmark.num_heads = 4
+    benchmark.mlp_hidden = 32
+    benchmark.sequence_schedule = [4, 8, 12, 16]
+    return benchmark
+
+
+@pytest.mark.parametrize("benchmark_type", REGIONAL_BENCHMARK_TYPES)
+def test_regional_triton_setup_runs_three_passes_per_shape(
+    benchmark_type, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    benchmark = _small_cpu_regional_triton(benchmark_type)
+    setup_shapes = []
+
+    def record_compile(target, **_kwargs):
+        target.register_forward_pre_hook(lambda _module, inputs: setup_shapes.append(inputs[0].shape[1]))
+        return target
+
+    monkeypatch.setattr(torch, "compile", record_compile)
+    try:
+        benchmark.setup()
+        assert setup_shapes == benchmark.sequence_schedule * 3
+    finally:
+        benchmark.teardown()
+
+
 @pytest.mark.parametrize("benchmark_type", REGIONAL_BENCHMARK_TYPES)
 def test_regional_triton_verification_captures_every_scheduled_shape(
     benchmark_type,
@@ -228,8 +259,8 @@ def test_regional_triton_timing_keeps_one_shape_per_scheduled_iteration(
     benchmark._verify_all_shapes = False
     benchmark._step = 10
 
-    benchmark.prepare_timed_iteration()
     for _ in range(8):
+        benchmark.prepare_timed_iteration()
         benchmark.benchmark_fn()
         benchmark.finalize_iteration_metrics()
     benchmark.capture_verification_payload()
@@ -258,6 +289,51 @@ def test_regional_triton_timing_keeps_one_shape_per_scheduled_iteration(
     assert benchmark.get_workload_metadata().tokens_per_iteration == 7
 
 
+@pytest.mark.parametrize("benchmark_type", REGIONAL_BENCHMARK_TYPES)
+def test_regional_triton_rejects_a_timed_subset_despite_full_warmup(benchmark_type) -> None:
+    benchmark = _configure_regional_contract_control(benchmark_type)
+    for _ in range(10):
+        benchmark.benchmark_fn()
+    for _ in range(2):
+        benchmark.prepare_timed_iteration()
+        benchmark.benchmark_fn()
+        benchmark.finalize_iteration_metrics()
+
+    assert benchmark._measured_sequence_lengths == [4, 5]
+    with pytest.raises(RuntimeError, match=r"must cover every sequence bucket.*measured \[4, 5\]"):
+        benchmark.capture_verification_payload()
+
+
+@pytest.mark.parametrize("benchmark_type", REGIONAL_BENCHMARK_TYPES)
+def test_regional_triton_cannot_record_an_output_from_a_previous_timed_call(benchmark_type) -> None:
+    benchmark = _configure_regional_contract_control(benchmark_type)
+    benchmark.prepare_timed_iteration()
+    benchmark.benchmark_fn()
+    benchmark.finalize_iteration_metrics()
+    benchmark.prepare_timed_iteration()
+
+    with pytest.raises(RuntimeError, match="Timed iteration must produce an output"):
+        benchmark.finalize_iteration_metrics()
+
+
+@pytest.mark.parametrize("benchmark_type", REGIONAL_BENCHMARK_TYPES)
+def test_regional_triton_direct_verifier_jitter_keeps_all_shapes(
+    benchmark_type, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cpu_compile = torch.compile
+    monkeypatch.setattr(
+        torch, "compile", lambda target, **kwargs: cpu_compile(target, **{**kwargs, "backend": "aot_eager"})
+    )
+    runner = VerifyRunner(cache_dir=tmp_path, persist_golden=False)
+
+    passed, reason = runner._run_live_jitter_check(
+        _small_cpu_regional_triton(benchmark_type), VerifyConfig(seed=20261128)
+    )
+
+    assert passed
+    assert reason is None
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 @pytest.mark.parametrize("benchmark_type", REGIONAL_BENCHMARK_TYPES)
 def test_regional_triton_compiled_path_retains_timed_and_direct_shape_outputs(
@@ -272,8 +348,8 @@ def test_regional_triton_compiled_path_retains_timed_and_direct_shape_outputs(
 
     try:
         benchmark.setup()
-        benchmark.prepare_timed_iteration()
         for _ in benchmark.sequence_schedule:
+            benchmark.prepare_timed_iteration()
             benchmark.benchmark_fn()
             torch.cuda.synchronize()
             benchmark.finalize_iteration_metrics()

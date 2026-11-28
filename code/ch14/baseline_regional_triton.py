@@ -146,10 +146,11 @@ class BaselineRegionalTritonBenchmark(VerificationPayloadMixin, BaseBenchmark):
         )
         self.parameter_count = sum(p.numel() for p in self.model.parameters())
 
-        # Warmup the compiled model to amortize any remaining JIT cost
-        for seq in self.sequence_schedule:
-            with torch.inference_mode():
-                _ = self._compiled_model(self.inputs[seq])
+        # Match the regional arm's three setup passes over every bucket.
+        with torch.inference_mode():
+            for _ in range(3):
+                for seq in self.sequence_schedule:
+                    _ = self._compiled_model(self.inputs[seq])
 
         self.register_workload_metadata(
             requests_per_iteration=self._workload.requests_per_iteration,
@@ -179,11 +180,12 @@ class BaselineRegionalTritonBenchmark(VerificationPayloadMixin, BaseBenchmark):
             self._verify_sequence_lengths.append(seq_len)
 
     def prepare_timed_iteration(self) -> None:
+        self.output = None
+        self._latest_sequence_length = None
         if self._verify_all_shapes or self._measured_capture_started:
             return
         self._verify_sequence_lengths.clear()
         self._measured_sequence_lengths.clear()
-        self._latest_sequence_length = None
         self._measured_capture_started = True
 
     def finalize_iteration_metrics(self) -> None:
@@ -222,13 +224,18 @@ class BaselineRegionalTritonBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._payload_dtype = self._last_input.dtype
 
     def capture_verification_payload(self) -> None:
-        if self._verify_output_buffer is None or not self._verify_sequence_lengths:
-            raise RuntimeError("benchmark_fn() must be called before verification")
-        dtype = self._payload_dtype
-        if self._verify_all_shapes:
-            if set(self._verify_sequence_lengths) != set(self.sequence_schedule):
-                raise RuntimeError("Verification must execute every sequence bucket")
-        elif self._measured_sequence_lengths:
+        if self._verify_output_buffer is None:
+            raise RuntimeError("setup() must initialize the verification output buffer")
+        scheduled = set(self.sequence_schedule)
+        if not self._verify_all_shapes:
+            if not self._measured_sequence_lengths:
+                raise RuntimeError("Timing hooks did not capture a measured sequence bucket")
+            measured = set(self._measured_sequence_lengths)
+            if measured != scheduled:
+                raise RuntimeError(
+                    "Timed iterations must cover every sequence bucket "
+                    f"(expected {self.sequence_schedule}, measured {sorted(measured)})"
+                )
             self._workload = WorkloadMetadata(
                 requests_per_iteration=1.0,
                 tokens_per_iteration=float(
@@ -241,24 +248,14 @@ class BaselineRegionalTritonBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 requests_per_iteration=self._workload.requests_per_iteration,
                 tokens_per_iteration=self._workload.tokens_per_iteration,
             )
-        packed_sequence_lengths = [
-            seq_len
-            for seq_len in self.sequence_schedule
-            if seq_len in self._verify_sequence_lengths
-        ]
-        output_parts = [self._output_slice(seq_len) for seq_len in packed_sequence_lengths]
-        verify_output = (
-            self._verify_output_buffer
-            if packed_sequence_lengths == self.sequence_schedule
-            else torch.cat(output_parts)
-        )
-        verify_inputs = {
-            f"input_{seq_len}": self.inputs[seq_len]
-            for seq_len in packed_sequence_lengths
-        }
+        if set(self._verify_sequence_lengths) != scheduled:
+            raise RuntimeError("Verification must retain an output for every sequence bucket")
+
+        dtype = self._payload_dtype
+        verify_inputs = {f"input_{seq_len}": self.inputs[seq_len] for seq_len in self.sequence_schedule}
         self._set_verification_payload(
             inputs=verify_inputs,
-            output=verify_output,
+            output=self._verify_output_buffer,
             batch_size=self.batch_size,
             parameter_count=self.parameter_count,
             precision_flags={

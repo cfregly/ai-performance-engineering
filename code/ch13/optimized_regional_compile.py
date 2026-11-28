@@ -235,14 +235,15 @@ class OptimizedRegionalCompileBenchmark(VerificationPayloadMixin, BaseBenchmark)
         if self._verify_all_shapes:
             if self._verify_sequence_lengths != self.sequence_schedule:
                 raise RuntimeError("verification must execute every sequence bucket")
-            packed_sequence_lengths = self._verify_sequence_lengths
-        elif self._measured_sequence_lengths:
-            packed_sequence_lengths = [
-                seq_len
-                for seq_len in self.sequence_schedule
-                if seq_len in self._verify_outputs
-            ]
-            self._verify_sequence_lengths = packed_sequence_lengths
+        else:
+            if not self._measured_sequence_lengths:
+                raise RuntimeError("Timing hooks did not capture a measured sequence bucket")
+            measured = set(self._measured_sequence_lengths)
+            if measured != set(self.sequence_schedule):
+                raise RuntimeError(
+                    "Timed iterations must cover every sequence bucket "
+                    f"(expected {self.sequence_schedule}, measured {sorted(measured)})"
+                )
             self._workload = WorkloadMetadata(
                 requests_per_iteration=1.0,
                 tokens_per_iteration=float(
@@ -255,11 +256,11 @@ class OptimizedRegionalCompileBenchmark(VerificationPayloadMixin, BaseBenchmark)
                 requests_per_iteration=self._workload.requests_per_iteration,
                 tokens_per_iteration=self._workload.tokens_per_iteration,
             )
-        else:
-            raise RuntimeError("Timing hooks did not capture a measured sequence bucket")
+        if set(self._verify_outputs) != set(self.sequence_schedule):
+            raise RuntimeError("Verification must retain an output for every sequence bucket")
 
         offset = 0
-        for seq_len in packed_sequence_lengths:
+        for seq_len in self.sequence_schedule:
             output = self._verify_outputs[seq_len]
             next_offset = offset + output.numel()
             output_buffer[offset:next_offset].copy_(output.reshape(-1))
@@ -267,7 +268,7 @@ class OptimizedRegionalCompileBenchmark(VerificationPayloadMixin, BaseBenchmark)
         verify_output = output_buffer[:offset]
         verify_inputs = {
             f"input_{seq_len}": self.inputs[seq_len]
-            for seq_len in packed_sequence_lengths
+            for seq_len in self.sequence_schedule
         }
         self._set_verification_payload(
             inputs=verify_inputs,

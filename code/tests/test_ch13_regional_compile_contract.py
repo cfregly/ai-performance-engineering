@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+from pathlib import Path
 
 import pytest
 import torch
@@ -8,6 +9,7 @@ import torch
 import ch13.baseline_regional_compile as baseline_module
 import ch13.optimized_regional_compile as optimized_module
 from core.benchmark.verification import verification_input_seed
+from core.benchmark.verify_runner import VerifyConfig, VerifyRunner
 
 
 def _small_benchmark(benchmark_type):
@@ -339,7 +341,7 @@ def test_regional_compile_normal_capture_retains_every_measured_bucket(
         optimized_module.OptimizedRegionalCompileBenchmark,
     ),
 )
-def test_regional_compile_normal_capture_reports_measured_override_subset(
+def test_regional_compile_rejects_a_timed_subset_despite_full_warmup(
     benchmark_type,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -348,26 +350,34 @@ def test_regional_compile_normal_capture_reports_measured_override_subset(
     try:
         _run_normal_iterations(benchmark, warmup=10, iterations=2)
         assert benchmark._measured_sequence_lengths == [12, 16]
-        retained_outputs = dict(benchmark._verify_outputs)
-        benchmark.capture_verification_payload()
-
-        assert benchmark._verify_sequence_lengths == [12, 16]
-        assert list(benchmark.get_verify_inputs()) == ["input_12", "input_16"]
-        expected = torch.cat(
-            [retained_outputs[seq_len].float().reshape(-1) for seq_len in (12, 16)]
-        )
-        actual = benchmark.get_verify_output()
-        torch.testing.assert_close(actual, expected, rtol=0.0, atol=0.0)
-        assert actual.numel() == (
-            benchmark.batch_size * (12 + 16) * benchmark.hidden
-        )
-
-        workload = benchmark.get_workload_metadata()
-        assert workload is not None
-        assert workload.requests_per_iteration == 1.0
-        assert workload.tokens_per_iteration == 28.0
+        with pytest.raises(RuntimeError, match=r"must cover every sequence bucket.*measured \[12, 16\]"):
+            benchmark.capture_verification_payload()
     finally:
         benchmark.teardown()
+
+
+@pytest.mark.parametrize(
+    "benchmark_type",
+    (
+        baseline_module.BaselineFullGraphCompileBenchmark,
+        optimized_module.OptimizedRegionalCompileBenchmark,
+    ),
+)
+def test_regional_compile_direct_verifier_jitter_keeps_all_shapes(
+    benchmark_type, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cpu_compile = torch.compile
+    monkeypatch.setattr(
+        torch, "compile", lambda target, **kwargs: cpu_compile(target, **{**kwargs, "backend": "aot_eager"})
+    )
+    benchmark = _small_benchmark(benchmark_type)
+    benchmark.sequence_schedule = [4, 8, 12, 16]
+    runner = VerifyRunner(cache_dir=tmp_path, persist_golden=False)
+
+    passed, reason = runner._run_live_jitter_check(benchmark, VerifyConfig(seed=20261128))
+
+    assert passed
+    assert reason is None
 
 
 def test_regional_compile_packed_output_detects_nonfirst_bucket_error(
