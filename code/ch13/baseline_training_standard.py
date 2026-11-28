@@ -107,9 +107,10 @@ class BaselineTrainingBenchmark(VerificationPayloadMixin, BaseBenchmark):
         )
         self._peak_memory_gb = 0.0
         self._memory_bytes_to_gb = 1e-9
-        self.output = None
-        self._verify_output_buffer: Optional[torch.Tensor] = None
+        self.output: Optional[torch.Tensor] = None
+        self.loss: Optional[torch.Tensor] = None
         self.parameter_count: int = 0
+        self.input_jitter_bounds = {"input_ids": (0, self.vocab_size)}
         self.register_workload_metadata(
             requests_per_iteration=float(self.batch_size),
             tokens_per_iteration=float(tokens),
@@ -147,11 +148,8 @@ class BaselineTrainingBenchmark(VerificationPayloadMixin, BaseBenchmark):
         
         self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=1e-4)
         self.criterion = nn.CrossEntropyLoss()
-        self._verify_output_buffer = torch.empty(
-            (1, 1, min(8, self.vocab_size)),
-            device=self.device,
-            dtype=torch.float32,
-        )
+        self.output = None
+        self.loss = None
         
         self._synchronize()
     
@@ -167,6 +165,8 @@ class BaselineTrainingBenchmark(VerificationPayloadMixin, BaseBenchmark):
         ):
             raise RuntimeError("Benchmark not configured")
 
+        self.output = None
+        self.loss = None
         with self._nvtx_range("baseline_training"):
             self.optimizer.zero_grad(set_to_none=True)
             
@@ -178,32 +178,24 @@ class BaselineTrainingBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 logits.view(-1, self.vocab_size),
                 self._targets_flat
             )
-            self.output = None
             
             # Backward pass - uses stored activations
             loss.backward()
             
             # Optimizer step
             self.optimizer.step()
+            self.output = logits
+            self.loss = loss
         if self.input_ids is None:
             raise RuntimeError("benchmark_fn() requires input_ids for verification")
 
     def capture_verification_payload(self) -> None:
-        if self.model is None or self.input_ids is None:
-            raise RuntimeError("capture_verification_payload() requires model and inputs")
-        if self._verify_output_buffer is None:
-            raise RuntimeError("setup() must initialize verification output buffer")
-        with torch.inference_mode():
-            verify_logits = self.model(self.input_ids)
-            output_slice = verify_logits[
-                : self._verify_output_buffer.shape[0],
-                : self._verify_output_buffer.shape[1],
-                : self._verify_output_buffer.shape[2],
-            ]
-            self._verify_output_buffer.copy_(output_slice)
-            self.output = self._verify_output_buffer
+        if self.input_ids is None or self.targets is None:
+            raise RuntimeError("capture_verification_payload() requires training inputs")
+        if self.output is None or self.loss is None:
+            raise RuntimeError("benchmark_fn() must retain its measured output and loss")
         self._set_verification_payload(
-            inputs={"input_ids": self.input_ids},
+            inputs={"input_ids": self.input_ids, "targets": self.targets},
             output=self.output,
             batch_size=self.input_ids.shape[0],
             parameter_count=self.parameter_count,
@@ -215,6 +207,16 @@ class BaselineTrainingBenchmark(VerificationPayloadMixin, BaseBenchmark):
             },
             output_tolerance=(0.5, 10.0),
         )
+
+    def get_verify_output(self) -> dict[str, torch.Tensor]:
+        """Return the complete predictions and loss from the measured update."""
+        predictions = super().get_verify_output()
+        if self.loss is None:
+            raise RuntimeError("benchmark_fn() must retain its measured loss")
+        return {
+            "predictions": predictions,
+            "loss": self.loss.detach().clone(),
+        }
 
     def finalize_iteration_metrics(self) -> Optional[dict]:
         """Poll peak memory after harness timing has already finalized."""
@@ -235,7 +237,8 @@ class BaselineTrainingBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._targets_flat = None
         self.optimizer = None
         self.criterion = None
-        self._verify_output_buffer = None
+        self.output = None
+        self.loss = None
         torch.cuda.empty_cache()
         super().teardown()
     
@@ -262,13 +265,10 @@ class BaselineTrainingBenchmark(VerificationPayloadMixin, BaseBenchmark):
         if self.input_ids is None:
             return "Input tensor not initialized"
         
-        try:
-            with torch.inference_mode():
-                test_output = self.model(self.input_ids[:1])
-                if not torch.isfinite(test_output).all():
-                    return "Output contains non-finite values"
-        except Exception as e:
-            return f"Model forward pass failed: {e}"
+        if self.output is None or self.loss is None:
+            return "Measured training output not initialized"
+        if not torch.isfinite(self.output).all() or not torch.isfinite(self.loss).all():
+            return "Measured training output contains non-finite values"
         
         return None
 

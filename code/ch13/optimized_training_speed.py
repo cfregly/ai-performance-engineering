@@ -21,6 +21,8 @@ class OptimizedTrainingSpeedBenchmark(BaselineTrainingSpeedBenchmark):
         self.static_input: Optional[torch.Tensor] = None
         self.static_target: Optional[torch.Tensor] = None
         self.static_target_flat: Optional[torch.Tensor] = None
+        self._graph_output: Optional[torch.Tensor] = None
+        self._graph_loss: Optional[torch.Tensor] = None
 
     def setup(self) -> None:
         super().setup()
@@ -47,7 +49,10 @@ class OptimizedTrainingSpeedBenchmark(BaselineTrainingSpeedBenchmark):
         self.capture_stream.wait_stream(torch.cuda.current_stream(device=self.device))
 
         def _captured_step() -> None:
-            self._train_step(self.static_input, self.static_target_flat)
+            self._graph_output, self._graph_loss = self._train_step(
+                self.static_input,
+                self.static_target_flat,
+            )
 
         with torch.cuda.stream(self.capture_stream):
             with torch.cuda.graph(self.graph, stream=self.capture_stream):
@@ -57,6 +62,7 @@ class OptimizedTrainingSpeedBenchmark(BaselineTrainingSpeedBenchmark):
         self.model.load_state_dict(saved_model_state)
         self.optimizer.load_state_dict(saved_opt_state)
         self.output = None
+        self.loss = None
 
     def benchmark_fn(self) -> None:
         if (
@@ -67,9 +73,13 @@ class OptimizedTrainingSpeedBenchmark(BaselineTrainingSpeedBenchmark):
             or self.static_input is None
             or self.static_target is None
             or self.static_target_flat is None
+            or self._graph_output is None
+            or self._graph_loss is None
         ):
             raise RuntimeError("CUDA graph not initialized")
 
+        self.output = None
+        self.loss = None
         current_stream = torch.cuda.current_stream(device=self.device)
         self.capture_stream.wait_stream(current_stream)
         with self._nvtx_range("training_speed"):
@@ -78,7 +88,8 @@ class OptimizedTrainingSpeedBenchmark(BaselineTrainingSpeedBenchmark):
                 self.static_target.copy_(self.targets)
                 self.graph.replay()
             current_stream.wait_stream(self.capture_stream)
-            self.output = None
+            self.output = self._graph_output
+            self.loss = self._graph_loss
 
     def teardown(self) -> None:
         self.graph = None
@@ -86,6 +97,8 @@ class OptimizedTrainingSpeedBenchmark(BaselineTrainingSpeedBenchmark):
         self.static_input = None
         self.static_target = None
         self.static_target_flat = None
+        self._graph_output = None
+        self._graph_loss = None
         super().teardown()
 
     def get_custom_streams(self) -> list["torch.cuda.Stream"]:

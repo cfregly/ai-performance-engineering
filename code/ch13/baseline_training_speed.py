@@ -25,9 +25,10 @@ class BaselineTrainingSpeedBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.optimizer: Optional[torch.optim.Optimizer] = None
         self.criterion: Optional[nn.Module] = None
         self.output: Optional[torch.Tensor] = None
-        self._verify_output_buffer: Optional[torch.Tensor] = None
+        self.loss: Optional[torch.Tensor] = None
         self.parameter_count: int = 0
         self.autocast_dtype = torch.bfloat16
+        self.input_jitter_bounds = {"input_ids": (0, self.cfg.vocab_size)}
 
         tokens = self.cfg.batch_size * self.cfg.seq_len
         self._workload = WorkloadMetadata(
@@ -47,15 +48,15 @@ class BaselineTrainingSpeedBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.optimizer = torch.optim.SGD(self.model.parameters(), lr=1e-2)
         self.criterion = nn.CrossEntropyLoss()
         self.parameter_count = sum(p.numel() for p in self.model.parameters())
-        self._verify_output_buffer = torch.empty(
-            (1, 1, min(8, self.cfg.vocab_size)),
-            device=self.device,
-            dtype=torch.float32,
-        )
         self.output = None
+        self.loss = None
         self._synchronize()
 
-    def _train_step(self, input_ids: torch.Tensor, targets_flat: torch.Tensor) -> torch.Tensor:
+    def _train_step(
+        self,
+        input_ids: torch.Tensor,
+        targets_flat: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         assert self.model is not None and self.optimizer is not None and self.criterion is not None
         self.optimizer.zero_grad(set_to_none=False)
         with torch.autocast(device_type="cuda", dtype=self.autocast_dtype):
@@ -63,7 +64,7 @@ class BaselineTrainingSpeedBenchmark(VerificationPayloadMixin, BaseBenchmark):
         loss = self.criterion(logits.float().view(-1, self.cfg.vocab_size), targets_flat)
         loss.backward()
         self.optimizer.step()
-        return logits
+        return logits, loss
 
     def benchmark_fn(self) -> None:
         if (
@@ -75,28 +76,20 @@ class BaselineTrainingSpeedBenchmark(VerificationPayloadMixin, BaseBenchmark):
             or self.criterion is None
         ):
             raise RuntimeError("Benchmark not configured")
+        self.output = None
+        self.loss = None
         with self._nvtx_range("baseline_training_speed"):
-            self._train_step(self.input_ids, self.targets_flat)
-            self.output = None
+            self.output, self.loss = self._train_step(self.input_ids, self.targets_flat)
         if self.input_ids is None:
             raise RuntimeError("benchmark_fn() requires input_ids for verification")
 
     def capture_verification_payload(self) -> None:
-        if self.model is None or self.input_ids is None:
-            raise RuntimeError("capture_verification_payload() requires model and inputs")
-        if self._verify_output_buffer is None:
-            raise RuntimeError("setup() must initialize verification output buffer")
-        with torch.inference_mode(), torch.autocast(device_type="cuda", dtype=self.autocast_dtype):
-            verify_logits = self.model(self.input_ids)
-            output_slice = verify_logits[
-                : self._verify_output_buffer.shape[0],
-                : self._verify_output_buffer.shape[1],
-                : self._verify_output_buffer.shape[2],
-            ]
-            self._verify_output_buffer.copy_(output_slice)
-            self.output = self._verify_output_buffer
+        if self.input_ids is None or self.targets is None:
+            raise RuntimeError("capture_verification_payload() requires training inputs")
+        if self.output is None or self.loss is None:
+            raise RuntimeError("benchmark_fn() must retain its measured output and loss")
         self._set_verification_payload(
-            inputs={"input_ids": self.input_ids},
+            inputs={"input_ids": self.input_ids, "targets": self.targets},
             output=self.output,
             batch_size=self.cfg.batch_size,
             parameter_count=self.parameter_count,
@@ -109,6 +102,16 @@ class BaselineTrainingSpeedBenchmark(VerificationPayloadMixin, BaseBenchmark):
             output_tolerance=(0.2, 2.0),
         )
 
+    def get_verify_output(self) -> dict[str, torch.Tensor]:
+        """Return the complete predictions and loss from the measured update."""
+        predictions = super().get_verify_output()
+        if self.loss is None:
+            raise RuntimeError("benchmark_fn() must retain its measured loss")
+        return {
+            "predictions": predictions,
+            "loss": self.loss.detach().clone(),
+        }
+
     def teardown(self) -> None:
         self.model = None
         self.input_ids = None
@@ -117,7 +120,7 @@ class BaselineTrainingSpeedBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.optimizer = None
         self.criterion = None
         self.output = None
-        self._verify_output_buffer = None
+        self.loss = None
         torch.cuda.empty_cache()
         super().teardown()
 
@@ -144,6 +147,10 @@ class BaselineTrainingSpeedBenchmark(VerificationPayloadMixin, BaseBenchmark):
     def validate_result(self) -> Optional[str]:
         if self.model is None or self.input_ids is None:
             return "Model or inputs not initialized"
+        if self.output is None or self.loss is None:
+            return "Measured training output not initialized"
+        if not torch.isfinite(self.output).all() or not torch.isfinite(self.loss).all():
+            return "Measured training output contains non-finite values"
         return None
 
 

@@ -55,11 +55,10 @@ class BaselinePrecisionFP8Benchmark(VerificationPayloadMixin, BaseBenchmark):
         self.targets_fp16 = None
         self.optimizer = None
         self.criterion = None
-        self.output = None  # For output verification
+        self.output: Optional[torch.Tensor] = None
+        self.loss: Optional[torch.Tensor] = None
         self.batch_size = 8192
         self.hidden_dim = 8192
-        self._verify_input: Optional[torch.Tensor] = None
-        self._verify_output_buffer: Optional[torch.Tensor] = None
         self.parameter_count: int = 0
         tokens = self.batch_size * self.hidden_dim
         self._workload = WorkloadMetadata(
@@ -77,13 +76,6 @@ class BaselinePrecisionFP8Benchmark(VerificationPayloadMixin, BaseBenchmark):
         self.model = SimpleModel(hidden_dim=self.hidden_dim).to(self.device).half().train()
         self.inputs = torch.randn(self.batch_size, self.hidden_dim, device=self.device, dtype=torch.float32)
         self.targets = torch.randn(self.batch_size, self.hidden_dim, device=self.device, dtype=torch.float32)
-        self._verify_input = self.inputs.detach().clone()
-        self._verify_output_buffer = torch.empty(
-            min(128, self.batch_size),
-            min(256, self.hidden_dim),
-            device=self.device,
-            dtype=torch.float32,
-        )
         self.inputs_fp16 = self.inputs.to(torch.float16)
         self.targets_fp16 = self.targets.to(torch.float16)
         self.parameter_count = sum(p.numel() for p in self.model.parameters())
@@ -91,7 +83,7 @@ class BaselinePrecisionFP8Benchmark(VerificationPayloadMixin, BaseBenchmark):
         self.optimizer = torch.optim.SGD(self.model.parameters(), lr=0.01)
         self.criterion = nn.MSELoss()
         
-        # Warmup (will modify model weights, but output already saved)
+        # Setup warmup advances both comparison arms by the same updates.
         for _ in range(5):
             self._train_step()
         self._synchronize()
@@ -100,7 +92,7 @@ class BaselinePrecisionFP8Benchmark(VerificationPayloadMixin, BaseBenchmark):
             tokens_per_iteration=self._workload.tokens_per_iteration,
         )
 
-    def _train_step(self) -> None:
+    def _train_step(self) -> tuple[torch.Tensor, torch.Tensor]:
         assert self.model is not None
         assert self.inputs_fp16 is not None and self.targets_fp16 is not None
         assert self.optimizer is not None and self.criterion is not None
@@ -109,6 +101,7 @@ class BaselinePrecisionFP8Benchmark(VerificationPayloadMixin, BaseBenchmark):
         loss = self.criterion(outputs, self.targets_fp16)
         loss.backward()
         self.optimizer.step()
+        return outputs, loss
     
     def benchmark_fn(self) -> None:
         """Function to benchmark - FP16 precision."""
@@ -116,29 +109,27 @@ class BaselinePrecisionFP8Benchmark(VerificationPayloadMixin, BaseBenchmark):
             self.model is None
             or self.optimizer is None
             or self.criterion is None
-            or self._verify_input is None
+            or self.inputs_fp16 is None
+            or self.targets_fp16 is None
         ):
             raise RuntimeError("Benchmark not configured")
+        self.output = None
+        self.loss = None
         with self._nvtx_range("baseline_precisionfp8"):
-            self._train_step()
-            self.output = None
+            self.output, self.loss = self._train_step()
 
     def capture_verification_payload(self) -> None:
-        if self.model is None or self._verify_input is None or self._verify_output_buffer is None:
+        if (
+            self.output is None
+            or self.loss is None
+            or self.inputs_fp16 is None
+            or self.targets_fp16 is None
+        ):
             raise RuntimeError("setup() and benchmark_fn() must run before capture_verification_payload()")
-        verify_input_fp16 = self._verify_input.to(dtype=torch.float16)
-        with torch.inference_mode():
-            verify_out = self.model(verify_input_fp16)
-            output_slice = verify_out[
-                : self._verify_output_buffer.shape[0],
-                : self._verify_output_buffer.shape[1],
-            ]
-            self._verify_output_buffer.copy_(output_slice)
-            self.output = self._verify_output_buffer
         self._set_verification_payload(
-            inputs={"input": self._verify_input},
-            output=self._verify_output_buffer,
-            batch_size=self._verify_input.shape[0],
+            inputs={"input": self.inputs_fp16, "target": self.targets_fp16},
+            output=self.output,
+            batch_size=self.inputs_fp16.shape[0],
             parameter_count=self.parameter_count,
             precision_flags={
                 "fp16": True,
@@ -149,12 +140,21 @@ class BaselinePrecisionFP8Benchmark(VerificationPayloadMixin, BaseBenchmark):
             output_tolerance=(0.25, 2.0),
         )
 
+    def get_verify_output(self) -> dict[str, torch.Tensor]:
+        """Return the complete predictions and loss from the measured update."""
+        predictions = super().get_verify_output()
+        if self.loss is None:
+            raise RuntimeError("benchmark_fn() must retain its measured loss")
+        return {
+            "predictions": predictions,
+            "loss": self.loss.detach().clone(),
+        }
+
     def teardown(self) -> None:
         """Cleanup."""
         del self.model, self.inputs, self.targets, self.inputs_fp16, self.targets_fp16, self.optimizer, self.criterion
         self.output = None
-        self._verify_input = None
-        self._verify_output_buffer = None
+        self.loss = None
         super().teardown()
     
     def get_config(self) -> BenchmarkConfig:
@@ -168,6 +168,7 @@ class BaselinePrecisionFP8Benchmark(VerificationPayloadMixin, BaseBenchmark):
             enable_profiling=False,
             backend_policy="fp32_strict",
         )
+
     def get_custom_metrics(self) -> Optional[dict]:
         """Return domain-specific metrics using standardized helper."""
         from core.benchmark.metrics import compute_precision_metrics
@@ -181,6 +182,10 @@ class BaselinePrecisionFP8Benchmark(VerificationPayloadMixin, BaseBenchmark):
         """Validate benchmark result."""
         if self.model is None:
             return "Model not initialized"
+        if self.output is None or self.loss is None:
+            return "Measured training output not initialized"
+        if not torch.isfinite(self.output).all() or not torch.isfinite(self.loss).all():
+            return "Measured training output contains non-finite values"
         return None
 
 

@@ -12,7 +12,7 @@ from ch13 import optimized_precisionfp8_rowwise_gw_hp as gw_hp_module
 from ch13.baseline_precisionfp8 import BaselinePrecisionFP8Benchmark
 from ch13.optimized_precisionfp8 import (
     OptimizedFP8Benchmark,
-    _capture_fp8_verification_output,
+    _dequantize_fp8_training_output,
 )
 from ch13.optimized_precisionfp8_rowwise import OptimizedFP8RowwiseBenchmark
 from ch13.optimized_precisionfp8_rowwise_gw_hp import (
@@ -42,88 +42,64 @@ class _Float8LikeOutput:
         return self.high_precision
 
 
-class _CaptureModel(nn.Module):
-    def __init__(self, output: object) -> None:
-        super().__init__()
-        self.output = output
-        self.seen_input: torch.Tensor | None = None
-        self.grad_enabled: bool | None = None
-        self.inference_mode_enabled: bool | None = None
-
-    def forward(self, value: torch.Tensor) -> object:
-        self.seen_input = value.detach().clone()
-        self.grad_enabled = torch.is_grad_enabled()
-        self.inference_mode_enabled = torch.is_inference_mode_enabled()
-        return self.output
-
-
-class _InputSensitiveModel(nn.Module):
-    def forward(self, value: torch.Tensor) -> torch.Tensor:
-        return value * 1.5
-
-
 @pytest.mark.parametrize("benchmark_type", BENCHMARK_TYPES)
-def test_declared_verification_input_drives_each_fp8_capture(benchmark_type) -> None:
+def test_fp8_capture_retains_complete_measured_output_and_live_fp16_data(
+    benchmark_type,
+) -> None:
     benchmark = benchmark_type()
-    benchmark.model = _InputSensitiveModel()
-    benchmark._verify_input = torch.arange(63, dtype=torch.float32).reshape(9, 7)
-    benchmark._verify_output_buffer = torch.empty(4, 5, dtype=torch.float32)
+    benchmark.inputs_fp16 = torch.arange(63, dtype=torch.float16).reshape(9, 7)
+    benchmark.targets_fp16 = torch.arange(63, dtype=torch.float16).reshape(9, 7).neg()
+    benchmark.output = torch.arange(63, dtype=torch.float16).reshape(9, 7).add(10)
+    benchmark.loss = torch.tensor(1.25, dtype=torch.float32)
     benchmark.parameter_count = 0
 
     benchmark.capture_verification_payload()
-    first_output = benchmark.get_verify_output()
 
-    declared_input = benchmark.get_verify_inputs()["input"]
-    with torch.no_grad():
-        declared_input.add_(0.5)
-    benchmark.capture_verification_payload()
-    second_output = benchmark.get_verify_output()
+    verify_inputs = benchmark.get_verify_inputs()
+    assert set(verify_inputs) == {"input", "target"}
+    assert verify_inputs["input"].data_ptr() == benchmark.inputs_fp16.data_ptr()
+    assert verify_inputs["target"].data_ptr() == benchmark.targets_fp16.data_ptr()
+    assert verify_inputs["input"].dtype is torch.float16
+    assert verify_inputs["target"].dtype is torch.float16
 
-    assert not hasattr(benchmark, "_verify_input_fp16")
-    assert not torch.equal(first_output, second_output)
-    torch.testing.assert_close(
-        second_output,
-        (declared_input.half() * 1.5)[:4, :5].float(),
-        rtol=0,
-        atol=0,
-    )
+    verify_output = benchmark.get_verify_output()
+    assert set(verify_output) == {"predictions", "loss"}
+    assert verify_output["predictions"].shape == (9, 7)
+    assert verify_output["predictions"].dtype is torch.float16
+    assert torch.equal(verify_output["predictions"], benchmark.output)
+    assert verify_output["loss"].shape == ()
+    assert verify_output["loss"].dtype is torch.float32
+    assert torch.equal(verify_output["loss"], benchmark.loss)
     assert benchmark.get_output_tolerance() == (0.25, 2.0)
+
+    changed_output = benchmark.output.clone()
+    changed_output[-1, -1].add_(1)
+    benchmark.output = changed_output
+    benchmark.capture_verification_payload()
+    assert benchmark.get_verify_output()["predictions"][-1, -1] != verify_output["predictions"][-1, -1]
 
 
 @pytest.mark.parametrize("benchmark_type", OPTIMIZED_TYPES)
-def test_optimized_payload_converts_full_declared_input_and_dequantizes(
+def test_optimized_payload_dequantizes_complete_measured_output_without_replay(
     benchmark_type,
 ) -> None:
     full_output = torch.arange(63, dtype=torch.float16).reshape(9, 7)
     subclass_output = _Float8LikeOutput(full_output)
-    model = _CaptureModel(subclass_output)
     benchmark = benchmark_type()
-    benchmark.model = model
-    benchmark._verify_input = torch.randn(9, 7, dtype=torch.float32)
-    benchmark._verify_output_buffer = torch.empty(4, 5, dtype=torch.float32)
+    benchmark.inputs_fp16 = torch.randn(9, 7, dtype=torch.float16)
+    benchmark.targets_fp16 = torch.randn(9, 7, dtype=torch.float16)
+    benchmark.output = subclass_output
+    benchmark.loss = torch.tensor(0.5, dtype=torch.float32)
     benchmark.parameter_count = 0
 
     with torch.inference_mode():
         benchmark.capture_verification_payload()
 
-    assert model.seen_input is not None
-    assert model.seen_input.shape == (9, 7)
-    assert model.seen_input.dtype is torch.float16
-    torch.testing.assert_close(
-        model.seen_input,
-        benchmark._verify_input.half(),
-        rtol=0,
-        atol=0,
-    )
-    assert model.grad_enabled is False
-    assert model.inference_mode_enabled is False
     assert subclass_output.dequantized is True
-    torch.testing.assert_close(
-        benchmark.output,
-        full_output[:4, :5].float(),
-        rtol=0,
-        atol=0,
-    )
+    assert type(benchmark.output) is torch.Tensor
+    verify_output = benchmark.get_verify_output()
+    assert torch.equal(verify_output["predictions"], full_output)
+    assert verify_output["predictions"].dtype is torch.float16
 
 
 @pytest.mark.parametrize(
@@ -148,20 +124,13 @@ def test_pinned_torchao_recipe_capture_is_sensitive_to_declared_input(
         config=config,
     )
     verify_input = torch.linspace(0.125, 2.0, 8 * 16).reshape(8, 16)
-    output_buffer = torch.empty(8, 16, dtype=torch.float32)
 
-    with torch.inference_mode():
-        first_output = _capture_fp8_verification_output(
-            model,
-            verify_input,
-            output_buffer,
-        ).clone()
+    with torch.inference_mode(False), torch.no_grad():
+        first_raw_output = model(verify_input.half())
+        first_output = _dequantize_fp8_training_output(first_raw_output).clone()
         verify_input.add_(0.5)
-        second_output = _capture_fp8_verification_output(
-            model,
-            verify_input,
-            output_buffer,
-        ).clone()
+        second_raw_output = model(verify_input.half())
+        second_output = _dequantize_fp8_training_output(second_raw_output).clone()
 
     assert type(first_output) is torch.Tensor
     assert first_output.shape == (8, 16)
@@ -180,9 +149,10 @@ def _small_seeded_run(benchmark_type, seed: int) -> tuple[torch.Tensor, torch.Te
         benchmark.setup()
         benchmark.benchmark_fn()
         benchmark.capture_verification_payload()
+        output = benchmark.get_verify_output()
         return (
             benchmark.get_verify_inputs()["input"].clone(),
-            benchmark.get_verify_output(),
+            output["predictions"],
         )
     finally:
         benchmark.teardown()

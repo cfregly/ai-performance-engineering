@@ -18,7 +18,7 @@ except Exception as exc:  # pragma: no cover
 else:
     TORCHAO_IMPORT_ERROR = None
 
-from ch13.optimized_precisionfp8 import _capture_fp8_verification_output
+from ch13.optimized_precisionfp8 import _dequantize_fp8_training_output
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.benchmark_harness import (
     BaseBenchmark,
@@ -58,8 +58,7 @@ class OptimizedFP8RowwiseBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.optimizer: Optional[torch.optim.Optimizer] = None
         self.criterion: Optional[nn.Module] = None
         self.output: Optional[torch.Tensor] = None
-        self._verify_input: Optional[torch.Tensor] = None
-        self._verify_output_buffer: Optional[torch.Tensor] = None
+        self.loss: Optional[torch.Tensor] = None
         self.parameter_count: int = 0
         self.batch_size = 8192
         self.hidden_dim = 8192
@@ -94,13 +93,6 @@ class OptimizedFP8RowwiseBenchmark(VerificationPayloadMixin, BaseBenchmark):
             device=self.device,
             dtype=torch.float32,
         )
-        self._verify_input = self.inputs.detach().clone()
-        self._verify_output_buffer = torch.empty(
-            min(128, self.batch_size),
-            min(256, self.hidden_dim),
-            device=self.device,
-            dtype=torch.float32,
-        )
         self.inputs_fp16 = self.inputs.to(torch.float16)
         self.targets_fp16 = self.targets.to(torch.float16)
 
@@ -119,7 +111,7 @@ class OptimizedFP8RowwiseBenchmark(VerificationPayloadMixin, BaseBenchmark):
             tokens_per_iteration=self._workload.tokens_per_iteration,
         )
 
-    def _train_step(self) -> None:
+    def _train_step(self) -> tuple[torch.Tensor, torch.Tensor]:
         assert self.model and self.inputs_fp16 is not None and self.targets_fp16 is not None
         assert self.optimizer and self.criterion is not None
         self.optimizer.zero_grad(set_to_none=True)
@@ -127,26 +119,29 @@ class OptimizedFP8RowwiseBenchmark(VerificationPayloadMixin, BaseBenchmark):
         loss = self.criterion(outputs, self.targets_fp16)
         loss.backward()
         self.optimizer.step()
+        return outputs, loss
 
     def benchmark_fn(self) -> None:
-        if self._verify_input is None:
-            raise RuntimeError("Verification input not initialized")
+        if self.inputs_fp16 is None or self.targets_fp16 is None:
+            raise RuntimeError("Training inputs not initialized")
+        self.output = None
+        self.loss = None
         with self._nvtx_range("optimized_precisionfp8_rowwise"):
-            self._train_step()
-            self.output = None
+            self.output, self.loss = self._train_step()
 
     def capture_verification_payload(self) -> None:
-        if self.model is None or self._verify_input is None or self._verify_output_buffer is None:
+        if (
+            self.output is None
+            or self.loss is None
+            or self.inputs_fp16 is None
+            or self.targets_fp16 is None
+        ):
             raise RuntimeError("setup() and benchmark_fn() must run before capture_verification_payload()")
-        self.output = _capture_fp8_verification_output(
-            self.model,
-            self._verify_input,
-            self._verify_output_buffer,
-        )
+        self.output = _dequantize_fp8_training_output(self.output)
         self._set_verification_payload(
-            inputs={"input": self._verify_input},
-            output=self._verify_output_buffer,
-            batch_size=self._verify_input.shape[0],
+            inputs={"input": self.inputs_fp16, "target": self.targets_fp16},
+            output=self.output,
+            batch_size=self.inputs_fp16.shape[0],
             parameter_count=self.parameter_count,
             precision_flags={
                 "fp16": True,
@@ -157,6 +152,16 @@ class OptimizedFP8RowwiseBenchmark(VerificationPayloadMixin, BaseBenchmark):
             output_tolerance=(0.25, 2.0),
         )
 
+    def get_verify_output(self) -> dict[str, torch.Tensor]:
+        """Return the complete predictions and loss from the measured update."""
+        predictions = super().get_verify_output()
+        if self.loss is None:
+            raise RuntimeError("benchmark_fn() must retain its measured loss")
+        return {
+            "predictions": predictions,
+            "loss": self.loss.detach().clone(),
+        }
+
     def teardown(self) -> None:
         self.model = None
         self.inputs = None
@@ -166,8 +171,7 @@ class OptimizedFP8RowwiseBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.optimizer = None
         self.criterion = None
         self.output = None
-        self._verify_input = None
-        self._verify_output_buffer = None
+        self.loss = None
         super().teardown()
 
     def get_config(self) -> BenchmarkConfig:
@@ -191,6 +195,10 @@ class OptimizedFP8RowwiseBenchmark(VerificationPayloadMixin, BaseBenchmark):
     def validate_result(self) -> Optional[str]:
         if self.model is None:
             return "Model not initialized"
+        if self.output is None or self.loss is None:
+            return "Measured training output not initialized"
+        if not torch.isfinite(self.output).all() or not torch.isfinite(self.loss).all():
+            return "Measured training output contains non-finite values"
         return None
 
 
