@@ -1,10 +1,35 @@
 # Lab - Distributed Training Playbook
 
 ## Summary
-Collects distributed-training recipes: DDP, FSDP, ZeRO-1/2/3, symmetric memory and flash-attention-aware all-reduce handling. Direct training scripts remain available. Plain DDP and ZeRO-2 have dedicated child-result contracts; wrappers without a contract remain unsupported.
+This lab covers DDP, FSDP, ZeRO-1/2/3, symmetric memory, and FlashAttention
+training. Plain DDP, ZeRO-2, and symmetric-memory comparisons verify outputs
+from their training processes. Use the direct scripts to investigate the
+other training paths.
 
-## Generic wrapper verification unavailable
-The shared `training_utils/torchrun_harness.py` wrapper formerly verified an unrelated parent-side Linear model before launching the real child. That surrogate has been removed. Factories without a dedicated child-result contract remain discoverable, but their harness execution and verification stop explicitly before launch. Plain DDP publishes complete post-training logits and loss from the actual final batch and a changed input, with separately executed forwards through the same unwrapped trained weights. That checks the forward wrapper; it is not independent proof of the optimizer updates. ZeRO-2 has a separate result adapter. A failed launch-spec getter is propagated rather than replaced with a fallback script. Direct training entrypoints are unchanged; executing them alone is not correctness or performance acceptance. The separate ZeRO training tests do not supply a verification protocol for other wrappers.
+## Training process verification
+
+The shared launcher requires a child-result contract to admit a comparison.
+Plain DDP publishes complete logits and loss after training. It evaluates the
+final batch and a changed input through the same trained weights to check the
+forward wrapper. Verification of optimizer updates needs its own reference.
+ZeRO-2 uses a dedicated result adapter. A successful direct run establishes
+execution and leaves the comparison dependent on its output checks.
+
+## Symmetric-memory transport
+
+The two symmetric-memory selectors use two ranks. They train the same seeded
+model with the same inputs, normalized squared loss, and optimizer updates.
+Only the parameter broadcast transport changes. The result includes complete
+outputs and compares them with an independent NCCL replay. Reported step time
+uses the training interval of the slowest rank.
+
+## Pipeline schedules
+
+The direct pipeline scripts keep their schedule and microbatch settings. Each
+tested arm matched its independent sequential replay of the same microbatch
+schedule. The paired schedules produced different FP32 training results,
+including with TF32 disabled. The public selectors withhold speed comparisons
+until there is an accepted numerical bound for those differences.
 
 ## Training runtime prerequisites
 The Hugging Face examples need `datasets` and `accelerate` in the Python
@@ -134,7 +159,7 @@ Inner training throughput counts batch rows as samples, not hidden-vector elemen
 ## Optimized Path
 - overlap-aware pipeline schedules
 - compression-aware DDP variants
-- direct symmetric-memory and sharding scripts; generic harness qualification is unavailable
+- symmetric-memory parameter broadcasts and sharding examples
 
 ## Historical Delta (not requalified by this audit)
 Stored historical results from `artifacts/runs/20260302_full_strict_chapter_lab_singlegpu_v2/`; this audit does not requalify their original verification or timing contracts:
@@ -156,7 +181,8 @@ python -m cli.aisp profile torch --help
 python -m cli.aisp bench run --help
 ```
 
-These commands inspect options only. Generic training wrappers cannot currently produce a qualified harness profile or comparison. Profile a direct script only on an allocated, authorized target, and retain actual training verification separately.
+These commands inspect options. Use an allocated target and keep the profiler
+capture tied to the same workload and source as its verification result.
 
 ## Repro Commands
 ```bash
@@ -203,7 +229,7 @@ python -m cli.aisp bench list-targets --chapter labs/train_distributed
 python -m cli.aisp bench run --help
 python -m pytest -q tests/test_audit_wave1_zero2_parity.py tests/test_audit_wave1_torchrun_verification.py
 ```
-- Generic wrapper setup, verification and launch-spec requests fail explicitly; no speed or memory claim is accepted from them.
+- Selectors without a child-result contract stop before benchmark execution.
 - Canonical or publish-grade GPU results require bare metal. A virtualized current-host rerun requires explicit user approval, locked clocks, recorded provenance and a non-canonical label.
 
 ## Validation Checklist

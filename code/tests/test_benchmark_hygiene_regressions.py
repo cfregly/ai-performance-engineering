@@ -2093,15 +2093,19 @@ def test_dtype_byte_sizing_avoids_empty_tensor_metadata_allocations() -> None:
 
 def test_ch15_placement_sim_batches_session_rng_samples() -> None:
     source = (REPO_ROOT / "ch15" / "placement_sim.py").read_text(encoding="utf-8")
+    sample_section = source.split("def sample_request_lengths", maxsplit=1)[1].split(
+        "class PlacementSimulator", maxsplit=1
+    )[0]
     simulate_section = source.split("def simulate", maxsplit=1)[1].split(
         "def _prefill_latency_ms",
         maxsplit=1,
     )[0]
     percentiles_section = source.split("def percentiles", maxsplit=1)[1]
 
-    assert "prompt_token_samples = torch.randint(" in simulate_section
-    assert "decode_token_samples = torch.randint(" in simulate_section
-    assert "(sessions,)" in simulate_section
+    assert "prompt = torch.randint(" in sample_section
+    assert "decode = torch.randint(" in sample_section
+    assert sample_section.count("(sessions,), device=\"cpu\", generator=generator") == 2
+    assert "request_lengths = sample_request_lengths(cfg, sessions=sessions, seed=seed)" in simulate_section
     assert "for sess_idx, (prompt_tokens, decode_tokens) in enumerate(" in simulate_section
     assert "ttft_total_ms += ttft" in simulate_section
     assert "decode_total_ms += total_decode_ms" in simulate_section
@@ -2111,7 +2115,7 @@ def test_ch15_placement_sim_batches_session_rng_samples() -> None:
     assert "return tuple(_percentile_from_ordered(data, pct) for pct in pcts)" in percentiles_section
     assert "xs = sorted(data)" not in percentiles_section
 
-    from ch15.placement_sim import PlacementConfig, PlacementSimulator
+    from ch15.placement_sim import PlacementConfig, PlacementSimulator, sample_request_lengths
 
     cfg = PlacementConfig(
         prefill_tp_size=2,
@@ -2129,8 +2133,10 @@ def test_ch15_placement_sim_batches_session_rng_samples() -> None:
 
     first = simulator.simulate(cfg, sessions=8, seed=123)
     second = simulator.simulate(cfg, sessions=8, seed=123)
+    explicit_lengths = sample_request_lengths(cfg, sessions=8, seed=123)
 
     assert first == second
+    assert simulator.simulate(cfg, sessions=8, seed=456, request_lengths=explicit_lengths) == first
     assert first.sessions == 8
     assert len(first.ttft_ms) == 8
     assert len(first.decode_ms) == 8
@@ -3596,6 +3602,9 @@ def test_early_chapter_mlp_benchmarks_use_inplace_relu_modules() -> None:
             "ch04/optimized_disaggregated_multigpu.py",
         }:
             source += (REPO_ROOT / "ch04" / "reduction_common.py").read_text(encoding="utf-8")
+        if relative == "ch19/baseline_memory_double_buffering.py":
+            assert "self.model = BufferedMicrobatchMlp(" in source
+            source += (REPO_ROOT / "ch19" / "optimized_memory_double_buffering.py").read_text(encoding="utf-8")
 
         assert "ReLU(inplace=True)" in source
         assert "nn.ReLU()" not in source
@@ -3812,7 +3821,8 @@ def test_ch03_double_buffered_optimized_paths_wait_on_slot_events() -> None:
         assert "self.copy_events = [torch.cuda.Event() for _ in self.device" in source
         assert "self.copy_events[slot].record(self.copy_stream)" in source
         assert "self.copy_stream.wait_stream(" in source
-        assert "wait_event(self.copy_events[self.cur_slot])" in benchmark_section
+        slot = "slot" if relative.endswith("optimized_rack_prep.py") else "self.cur_slot"
+        assert f"wait_event(self.copy_events[{slot}])" in benchmark_section
         assert "wait_stream(self.copy_stream)" not in benchmark_section
 
     double_buffered = (
@@ -3862,8 +3872,9 @@ def test_ch03_prefetchers_wait_on_captured_producer_streams() -> None:
     assert "self._start_copy(self.cur_slot, wait_stream=current_stream)" in rack_setup
     assert "self._start_copy(self.next_slot, wait_stream=current_stream)" in rack_setup
     assert rack_benchmark.count("torch.cuda.current_stream()") == 1
-    assert "current_stream.wait_event(self.copy_events[self.cur_slot])" in rack_benchmark
-    assert "self._start_copy(self.cur_slot, wait_stream=current_stream)" in rack_benchmark
+    assert "slot = self.cur_slot if replay_slot is None else replay_slot" in rack_benchmark
+    assert "current_stream.wait_event(self.copy_events[slot])" in rack_benchmark
+    assert "self._start_copy(slot, wait_stream=current_stream)" in rack_benchmark
     assert "torch.cuda.current_stream().wait_event" not in rack_benchmark
 
     double_source = (
@@ -4940,41 +4951,24 @@ def test_nvfp4_gemv_scaled_mm_reuses_packed_scale_cache(monkeypatch) -> None:
         submission._PACKED_SCALE_CACHE.clear()
 
 
-def test_nvfp4_wrappers_reuse_shape_signature_tensors() -> None:
-    for relative, length, label in (
-        ("labs/nvfp4_dual_gemm/baseline_nvfp4_dual_gemm.py", 5, "baseline_nvfp4_dual_gemm"),
-        ("labs/nvfp4_dual_gemm/optimized_nvfp4_dual_gemm.py", 5, "optimized_nvfp4_dual_gemm"),
-        ("labs/nvfp4_gemv/baseline_nvfp4_gemv.py", 4, "baseline_nvfp4_gemv"),
-        ("labs/nvfp4_gemv/optimized_nvfp4_gemv.py", 4, "optimized_nvfp4_gemv"),
-    ):
-        source = (REPO_ROOT / relative).read_text(encoding="utf-8")
-        setup_section = source.split("def setup", maxsplit=1)[1].split(
-            "def benchmark_fn", maxsplit=1
-        )[0]
-        benchmark_section = source.split("def benchmark_fn", maxsplit=1)[1].split(
-            "def capture_verification_payload", maxsplit=1
-        )[0]
-        capture_section = source.split("def capture_verification_payload", maxsplit=1)[1].split(
-            "def teardown", maxsplit=1
-        )[0]
-        teardown_section = source.split("def teardown", maxsplit=1)[1].split(
-            "def get_config", maxsplit=1
-        )[0]
+def test_nvfp4_gemv_wrappers_capture_measured_inputs_and_outputs() -> None:
+    from labs.nvfp4_gemv.baseline_nvfp4_gemv import BaselineNvfp4GemvBenchmark
+    from labs.nvfp4_gemv.optimized_nvfp4_gemv import OptimizedNvfp4GemvBenchmark
 
-        assert "self._shape_signature: Optional[torch.Tensor] = None" in source
-        assert f"self._shape_signature = torch.empty({length}, dtype=torch.int64)" in setup_section
-        assert 'inputs={"shape_signature": self._shape_signature}' in capture_section
-        assert "torch.tensor(" not in capture_section
-        assert "self._verify_output_buffer: Optional[torch.Tensor] = None" in source
-        assert "self._verify_output_buffer = torch.empty(" in setup_section
-        assert f"with torch.inference_mode(), self._nvtx_range(\"{label}\"):" in benchmark_section
-        assert f"with self._nvtx_range(\"{label}\"):" not in benchmark_section
-        assert "torch.no_grad()" not in benchmark_section
-        assert "verify_output = self._verify_output_buffer" in capture_section
-        assert "verify_output.copy_(output_slice)" in capture_section
-        assert "output=verify_output" in capture_section
-        assert ".float().detach().clone()" not in capture_section
-        assert "self._verify_output_buffer = None" in teardown_section
+    for benchmark_type in (BaselineNvfp4GemvBenchmark, OptimizedNvfp4GemvBenchmark):
+        benchmark = benchmark_type()
+        keys = ("packed_a", "packed_b", "scale_a", "scale_b")
+        buffers = tuple(torch.full((4, 4), index, dtype=torch.uint8) for index in range(len(keys)))
+        benchmark._input_data = buffers
+        output = torch.arange(128, dtype=torch.float16).reshape(1, 128, 1)
+        benchmark.output = output
+
+        benchmark.capture_verification_payload()
+        capture = benchmark.get_verify_inputs()
+        assert set(capture) == set(keys)
+        for name, expected in zip(keys, buffers, strict=True):
+            torch.testing.assert_close(capture[name], expected, rtol=0, atol=0)
+        torch.testing.assert_close(benchmark.get_verify_output(), output, rtol=0, atol=0)
 
 
 def test_custom_vs_cublas_nvfp4_blocked_padding_zeroes_only_tails() -> None:
@@ -12425,12 +12419,14 @@ def test_paged_kv_offload_prefetch_event_is_preallocated_outside_hot_loop() -> N
     assert "torch.cuda.current_stream().wait_event(self.prefetch_event)" not in benchmark_section
     assert "wait_stream=current_stream" in benchmark_section
     assert "Prefetch event not initialized for async two-buffer prefetch" in benchmark_section
-    assert "self.output = attn_out[:, :, :1, : self._verify_head_dim]" in benchmark_section
-    assert "attn_out[:, :, :1, : min(8, attn_out.shape[-1])].detach()" not in benchmark_section
+    assert "self.output = attn_out\n" in benchmark_section
+    assert "self.output = attn_out[" not in benchmark_section
     assert "self._verify_output_buffer: Optional[torch.Tensor] = None" in source
-    assert "self._verify_head_dim = min(8, self.cfg.head_dim)" in source
-    assert "self._verify_output_buffer = torch.empty(" in setup_section
-    assert "(self.cfg.batch_size, self.cfg.num_heads, 1, self._verify_head_dim)" in setup_section
+    output_shape = setup_body.split("self._verify_output_buffer = torch.empty(", maxsplit=1)[1].split(
+        "device=self.device", maxsplit=1
+    )[0]
+    assert "self.cfg.decode_tokens," in output_shape
+    assert "self.cfg.head_dim," in output_shape
     assert "self._verify_output_buffer.copy_(self.output)" in source
     assert "output=self._verify_output_buffer" in source
     assert "self.output.float().clone()" not in source
@@ -12452,8 +12448,6 @@ def test_paged_kv_offload_prefetch_event_is_preallocated_outside_hot_loop() -> N
     assert "for _ in range(repeats):" not in benchmark_section
     assert "repeats = self._repeat_pages" not in benchmark_section
     assert "max(1, self.cfg.repeat_pages)" not in benchmark_section
-    assert "self.output = attn_out[:, :, :1, : self._verify_head_dim]" in benchmark_section
-    assert "min(8, attn_out.shape[-1])" not in benchmark_section
     prefetch_optimized = (
         REPO_ROOT / "labs" / "persistent_decode" / "optimized_paged_kv_offload_prefetch.py"
     ).read_text(encoding="utf-8")
@@ -21749,9 +21743,11 @@ def test_ch15_moe_comm_exchange_reuses_static_pack_buffers() -> None:
         "",
     )
     assert ".detach().cpu()" not in setup_without_staging
-    assert '"tokens": self.inputs.detach()' in capture_section
-    assert '"expert_ids": self.expert_ids.detach()' in capture_section
-    assert "output=self.output.detach()" in capture_section
+    assert "verification_tokens = self.inputs" in capture_section
+    assert "verification_tokens = self._hierarchical_cpu_sorted.view_as(self.inputs)" in capture_section
+    assert '"tokens": verification_tokens' in capture_section
+    assert '"expert_ids": self.expert_ids' in capture_section
+    assert "output=self.output," in capture_section
     assert "output_slice" not in capture_section
     assert ".detach().cpu()" not in capture_section
     assert "self._flat_inputs: Optional[torch.Tensor] = None" in source
@@ -24060,7 +24056,7 @@ def test_persistent_decode_verification_clone_stays_out_of_hot_path() -> None:
                 assert "BLOCK_K = self.block_k" not in hot_section
 
 
-def test_decode_warp_specialized_defers_summary_materialization_out_of_hot_path() -> None:
+def test_decode_warp_specialized_defers_full_state_capture_out_of_hot_path() -> None:
     common_source = (REPO_ROOT / "labs" / "decode_optimization" / "decode_common.py").read_text(
         encoding="utf-8"
     )
@@ -24071,8 +24067,8 @@ def test_decode_warp_specialized_defers_summary_materialization_out_of_hot_path(
         "def main",
         maxsplit=1,
     )[0]
-    init_buffers_section = common_source.split("def _init_buffers", maxsplit=1)[1].split(
-        "# Compiled / graphed helpers",
+    hot_section = common_source.split("def benchmark_fn", maxsplit=1)[1].split(
+        "def _finalize_output",
         maxsplit=1,
     )[0]
     finalize_section = common_source.split("def _finalize_output", maxsplit=1)[1].split(
@@ -24084,19 +24080,19 @@ def test_decode_warp_specialized_defers_summary_materialization_out_of_hot_path(
         maxsplit=1,
     )[0]
 
-    assert "self._summary_buffer: Optional[torch.Tensor] = None" in common_source
-    assert "self._config_tensor: Optional[torch.Tensor] = None" in common_source
-    assert "self._summary_buffer = torch.empty(" in init_buffers_section
-    assert "self._config_tensor = torch.tensor(" in init_buffers_section
-    assert "self._summary_buffer.copy_(self.state_buffer[:1, : self._summary_buffer.shape[1]])" in finalize_section
-    assert "self.output = self._summary_buffer" in finalize_section
-    assert "self._summary_buffer.detach()" not in finalize_section
+    assert "self._verification_output_buffer: Optional[torch.Tensor] = None" in common_source
+    assert "self._verification_output_buffer = torch.empty(" in finalize_section
+    assert "(2, *self.state_buffer.shape)" in finalize_section
+    assert "self._verification_output_buffer[0].copy_(self._last_prefill_state)" in finalize_section
+    assert "self._verification_output_buffer[1].copy_(self.state_buffer)" in finalize_section
+    assert "self.output = self._verification_output_buffer" in finalize_section
+    assert "self._finalize_output()" not in hot_section
     assert ".float()" not in finalize_section
     assert ".clone()" not in finalize_section
     assert "self._finalize_output()" in capture_section
-    assert '"config": self._config_tensor' in capture_section
-    assert "config_tensor = torch.tensor(" not in capture_section
-    assert "setup() must initialize config tensor before verification capture" in capture_section
+    assert '"prompt": prompt_source' in capture_section
+    assert '"decode_seed_token": prompt_source[:, -1:]' in capture_section
+    assert 'inputs["payload"] = payload_sources[prompt_index]' in capture_section
     assert "sample_count = max(iters, 1)" in multigpu_worker_section
     assert "start = time.perf_counter()" in multigpu_worker_section
     assert "elapsed = time.perf_counter() - start" in multigpu_worker_section
