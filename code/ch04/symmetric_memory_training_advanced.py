@@ -731,7 +731,7 @@ def demo_custom_optimizer(
     # make local updates diverge even when early layers have small gradients.
     input_generator = torch.Generator(device=next(model.parameters()).device)
     input_generator.manual_seed(seed + rank)
-    target = rank / (world_size - 1)
+    target = rank / max(1, world_size - 1)
 
     # Time the same complete training window on every rank. Result publication
     # and the max-rank reduction happen after this interval.

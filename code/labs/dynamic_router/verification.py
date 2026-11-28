@@ -44,7 +44,7 @@ def numeric_metric_values(metrics: Mapping[str, object], out: list[float] | None
             if isinstance(value, Number):
                 values.append(float(value))
     if not values:
-        values.append(0.0)
+        raise RuntimeError("Verification requires a nonempty numeric output")
     return values
 
 

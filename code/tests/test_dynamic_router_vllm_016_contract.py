@@ -791,6 +791,14 @@ def test_vllm_verification_rejects_metric_only_summary() -> None:
         require_verification_output({"ttft_ms_p95": 1.0, "completed": 2})
 
 
+def test_empty_topology_metrics_cannot_create_a_verification_value() -> None:
+    from labs.dynamic_router.verification import numeric_metric_values
+
+    assert numeric_metric_values({"num_gpus_detected": 0}) == [0.0]
+    with pytest.raises(RuntimeError, match="requires a nonempty numeric output"):
+        numeric_metric_values({"status": "unknown"})
+
+
 @pytest.mark.parametrize(
     ("baseline_module_name", "optimized_module_name"),
     [
