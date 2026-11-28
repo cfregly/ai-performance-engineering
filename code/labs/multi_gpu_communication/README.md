@@ -149,8 +149,12 @@ python -m cli.aisp bench run --targets labs/multi_gpu_communication:jacobi --pro
   --target-extra-arg 'labs/multi_gpu_communication:jacobi=--nx 4096 --ny 4097 --steps 20 --native-warmup 2 --ranks 2'
 ```
 
-The real wrapper lifecycles were tested on B200. The full `bench run` pipeline
-above has not been executed for this lab. Harness overrides use `--steps` and
+The earlier B200 smoke checked the wrapper lifecycles and complete output. The
+current wrapper snapshots both reset device fields, including each rank's halo
+rows, before timing. It retains those inputs and the complete final mesh from
+each measured invocation. A CPU stencil independently checks the result against
+the captured starting state. The current capture path still needs a B200 run.
+Harness overrides use `--steps` and
 `--native-warmup`, while the native executable uses `--iterations` and `--warmup`.
 Two ranks are the default because this is the validated topology.
 

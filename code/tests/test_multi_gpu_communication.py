@@ -189,6 +189,64 @@ def _periodic_stencil_oracle(initial: list[float], nx: int, ny: int, steps: int)
     return [value for row in complete for value in row]
 
 
+def _rank_local_initial_fields(contract_driver: Path, nx: int, ny: int, ranks: int) -> list[float]:
+    mesh = _contract_output(contract_driver, "mesh", nx, ny, 0)
+    domains = _contract_output(contract_driver, "domains", ny, ranks)
+    fields = []
+    for domain in domains:
+        first_row = domain["global_start"] - 1
+        after_last_row = domain["global_start"] + domain["rows"] + 1
+        fields.extend(mesh[nx * first_row : nx * after_last_row])
+    return fields
+
+
+def test_jacobi_adapter_describes_real_input_and_output_artifacts() -> None:
+    from labs.multi_gpu_communication.native_benchmark import NativeJacobiBenchmark
+
+    benchmark = NativeJacobiBenchmark(overlapped=False)
+    benchmark.apply_target_overrides(["--nx", "11", "--ny", "9", "--steps", "3", "--ranks", "3"])
+    assert benchmark.parameter_signature_only is False
+    assert [(spec.name, spec.shape) for spec in benchmark.capture_spec.inputs] == [
+        ("initial_fields", (2, (9 - 2 + 2 * 3) * 11)),
+    ]
+    assert [(spec.name, spec.shape) for spec in benchmark.capture_spec.outputs] == [
+        ("final_mesh", (9, 11)),
+    ]
+    with pytest.raises(RuntimeError, match="Native input tensors have not been captured"):
+        benchmark.get_verify_inputs()
+
+
+def test_jacobi_capture_oracle_checks_both_fields_halos_and_final_output(contract_driver: Path) -> None:
+    import torch
+
+    from labs.multi_gpu_communication.native_benchmark import _validate_jacobi_capture
+    from labs.multi_gpu_communication.native_common import NativeWorkload
+
+    workload = NativeWorkload(nx=11, ny=9, iterations=3, ranks=3)
+    flat = _rank_local_initial_fields(contract_driver, workload.nx, workload.ny, workload.ranks)
+    fields = torch.tensor([flat, flat], dtype=torch.float32)
+    output = torch.tensor(
+        _contract_output(contract_driver, "mesh", workload.nx, workload.ny, workload.iterations),
+        dtype=torch.float32,
+    ).reshape(workload.ny, workload.nx)
+    _validate_jacobi_capture(workload, fields, output)
+
+    changed_second_field = fields.clone()
+    changed_second_field[1, 0] += 1
+    with pytest.raises(RuntimeError, match="fields did not start from the same state"):
+        _validate_jacobi_capture(workload, changed_second_field, output)
+
+    changed_halo = fields.clone()
+    changed_halo[:, 0] += 1
+    with pytest.raises(RuntimeError, match="incorrect starting halo rows"):
+        _validate_jacobi_capture(workload, changed_halo, output)
+
+    changed_output = output.clone()
+    changed_output[2, 2] += 1
+    with pytest.raises(RuntimeError, match="disagrees with the independent periodic stencil"):
+        _validate_jacobi_capture(workload, fields, changed_output)
+
+
 @pytest.mark.parametrize("nx,ny,steps", [(3, 3, 1), (5, 4, 2), (7, 9, 3), (11, 8, 6), (9, 7, 7)])
 def test_cpu_reference_matches_independent_periodic_stencil(
     contract_driver: Path, nx: int, ny: int, steps: int
@@ -696,7 +754,8 @@ def test_native_timed_output_matches_independent_stencil(
     binary, launcher = native_binary
     nx = 17
     result_path = tmp_path / "result.json"
-    output_path = tmp_path / "timed-output.f32"
+    input_path = tmp_path / "input_initial_fields.bin"
+    output_path = tmp_path / "output_final_mesh.bin"
     command = [
         launcher,
         "-np",
@@ -716,6 +775,8 @@ def test_native_timed_output_matches_independent_stencil(
         "1",
         "--json-out",
         str(result_path),
+        "--dump-input",
+        str(input_path),
         "--dump-output",
         str(output_path),
     ]
@@ -758,3 +819,9 @@ def test_native_timed_output_matches_independent_stencil(
     expected = _periodic_stencil_oracle(initial, nx, ny, steps)
     assert all(math.isfinite(value) for value in actual)
     assert actual == pytest.approx(expected, abs=2e-6, rel=2e-6)
+    initial_fields = _rank_local_initial_fields(contract_driver, nx, ny, 2)
+    data = input_path.read_bytes()
+    assert len(data) == 2 * len(initial_fields) * 4
+    actual_inputs = struct.unpack(f"={2 * len(initial_fields)}f", data)
+    assert actual_inputs == pytest.approx(initial_fields * 2, abs=1e-7)
+    assert result.stdout.index("TIME_MS: ") < result.stdout.index("AISP_CAPTURE_V1 role=input")

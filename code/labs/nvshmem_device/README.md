@@ -244,19 +244,19 @@ and build provenance together.
 
 The baseline uses `block-signal`, and the optimized wrapper uses
 `persistent-signal`. Both compute and retain the same complete history, with
-263 elements per edge and 32 timed epochs by default. From `code/`:
+263 elements per edge and 32 timed epochs by default. List the target from
+`code/`:
 
 ```bash
 python -m cli.aisp bench list-targets --chapter labs/nvshmem_device
-python -m cli.aisp bench run --targets labs/nvshmem_device:nvshmem_device --profile none
 ```
 
-Use the native profiling recipe below for communication kernels. The wrappers
-reject the generic harness profiler path because MPI execution and live peer
-state require explicit collection control. B200 validation exercised both real
-wrapper lifecycles and compared their complete outputs. It did not execute the
-full `bench run` pipeline, whose mandatory finite stage timeouts conflict with
-this validation run's uncapped execution instruction.
+Run the standalone MPI diagnostic to check complete received history against the
+independent CPU oracle. The generic benchmark pair reports `SKIPPED` until it can
+retain actual outgoing values for every timed epoch. Each device kernel
+generates the outgoing tile for its epoch and later epochs overwrite the same
+buffer. The retained B200 outputs establish correctness for those diagnostic
+runs. Verified timing also requires the actual input values.
 
 ## Profile the protocol that actually ran
 

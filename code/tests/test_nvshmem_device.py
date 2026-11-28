@@ -248,6 +248,17 @@ def test_real_cli_help_has_all_five_native_modes() -> None:
     assert "--dump-output" in result.stdout
 
 
+@pytest.mark.parametrize("persistent", [False, True])
+def test_signal_wrapper_requires_inputs_from_the_timed_epochs(persistent: bool) -> None:
+    from labs.nvshmem_device.native_benchmark import NvshmemDeviceBenchmark
+    from labs.nvshmem_device.run_lab_nvshmem_device import NativeUnavailable
+
+    benchmark = NvshmemDeviceBenchmark(persistent=persistent)
+    with pytest.raises(NativeUnavailable, match="SKIPPED: Verified NVSHMEM timing needs"):
+        benchmark.setup()
+    assert benchmark.exec_path is None
+
+
 def test_real_cli_missing_binary_reports_an_explicit_skip(tmp_path: Path) -> None:
     path = tmp_path / "result.json"
     result = subprocess.run([sys.executable, str(LAB_ROOT / "run_lab_nvshmem_device.py"),

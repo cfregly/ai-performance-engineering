@@ -85,6 +85,11 @@ class NativeWorkload:
             result.append("--assert-cuda-aware-mpi")
         return result
 
+    @property
+    def initial_field_elements(self) -> int:
+        """Count the owned and ghost elements across all ranks in one device field."""
+        return (self.ny - 2 + 2 * self.ranks) * self.nx
+
 
 def source_hashes() -> dict[str, str]:
     names = ("jacobi_contract.hpp", "jacobi_native.cu", "Makefile", "native_common.py")
@@ -139,6 +144,7 @@ def invoke_native(
     binary: Path,
     json_out: Path,
     dump_output: Path | None = None,
+    dump_input: Path | None = None,
     launcher: str = "mpirun",
     launcher_args: tuple[str, ...] = (),
 ) -> dict[str, Any]:
@@ -146,8 +152,11 @@ def invoke_native(
     arguments = workload.arguments()
     binary = binary.resolve()
     json_out = json_out.resolve()
-    if dump_output is not None and dump_output.resolve() == json_out:
-        raise ValueError("JSON and complete-output artifacts must use different paths")
+    if dump_input is not None and dump_output is None:
+        raise ValueError("Native input capture requires a complete-output artifact")
+    paths = [json_out, *(path.resolve() for path in (dump_input, dump_output) if path is not None)]
+    if len(set(paths)) != len(paths):
+        raise ValueError("Native result, input, and output artifacts must use different paths")
     if not binary.is_file():
         raise NativeUnavailable(f"SKIPPED: Native binary is missing. Build {LAB_DIR}/jacobi_native first")
     receipt_path = binary.with_name(binary.name + ".build.json")
@@ -155,10 +164,11 @@ def invoke_native(
         raise RuntimeError("Native build provenance is missing. Rebuild with the lab Makefile")
     build = json.loads(receipt_path.read_text())
     binary_hash = hashlib.sha256(binary.read_bytes()).hexdigest()
+    sources = source_hashes()
     if build.get("schema") != "multi_gpu_communication.build.v1" or build.get("binary_sha256") != binary_hash:
         raise RuntimeError("Native binary differs from its build receipt. Rebuild before running")
     for name in ("jacobi_contract.hpp", "jacobi_native.cu", "Makefile"):
-        current_hash = hashlib.sha256((LAB_DIR / name).read_bytes()).hexdigest()
+        current_hash = sources[name]
         if build.get("source_sha256", {}).get(name) != current_hash:
             raise RuntimeError(f"Native source {name} changed after the binary was built. Rebuild before running")
     if workload.backend == "nccl" and not build.get("with_nccl"):
@@ -168,7 +178,6 @@ def invoke_native(
     executable = shutil.which(launcher)
     if executable is None:
         raise NativeUnavailable(f"SKIPPED: MPI launcher {launcher!r} is unavailable")
-    paths = [json_out] + ([dump_output.resolve()] if dump_output is not None else [])
     for path in paths:
         if path.exists():
             raise FileExistsError(f"Refusing to reuse an existing native artifact: {path}")
@@ -177,6 +186,8 @@ def invoke_native(
                *arguments, "--json-out", str(json_out)]
     if dump_output is not None:
         command.extend(["--dump-output", str(dump_output.resolve())])
+    if dump_input is not None:
+        command.extend(["--dump-input", str(dump_input.resolve())])
     completed = subprocess.run(command, capture_output=True, text=True, check=False)
     if completed.returncode != 0:
         lines = (completed.stdout + "\n" + completed.stderr).splitlines()
@@ -186,13 +197,25 @@ def invoke_native(
         raise RuntimeError(f"Native run failed with exit {completed.returncode}\n{completed.stdout}\n{completed.stderr}")
     if not json_out.is_file():
         raise RuntimeError("The native process exited without its requested result artifact")
+    if hashlib.sha256(binary.read_bytes()).hexdigest() != binary_hash or source_hashes() != sources:
+        raise RuntimeError("Native source or binary changed during MPI execution")
     result = json.loads(json_out.read_text())
     validate_result(result, workload)
     if dump_output is not None:
         expected_bytes = workload.nx * workload.ny * 4
         if not dump_output.is_file() or dump_output.stat().st_size != expected_bytes:
             raise RuntimeError("The native process did not retain the complete timed float32 output")
-    result["source_sha256"] = source_hashes()
+    if dump_input is not None:
+        expected_bytes = 2 * workload.initial_field_elements * 4
+        if not dump_input.is_file() or dump_input.stat().st_size != expected_bytes:
+            raise RuntimeError("The native process did not retain both complete starting fields")
+        lines = completed.stdout.splitlines()
+        capture_records = [line for line in lines if line.startswith("AISP_CAPTURE_V1 ")]
+        timing_index = next((index for index, line in enumerate(lines) if line.startswith("TIME_MS: ")), -1)
+        if not capture_records or timing_index < 0 or timing_index >= lines.index(capture_records[0]):
+            raise RuntimeError("Native timing must be reported before capture records")
+        result["capture_records"] = capture_records
+    result["source_sha256"] = sources
     result["build"] = build
     result["binary_sha256"] = binary_hash
     result["command"] = command

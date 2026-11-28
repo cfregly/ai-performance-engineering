@@ -21,6 +21,7 @@
 #include <array>
 #include <cstdlib>
 #include <cstdint>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -71,6 +72,7 @@ struct Options {
     bool graph = false;
     bool cuda_aware_mpi_asserted = false;
     std::string json_out;
+    std::string dump_input;
     std::string dump_output;
 };
 
@@ -100,6 +102,7 @@ Options parse_options(int argc, char** argv) {
             else if (key == "--iterations") result.iterations = parse_int(value);
             else if (key == "--warmup") result.warmup = parse_int(value);
             else if (key == "--json-out") result.json_out = value;
+            else if (key == "--dump-input") result.dump_input = value;
             else if (key == "--dump-output") result.dump_output = value;
             else throw std::invalid_argument("Unknown option " + key);
         }
@@ -114,6 +117,12 @@ Options parse_options(int argc, char** argv) {
     }
     if (result.backend != "nccl" && (result.registered || result.graph)) {
         throw Unsupported("Registered buffers and CUDA graph replay require the NCCL backend");
+    }
+    if ((!result.dump_input.empty() &&
+         (result.dump_output.empty() || result.dump_input == result.dump_output ||
+          result.dump_input == result.json_out)) ||
+        (!result.json_out.empty() && result.json_out == result.dump_output)) {
+        throw std::invalid_argument("Input capture requires a separate output path and distinct artifact paths");
     }
     return result;
 }
@@ -453,6 +462,36 @@ double max_rank(double local) {
     return maximum;
 }
 
+std::size_t write_initial_fields(
+    const NativeJacobi& solver, const std::array<std::vector<float>, 2>& local_fields
+) {
+    std::vector<int> counts(solver.ranks), offsets(solver.ranks);
+    std::size_t elements_per_field = 0;
+    for (int rank = 0; rank < solver.ranks; ++rank) {
+        const auto domain = lab::decompose(solver.options.ny, solver.ranks, rank);
+        const auto count = (static_cast<std::size_t>(domain.rows) + 2) * solver.options.nx;
+        if (count > static_cast<std::size_t>(std::numeric_limits<int>::max()) - elements_per_field) {
+            throw std::invalid_argument("Input gathering exceeds MPI int count limits");
+        }
+        counts[rank] = static_cast<int>(count);
+        offsets[rank] = static_cast<int>(elements_per_field);
+        elements_per_field += count;
+    }
+    std::vector<float> fields;
+    if (solver.rank == 0) fields.resize(2 * elements_per_field);
+    for (int index = 0; index < 2; ++index) {
+        MPI_CHECK(MPI_Gatherv(local_fields[index].data(), counts[solver.rank], MPI_FLOAT,
+                              solver.rank == 0 ? fields.data() + index * elements_per_field : nullptr,
+                              counts.data(), offsets.data(), MPI_FLOAT, 0, MPI_COMM_WORLD));
+    }
+    if (solver.rank == 0) {
+        std::ofstream file(solver.options.dump_input, std::ios::binary);
+        file.write(reinterpret_cast<const char*>(fields.data()), fields.size() * sizeof(float));
+        if (!file) throw std::runtime_error("Cannot write complete input " + solver.options.dump_input);
+    }
+    return elements_per_field;
+}
+
 int main(int argc, char** argv) {
     MPI_Init(&argc, &argv);
     int rank = 0;
@@ -462,12 +501,12 @@ int main(int argc, char** argv) {
     MPI_Comm_set_errhandler(MPI_COMM_WORLD, MPI_ERRORS_RETURN);
     try {
         auto options = parse_options(argc, argv);
-        std::array<int, 9> configuration{options.nx, options.ny, options.iterations, options.warmup,
+        std::array<int, 11> configuration{options.nx, options.ny, options.iterations, options.warmup,
             options.backend == "mpi" ? 0 : (options.backend == "nccl" ? 1 : 2),
             options.schedule == "serialized" ? 0 : 1, options.registered, options.graph,
-            options.cuda_aware_mpi_asserted};
-        std::array<int, 9> minimum{};
-        std::array<int, 9> maximum{};
+            options.cuda_aware_mpi_asserted, !options.dump_input.empty(), !options.dump_output.empty()};
+        std::array<int, 11> minimum{};
+        std::array<int, 11> maximum{};
         MPI_CHECK(MPI_Allreduce(configuration.data(), minimum.data(), configuration.size(), MPI_INT, MPI_MIN, MPI_COMM_WORLD));
         MPI_CHECK(MPI_Allreduce(configuration.data(), maximum.data(), configuration.size(), MPI_INT, MPI_MAX, MPI_COMM_WORLD));
         if (minimum != maximum) throw std::invalid_argument("Every rank must use the same workload and communication options");
@@ -492,6 +531,15 @@ int main(int argc, char** argv) {
             solver.run(1, true);
             solver.reset();
             graph_warmup_ms = max_rank((MPI_Wtime() - graph_warmup_start) * 1000.0);
+        }
+        std::array<std::vector<float>, 2> initial_fields;
+        if (!options.dump_input.empty()) {
+            for (int index = 0; index < 2; ++index) {
+                auto& snapshot = initial_fields[index];
+                snapshot.resize(solver.initial.size());
+                CUDA_CHECK(cudaMemcpy(snapshot.data(), solver.fields[index],
+                                      snapshot.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            }
         }
         MPI_CHECK(MPI_Barrier(MPI_COMM_WORLD));
         const double start = MPI_Wtime();
@@ -519,6 +567,8 @@ int main(int argc, char** argv) {
         MPI_CHECK(MPI_Allreduce(&correct, &all_correct, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD));
         max_error = max_rank(max_error);
         const double verification_ms = max_rank((MPI_Wtime() - verification_start) * 1000.0);
+        const auto input_elements_per_field = options.dump_input.empty()
+            ? 0 : write_initial_fields(solver, initial_fields);
 
         if (!options.dump_output.empty()) {
             std::vector<int> counts(ranks);
@@ -614,6 +664,16 @@ int main(int argc, char** argv) {
             }
             std::cout << json.str() << '\n';
             if (all_correct) std::cout << "TIME_MS: " << steady_ms / options.iterations << '\n';
+            if (all_correct && input_elements_per_field) {
+                std::cout << "AISP_CAPTURE_V1 role=input name=initial_fields dtype=float32 shape=2,"
+                          << input_elements_per_field << " bytes=" << 2 * input_elements_per_field * sizeof(float)
+                          << " file=" << std::filesystem::path(options.dump_input).filename().string()
+                          << " phase=post_timing build=perf\n";
+                std::cout << "AISP_CAPTURE_V1 role=output name=final_mesh dtype=float32 shape="
+                          << options.ny << ',' << options.nx << " bytes=" << reference.size() * sizeof(float)
+                          << " file=" << std::filesystem::path(options.dump_output).filename().string()
+                          << " phase=post_timing build=perf\n";
+            }
         }
         MPI_CHECK(MPI_Finalize());
         return all_correct ? 0 : 1;
