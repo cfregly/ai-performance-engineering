@@ -38,6 +38,7 @@ from core.harness.benchmark_harness import (
     _terminate_process_group,
 )
 from core.harness.cuda_capabilities import pipeline_runtime_allowed
+from core.profiling import gpu_telemetry
 
 # Default regex for parsing VERIFY_CHECKSUM from stdout
 VERIFY_CHECKSUM_REGEX = r"VERIFY_CHECKSUM:\s*([0-9.eE+-]+)"
@@ -53,6 +54,30 @@ SUPPORTED_CAPABILITY_ARCH = {
     for capability, architecture in SM_MAP.items()
     if architecture in ARCH_SUFFIX
 }
+
+
+def _confirm_full_gpu_uuids(devices: list[dict]) -> list[dict]:
+    """Confirm native CUDA UUIDs identify full GPUs on the measuring host."""
+    # Bare CUDA UUIDs can belong to MIG compute instances. Preserve raw device
+    # identities when NVML cannot confirm the complete full-GPU assignment.
+    nvml = gpu_telemetry.pynvml
+    if not devices or nvml is None or any(device.get("single_node") is False for device in devices):
+        return devices
+    confirmed = []
+    try:
+        gpu_telemetry._ensure_nvml_initialized()
+        for device in devices:
+            uuid = f"GPU-{device['uuid']}"
+            handle = nvml.nvmlDeviceGetHandleByUUID(uuid)
+            observed_uuid = nvml.nvmlDeviceGetUUID(handle)
+            if isinstance(observed_uuid, bytes):
+                observed_uuid = observed_uuid.decode("utf-8")
+            if observed_uuid != uuid:
+                return devices
+            confirmed.append({**device, "uuid": uuid})
+    except (RuntimeError, UnicodeError, nvml.NVMLError):
+        return devices
+    return confirmed
 
 
 def _run_subprocess_capture(
@@ -712,6 +737,11 @@ class CudaBinaryBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 for field in ("binary_sha256", "run_args", "tensors")
             ):
                 raise RuntimeError("Native binary, inputs, or outputs changed across timed samples")
+            if (
+                previous is not None
+                and previous.get("transfer_cuda_devices") != receipt.get("transfer_cuda_devices")
+            ):
+                raise RuntimeError("Native CUDA transfer device identities changed across timed samples")
             self._native_sample_times_ms.append(result.time_ms)
             receipt["measured_times_ms"] = list(self._native_sample_times_ms)
             self._last_result = result
@@ -746,12 +776,26 @@ class CudaBinaryBenchmark(VerificationPayloadMixin, BaseBenchmark):
             return dict(self._captured_inputs)
         return {"placeholder": torch.zeros(1, dtype=torch.float32)}
 
+    def get_story_metadata(self) -> Optional[dict]:
+        metadata = super().get_story_metadata() or {}
+        receipt = getattr(self, "_native_capture_receipt", None)
+        if receipt is not None and receipt.get("measured_times_ms"):
+            devices = receipt.get("transfer_cuda_devices")
+            if isinstance(devices, list):
+                metadata["transfer_cuda_devices"] = _confirm_full_gpu_uuids(devices)
+        return metadata or None
+
     def get_native_capture_receipt(self) -> Optional[dict[str, object]]:
         """Return custody metadata for the most recent full-tensor capture."""
         receipt = getattr(self, "_subprocess_native_capture_receipt", None)
         if receipt is None:
             receipt = getattr(self, "_native_capture_receipt", None)
-        return dict(receipt) if receipt is not None else None
+        if receipt is None:
+            return None
+        public_receipt = dict(receipt)
+        # Hardware identities travel in story metadata for the raw run only.
+        public_receipt.pop("transfer_cuda_devices", None)
+        return public_receipt
     
     def get_config(self) -> BenchmarkConfig:
         """Configure harness to use CPU timers (subprocess measures wall time)."""

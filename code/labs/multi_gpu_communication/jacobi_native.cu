@@ -19,9 +19,11 @@
 #endif
 #endif
 
+#include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -52,6 +54,16 @@ void mpi_check(int status, const char* operation) {
     }
 }
 #define MPI_CHECK(call) mpi_check((call), #call)
+
+std::string format_cuda_uuid(const unsigned char* bytes) {
+    std::ostringstream formatted;
+    formatted << std::hex << std::setfill('0');
+    for (int index = 0; index < 16; ++index) {
+        if (index == 4 || index == 6 || index == 8 || index == 10) formatted << '-';
+        formatted << std::setw(2) << static_cast<unsigned>(bytes[index]);
+    }
+    return formatted.str();
+}
 
 #ifdef AISP_HAVE_NCCL
 void nccl_check(ncclResult_t status, const char* operation) {
@@ -174,6 +186,8 @@ struct NativeJacobi {
     int rank = 0;
     int ranks = 0;
     int device = 0;
+    int node_local_ranks = 0;
+    cudaUUID_t setup_device_uuid{};
     int nccl_version = 0;
     int cuda_runtime_version = 0;
     int cuda_driver_version = 0;
@@ -182,7 +196,6 @@ struct NativeJacobi {
     int nvshmem_patch = 0;
     int openshmem_major = 0;
     int openshmem_minor = 0;
-    std::string device_name;
     std::array<float*, 2> fields{nullptr, nullptr};
     std::array<void*, 2> registration{nullptr, nullptr};
     cudaStream_t compute = nullptr;
@@ -204,6 +217,24 @@ struct NativeJacobi {
     explicit NativeJacobi(Options config, int world_rank, int world_size)
         : options(std::move(config)), domain(lab::decompose(options.ny, world_size, world_rank)),
           rank(world_rank), ranks(world_size) {}
+
+    void require_selected_device() const {
+        int active = -1;
+        CUDA_CHECK(cudaGetDevice(&active));
+        if (active != device) {
+            throw std::runtime_error("Jacobi active CUDA device differs from the rank's selected device");
+        }
+    }
+
+    cudaDeviceProp measured_device_properties() const {
+        require_selected_device();
+        cudaDeviceProp properties{};
+        CUDA_CHECK(cudaGetDeviceProperties(&properties, device));
+        if (std::memcmp(properties.uuid.bytes, setup_device_uuid.bytes, sizeof(setup_device_uuid.bytes)) != 0) {
+            throw std::runtime_error("Jacobi CUDA device identity changed after rank setup");
+        }
+        return properties;
+    }
 
     void setup() {
         NVTX_RANGE("setup:jacobi");
@@ -229,6 +260,7 @@ struct NativeJacobi {
         int local_size = 0;
         MPI_CHECK(MPI_Comm_rank(local, &local_rank));
         MPI_CHECK(MPI_Comm_size(local, &local_size));
+        node_local_ranks = local_size;
         int device_count = 0;
         const auto count_status = cudaGetDeviceCount(&device_count);
         if (count_status != cudaSuccess || device_count == 0) throw Unsupported("No usable CUDA device is visible");
@@ -239,7 +271,7 @@ struct NativeJacobi {
         CUDA_CHECK(cudaSetDevice(device));
         cudaDeviceProp properties{};
         CUDA_CHECK(cudaGetDeviceProperties(&properties, device));
-        device_name = properties.name;
+        setup_device_uuid = properties.uuid;
         // Validate physical assignment even when every process sees ordinal zero.
         std::vector<unsigned char> uuids(static_cast<std::size_t>(local_size) * sizeof(properties.uuid));
         MPI_CHECK(MPI_Allgather(&properties.uuid, sizeof(properties.uuid), MPI_BYTE,
@@ -297,6 +329,7 @@ struct NativeJacobi {
             nvshmemx_vendor_get_version_info(&nvshmem_major, &nvshmem_minor, &nvshmem_patch);
         }
 #endif
+        require_selected_device();
         const std::size_t elements = static_cast<std::size_t>(domain.rows + 2) * options.nx;
         const int allocation_rows = options.backend == "nvshmem" ? lab::decompose(options.ny, ranks, 0).rows : domain.rows;
         const std::size_t bytes = static_cast<std::size_t>(allocation_rows + 2) * options.nx * sizeof(float);
@@ -582,6 +615,7 @@ int main(int argc, char** argv) {
                                       snapshot.size() * sizeof(float), cudaMemcpyDeviceToHost));
             }
         }
+        const auto measured_device = solver.measured_device_properties();
         MPI_CHECK(MPI_Barrier(MPI_COMM_WORLD));
         const double start = MPI_Wtime();
         { NVTX_RANGE("compute_graph:jacobi_steady_state"); solver.run(options.iterations, options.graph); }
@@ -636,9 +670,18 @@ int main(int argc, char** argv) {
                 write_field_artifacts("output", "final_mesh", shape, output, options.dump_output);
             }
         }
-        std::array<double, 2> mapping{static_cast<double>(solver.domain.rows), static_cast<double>(solver.device)};
-        std::vector<double> mappings(static_cast<std::size_t>(ranks) * 2);
-        MPI_CHECK(MPI_Gather(mapping.data(), 2, MPI_DOUBLE, mappings.data(), 2, MPI_DOUBLE, 0, MPI_COMM_WORLD));
+        const std::array<int, 3> mapping{solver.domain.rows, solver.device, solver.node_local_ranks};
+        std::vector<int> mappings(static_cast<std::size_t>(ranks) * mapping.size());
+        constexpr int uuid_bytes = sizeof(measured_device.uuid.bytes);
+        constexpr int model_bytes = sizeof(measured_device.name);
+        std::vector<unsigned char> device_uuids(static_cast<std::size_t>(ranks) * uuid_bytes);
+        std::vector<char> device_models(static_cast<std::size_t>(ranks) * model_bytes);
+        MPI_CHECK(MPI_Gather(mapping.data(), mapping.size(), MPI_INT,
+                             mappings.data(), mapping.size(), MPI_INT, 0, MPI_COMM_WORLD));
+        MPI_CHECK(MPI_Gather(measured_device.uuid.bytes, uuid_bytes, MPI_BYTE,
+                             device_uuids.data(), uuid_bytes, MPI_BYTE, 0, MPI_COMM_WORLD));
+        MPI_CHECK(MPI_Gather(measured_device.name, model_bytes, MPI_CHAR,
+                             device_models.data(), model_bytes, MPI_CHAR, 0, MPI_COMM_WORLD));
         const double cleanup_start = MPI_Wtime();
         solver.cleanup();
         const double cleanup_ms = max_rank((MPI_Wtime() - cleanup_start) * 1000.0);
@@ -674,7 +717,7 @@ int main(int argc, char** argv) {
                  << ",\"checked_halo_elements\":" << static_cast<std::uint64_t>(2) * ranks * options.nx
                  << ",\"cuda_runtime_version\":" << solver.cuda_runtime_version
                  << ",\"cuda_driver_version\":" << solver.cuda_driver_version
-                 << ",\"nccl_version\":" << solver.nccl_version << ",\"device_name\":" << json_quote(solver.device_name)
+                 << ",\"nccl_version\":" << solver.nccl_version << ",\"device_name\":" << json_quote(measured_device.name)
                  << ",\"mpi_version\":" << json_quote(std::to_string(mpi_major) + "." + std::to_string(mpi_minor))
                  << ",\"mpi_library\":" << json_quote(std::string(mpi_library, mpi_library_length))
                  << ",\"nvshmem_version\":" << (options.backend == "nvshmem" ?
@@ -695,8 +738,14 @@ int main(int argc, char** argv) {
                  << ",\"rank_mapping\":[";
             for (int peer = 0; peer < ranks; ++peer) {
                 if (peer) json << ',';
-                json << "{\"rank\":" << peer << ",\"owned_rows\":" << int(mappings[peer * 2])
-                     << ",\"device_ordinal\":" << int(mappings[peer * 2 + 1]) << '}';
+                const std::size_t offset = static_cast<std::size_t>(peer);
+                const auto* model = device_models.data() + offset * model_bytes;
+                const std::string model_name(model, std::find(model, model + model_bytes, '\0'));
+                json << "{\"rank\":" << peer << ",\"owned_rows\":" << mappings[offset * mapping.size()]
+                     << ",\"device_ordinal\":" << mappings[offset * mapping.size() + 1]
+                     << ",\"shared_group_size\":" << mappings[offset * mapping.size() + 2]
+                     << ",\"device_uuid\":" << json_quote(format_cuda_uuid(device_uuids.data() + offset * uuid_bytes))
+                     << ",\"device_model\":" << json_quote(model_name) << '}';
             }
             json << "]}";
             if (!options.json_out.empty()) {

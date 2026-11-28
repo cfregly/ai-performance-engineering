@@ -11,6 +11,8 @@ CUDA_SOURCES := $(wildcard *.cu)
 BASE_TARGETS := $(CUDA_SOURCES:.cu=)
 TARGETS := $(addsuffix $(SUFFIX), $(BASE_TARGETS))
 VERIFY_TARGETS := $(addsuffix _verify$(SUFFIX), $(BASE_TARGETS))
+MULTIGPU_TRANSFER_TARGETS := $(addsuffix $(SUFFIX),baseline_memory_transfer_multigpu optimized_memory_transfer_multigpu)
+MULTIGPU_TRANSFER_VERIFY_TARGETS := $(addsuffix _verify$(SUFFIX),baseline_memory_transfer_multigpu optimized_memory_transfer_multigpu)
 
 .PHONY: all clean compare profile-hta profile-perf profile-all b200 gb10 b300 gb300
 
@@ -26,6 +28,8 @@ all: $(TARGETS)
 # Verify-mode pattern rule (adds -DVERIFY=1)
 %_verify$(SUFFIX): %.cu $(CUDA_NVTX_DEPS)
 	$(NVCC) $(NVCC_FLAGS) -DVERIFY=1 -o $@ $< $(CUDA_NVTX_LDFLAGS)
+
+$(MULTIGPU_TRANSFER_TARGETS) $(MULTIGPU_TRANSFER_VERIFY_TARGETS): memory_transfer_device_receipt.cuh ../core/common/headers/cuda_capture.cuh
 
 compare: clean
 	@set -e; for arch in $(ARCH_LIST); do \

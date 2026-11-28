@@ -8,6 +8,7 @@ import json
 import math
 import os
 from pathlib import Path
+from uuid import UUID
 import shutil
 import subprocess
 from typing import Any
@@ -139,12 +140,51 @@ def validate_result(result: dict[str, Any], workload: NativeWorkload) -> None:
     if result["max_abs_error"] > 2e-6:
         raise RuntimeError("Native complete-output error exceeds the declared tolerance")
     mapping = result.get("rank_mapping")
-    if not isinstance(mapping, list) or len(mapping) != workload.ranks:
+    if not isinstance(mapping, list) or len(mapping) != workload.ranks or any(not isinstance(row, dict) for row in mapping):
         raise RuntimeError("Native result is missing rank coverage")
     if {row.get("rank") for row in mapping} != set(range(workload.ranks)):
         raise RuntimeError("Native result has incomplete or duplicate ranks")
     if sum(row.get("owned_rows", 0) for row in mapping) != workload.ny - 2:
         raise RuntimeError("Native rank decomposition does not cover the mesh")
+    read_rank_device_roster(mapping)
+
+
+def read_rank_device_roster(mapping: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Read actual rank-local CUDA identities while accepting older rank mappings."""
+    fields = {"device_uuid", "device_model", "shared_group_size"}
+    if not any(fields & row.keys() for row in mapping):
+        return []
+
+    ranks = len(mapping)
+    devices = {}
+    for row in mapping:
+        rank = row.get("rank")
+        ordinal = row.get("device_ordinal")
+        uuid = row.get("device_uuid")
+        model = row.get("device_model")
+        group_size = row.get("shared_group_size")
+        if (
+            type(rank) is not int or not 0 <= rank < ranks or rank in devices
+            or type(ordinal) is not int or ordinal < 0
+            or not isinstance(uuid, str)
+            or not isinstance(model, str) or not model.strip() or not model.isprintable()
+            or type(group_size) is not int or not 1 <= group_size <= ranks
+        ):
+            raise RuntimeError("Native Jacobi result has incomplete rank device identities")
+        try:
+            parsed = UUID(uuid)
+        except ValueError as exc:
+            raise RuntimeError("Native Jacobi result has an invalid rank device UUID") from exc
+        if not parsed.int or str(parsed) != uuid:
+            raise RuntimeError("Native Jacobi result has an invalid rank device UUID")
+        devices[rank] = {
+            "rank": rank, "ordinal": ordinal, "uuid": uuid, "model": model.strip(),
+            "shared_group_size": group_size,
+        }
+    if len({device["uuid"] for device in devices.values()}) != ranks:
+        raise RuntimeError("Native Jacobi result assigns one CUDA device UUID to multiple ranks")
+    single_node = all(device["shared_group_size"] == ranks for device in devices.values())
+    return [{**devices[rank], "single_node": single_node} for rank in range(ranks)]
 
 
 def _capture_records_with_timing(stdout: str, time_per_iteration_ms: float) -> list[str]:

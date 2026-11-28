@@ -27,6 +27,7 @@ from labs.multi_gpu_communication.native_common import (
     NativeUnavailable,
     NativeWorkload,
     invoke_native,
+    read_rank_device_roster,
     require_unprofiled_native_config,
 )
 
@@ -153,6 +154,8 @@ class NativeJacobiBenchmark(CudaBinaryBenchmark):
                 self.workload, self.get_verify_inputs()["initial_fields"],
                 self._captured_outputs["final_mesh"],
             )
+            assert self._native_capture_receipt is not None
+            self._native_capture_receipt["transfer_cuda_devices"] = read_rank_device_roster(result["rank_mapping"])
         self._native_result = result
         return BinaryRunResult(time_ms=result["time_per_iteration_ms"], raw_stdout="", raw_stderr="")
 

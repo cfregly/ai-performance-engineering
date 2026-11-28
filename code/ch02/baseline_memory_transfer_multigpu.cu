@@ -12,6 +12,7 @@
 
 #include "../core/common/headers/cuda_capture.cuh"
 #include "../core/common/nvtx_utils.cuh"
+#include "memory_transfer_device_receipt.cuh"
 
 #define CUDA_CHECK(call)                                                       \
   do {                                                                         \
@@ -144,6 +145,13 @@ int main(int argc, char **argv) {
   CUDA_CHECK(cudaDeviceSynchronize());
   std::memset(h_buffer, 0xff, bytes);
 
+  const bool capture = aisp_capture::enabled();
+  transfer_capture::DeviceIdentity source_identity, destination_identity;
+  if (capture) {
+    CUDA_CHECK(transfer_capture::observe(d_src, src_device, source_identity));
+    CUDA_CHECK(transfer_capture::observe(d_dst, dst_device, destination_identity));
+  }
+
   const auto start = std::chrono::high_resolution_clock::now();
   for (int iter = 0; iter < kIterations; ++iter) {
     NVTX_RANGE("transfer_sync:h2d");
@@ -164,7 +172,9 @@ int main(int argc, char **argv) {
   std::printf("TIME_MS: %.9f\n", avg_ms);
 
   std::printf("AISP_TIMED_REPEATS: %d\n", kIterations);
-  if (aisp_capture::enabled()) {
+  if (capture) {
+    transfer_capture::emit("source", source_identity);
+    transfer_capture::emit("destination", destination_identity);
     const std::string shape = std::to_string(kElementCount);
     std::vector<float> input(kElementCount);
     CUDA_CHECK(cudaSetDevice(src_device));

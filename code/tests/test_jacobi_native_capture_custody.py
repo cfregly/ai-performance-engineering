@@ -23,6 +23,8 @@ from core.benchmark.verify_runner import (
     VerifyRunner,
     _OutputToleranceSnapshot,
 )
+from core.harness.run_benchmarks import _verified_transfer_cohort
+from core.profiling import gpu_telemetry
 from labs.multi_gpu_communication import native_benchmark
 from labs.multi_gpu_communication import native_common
 from labs.multi_gpu_communication.native_benchmark import NativeJacobiBenchmark
@@ -289,8 +291,9 @@ def test_invoke_native_preserves_named_dumps_and_owns_helper_capture_directory(
     not CXX_COMMAND or shutil.which(CXX_COMMAND[0]) is None,
     reason="C++ compiler is required",
 )
+@pytest.mark.parametrize("assignment", ["legacy", "single_node", "rank_swap", "multi_node"])
 def test_measured_wrapper_uses_one_native_capture_path(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, assignment: str,
 ) -> None:
     benchmark = NativeJacobiBenchmark(overlapped=False)
     benchmark.apply_target_overrides(
@@ -299,6 +302,20 @@ def test_measured_wrapper_uses_one_native_capture_path(
     source = (LAB_ROOT / "jacobi_native.cu").read_text(encoding="utf-8")
     writer_start = source.index("void write_field_artifacts(")
     writer_end = source.index("std::size_t write_initial_fields(", writer_start)
+    fixture = _fixture_result(benchmark.workload)
+    if assignment != "legacy":
+        for row in fixture["rank_mapping"]:
+            identifier = row["rank"] + 1
+            row.update(
+                device_ordinal=0,
+                device_uuid=f"00000000-0000-0000-0000-0000000000{identifier:02d}",
+                device_model="NVIDIA B200",
+                shared_group_size=1 if assignment == "multi_node" else 2,
+            )
+    next_fixture = json.loads(json.dumps(fixture))
+    if assignment == "rank_swap":
+        first, second = next_fixture["rank_mapping"]
+        first["device_uuid"], second["device_uuid"] = second["device_uuid"], first["device_uuid"]
     # Compile the production host writer without the CUDA and MPI kernels.
     driver = tmp_path / "capture_driver.cpp"
     driver.write_text(
@@ -327,9 +344,13 @@ int main(int argc, char** argv) {
     const std::vector<float> output{4, 3.5f, 8, 2, 4.5f, 6, 4, 3.5f, 8, 2, 4.5f, 6};
     write_field_artifacts("input", "initial_fields", "2,18", input, dump_input);
     write_field_artifacts("output", "final_mesh", "4,3", output, dump_output);
-    std::ofstream(result_path) << R"result("""
-        + json.dumps(_fixture_result(benchmark.workload))
-        + """)result";
+    const auto sample = std::filesystem::path(result_path).parent_path().filename();
+    std::ofstream(result_path) << (sample == "sample_2" ? R"result("""
+        + json.dumps(next_fixture)
+        + """
+)result" : R"result("""
+        + json.dumps(fixture)
+        + """)result");
     std::puts("TIME_MS: 1.0");
     if (aisp_capture::enabled()) {
         assert(aisp_capture::emit_tensor_record("input", "initial_fields", "float32", "2,18", 144));
@@ -351,9 +372,23 @@ int main(int argc, char** argv) {
     monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
     benchmark._directory = tmp_path
     benchmark.exec_path = binary
+    lookups = []
 
-    measured = benchmark._run_once(capture_provenance="measured_invocation")
+    def nvml_lookup(uuid):
+        lookups.append(uuid)
+        return uuid
 
+    monkeypatch.setattr(gpu_telemetry, "pynvml", SimpleNamespace(
+        NVMLError=RuntimeError, nvmlDeviceGetHandleByUUID=nvml_lookup, nvmlDeviceGetUUID=lambda handle: handle,
+    ))
+    monkeypatch.setattr(gpu_telemetry, "_ensure_nvml_initialized", lambda: None)
+
+    benchmark.prepare_timed_iteration()
+    benchmark.benchmark_fn()
+    benchmark.capture_verification_payload()
+    measured = benchmark._last_result
+
+    assert measured is not None
     assert measured.time_ms == 1.0
     capture = tmp_path / "sample_1"
     result = json.loads((capture / "result.json").read_text())
@@ -391,6 +426,37 @@ int main(int argc, char** argv) {
     assert named["capture_records"] == result["capture_records"]
     assert (named_dir / "input_initial_fields.bin").read_bytes() == initial.numpy().tobytes()
     assert (named_dir / "output_final_mesh.bin").read_bytes() == expected.numpy().tobytes()
+
+    devices = benchmark.get_story_metadata()["transfer_cuda_devices"]
+    if assignment == "legacy":
+        assert devices == []
+        assert lookups == []
+    elif assignment == "multi_node":
+        assert all(not device["single_node"] for device in devices)
+        assert lookups == []
+        cohort, error = _verified_transfer_cohort({"baseline_transfer_cuda_devices": devices}, [])
+        assert cohort is None and "one node" in error
+    else:
+        assert lookups == [device["uuid"] for device in devices]
+        assert [(device["rank"], device["ordinal"]) for device in devices] == [(0, 0), (1, 0)]
+        assert "transfer_cuda_devices" not in benchmark.get_native_capture_receipt()
+        baseline = {"baseline_transfer_cuda_devices": devices}
+        cohort, error = _verified_transfer_cohort(baseline, [{"transfer_cuda_devices": devices[::-1]}])
+        assert (cohort, error) == ("2x_b200", None)
+        swapped = [
+            {**left, "uuid": right["uuid"]} for left, right in zip(devices, reversed(devices), strict=True)
+        ]
+        cohort, error = _verified_transfer_cohort(baseline, [{"transfer_cuda_devices": swapped}])
+        assert cohort is None and "same CUDA device identities" in error
+
+    benchmark.prepare_timed_iteration()
+    if assignment == "rank_swap":
+        with pytest.raises(RuntimeError, match="device identities changed across timed samples"):
+            benchmark.benchmark_fn()
+        assert benchmark.get_native_capture_receipt() is None
+    else:
+        benchmark.benchmark_fn()
+        assert benchmark.get_native_capture_receipt()["measured_times_ms"] == [1.0, 1.0]
 
 
 @pytest.mark.parametrize(
@@ -557,3 +623,32 @@ def test_jacobi_source_keeps_named_dumps_and_uses_common_capture_records() -> No
     assert source.index('std::cout << "TIME_MS: "') < source.index(
         "aisp_capture::emit_tensor_record("
     )
+
+
+def test_jacobi_binds_rank_devices_before_timing_and_gathers_afterwards() -> None:
+    source = (LAB_ROOT / "jacobi_native.cu").read_text(encoding="utf-8")
+    assert source.index("nvshmemx_init_attr(") < source.index("        require_selected_device();\n        const std::size_t elements")
+    assert source.index("solver.measured_device_properties()") < source.index('NVTX_RANGE("compute_graph:jacobi_steady_state")')
+    assert source.index("const double steady_ms") < source.index("MPI_Gather(measured_device.uuid.bytes")
+    assert source.index("const double steady_ms") < source.index("MPI_Gather(measured_device.name")
+
+
+@pytest.mark.parametrize("fault", ["missing_model", "duplicate_uuid", "bad_group_size"])
+def test_jacobi_rejects_incomplete_rank_device_records(fault: str) -> None:
+    records = [
+        {
+            "rank": rank, "device_ordinal": 0, "device_model": "NVIDIA B200",
+            "device_uuid": f"00000000-0000-0000-0000-0000000000{rank + 1:02d}",
+            "shared_group_size": 2,
+        }
+        for rank in range(2)
+    ]
+    if fault == "missing_model":
+        del records[1]["device_model"]
+    elif fault == "duplicate_uuid":
+        records[1]["device_uuid"] = records[0]["device_uuid"]
+    else:
+        records[1]["shared_group_size"] = 3
+
+    with pytest.raises(RuntimeError, match="incomplete rank device identities|multiple ranks"):
+        native_common.read_rank_device_roster(records)

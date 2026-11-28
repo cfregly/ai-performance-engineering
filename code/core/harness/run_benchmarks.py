@@ -522,7 +522,7 @@ def _append_benchmark_result(
     benchmark_results.append(result_entry)
 
 
-def _transfer_device_set(receipt: object) -> Optional[set[tuple[int, str, str]]]:
+def _transfer_device_set(receipt: object) -> Optional[set[tuple[Optional[int], int, str, str]]]:
     if not isinstance(receipt, list) or len(receipt) < 2:
         return None
     devices = set()
@@ -530,6 +530,7 @@ def _transfer_device_set(receipt: object) -> Optional[set[tuple[int, str, str]]]
         if not isinstance(device, dict):
             return None
         ordinal, uuid, model = (device.get(key) for key in ("ordinal", "uuid", "model"))
+        rank = device.get("rank")
         if (
             type(ordinal) is not int or ordinal < 0
             or not isinstance(uuid, str)
@@ -537,10 +538,20 @@ def _transfer_device_set(receipt: object) -> Optional[set[tuple[int, str, str]]]
             or not isinstance(model, str) or not model.strip()
         ):
             return None
-        devices.add((ordinal, uuid, model.strip()))
-    if len({ordinal for ordinal, _, _ in devices}) != len(receipt):
+        if "rank" in device and (
+            type(rank) is not int or not 0 <= rank < len(receipt)
+            or device.get("single_node") is not True
+            or device.get("shared_group_size") != len(receipt)
+        ):
+            return None
+        devices.add((rank, ordinal, uuid, model.strip()))
+    ranks = {rank for rank, _, _, _ in devices}
+    if ranks == {None}:
+        if len({ordinal for _, ordinal, _, _ in devices}) != len(receipt):
+            return None
+    elif ranks != set(range(len(receipt))):
         return None
-    if len({uuid for _, uuid, _ in devices}) != len(receipt):
+    if len({uuid for _, _, uuid, _ in devices}) != len(receipt):
         return None
     return devices
 
@@ -548,10 +559,15 @@ def _transfer_device_set(receipt: object) -> Optional[set[tuple[int, str, str]]]
 def _verified_transfer_cohort(
     result: Dict[str, Any], admitted: List[Dict[str, Any]],
 ) -> tuple[Optional[str], Optional[str]]:
-    baseline = _transfer_device_set(result.get("baseline_transfer_cuda_devices"))
+    raw_baseline = result.get("baseline_transfer_cuda_devices")
+    if isinstance(raw_baseline, list) and any(
+        isinstance(device, dict) and device.get("single_node") is False for device in raw_baseline
+    ):
+        return None, "Jacobi hardware attribution requires all measured ranks to share one node"
+    baseline = _transfer_device_set(raw_baseline)
     if baseline is None:
         return None, "The baseline transfer capture lacks complete CUDA device identities"
-    models = {model for _, _, model in baseline}
+    models = {model for _, _, _, model in baseline}
     if len(models) != 1:
         return None, "The measured transfer devices have different GPU models"
     if not admitted:
@@ -568,7 +584,7 @@ def _verified_transfer_cohort(
 
 
 def _bind_verified_transfer_hardware(result: Dict[str, Any]) -> None:
-    """Attribute the verified Python transfers to their captured device sets."""
+    """Attribute verified transfers to their captured device assignments."""
     if "baseline_transfer_cuda_devices" not in result or result.get("status") != "succeeded":
         return
     result["hardware_key"] = None

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
+from typing import Literal
+from uuid import UUID
 
 import torch
 
@@ -17,6 +20,44 @@ TRANSFER_ELEMENTS = 100 * 1024 * 1024
 TRANSFER_BYTES = TRANSFER_ELEMENTS * 4
 TRANSFER_INNER_ITERATIONS = 100
 TRANSFER_PATTERN_PERIOD = 4093
+_TRANSFER_ORDINALS = {"source": 0, "destination": 1}
+_DEVICE_RECORD = re.compile(
+    r"AISP_TRANSFER_DEVICE_V1 role=(source|destination) ordinal=([01]) "
+    r"uuid=([0-9a-f-]{36}) model_hex=([0-9a-f]+)"
+)
+
+
+def _read_transfer_cuda_devices(stdout: str) -> list[dict[str, str | int]]:
+    """Read the device metadata from this invocation's capture output."""
+    lines = stdout.splitlines()
+    markers = [(index, line) for index, line in enumerate(lines) if line.startswith("AISP_TRANSFER_DEVICE_V1")]
+    if not markers:
+        return []
+
+    timing_lines = [index for index, line in enumerate(lines) if line.startswith("TIME_MS: ")]
+    if len(timing_lines) != 1 or timing_lines[0] >= markers[0][0]:
+        raise RuntimeError("Native timing must be reported before transfer device records")
+
+    devices = {}
+    for _, line in markers:
+        match = _DEVICE_RECORD.fullmatch(line)
+        if match is None:
+            raise RuntimeError("Malformed native transfer device record")
+        role, ordinal, value, model_hex = match.groups()
+        if role in devices or int(ordinal) != _TRANSFER_ORDINALS[role]:
+            raise RuntimeError("Native transfer device records repeat or change an allocation's role")
+        try:
+            uuid = UUID(value)
+            model = bytes.fromhex(model_hex).decode("utf-8").strip()
+        except ValueError as exc:
+            raise RuntimeError("Malformed UUID or model in native transfer device record") from exc
+        if uuid.int == 0 or str(uuid) != value or not model or not model.isprintable():
+            raise RuntimeError("Invalid UUID or model in native transfer device record")
+        devices[role] = {"role": role, "ordinal": int(ordinal), "uuid": value, "model": model}
+
+    if devices.keys() != _TRANSFER_ORDINALS.keys() or len({device["uuid"] for device in devices.values()}) != 2:
+        raise RuntimeError("Native transfer device receipt requires two distinct devices")
+    return [devices[role] for role in _TRANSFER_ORDINALS]
 
 
 def load_complete_transfer_output(path: Path, *, expected_elements: int) -> torch.Tensor:
@@ -89,7 +130,7 @@ class MemoryTransferMultiGPUBenchmark(CudaBinaryBenchmark):
                 outputs=(NativeTensorCaptureSpec("destination", "float32", (TRANSFER_ELEMENTS,)),),
             ),
             workload_params={
-                "device_count": int(torch.cuda.device_count()) if torch.cuda.is_available() else 0,
+                "device_count": len(_TRANSFER_ORDINALS),
                 "elements": TRANSFER_ELEMENTS,
                 "bytes": TRANSFER_BYTES,
                 "timed_iterations": TRANSFER_INNER_ITERATIONS,
@@ -98,6 +139,23 @@ class MemoryTransferMultiGPUBenchmark(CudaBinaryBenchmark):
             },
         )
         self.register_workload_metadata(bytes_per_iteration=float(TRANSFER_BYTES))
+
+    def _load_native_capture(
+        self,
+        *,
+        capture_dir: Path,
+        stdout: str,
+        provenance: Literal["measured_invocation", "fresh_replay"],
+        binary_sha256: str,
+        time_ms: float,
+    ) -> None:
+        devices = _read_transfer_cuda_devices(stdout)
+        super()._load_native_capture(
+            capture_dir=capture_dir, stdout=stdout, provenance=provenance,
+            binary_sha256=binary_sha256, time_ms=time_ms,
+        )
+        assert self._native_capture_receipt is not None
+        self._native_capture_receipt["transfer_cuda_devices"] = devices
 
     def capture_verification_payload(self) -> None:
         super().capture_verification_payload()
