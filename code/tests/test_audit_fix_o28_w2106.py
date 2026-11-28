@@ -99,7 +99,12 @@ def test_padded_a_tile_stores_hit_every_bank_once_per_warp() -> None:
 
 
 def test_verify_build_checks_every_output_and_fails_on_mismatch() -> None:
-    verify = _source().split("#ifdef VERIFY", 2)[2].split("#endif", 1)[0]
+    source = _source()
+    assert "constexpr bool verify_requested = true;" in source
+    assert "if (capture_requested || verify_requested)" in source
+    start = source.index("// A checksum cannot see outputs that land in the wrong place")
+    end = source.index("#endif", source.index("VERIFY_PRINT_CHECKSUM", start))
+    verify = source[start:end]
     assert "matmul_reference<<<grid_ref, block_ref>>>(d_A, d_B, d_ref, N);" in verify
     assert "for (int i = 0; i < N * N; ++i)" in verify
     assert "if (!(err <= 1e-5 * fmax(1.0, fabs(expected))))" in verify

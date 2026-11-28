@@ -86,7 +86,7 @@ def test_compiled_decode_is_labeled_torch_compile_not_eager(monkeypatch, compile
 
     torch.testing.assert_close(actual, expected)
     assert engine.get_compile_diagnostics()["status"] == "runtime_observed"
-    assert engine.decode_execution_mode == "torch_compile"
+    assert engine.decode_execution_mode == "torch_compile_device_position"
 
 
 def _tiny_incremental_benchmark():

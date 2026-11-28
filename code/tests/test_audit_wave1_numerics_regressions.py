@@ -248,14 +248,16 @@ def test_group_payload_covers_fused_requests_not_only_return_value():
     from labs.nvfp4_group_gemm.nvfp4_group_gemm_common import GroupGemmCase, NVFP4GroupGemmBenchmark
     inputs = [_group_fixture(), _group_fixture()]
     expected = [reference_group_gemm(data, write_output=False)[0] for data in inputs]
-    for data in inputs:
-        reference_group_gemm(data)
+    measured_outputs = [reference_group_gemm(data) for data in inputs]
     bench = NVFP4GroupGemmBenchmark(case=GroupGemmCase("cpu_fixture", (2,), (3,), (32,), 1, 17),
         custom_kernel=reference_group_gemm, inputs_per_iteration=2, capture_iter_graph=False)
     bench._canonical_data = inputs
     bench.data_list = [inputs[0]]  # Fused wrapper's compressed Python call list.
-    bench._last_output = [inputs[0][0][0][2]]
+    bench._last_output = measured_outputs[0]
     bench._reference_outputs = expected
+    live_a0 = inputs[0][0][0][0].view(torch.uint8)
+    bench._live_a0 = live_a0
+    bench._reference_a0 = live_a0.clone()
     bench._verify_output = torch.empty(12, dtype=torch.float16)
     bench.capture_verification_payload()
     torch.testing.assert_close(bench.get_verify_output(), torch.cat([r.reshape(-1) for r in expected]))
