@@ -97,11 +97,11 @@ int main() {
     
     float time_total;
     cudaEventElapsedTime(&time_total, start, stop);
-    float time_avg = time_total / iterations;
+    float avg_ms = time_total / iterations;
     
-    printf("Naive L2 norm (4 kernels, baseline): %.3f ms\n", time_avg);
+    printf("Naive L2 norm (4 kernels, baseline): %.3f ms\n", avg_ms);
 
-    std::printf("TIME_MS: %.9f\n", time_avg);
+    std::printf("TIME_MS: %.9f\n", avg_ms);
     std::printf("AISP_TIMED_REPEATS: %d\n", iterations);
     if (aisp_capture::enabled()) {
         const std::string shape = std::to_string(N);

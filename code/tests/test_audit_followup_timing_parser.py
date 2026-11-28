@@ -6,8 +6,8 @@ that was not a number. That value can belong to a kernel the wrapper does not
 declare. The parser now raises ValueError instead.
 
 Because a mismatch now fails the run, one test audits every wrapper under
-code/ that passes time_regex. It renders the stdout printf calls of the
-wrapper's CUDA source and checks that exactly one printed line matches, that
+code/ that passes time_regex. It renders the stdout timing lines from the
+wrapper's CUDA source and its local includes. It checks that exactly one printed line matches, that
 the regex captures the whole printed number, and that the number is a
 millisecond variable. These checks read source text, so a printf inside a
 loop or behind a runtime branch still needs the B200 run to confirm.
@@ -282,19 +282,61 @@ def _audit_value(index: int, conversion: str) -> object:
 
 
 _NUMBER_TOKEN = re.compile(r"[-+]?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][-+]?\d+)?")
+_LOCAL_INCLUDE = re.compile(r'(?m)^\s*#\s*include\s*"([^"\n]+)"')
+_COUT_VALUE = re.compile(
+    r'\bstd::cout\s*<<\s*("(?:(?:[^"\\]|\\.))*")\s*'
+    r'<<\s*([\w.]+)\s*<<\s*("(?:(?:[^"\\]|\\.))*"|std::endl)'
+    r'(\s*<<\s*std::endl)?\s*;'
+)
+
+
+def _translation_unit_sources(path: Path) -> list[str]:
+    """Read the main source and the local files it includes."""
+    root = CODE_ROOT if path.resolve().is_relative_to(CODE_ROOT) else path.resolve().parent
+    pending = [path.resolve()]
+    visited: set[Path] = set()
+    sources: list[str] = []
+    while pending:
+        current = pending.pop()
+        if current in visited:
+            continue
+        visited.add(current)
+        source = current.read_text(encoding="utf-8")
+        sources.append(source)
+        for name in _LOCAL_INCLUDE.findall(strip_c_comments(source)):
+            included = (current.parent / name).resolve()
+            if included.is_relative_to(root) and included.is_file():
+                pending.append(included)
+    return sources
+
+
+def _stdout_timing_lines(path: Path) -> list[PrintfCall]:
+    lines: list[PrintfCall] = []
+    for source in _translation_unit_sources(path):
+        lines.extend(
+            call for call in stdout_printf_calls(source)
+            if any(conversion.group("conversion") in "fFeEgG" for conversion in _CONVERSION.finditer(call.format))
+        )
+        for prefix, expression, suffix, newline in _COUT_VALUE.findall(strip_c_comments(source)):
+            before = _unescape_c(prefix[1:-1]).replace("%", "%%")
+            after = "\n" if suffix == "std::endl" else _unescape_c(suffix[1:-1]).replace("%", "%%")
+            if newline:
+                after += "\n"
+            lines.append(PrintfCall(f"{before}%.9e{after}", (expression,)))
+    return lines
 
 
 def _audit_problem(label: str, source_path: Path, time_regex: str) -> str | None:
     """Return why time_regex does not fit the binary built from source_path, or None."""
     if not source_path.is_file():
         return f"{label}: missing CUDA source {source_path}"
-    calls = stdout_printf_calls(source_path.read_text(encoding="utf-8"))
+    calls = _stdout_timing_lines(source_path)
     rendered = [render_printf(call, _audit_value) for call in calls]
     matching = [index for index, text in enumerate(rendered) if re.search(time_regex, text)]
     if len(matching) != 1:
         formats = [calls[index].format for index in matching]
         return (
-            f"{label}: {time_regex!r} matches {len(matching)} stdout printf calls in "
+            f"{label}: {time_regex!r} matches {len(matching)} stdout timing lines in "
             f"{source_path.name}, expected exactly 1: {formats}"
         )
     call = calls[matching[0]]
@@ -361,7 +403,18 @@ def test_audit_rejects_regexes_that_miss_or_truncate_the_printed_time(tmp_path: 
     # [0-9.]+ stops before the exponent that %.6e prints.
     assert "only part of a number" in problem(TIME_MS_REGEX)
     # Comments and stderr lines are not binary output.
-    assert "matches 0 stdout printf calls" in problem(r"Elapsed_ms:\s*([0-9.]+)")
-    assert "matches 2 stdout printf calls" in problem(r":\s*([0-9.]+)")
+    assert "matches 0 stdout timing lines" in problem(r"Elapsed_ms:\s*([0-9.]+)")
+    assert "matches 2 stdout timing lines" in problem(r":\s*([0-9.]+)")
     assert "does not name a millisecond value" in problem(r"checksum=([0-9.]+)")
     assert problem(r"TIME_MS:\s*([0-9.eE+-]+)") is None
+
+
+def test_audit_checks_stream_output_in_an_included_file(tmp_path: Path) -> None:
+    source = tmp_path / "probe.cu"
+    source.write_text('#include "workload.cuh"\n', encoding="utf-8")
+    (tmp_path / "workload.cuh").write_text(
+        'std::cout << "TIME_MS: " << elapsed_ms << std::endl;\n',
+        encoding="utf-8",
+    )
+    assert _audit_problem("probe", source, r"(?m)^TIME_MS: ([0-9.eE+-]+)$") is None
+    assert "only part of a number" in _audit_problem("probe", source, TIME_MS_REGEX)

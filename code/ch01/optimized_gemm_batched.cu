@@ -100,16 +100,16 @@ int main() {
     float ms = 0.0f;
     CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
     
-    float time_batched = ms / gemm_batch::timed_iterations;
-    float tflops_batched = (2.0f * m * n * k * batch_count) / (time_batched * 1e9);
+    float avg_ms = ms / gemm_batch::timed_iterations;
+    float tflops_batched = (2.0f * m * n * k * batch_count) / (avg_ms * 1e9);
     
     std::printf("=== Optimized: Batched GEMM (cublasSgemmBatched) ===\n");
     std::printf("Matrix dimensions: M=%d, N=%d, K=%d, Batch=%d\n", m, n, k, batch_count);
-    std::printf("Time: %.3f ms\n", time_batched);
+    std::printf("Time: %.3f ms\n", avg_ms);
     std::printf("Performance: %.2f TFLOPS\n", tflops_batched);
     std::printf("cuBLAS calls: 1 per iteration (batched)\n");
 
-    std::printf("TIME_MS: %.9f\n", time_batched);
+    std::printf("TIME_MS: %.9f\n", avg_ms);
     std::printf("AISP_TIMED_REPEATS: %d\n", gemm_batch::timed_iterations);
     gemm_batch::capture_tensor("input", "A", m, k, [&](int batch) { return h_A[batch]; });
     gemm_batch::capture_tensor("input", "B", k, n, [&](int batch) { return h_B[batch]; });

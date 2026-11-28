@@ -104,16 +104,16 @@ int main() {
     float ms = 0.0f;
     CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
     
-    float time_strided = ms / gemm_batch::timed_iterations;
-    float tflops_strided = (2.0f * m * n * k * batch_count) / (time_strided * 1e9);
+    float avg_ms = ms / gemm_batch::timed_iterations;
+    float tflops_strided = (2.0f * m * n * k * batch_count) / (avg_ms * 1e9);
     
     std::printf("=== Optimized: Strided Batched GEMM (cublasGemmStridedBatchedEx) ===\n");
     std::printf("Matrix dimensions: M=%d, N=%d, K=%d, Batch=%d\n", m, n, k, batch_count);
-    std::printf("Time: %.3f ms\n", time_strided);
+    std::printf("Time: %.3f ms\n", avg_ms);
     std::printf("Performance: %.2f TFLOPS\n", tflops_strided);
     std::printf("cuBLAS calls: 1 per iteration (strided, contiguous memory)\n");
 
-    std::printf("TIME_MS: %.9f\n", time_strided);
+    std::printf("TIME_MS: %.9f\n", avg_ms);
     std::printf("AISP_TIMED_REPEATS: %d\n", gemm_batch::timed_iterations);
     gemm_batch::capture_tensor("input", "A", m, k, [&](int batch) { return d_A + batch * stride_A; });
     gemm_batch::capture_tensor("input", "B", k, n, [&](int batch) { return d_B + batch * stride_B; });

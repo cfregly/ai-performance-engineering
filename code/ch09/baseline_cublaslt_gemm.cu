@@ -130,14 +130,14 @@ int main() {
 
     float time_total = 0.0f;
     CUDA_CHECK(cudaEventElapsedTime(&time_total, start, stop));
-    const float time_avg = time_total / static_cast<float>(kIterations * kBatchCount);
-    std::cout << "Naive batched GEMM (baseline): " << time_avg << " ms" << std::endl;
+    const float avg_ms = time_total / static_cast<float>(kIterations * kBatchCount);
+    std::cout << "Naive batched GEMM (baseline): " << avg_ms << " ms" << std::endl;
 
     CUDA_CHECK(cudaMemcpyAsync(h_C, d_C, size_C, cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     std::cout << "Checksum sample: " << h_C[0] << std::endl;
 
-    std::printf("TIME_MS: %.9f\n", time_avg);
+    std::printf("TIME_MS: %.9f\n", avg_ms);
     std::printf("AISP_TIMED_REPEATS: %d\n", kIterations * kBatchCount);
     fp32_gemm_workload::capture(h_A, h_B, h_C, M, N, K, kBatchCount);
 
