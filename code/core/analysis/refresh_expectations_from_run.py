@@ -27,6 +27,7 @@ from core.benchmark.expectations import (
     ExpectationEntry,
     ExpectationsStore,
     _slugify,
+    has_verified_comparison,
 )
 from core.harness.validity_profile import normalize_validity_profile
 
@@ -223,19 +224,17 @@ def _prepare_entry(
             raise ValueError("Expectation preview needs positive finite baseline and optimized times")
     if bench.get("baseline_time_ms") is not None and bench["baseline_time_ms"] != entry.baseline_time_ms:
         raise ValueError("Expectation preview baseline time disagrees with the benchmark row")
-    if "optimizations" not in bench and requires_variant_evidence(bench):
-        raise ValueError("Current benchmark result is missing its optimization records")
-    if "optimizations" in bench:
-        optimizations = bench["optimizations"]
-        if not isinstance(optimizations, list) or any(not isinstance(opt, dict) for opt in optimizations):
-            raise ValueError("Malformed benchmark optimization results")
-        if not any(
-            has_success_status(opt.get("status"))
-            and opt.get("time_ms") == entry.best_optimized_time_ms
-            and (not entry.best_optimization_file or opt.get("file") == entry.best_optimization_file)
-            for opt in optimizations
-        ):
-            raise ValueError("Expectation preview has no matching successful optimization measurement")
+    optimizations = bench.get("optimizations")
+    if not isinstance(optimizations, list) or any(not isinstance(opt, dict) for opt in optimizations):
+        raise ValueError("Expectation preview requires optimization records")
+    if not any(
+        has_success_status(opt.get("status"))
+        and has_verified_comparison(opt)
+        and opt.get("time_ms") == entry.best_optimized_time_ms
+        and (not entry.best_optimization_file or opt.get("file") == entry.best_optimization_file)
+        for opt in optimizations
+    ):
+        raise ValueError("Expectation preview has no matching verified optimization measurement")
 
     provenance = entry.provenance
     if not isinstance(provenance.hardware_key, str) or not re.fullmatch(

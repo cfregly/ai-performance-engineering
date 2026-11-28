@@ -49,6 +49,7 @@ def _benchmark_row(
             "time_ms": 10.0 / speedup,
             "speedup": speedup,
             "comparison_verified": comparison_verified,
+            "comparison_verification_version": 1 if comparison_verified else None,
         }],
     }
 
@@ -332,7 +333,9 @@ def test_mcp_exports_legacy_speedup_with_unavailable_baseline(
                             {
                                 "example": "legacy_case",
                                 "best_speedup": 1.2,
-                                "input_verification": {"passed": True},
+                                "comparison_verified": True,
+                                "comparison_verification_version": 1,
+                                "input_verification": {"passed": True, "input_values_match": True},
                                 "verification": {"passed": True},
                             },
                             {"example": "unverified_legacy", "best_speedup": 70.0},

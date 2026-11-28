@@ -261,6 +261,9 @@ def _normalize_benchmark(
         "source_timestamp": timestamp,
         "run_id": run_id,
         "comparison_verified": bool(eligible_optimizations) or has_verified_comparison(bench),
+        "comparison_verification_version": best_optimization.get(
+            "comparison_verification_version", bench.get("comparison_verification_version")
+        ),
     }
     if "status" in bench:
         if not isinstance(bench["status"], str):
@@ -296,6 +299,7 @@ def _normalize_benchmark(
                 "file": opt.get("file", ""),
                 "status": opt.get("status"),
                 "comparison_verified": has_verified_comparison(opt),
+                "comparison_verification_version": opt.get("comparison_verification_version"),
                 "story_metadata": opt_story,
                 "story_note": _story_note(opt_story),
             })

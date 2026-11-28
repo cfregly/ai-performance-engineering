@@ -47,6 +47,7 @@ def test_profiler_links_are_report_relative_and_url_escaped(tmp_path: Path) -> N
                             "file": "optimized_example.py",
                             "status": "succeeded",
                             "comparison_verified": True,
+                            "comparison_verification_version": 1,
                             "time_ms": 1.0,
                             "speedup": 2.0,
                             "optimized_nsys_rep": str(optimized_paths[0].relative_to(bench_root)),
@@ -98,7 +99,7 @@ def test_report_treats_profiler_rejection_as_diagnostic(tmp_path: Path) -> None:
             "optimizations": [
                 {
                     "file": f"optimized_{name}.py", "status": "succeeded", "time_ms": time_ms,
-                    "speedup": speedup, "comparison_verified": True,
+                    "speedup": speedup, "comparison_verified": True, "comparison_verification_version": 1,
                 }
             ],
         }
@@ -150,6 +151,7 @@ def test_markdown_report_excludes_speedups_that_disagree_with_observed_pairs(tmp
     valid = {
         "file": "valid.py", "status": "succeeded", "time_ms": 5.0, "speedup": 2.0,
         "comparison_verified": True,
+        "comparison_verification_version": 1,
     }
     incomplete = {"file": "incomplete.py", "status": "succeeded", "speedup": 99.0}
     results = [{

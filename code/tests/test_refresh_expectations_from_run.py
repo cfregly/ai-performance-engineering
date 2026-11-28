@@ -15,6 +15,17 @@ def _write_json(path: Path, payload: dict) -> None:
     path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
 
+def _verified_optimization(time_ms: float) -> dict:
+    return {
+        "status": "succeeded",
+        "time_ms": time_ms,
+        "comparison_verified": True,
+        "comparison_verification_version": 1,
+        "input_verification": {"passed": True, "input_values_match": True},
+        "verification": {"passed": True},
+    }
+
+
 def test_refresh_expectations_from_run_updates_selected_target(tmp_path: Path):
     repo_root = tmp_path
     chapter_dir = repo_root / "ch01"
@@ -65,6 +76,7 @@ def test_refresh_expectations_from_run_updates_selected_target(tmp_path: Path):
                         {
                             "example": "gemm",
                             "type": "python",
+                            "optimizations": [_verified_optimization(4.0)],
                             "expectation": {
                                 "entry": {
                                     "example": "gemm",
@@ -204,6 +216,7 @@ def test_refresh_expectations_from_run_infers_validity_profile_from_run_events(t
                         {
                             "example": "gemm",
                             "type": "cuda",
+                            "optimizations": [_verified_optimization(5.0)],
                             "expectation": {
                                 "entry": {
                                     "example": "gemm",
@@ -306,6 +319,7 @@ def test_refresh_expectations_from_run_surfaces_event_log_parse_warnings(tmp_pat
                         {
                             "example": "gemm",
                             "type": "python",
+                            "optimizations": [_verified_optimization(4.0)],
                             "expectation": {
                                 "entry": {
                                     "example": "gemm",
@@ -408,7 +422,7 @@ def _preview_row(status: str, *, optimize_ms: float = 5.0) -> dict:
         "status": status,
         "type": "python",
         "baseline_time_ms": 10.0,
-        "optimizations": [{"status": "succeeded", "time_ms": optimize_ms}],
+        "optimizations": [_verified_optimization(optimize_ms)],
         "expectation": {
             "status": "updated",
             "entry": {
@@ -442,6 +456,22 @@ def _write_preview(root: Path, row: dict, *, manifest: dict | None = None) -> Pa
     if manifest is not None:
         _write_json(run / "manifest.json", manifest)
     return results
+
+
+def test_refresh_rejects_old_and_contradictory_verification(tmp_path: Path) -> None:
+    for receipt_update in (
+        {"comparison_verification_version": None},
+        {"verification": {"passed": False}},
+    ):
+        row = _preview_row("succeeded")
+        row["optimizations"][0].update(receipt_update)
+        results = _write_preview(tmp_path, row)
+
+        summary = refresh_expectations_from_run(results_json=results, repo_root=tmp_path)
+
+        assert summary["counts"]["rejected"] == 1
+        assert "no matching verified optimization" in summary["records"][0]["message"]
+        assert summary["updated_files"] == []
 
 
 @pytest.mark.parametrize("status", [

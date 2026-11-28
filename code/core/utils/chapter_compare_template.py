@@ -465,7 +465,7 @@ def profile_template(
             "metrics": {
                 'chapter': chapter,
                 'no_pairs_found': True,
-                'speedup': 1.0,
+                'speedup': None,
                 'latency_s': 0.0,
                 'tokens_per_s': 0.0,
                 'requests_per_s': 0.0,
@@ -607,15 +607,16 @@ def profile_template(
                     raise RuntimeError(" ".join(optimized_result.errors))
                 optimized_timing = optimized_result.timing
                 optimized_time = optimized_timing.mean_ms if optimized_timing else 0.0
-                speedup = None
                 try:
                     comparison = compare_verified_benchmark_runs(
                         baseline_benchmark, optimized_benchmark, baseline_run, optimized_run
                     )
                 except (VerifiedComparisonError, ExecutedRuntimeComparisonError) as exc:
                     logger.warning(f"Comparison unavailable for {opt_name}. {exc}")
-                else:
-                    speedup = comparison["speedup"]
+                    all_metrics[f"{example_name}_{technique}_optimized_time"] = None
+                    all_metrics[f"{example_name}_{technique}_speedup"] = None
+                    continue
+                speedup = comparison["speedup"]
                 
                 optimized_throughput = getattr(optimized_result, "throughput", None)
                 record_throughput(f"{example_name}_{technique}", optimized_throughput, all_metrics)

@@ -98,7 +98,9 @@ def _valid_benchmark_result_payload() -> dict:
                                 "file": "optimized_example.py",
                                 "status": "succeeded",
                                 "time_ms": 9.0,
-                                "input_verification": {"passed": True},
+                                "comparison_verified": True,
+                                "comparison_verification_version": 1,
+                                "input_verification": {"passed": True, "input_values_match": True},
                                 "verification": {"passed": True},
                             }
                         ],

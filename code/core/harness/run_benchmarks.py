@@ -115,6 +115,7 @@ from core.harness.llm_patch_worker import (
     sha256_file,
 )
 from core.benchmark.expectations import (
+    COMPARISON_VERIFICATION_VERSION,
     ExpectationsStore,
     ExpectationEntry,
     RunProvenance,
@@ -7666,6 +7667,7 @@ def _test_chapter_impl(
                     comparison_passed = verify_input and verify_output and opt_result["status"] == "succeeded"
                     opt_result["comparison_verified"] = comparison_passed
                     if comparison_passed:
+                        opt_result["comparison_verification_version"] = COMPARISON_VERIFICATION_VERSION
                         baseline_ms = _coerce_positive_float(baseline_time)
                         optimized_ms = _coerce_positive_float(optimized_time)
                         if baseline_ms is None or optimized_ms is None:

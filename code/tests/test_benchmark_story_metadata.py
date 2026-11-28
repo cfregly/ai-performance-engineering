@@ -336,6 +336,7 @@ def test_aggregated_data_surfaces_story_metadata_and_story_note(tmp_path: Path) 
                                 "speedup": 3.2,
                                 "status": "succeeded",
                                 "comparison_verified": True,
+                                "comparison_verification_version": 1,
                                 "story_metadata": {
                                     "pair_role": "comparison",
                                     "chapter_alignment": "supplementary",
@@ -389,6 +390,7 @@ def test_generate_report_from_raw_results_file_renders_story_note(tmp_path: Path
                                 "speedup": 2.9,
                                 "status": "succeeded",
                                 "comparison_verified": True,
+                                "comparison_verification_version": 1,
                             }
                         ],
                     }

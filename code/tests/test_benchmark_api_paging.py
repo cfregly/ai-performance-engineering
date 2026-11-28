@@ -20,7 +20,7 @@ def _configure_with_sample_data(tmp_path, monkeypatch):
                         "best_speedup": 2.0,
                         "baseline_time_ms": 100.0,
                         "optimizations": [
-                            {"status": "succeeded", "speedup": 2.0, "time_ms": 50.0, "comparison_verified": True}
+                            {"status": "succeeded", "speedup": 2.0, "time_ms": 50.0, "comparison_verified": True, "comparison_verification_version": 1}
                         ],
                         "status": "succeeded",
                     },

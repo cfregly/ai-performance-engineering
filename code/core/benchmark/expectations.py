@@ -474,14 +474,33 @@ class UpdateResult:
 # =============================================================================
 
 
+COMPARISON_VERIFICATION_VERSION = 1
+
+
 def has_verified_comparison(record: Dict[str, Any]) -> bool:
-    """Require a verdict or both verification receipts before using a ratio."""
-    if "comparison_verified" in record:
-        return record["comparison_verified"] is True
-    return all(
-        isinstance(receipt, dict) and receipt.get("passed") is True
-        for receipt in (record.get("input_verification"), record.get("verification"))
-    )
+    """Accept the current verdict and reject any contradictory detail."""
+    version = record.get("comparison_verification_version")
+    if (
+        type(version) is not int
+        or version != COMPARISON_VERIFICATION_VERSION
+        or record.get("comparison_verified") is not True
+    ):
+        return False
+
+    for name in ("input_verification", "verification"):
+        if name in record:
+            receipt = record[name]
+            if not isinstance(receipt, dict) or receipt.get("passed") is not True:
+                return False
+    inputs = record.get("input_verification", {})
+    outputs = record.get("verification", {})
+    if "input_values_match" in inputs and inputs["input_values_match"] is not True:
+        return False
+    if "native_capture" in outputs:
+        native = outputs["native_capture"]
+        if not isinstance(native, dict) or native.get("input_hashes_match") is not True:
+            return False
+    return True
 
 
 def select_best_optimization(

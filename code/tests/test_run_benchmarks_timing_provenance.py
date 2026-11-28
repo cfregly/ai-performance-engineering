@@ -97,11 +97,11 @@ def test_configured_iterations_do_not_replace_observed_adaptive_sample_count():
 
 def test_selected_candidate_keeps_its_own_configuration():
     first = {
-        "status": "succeeded", "comparison_verified": True,
+        "status": "succeeded", "comparison_verified": True, "comparison_verification_version": 1,
         "speedup": 2.0, "timing_configuration": _receipt(_merged(30, 10)),
     }
     later = {
-        "status": "succeeded", "comparison_verified": True,
+        "status": "succeeded", "comparison_verified": True, "comparison_verification_version": 1,
         "speedup": 1.1, "timing_configuration": _receipt(_merged(12, 8)),
     }
     result = {

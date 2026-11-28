@@ -37,7 +37,7 @@ def _write_results(path: Path, timestamp: str, run_id: str | None, rows: list[di
 
 
 def _verified_optimization(speedup: float, time_ms: float) -> dict:
-    return {"status": "succeeded", "speedup": speedup, "time_ms": time_ms, "comparison_verified": True}
+    return {"status": "succeeded", "speedup": speedup, "time_ms": time_ms, "comparison_verified": True, "comparison_verification_version": 1}
 
 
 def test_latest_qualified_measurement_is_selected_and_failures_stay_visible(tmp_path: Path) -> None:
@@ -51,7 +51,7 @@ def test_latest_qualified_measurement_is_selected_and_failures_stay_visible(tmp_
     ])
     legacy = tmp_path / "artifacts" / "legacy" / "benchmark_test_results.json"
     _write_results(legacy, "2026-01-01T00:00:00Z", None, [
-        {"example": "gemm", "type": "cuda", "best_speedup": 1.5, "comparison_verified": True},
+        {"example": "gemm", "type": "cuda", "best_speedup": 1.5, "comparison_verified": True, "comparison_verification_version": 1},
     ])
     failure_statuses = [
         "failed_verification", "failed_profiler", "failed_expectation_invalid",
@@ -105,6 +105,8 @@ def test_explicit_variants_must_back_the_reported_speedup(tmp_path: Path) -> Non
                 **measured, "status": "failed_verification", "speedup": 99.0, "comparison_verified": False,
             }]),
             ("unverified_pair", 2.0, [{**measured, "comparison_verified": False}]),
+            ("legacy_verdict", 2.0, [{**measured, "comparison_verification_version": None}]),
+            ("contradictory_receipt", 2.0, [{**measured, "verification": {"passed": False}}]),
             ("baseline_only", 1.0, []),
             ("invalid_variant_time", 1.0, [{**measured, "time_ms": 0.0, "speedup": 1.0}]),
             ("unsupported_best", 99.0, [measured]),
@@ -116,12 +118,14 @@ def test_explicit_variants_must_back_the_reported_speedup(tmp_path: Path) -> Non
     data = load_benchmark_data(data_file=result)
     assert [row["name"] for row in data["benchmarks"]] == ["measured_equal"]
     assert data["summary"]["max_speedup"] == 1.0
-    assert len(data["diagnostics"]) == 6
+    assert len(data["diagnostics"]) == 8
     assert all(row["status"] == "unqualified" for row in data["diagnostics"])
     assert all(row["optimized_time_ms"] is None for row in data["diagnostics"])
     diagnostic_speedups = {row["name"]: row["speedup"] for row in data["diagnostics"]}
     assert diagnostic_speedups["rejected_variant"] is None
     assert diagnostic_speedups["unverified_pair"] is None
+    assert diagnostic_speedups["legacy_verdict"] is None
+    assert diagnostic_speedups["contradictory_receipt"] is None
 
     output = generate_report(result, tmp_path / "report.html", format="html")
     ranking, diagnostics = output.read_text(encoding="utf-8").split("Run Diagnostics")
@@ -133,7 +137,7 @@ def test_explicit_variants_must_back_the_reported_speedup(tmp_path: Path) -> Non
 
 def test_normalized_rows_are_filtered_at_analysis_and_report_boundaries(tmp_path: Path) -> None:
     rows = [
-        {"name": "legacy", "chapter": "ch01", "speedup": 2.0, "comparison_verified": True},
+        {"name": "legacy", "chapter": "ch01", "speedup": 2.0, "comparison_verified": True, "comparison_verification_version": 1},
         {"name": "reject", "chapter": "ch01", "status": "failed_profiler", "speedup": 99.0},
         {"name": "unverified", "chapter": "ch01", "status": "succeeded", "speedup": 70.0},
         {"name": "baseline_only", "chapter": "ch01", "status": "succeeded", "speedup": 1.0, "optimizations": []},
@@ -226,7 +230,7 @@ def test_scanned_malformed_rows_keep_valid_siblings_and_report_errors(tmp_path: 
     path = tmp_path / "benchmark_test_results.json"
     _write_results(path, "2026-01-01T00:00:00Z", None, [
         None,
-        {"example": "legacy", "best_speedup": 2.0, "comparison_verified": True},
+        {"example": "legacy", "best_speedup": 2.0, "comparison_verified": True, "comparison_verification_version": 1},
         {"example": "broken", "best_speedup": "unknown"},
     ])
     with pytest.raises(ValueError, match="Invalid benchmark"):
@@ -241,7 +245,7 @@ def test_scanned_malformed_rows_keep_valid_siblings_and_report_errors(tmp_path: 
     assert "Input Errors" in rendered and "Invalid best_speedup" in rendered
 
 
-def test_legacy_normalized_export_keeps_internally_consistent_pairs(tmp_path: Path) -> None:
+def test_legacy_normalized_export_preserves_pairs_as_diagnostics(tmp_path: Path) -> None:
     data = {"benchmarks": [{
         "name": "old_export", "status": "succeeded", "speedup": 2.0, "baseline_time_ms": 10.0,
         "optimized_time_ms": 5.0,
@@ -256,8 +260,9 @@ def test_legacy_normalized_export_keeps_internally_consistent_pairs(tmp_path: Pa
     path.write_text(json.dumps(data), encoding="utf-8")
     output = generate_report(path, tmp_path / "report.html", format="html")
 
-    ranking = output.read_text(encoding="utf-8").split("Run Diagnostics", 1)[0]
-    assert "old_export" in ranking.split("Top Performers", 1)[1]
+    ranking, diagnostics = output.read_text(encoding="utf-8").split("Run Diagnostics", 1)
+    assert "old_export" not in ranking
+    assert "old_export" in diagnostics
     assert BenchmarkData(
         name="incomplete", run_id="modern", speedup=2.0, baseline_time_ms=10.0
     ).qualified is False
@@ -295,7 +300,7 @@ def test_cli_triage_surfaces_discovered_ingest_errors_without_discarding_good_ro
 
     path = tmp_path / "benchmark_test_results.json"
     _write_results(path, "2026-01-01T00:00:00Z", None, [
-        {"example": "legacy", "best_speedup": 2.0, "comparison_verified": True},
+        {"example": "legacy", "best_speedup": 2.0, "comparison_verified": True, "comparison_verification_version": 1},
         {"example": "broken", "best_speedup": "unknown"},
     ])
     monkeypatch.setattr(

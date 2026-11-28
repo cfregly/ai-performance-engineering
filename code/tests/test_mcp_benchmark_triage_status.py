@@ -28,6 +28,7 @@ def test_benchmark_triage_counts_diagnostics_without_ranking_them(
                             {
                                 "status": "succeeded", "speedup": 1.20, "time_ms": 10.0 / 1.20,
                                 "comparison_verified": True,
+                                "comparison_verification_version": 1,
                             }
                         ],
                     },
@@ -43,7 +44,7 @@ def test_benchmark_triage_counts_diagnostics_without_ranking_them(
                         "best_speedup": 5.0,
                         "baseline_time_ms": 10.0,
                         "status": "succeeded",
-                        "optimizations": [{"status": "succeeded", "speedup": 5.0, "comparison_verified": True}],
+                        "optimizations": [{"status": "succeeded", "speedup": 5.0, "comparison_verified": True, "comparison_verification_version": 1}],
                     },
                     {
                         "example": "verify_case",

@@ -92,6 +92,7 @@ class BenchmarkData:
     chapter_native_exemplar: Optional[bool] = None
     optimizations: Optional[List[dict]] = None
     comparison_verified: bool = False
+    comparison_verification_version: Optional[int] = None
 
     @property
     def qualified(self) -> bool:
@@ -101,6 +102,7 @@ class BenchmarkData:
             "speedup": self.speedup,
             "baseline_time_ms": self.baseline_time_ms,
             "comparison_verified": self.comparison_verified,
+            "comparison_verification_version": self.comparison_verification_version,
         }
         if self.run_id:
             row["run_id"] = self.run_id
@@ -288,6 +290,7 @@ class ReportGenerator:
                 chapter_native_exemplar=item.get("chapter_native_exemplar"),
                 optimizations=item.get("optimizations"),
                 comparison_verified=has_verified_comparison(item),
+                comparison_verification_version=item.get("comparison_verification_version"),
             ))
 
         return benchmarks

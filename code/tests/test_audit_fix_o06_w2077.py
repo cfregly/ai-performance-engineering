@@ -227,6 +227,7 @@ def test_w2_077_collector_keeps_every_fixed_unit_throughput_field() -> None:
                 "time_ms": 5.0,
                 "speedup": 2.0,
                 "comparison_verified": True,
+                "comparison_verification_version": 1,
                 "throughput": _throughput(5.0, bytes_per_iteration=4.0e9),
             }
         ],
@@ -521,6 +522,12 @@ def test_w2_133_refresh_from_run_refuses_outlier_skewed_preview(tmp_path: Path) 
                             {
                                 "example": "llama_3_1_8b",
                                 "type": "python",
+                                "optimizations": [{
+                                    "status": "succeeded",
+                                    "time_ms": CORRUPTED_OPTIMIZED_MEAN_MS,
+                                    "comparison_verified": True,
+                                    "comparison_verification_version": 1,
+                                }],
                                 "expectation": {"entry": corrupted},
                             }
                         ],

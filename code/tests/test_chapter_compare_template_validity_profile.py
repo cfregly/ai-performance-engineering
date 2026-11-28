@@ -94,6 +94,6 @@ def test_chapter_comparison_requires_a_verified_ratio(monkeypatch, tmp_path, ver
     monkeypatch.setattr(compare, "compare_verified_benchmark_runs", verify_pair)
     metrics = compare.profile_template("ch09", tmp_path)["metrics"]
     expected = 2.0 if verified else None
-    assert metrics["example_variant_optimized_time"] == 2.0
+    assert metrics["example_variant_optimized_time"] == expected
     assert metrics["example_variant_speedup"] == expected
     assert metrics["speedup"] == metrics["average_speedup"] == expected
