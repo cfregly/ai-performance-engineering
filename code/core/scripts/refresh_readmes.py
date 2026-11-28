@@ -1694,7 +1694,7 @@ ENTRIES["ch05"] = chapter_entry(
 
                 The expected evidence is:
                 - `vectorization`: dramatically less CPU time in preprocessing
-                - `storage_cpu`: fewer long idle gaps between batches
+                - `storage_cpu`: host copy and device-transfer costs with the source in the page cache
                 - `ai`: useful as an overlap/control trace, but no longer treated as a canonical speed target"""
             ),
         ),
@@ -1719,7 +1719,7 @@ ENTRIES["ch05"] = chapter_entry(
         "Benchmark remote storage and distributed data reading strategies.",
     ],
     contents=[
-        ("`baseline_storage_cpu.py`, `optimized_storage_cpu.py`", "Single-node dataloader comparison covering worker count, pinned memory, and caching strategies."),
+        ("`baseline_storage_cpu.py`, `optimized_storage_cpu.py`", "Page-cache reads of the same NumPy tensor, with pageable staging in one arm and memory mapping plus reusable pinned staging in the other."),
         ("`baseline_vectorization.py`, `optimized_vectorization.py`", "Vectorized parsing and memory-map examples that remove Python loops from preprocessing."),
         ("`baseline_ai.py`, `optimized_ai.py`, `storage_io_optimization.py`", "LLM-style token pipelines showcasing overlapping compute with streaming reads and prefetch. `ai` is kept as an informational overlap/control demo."),
         ("`baseline_host_staged_reduction.py`, `optimized_host_staged_reduction.py`", "Single-GPU host-staged reduction vs on-device reduction."),
@@ -1729,7 +1729,7 @@ ENTRIES["ch05"] = chapter_entry(
         ("`compare.py`, `requirements.txt`, `expectations_{hardware_key}.json`", "Harness entrypoint plus expectation baselines for spotting regressions."),
     ],
     validation=[
-        "`python baseline_storage_cpu.py --inspect` exposes CPU wait time > GPU time; `optimized_storage_cpu.py` reverses the ratio with >=80% GPU utilization.",
+        "`python -m cli.aisp bench run --targets ch05:storage_cpu --profile minimal` verifies full device delivery and the sum for the same cached file in both arms.",
         "`python -m ch05.gpudirect_storage_example` uses the same tensors for both access orders and checks every measured row and label.",
         "`python -m ch05.gds_cufile_minimal /tmp/gds_test_file.bin 1048576 --generate` checks the selected mount and reports `SKIPPED:` when direct GDS is unavailable.",
         "`python -m ch05.compare` remains useful for inspecting the `ai` overlap/control demo. The current canonical performance claim comes from `vectorization`. Remeasure `storage_cpu` before publishing a replacement result.",
@@ -2500,16 +2500,7 @@ ENTRIES["ch12"] = chapter_entry(
             "Measured Delta",
             dedent(
                 """\
-                The table records historical results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`. These rows predate the current comparison evidence requirements.
-
-                | Target | Baseline | Optimized | Measured delta | What changed |
-                | --- | ---: | ---: | ---: | --- |
-                | `kernel_fusion` | `1.776 ms` | `0.654 ms` | `2.72x` | fewer launches through fused graph-friendly execution |
-                | `work_queue` | `2.100 ms` | `0.442 ms` | `4.75x` | GPU-resident work queue path |
-
-                The earlier `cuda_graphs` and `cuda_graphs_router` results are retired. Remeasure the graph paths with verification that each measured replay writes a fresh output.
-
-                This chapter is useful because it separates "graphs help" from "graphs help on a workload that is actually stable enough to benefit." The work-queue target also keeps the chapter from being only about graph replay."""
+                The earlier graph, kernel launch, fusion, work queue, device launch and uneven partition results are retired. The kernel launch pair now replays the same FP32 operations as eager execution and checks that every output element reflects all requested steps. The fusion and queue pairs use new input values. Device launch and uneven partition changed the timed work. Each needs a fresh hardware comparison."""
             ),
         ),
         MarkdownSection(
@@ -2604,7 +2595,7 @@ ENTRIES["ch12"] = chapter_entry(
         "`cuda_graphs_conditional_enhanced_workload.cuh` holds the public enhanced pair's input, predicate, branch kernels, warmup count, and 5,000-decision workload. Both arms reset after warmup and retain the full output, branch trace, and launch count.",
         "`cuda_graphs_workload.cuh` holds the standalone graph example's stage parameters and scalar output reference.",
         "`helper_*.cu` files contain host/device glue for the dynamic-parallelism case studies-copy them when bootstrapping new experiments.",
-        "`graph_conditional_runtime` is the canonical conditional-node benchmark. Keep `cuda_graphs_conditional` as a supplementary demo rather than a canonical speedup target.",
+        "`graph_conditional_runtime` and `cuda_graphs_conditional_enhanced` measure conditional workloads with verified results. The plain `cuda_graphs_conditional` demo uses a constant branch and is unavailable as a verified comparison.",
         "For a smaller supporting lab that keeps Chapter 12's CUDA Graph story primary while adding fused reduction and padding-aware projection examples, see `labs/training_hotpath`.",
     ],
 )
@@ -3179,7 +3170,7 @@ ENTRIES["labs/kv_optimization"] = lab_entry(
     title="Lab - KV Cache Optimization",
     summary=dedent(
         """\
-        Compares a standard FP16 KV cache path against a compressed KV-cache implementation so longer context lengths fit without treating memory reduction as a free lunch."""
+        Compares a BF16 KV cache with an FP8 cache to measure the memory savings and latency cost for the same decode inputs."""
     ),
     lead_sections=[
         MarkdownSection(
@@ -3193,7 +3184,7 @@ ENTRIES["labs/kv_optimization"] = lab_entry(
             "Baseline Path",
             dedent(
                 """\
-                - standard FP16 KV cache
+                - standard BF16 KV cache
                 - simple, high-fidelity, and expensive in HBM
                 - useful as the correctness and memory reference"""
             ),
@@ -3211,17 +3202,7 @@ ENTRIES["labs/kv_optimization"] = lab_entry(
             "Measured Delta",
             dedent(
                 """\
-                The table records a historical B200 result from `labs/kv_optimization/expectations_b200.json`. The row predates the current comparison evidence requirements.
-
-                | Target | Baseline | Optimized | Measured delta | Memory change |
-                | --- | ---: | ---: | ---: | ---: |
-                | `kv_standard` | `3782.365 ms` | `1777.506 ms` | `2.13x` | `49.77%` lower memory |
-
-                That run recorded:
-                - baseline memory: `32916.315 MB`
-                - optimized memory: `16534.378 MB`
-
-                This lab is useful because it makes the speed/memory tradeoff explicit instead of treating KV compression as a free optimization."""
+                The earlier `kv_standard` expectations are retired. The comparison now binds every key and value input and verifies the full cache region written during timing. A fresh B200 run is needed for current latency and memory results."""
             ),
         ),
         MarkdownSection(
@@ -3253,7 +3234,7 @@ ENTRIES["labs/kv_optimization"] = lab_entry(
         "Validate that memory savings survive the same contract checks as every other repo benchmark.",
     ],
     contents=[
-        ("`baseline_kv_standard.py`", "Reference FP16 KV-cache path."),
+        ("`baseline_kv_standard.py`", "Reference BF16 KV-cache path."),
         ("`optimized_kv_standard.py`", "Compressed KV-cache path used for the optimized benchmark."),
         ("`expectations_{hardware_key}.json`", "Stored speedup and memory-savings baselines for the lab."),
     ],
@@ -3264,7 +3245,6 @@ ENTRIES["labs/kv_optimization"] = lab_entry(
     ],
     notes=[
         "This README is now generator-owned; update the source of truth in `core/scripts/refresh_readmes.py`, not the rendered file.",
-        "The current public numbers come from the stored expectation baseline because there is no newer canonical tier-1 history artifact for this lab yet.",
     ],
 )
 
@@ -3556,11 +3536,7 @@ ENTRIES["ch19"] = chapter_entry(
             "Measured Delta",
             dedent(
                 """\
-                Historical results for the dynamic cache predate the current comparison evidence requirements.
-
-                | Target | Baseline | Optimized | Measured delta | What changed |
-                | --- | ---: | ---: | ---: | --- |
-                | `dynamic_quantized_cache` | `1.710 ms` | `1.517 ms` | `1.13x` | adaptive-bitwidth quantized refresh over the same full-cache footprint, with CPU-side verification output so the optimized path no longer pays a large GPU memory penalty |
+                The earlier `dynamic_quantized_cache` expectations are retired. The adaptive and coalesced cache pairs verify the actual logical cache and the complete refreshed output at each measured precision. They time cache copies from prepacked inputs. Packing and verification run outside the timed window.
 
                 The earlier `kv_prefetch_overlap_cuda` expectations are retired because host allocation, warmup, and the multi-stream timing boundary changed.
 
@@ -3568,9 +3544,7 @@ ENTRIES["ch19"] = chapter_entry(
 
                 The `mxfp8_moe` and `fp4_weight_quantization` ratios are retired. Those pairs and `nvfp4_training` await matched B200 runs with a calibrated output policy.
 
-                This chapter is where "low precision" should be read as a systems decision, not just a dtype choice. Some wins come from lower math cost, others from lower memory traffic or better overlap.
-
-                The March 17 steady-state full-cache comparison on a virtualized host recorded `1.13-1.15x` across its reruns. The optimized path used about `269 MB` of peak GPU memory and the baseline used about `404 MB` in that comparison."""
+                Fresh matched B200 runs are needed for these comparisons."""
             ),
         ),
         MarkdownSection(

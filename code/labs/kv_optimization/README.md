@@ -1,13 +1,13 @@
 # Lab - KV Cache Optimization
 
 ## Summary
-Compares a standard FP16 KV cache path against a compressed KV-cache implementation so longer context lengths fit without treating memory reduction as a free lunch.
+Compares a BF16 KV cache with an FP8 cache to measure the memory savings and latency cost for the same decode inputs.
 
 ## Problem
 KV cache growth is one of the fastest ways to turn a good inference path into an unusable one. This lab exists to measure how much memory the cache optimization actually gives back, and what latency tradeoff you pay to get it.
 
 ## Baseline Path
-- standard FP16 KV cache
+- standard BF16 KV cache
 - simple, high-fidelity, and expensive in HBM
 - useful as the correctness and memory reference
 
@@ -17,17 +17,7 @@ KV cache growth is one of the fastest ways to turn a good inference path into an
 - designed to answer "does the memory saving justify the latency change?" instead of assuming quantization is always a win
 
 ## Measured Delta
-The table records a historical B200 result from `labs/kv_optimization/expectations_b200.json`. The row predates the current comparison evidence requirements.
-
-| Target | Baseline | Optimized | Measured delta | Memory change |
-| --- | ---: | ---: | ---: | ---: |
-| `kv_standard` | `3782.365 ms` | `1777.506 ms` | `2.13x` | `49.77%` lower memory |
-
-That run recorded:
-- baseline memory: `32916.315 MB`
-- optimized memory: `16534.378 MB`
-
-This lab is useful because it makes the speed/memory tradeoff explicit instead of treating KV compression as a free optimization.
+The earlier `kv_standard` expectations are retired. The comparison now binds every key and value input and verifies the full cache region written during timing. A fresh B200 run is needed for current latency and memory results.
 
 ## Profiler Evidence
 To collect current timing and memory evidence with profiler attribution, run the target through the harness with profiling enabled:
@@ -51,7 +41,7 @@ python -m cli.aisp bench run --targets labs/kv_optimization:kv_standard --profil
 ## Directory Layout
 | Path | Description |
 | --- | --- |
-| `baseline_kv_standard.py` | Reference FP16 KV-cache path. |
+| `baseline_kv_standard.py` | Reference BF16 KV-cache path. |
 | `optimized_kv_standard.py` | Compressed KV-cache path used for the optimized benchmark. |
 | `expectations_{hardware_key}.json` | Stored speedup and memory-savings baselines for the lab. |
 
@@ -73,4 +63,3 @@ python -m cli.aisp bench run --targets labs/kv_optimization --profile minimal
 
 ## Notes
 - This README is now generator-owned; update the source of truth in `core/scripts/refresh_readmes.py`, not the rendered file.
-- The current public numbers come from the stored expectation baseline because there is no newer canonical tier-1 history artifact for this lab yet.

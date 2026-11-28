@@ -104,9 +104,14 @@ def test_root_readme_preserves_evidence_first_sections() -> None:
 
 
 def test_generated_readmes_mark_older_results_and_remove_retired_rows() -> None:
-    for slug in ("ch09", "ch12", "ch13", "ch14", "ch19", "labs/blackwell_gemm_optimizations"):
+    for slug in ("ch09", "ch13", "ch14", "labs/blackwell_gemm_optimizations"):
         markdown = _format_markdown(ENTRIES[slug])
         assert "historical" in markdown.split("## Measured Delta", 1)[1].split("\n\n", 1)[0].lower()
+    for slug in ("ch12", "ch19", "labs/kv_optimization"):
+        markdown = _format_markdown(ENTRIES[slug])
+        first_result = markdown.split("## Measured Delta", 1)[1].split("\n\n", 1)[0]
+        assert "retired" in first_result
+        assert "| Target |" not in first_result
 
     ch19 = _format_markdown(ENTRIES["ch19"])
     assert "`memory_double_buffering`, `vectorization_memory`, and `fp4_hardware_kernel` expectations are retired" in ch19
@@ -303,7 +308,10 @@ def test_changed_workload_expectations_are_retired_across_hardware_profiles() ->
             "warp_specialized_multistream_cuda",
             "warp_specialized_two_pipelines_driver_cuda",
         },
-        "ch12": {"cuda_graphs_router"},
+        "ch12": {
+            "cuda_graphs_router", "kernel_launches", "kernel_fusion", "work_queue",
+            "dynamic_parallelism_device_cuda", "uneven_partition_cuda", "uneven_static_cuda",
+        },
         "ch13": {
             "training_speed", "quantization", "fp4_perchannel", "fp8_perchannel",
             "torchao_quantization", "precisionmixed", "memory_profiling",
@@ -315,10 +323,12 @@ def test_changed_workload_expectations_are_retired_across_hardware_profiles() ->
         "ch18": {"tensor_cores", "vllm_decode_graphs"},
         "ch19": {
             "kv_prefetch_overlap_cuda", "mxfp8_moe", "fp4_weight_quantization", "fp4_hardware_kernel_cuda",
-            "memory_double_buffering", "vectorization_memory",
+            "dynamic_quantized_cache", "dynamic_quantized_cache_coalesced", "memory_double_buffering",
+            "vectorization_memory",
         },
         "labs/block_scaling": {"block_scaling"},
         "labs/flashattention4": {"best_available_attention", "best_available_attention_dense", "flashattention4", "flashattention4_alibi"},
+        "labs/kv_optimization": {"kv_standard"},
         "labs/moe_cuda": {"kv_transfer", "kv_transfer_graphs"},
         "labs/moe_optimization_journey": {
             "moe", "moe_batched", "moe_bmm_fusion", "moe_compiled", "moe_cuda_graphs", "moe_expert_parallel",

@@ -30,16 +30,7 @@ Chapter 12 is where launch overhead and dynamic work management have to justify 
 - measured through the shared harness instead of hand-timed one-off scripts
 
 ## Measured Delta
-The table records historical results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`. These rows predate the current comparison evidence requirements.
-
-| Target | Baseline | Optimized | Measured delta | What changed |
-| --- | ---: | ---: | ---: | --- |
-| `kernel_fusion` | `1.776 ms` | `0.654 ms` | `2.72x` | fewer launches through fused graph-friendly execution |
-| `work_queue` | `2.100 ms` | `0.442 ms` | `4.75x` | GPU-resident work queue path |
-
-The earlier `cuda_graphs` and `cuda_graphs_router` results are retired. Remeasure the graph paths with verification that each measured replay writes a fresh output.
-
-This chapter is useful because it separates "graphs help" from "graphs help on a workload that is actually stable enough to benefit." The work-queue target also keeps the chapter from being only about graph replay.
+The earlier graph, kernel launch, fusion, work queue, device launch and uneven partition results are retired. The kernel launch pair now replays the same FP32 operations as eager execution and checks that every output element reflects all requested steps. The fusion and queue pairs use new input values. Device launch and uneven partition changed the timed work. Each needs a fresh hardware comparison.
 
 ## Profiler Evidence
 Use deep-dive runs when you want hard evidence for launch reduction and work scheduling changes:
@@ -132,5 +123,5 @@ python -m cli.aisp bench run --targets ch12 --profile minimal
 - `cuda_graphs_conditional_enhanced_workload.cuh` holds the public enhanced pair's input, predicate, branch kernels, warmup count, and 5,000-decision workload. Both arms reset after warmup and retain the full output, branch trace, and launch count.
 - `cuda_graphs_workload.cuh` holds the standalone graph example's stage parameters and scalar output reference.
 - `helper_*.cu` files contain host/device glue for the dynamic-parallelism case studies-copy them when bootstrapping new experiments.
-- `graph_conditional_runtime` is the canonical conditional-node benchmark. Keep `cuda_graphs_conditional` as a supplementary demo rather than a canonical speedup target.
+- `graph_conditional_runtime` and `cuda_graphs_conditional_enhanced` measure conditional workloads with verified results. The plain `cuda_graphs_conditional` demo uses a constant branch and is unavailable as a verified comparison.
 - For a smaller supporting lab that keeps Chapter 12's CUDA Graph story primary while adding fused reduction and padding-aware projection examples, see `labs/training_hotpath`.

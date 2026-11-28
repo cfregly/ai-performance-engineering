@@ -37,7 +37,7 @@ python -m cli.aisp bench run --targets ch05:storage_cpu --profile deep_dive --si
 
 The expected evidence is:
 - `vectorization`: dramatically less CPU time in preprocessing
-- `storage_cpu`: fewer long idle gaps between batches
+- `storage_cpu`: host copy and device-transfer costs with the source in the page cache
 - `ai`: useful as an overlap/control trace, but no longer treated as a canonical speed target
 
 ## Repro Commands
@@ -58,7 +58,7 @@ python -m ch05.gds_cufile_minimal /tmp/gds_test_file.bin 1048576 --generate
 ## Directory Layout
 | Path | Description |
 | --- | --- |
-| `baseline_storage_cpu.py`, `optimized_storage_cpu.py` | Single-node dataloader comparison covering worker count, pinned memory, and caching strategies. |
+| `baseline_storage_cpu.py`, `optimized_storage_cpu.py` | Page-cache reads of the same NumPy tensor, with pageable staging in one arm and memory mapping plus reusable pinned staging in the other. |
 | `baseline_vectorization.py`, `optimized_vectorization.py` | Vectorized parsing and memory-map examples that remove Python loops from preprocessing. |
 | `baseline_ai.py`, `optimized_ai.py`, `storage_io_optimization.py` | LLM-style token pipelines showcasing overlapping compute with streaming reads and prefetch. `ai` is kept as an informational overlap/control demo. |
 | `baseline_host_staged_reduction.py`, `optimized_host_staged_reduction.py` | Single-GPU host-staged reduction vs on-device reduction. |
@@ -79,7 +79,7 @@ python -m cli.aisp bench run --targets ch05 --profile minimal
 - Expectation baselines live next to each chapter in `expectations_{hardware_key}.json`; refresh with `--update-expectations` after validating new hardware. In portable mode, add `--allow-portable-expectations-update` to write expectation files explicitly.
 
 ## Validation Checklist
-- `python baseline_storage_cpu.py --inspect` exposes CPU wait time > GPU time; `optimized_storage_cpu.py` reverses the ratio with >=80% GPU utilization.
+- `python -m cli.aisp bench run --targets ch05:storage_cpu --profile minimal` verifies full device delivery and the sum for the same cached file in both arms.
 - `python -m ch05.gpudirect_storage_example` uses the same tensors for both access orders and checks every measured row and label.
 - `python -m ch05.gds_cufile_minimal /tmp/gds_test_file.bin 1048576 --generate` checks the selected mount and reports `SKIPPED:` when direct GDS is unavailable.
 - `python -m ch05.compare` remains useful for inspecting the `ai` overlap/control demo. The current canonical performance claim comes from `vectorization`. Remeasure `storage_cpu` before publishing a replacement result.

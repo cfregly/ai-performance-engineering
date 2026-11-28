@@ -113,68 +113,6 @@
         "warmup_iterations": 5
       },
       "type": "python"
-    },
-    "dynamic_quantized_cache": {
-      "custom_metrics": {
-        "kv_cache.mean_error": 0.0,
-        "kv_cache.mean_latency_ms": 1.6809153042990586,
-        "kv_cache.throughput_gbps": 20441.088423743044
-      },
-      "example": "dynamic_quantized_cache",
-      "metadata": {
-        "best_memory_savings_pct": 33.467367769873185,
-        "best_memory_savings_ratio": 1.503021850302185,
-        "best_optimization": "optimized_dynamic_quantized_cache",
-        "best_optimization_file": "optimized_dynamic_quantized_cache.py",
-        "best_optimization_memory_mb": 268.875,
-        "best_optimization_speedup": 1.0964752304264573,
-        "best_optimization_technique": "optimized_dynamic_quantized_cache",
-        "best_optimization_time_ms": 1.5570771657503568,
-        "optimization_goal": "speed"
-      },
-      "metrics": {
-        "baseline_memory_mb": 404.125,
-        "baseline_p75_ms": 1.7072639465332031,
-        "baseline_throughput.bytes_per_s": null,
-        "baseline_throughput.custom_unit_name": null,
-        "baseline_throughput.custom_unit_per_s": null,
-        "baseline_throughput.goodput": null,
-        "baseline_throughput.latency_ms": 1.7072965441078976,
-        "baseline_throughput.requests_per_s": 585.7213285244031,
-        "baseline_throughput.samples_per_s": null,
-        "baseline_throughput.schemaVersion": "1.0",
-        "baseline_throughput.tokens_per_s": 1228346655.557609,
-        "baseline_time_ms": 1.7072965441078976,
-        "best_memory_savings_pct": 33.467367769873185,
-        "best_memory_savings_ratio": 1.503021850302185,
-        "best_optimized_memory_mb": 268.875,
-        "best_optimized_p75_ms": 1.5934079885482788,
-        "best_optimized_speedup": 1.0964752304264573,
-        "best_optimized_throughput.bytes_per_s": null,
-        "best_optimized_throughput.custom_unit_name": null,
-        "best_optimized_throughput.custom_unit_per_s": null,
-        "best_optimized_throughput.goodput": null,
-        "best_optimized_throughput.latency_ms": 1.5570771657503568,
-        "best_optimized_throughput.requests_per_s": 642.2289286594856,
-        "best_optimized_throughput.samples_per_s": null,
-        "best_optimized_throughput.schemaVersion": "1.0",
-        "best_optimized_throughput.tokens_per_s": 1346851682.1960976,
-        "best_optimized_time_ms": 1.5570771657503568,
-        "best_speedup": 1.0964752304264573,
-        "is_regression": false
-      },
-      "provenance": {
-        "dmi_product_name": "Standard PC (Q35 + ICH9, 2009)",
-        "execution_environment": "virtualized",
-        "git_commit": "e1af4ba1ac65cde755e836586cdb44cad06a0010",
-        "hardware_key": "b200",
-        "iterations": 10,
-        "profile_name": "none",
-        "timestamp": "2026-03-21T11:20:37+00:00",
-        "validity_profile": "portable",
-        "warmup_iterations": 5
-      },
-      "type": "python"
     }
   },
   "hardware_key": "b200",

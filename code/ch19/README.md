@@ -17,11 +17,7 @@ Chapter 19 is where adaptive precision and memory-system ideas have to prove the
 - benchmarked through the same harness contract so the speedup claims remain comparable and verified
 
 ## Measured Delta
-Historical results for the dynamic cache predate the current comparison evidence requirements.
-
-| Target | Baseline | Optimized | Measured delta | What changed |
-| --- | ---: | ---: | ---: | --- |
-| `dynamic_quantized_cache` | `1.710 ms` | `1.517 ms` | `1.13x` | adaptive-bitwidth quantized refresh over the same full-cache footprint, with CPU-side verification output so the optimized path no longer pays a large GPU memory penalty |
+The earlier `dynamic_quantized_cache` expectations are retired. The adaptive and coalesced cache pairs verify the actual logical cache and the complete refreshed output at each measured precision. They time cache copies from prepacked inputs. Packing and verification run outside the timed window.
 
 The earlier `kv_prefetch_overlap_cuda` expectations are retired because host allocation, warmup, and the multi-stream timing boundary changed.
 
@@ -29,9 +25,7 @@ The `memory_double_buffering`, `vectorization_memory`, and `fp4_hardware_kernel`
 
 The `mxfp8_moe` and `fp4_weight_quantization` ratios are retired. Those pairs and `nvfp4_training` await matched B200 runs with a calibrated output policy.
 
-This chapter is where "low precision" should be read as a systems decision, not just a dtype choice. Some wins come from lower math cost, others from lower memory traffic or better overlap.
-
-The March 17 steady-state full-cache comparison on a virtualized host recorded `1.13-1.15x` across its reruns. The optimized path used about `269 MB` of peak GPU memory and the baseline used about `404 MB` in that comparison.
+Fresh matched B200 runs are needed for these comparisons.
 
 ## Profiler Evidence
 Use deep-dive harness runs when you want to inspect whether the gain came from compute reduction, memory reduction, or allocator/buffering behavior:
