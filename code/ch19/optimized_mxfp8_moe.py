@@ -49,6 +49,12 @@ def _flat_topk_token_ids(num_tokens: int, top_k: int, device: torch.device) -> t
 class OptimizedMXFP8MoEBenchmark(VerificationPayloadMixin, BaseBenchmark):
     """MXFP8 MoE forward path with grouped GEMMs and fused quantization in TE."""
 
+    comparison_unavailable_reason = (
+        "Matched B200 full-output calibration across seeds is required because "
+        "the former custom-to-Transformer-Engine MXFP8 tolerance can accept an "
+        "all-zero output."
+    )
+
     def __init__(self) -> None:
         super().__init__()
         self.output = None

@@ -258,7 +258,13 @@ class BaselineFP4WeightQuantizationBenchmark(VerificationPayloadMixin, BaseBench
     Anti-pattern: Dequantize weights on every forward pass.
     The optimized version caches the FP8 execution bridge on Blackwell.
     """
-    
+
+    comparison_unavailable_reason = (
+        "Matched B200 full-output calibration is required because the verification "
+        "payload omits source weights and quantization scales, and the former "
+        "per-tensor-to-per-block FP4 tolerance can accept an all-zero output."
+    )
+
     def __init__(self):
         super().__init__()
         self.model: Optional[nn.Module] = None

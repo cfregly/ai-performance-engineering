@@ -49,6 +49,12 @@ class _NaiveMXFP8Matmul:
 class BaselineMXFP8MoEBenchmark(VerificationPayloadMixin, BaseBenchmark):
     """MXFP8 MoE forward path with unfused quantization and per-expert GEMMs."""
 
+    comparison_unavailable_reason = (
+        "Matched B200 full-output calibration across seeds is required because "
+        "the former custom-to-Transformer-Engine MXFP8 tolerance can accept an "
+        "all-zero output."
+    )
+
     def __init__(self) -> None:
         super().__init__()
         self.output = None

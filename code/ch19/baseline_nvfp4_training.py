@@ -44,6 +44,12 @@ class _BF16Trainer(nn.Module):
 class BaselineNVFP4TrainingBenchmark(VerificationPayloadMixin, BaseBenchmark):
     """Reference BF16 training loop (no NVFP4 compression)."""
 
+    comparison_unavailable_reason = (
+        "Matched B200 training-state proof is required because the verification "
+        "payload omits parameters, optimizer state, and training batches, and the "
+        "former BF16-to-NVFP4 tolerance can accept an all-zero output."
+    )
+
     def __init__(self) -> None:
         super().__init__()
         # Larger workload to amortize TE overhead and show NVFP4 benefits
