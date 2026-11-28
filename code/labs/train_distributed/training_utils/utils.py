@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 
 from core.common.device_utils import resolve_local_rank
@@ -16,6 +17,24 @@ from torch.utils.data import DataLoader, DistributedSampler
 
 # Modern, lighter causal LM for training demos (open weights).
 MODEL_NAME = "TinyLlama/TinyLlama-1.1B-intermediate-step-1431k-3T"
+MRPC_DATASET_ID = "nyu-mll/glue"
+MRPC_DATASET_CONFIG = "mrpc"
+MRPC_DATASET_REVISION = "bcdcba79d07bc864c1c254ccfcedcce55bcc9a8c"
+MRPC_LOCAL_DATA_DIR_ENV = "AISP_TRAINING_MRPC_DATA_DIR"
+_MRPC_LOCAL_FILES = {
+    "train": (
+        "train-00000-of-00001.parquet",
+        "61fd41301e0e244b0420c4350a170c8e7cf64740335fc875a4af2d79af0df0af",
+    ),
+    "validation": (
+        "validation-00000-of-00001.parquet",
+        "33c007dbf5bfa8463d87a13e6226df8c0fcf2596c2cd39d0f3bb79754e00f50f",
+    ),
+    "test": (
+        "test-00000-of-00001.parquet",
+        "a623ed1cbdf445b11f8e249acbf649d7d3a5ee58c918554c40cbd8307e488693",
+    ),
+}
 
 
 def _ensure_writable_hf_cache() -> str:
@@ -176,6 +195,60 @@ def get(key, dm: dist.device_mesh.DeviceMesh | None = None):
     raise ValueError(f"Invalid string: {key}")
 
 
+def _local_mrpc_data_files() -> dict[str, str] | None:
+    """Resolve an explicitly staged copy of the pinned MRPC Parquet files."""
+
+    value = os.environ.get(MRPC_LOCAL_DATA_DIR_ENV)
+    if value is None:
+        return None
+    root = Path(value)
+    if not root.is_dir() or root.is_symlink():
+        raise RuntimeError(
+            f"{MRPC_LOCAL_DATA_DIR_ENV} must name a regular directory, got {root}"
+        )
+    result: dict[str, str] = {}
+    for split, (filename, expected_sha256) in _MRPC_LOCAL_FILES.items():
+        path = root / filename
+        if not path.is_file() or path.is_symlink():
+            raise RuntimeError(
+                f"Pinned MRPC {split} data must be a regular file at {path}"
+            )
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        observed_sha256 = digest.hexdigest()
+        if observed_sha256 != expected_sha256:
+            raise RuntimeError(
+                f"Pinned MRPC {split} checksum differs at {path}: "
+                f"{observed_sha256} != {expected_sha256}"
+            )
+        result[split] = str(path)
+    return result
+
+
+def _load_mrpc_dataset(load_dataset):
+    local_data_files = _local_mrpc_data_files()
+    cache_dir = os.environ.get("HF_DATASETS_CACHE")
+    if local_data_files is not None:
+        dataset = load_dataset(
+            "parquet",
+            data_files=local_data_files,
+            cache_dir=cache_dir,
+        )
+        source = f"local-parquet:{Path(next(iter(local_data_files.values()))).parent}"
+    else:
+        dataset = load_dataset(
+            MRPC_DATASET_ID,
+            MRPC_DATASET_CONFIG,
+            revision=MRPC_DATASET_REVISION,
+            cache_dir=cache_dir,
+        )
+        source = f"hub:{MRPC_DATASET_ID}@{MRPC_DATASET_REVISION}"
+    print(f"[train_distributed] loaded pinned MRPC dataset source={source}", flush=True)
+    return dataset
+
+
 def get_dataset(*, tokenizer=None):
     """Tokenize a tiny MRPC slice, reusing a caller-owned tokenizer when supplied."""
     if tokenizer is None:
@@ -223,8 +296,10 @@ def get_dataset(*, tokenizer=None):
         return _build_synthetic_dataset()
 
     try:
-        dataset = load_dataset("glue", "mrpc")
+        dataset = _load_mrpc_dataset(load_dataset)
     except Exception as exc:
+        if os.environ.get(MRPC_LOCAL_DATA_DIR_ENV) is not None:
+            raise RuntimeError("Failed to load the explicitly staged pinned MRPC dataset") from exc
         print(
             "[train_distributed] WARNING: failed to load GLUE/MRPC from Hugging Face; "
             f"falling back to synthetic dataset ({exc}).",
