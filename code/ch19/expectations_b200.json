@@ -295,63 +295,6 @@
       },
       "type": "python"
     },
-    "kv_prefetch_overlap_cuda": {
-      "example": "kv_prefetch_overlap",
-      "metadata": {
-        "best_memory_savings_pct": 0.0,
-        "best_memory_savings_ratio": 1.0,
-        "best_optimization": "optimized_kv_prefetch_overlap",
-        "best_optimization_file": "optimized_kv_prefetch_overlap.py",
-        "best_optimization_memory_mb": 148.125,
-        "best_optimization_speedup": 5.8144584936778445,
-        "best_optimization_technique": "optimized_kv_prefetch_overlap",
-        "best_optimization_time_ms": 1.4552,
-        "optimization_goal": "speed"
-      },
-      "metrics": {
-        "baseline_memory_mb": 148.125,
-        "baseline_p75_ms": 8.415,
-        "baseline_throughput.bytes_per_s": null,
-        "baseline_throughput.custom_unit_name": null,
-        "baseline_throughput.custom_unit_per_s": null,
-        "baseline_throughput.goodput": null,
-        "baseline_throughput.latency_ms": 8.4612,
-        "baseline_throughput.requests_per_s": 118.18654564364392,
-        "baseline_throughput.samples_per_s": null,
-        "baseline_throughput.schemaVersion": "1.0",
-        "baseline_throughput.tokens_per_s": null,
-        "baseline_time_ms": 8.4612,
-        "best_memory_savings_pct": 0.0,
-        "best_memory_savings_ratio": 1.0,
-        "best_optimized_memory_mb": 148.125,
-        "best_optimized_p75_ms": 1.506,
-        "best_optimized_speedup": 5.8144584936778445,
-        "best_optimized_throughput.bytes_per_s": null,
-        "best_optimized_throughput.custom_unit_name": null,
-        "best_optimized_throughput.custom_unit_per_s": null,
-        "best_optimized_throughput.goodput": null,
-        "best_optimized_throughput.latency_ms": 1.4552,
-        "best_optimized_throughput.requests_per_s": 687.1907641561297,
-        "best_optimized_throughput.samples_per_s": null,
-        "best_optimized_throughput.schemaVersion": "1.0",
-        "best_optimized_throughput.tokens_per_s": null,
-        "best_optimized_time_ms": 1.4552,
-        "best_speedup": 5.8144584936778445,
-        "is_regression": false
-      },
-      "provenance": {
-        "dmi_product_name": "Standard PC (Q35 + ICH9, 2009)",
-        "execution_environment": "virtualized",
-        "git_commit": "9094c310dcbe5edc44ffcd9e6590175c73f84e9a",
-        "hardware_key": "b200",
-        "iterations": 20,
-        "profile_name": "minimal",
-        "timestamp": "2026-03-11T18:48:45.303505",
-        "validity_profile": "strict",
-        "warmup_iterations": 5
-      },
-      "type": "cuda"
-    },
     "memory_double_buffering": {
       "custom_metrics": {
         "precision.accuracy_delta": 0.0,

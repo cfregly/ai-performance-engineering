@@ -25,6 +25,8 @@ Representative validated results from `artifacts/runs/20260303_163946__bench__pr
 | `stream_ordered_kv_cache` | `3.153 ms` | `2.103 ms` | `1.50x` | ordered KV updates with less idle time |
 | `warp_specialization_multistream` | `17.530 ms` | `10.500 ms` | `1.67x` | multistream warp specialization path |
 
+Result status: the earlier native `warp_specialized_multistream` and `warp_specialized_two_pipelines_driver` expectations are retired because this revision changes their baseline allocation and driver workloads. The `warp_specialization_multistream` row above is a separate target.
+
 These are not "big baseline mistake" wins. They are the more realistic kind of concurrency gains where overlap helps, but only when the work graph actually allows it.
 
 ## Profiler Evidence

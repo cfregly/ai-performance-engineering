@@ -226,6 +226,53 @@ def test_all_generator_readmes_match_generated_content() -> None:
         assert actual == expected, f"{slug} is out of sync with core/scripts/refresh_readmes.py"
 
 
+def test_superseded_results_are_not_published_in_generated_readmes() -> None:
+    retired_rows = {
+        "ch05": "| `storage_cpu` | `111.652 ms` | `53.898 ms` | `2.07x` |",
+        "ch06": "| `attention_ilp` | `140.603 ms` | `0.529 ms` | `265.82x` |",
+        "ch10": "| `cluster_group_single_cta` | `2.203 ms` | `0.031 ms` | `71.42x` |",
+        "ch12": "| `cuda_graphs` | `529.532 ms` | `125.874 ms` | `4.21x` |",
+        "ch14": "| `regional_triton` | `1.944 ms` | `0.863 ms` | `2.25x` |",
+    }
+    for slug, retired_row in retired_rows.items():
+        markdown = _format_markdown(ENTRIES[slug])
+        assert retired_row not in markdown
+        assert "Result status:" in markdown
+        assert "Remeasure the repaired pair before publishing another result." in markdown
+
+    status_notes = {
+        "ch03": "the earlier `rack_prep` expectation is retired",
+        "ch04": "the earlier multi-GPU `nvlink_multigpu` and `bandwidth_benchmark_suite_multigpu` expectations are retired",
+        "ch09": "the earlier `cublaslt_gemm` expectations are retired",
+        "ch11": "the earlier native `warp_specialized_multistream` and `warp_specialized_two_pipelines_driver` expectations are retired",
+        "ch18": "the earlier `vllm_decode_graphs` expectations are retired",
+        "ch19": "the earlier `kv_prefetch_overlap_cuda` expectations are retired",
+    }
+    for slug, status_note in status_notes.items():
+        assert status_note in _format_markdown(ENTRIES[slug])
+
+
+def test_changed_workload_expectations_are_retired_across_hardware_profiles() -> None:
+    retired_keys = {
+        "ch03": {"rack_prep"},
+        "ch04": {"bandwidth_benchmark_suite_multigpu", "nvlink_multigpu"},
+        "ch09": {"cublaslt_gemm_cuda"},
+        "ch11": {
+            "warp_specialized_multistream_cuda",
+            "warp_specialized_two_pipelines_driver_cuda",
+        },
+        "ch18": {"vllm_decode_graphs"},
+        "ch19": {"kv_prefetch_overlap_cuda"},
+    }
+    for chapter, keys in retired_keys.items():
+        expectation_paths = sorted((REPO_ROOT / chapter).glob("expectations_*.json"))
+        assert expectation_paths, chapter
+        for path in expectation_paths:
+            examples = json.loads(path.read_text(encoding="utf-8"))["examples"]
+            stale = keys.intersection(examples)
+            assert not stale, f"{path.relative_to(REPO_ROOT)} retains {sorted(stale)}"
+
+
 def test_concept_and_recompilation_guidance_survives_regeneration() -> None:
     expected = {
         "ch09": "## Online softmax normalization",

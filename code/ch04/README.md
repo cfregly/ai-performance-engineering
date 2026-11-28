@@ -26,6 +26,8 @@ Representative validated results from `artifacts/runs/20260303_163946__bench__pr
 | `grace_blackwell_locality` | `5.082 ms` | `0.317 ms` | `16.01x` | locality-aware placement |
 | `bandwidth_benchmark_suite` | `4.704 ms` | `2.685 ms` | `1.75x` | cleaner communication path |
 
+Result status: the earlier multi-GPU `nvlink_multigpu` and `bandwidth_benchmark_suite_multigpu` expectations are retired because this revision changes their multi-device timing boundary. Remeasure the repaired pairs before publishing another result.
+
 The chapter has both huge "remove obvious framework overhead" wins and smaller communication-optimization wins. Those should not be read as one uniform scaling story.
 
 ## Profiler Evidence
@@ -126,7 +128,7 @@ python -m cli.aisp bench run --targets ch04 --profile minimal
 - `python compare.py --examples dataparallel_multigpu` shows the optimized pair overlapping compute and communication with lower latency.
 - `python -m cli.aisp bench run --targets ch04:disaggregated_multigpu --profile none` launches two local worker ranks, reports CUDA-event iteration timing from rank 0, and verifies both ranks' complete prefill-plus-decode outputs.
 - `python -m cli.aisp bench run --targets ch04:nixl_tier_handoff --profile minimal --single-gpu` verifies the Chapter 4 NIXL-style tier handoff analogue on the same selected-block workload.
-- `python -m cli.aisp bench run --targets ch04:bandwidth_benchmark_suite_multigpu --profile minimal` surfaces >=250 GB/s links on connected GPU pairs and highlights any slow hops on a host with >=2 visible GPUs.
+- `python -m cli.aisp bench run --targets ch04:bandwidth_benchmark_suite_multigpu --profile minimal` reports per-link bandwidth and highlights relative slow hops on a host with at least two visible GPUs. Requalify any absolute bandwidth threshold after the timing repair.
 - NVSHMEM samples now run only on real multi-GPU symmetric-memory hosts; unsupported environments fail fast with `SKIPPED:` instead of publishing fallback timings.
 
 ## Notes

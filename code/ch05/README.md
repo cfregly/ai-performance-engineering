@@ -22,7 +22,8 @@ Representative validated results from `artifacts/runs/20260303_163946__bench__pr
 | Target | Baseline | Optimized | Measured delta | What changed |
 | --- | ---: | ---: | ---: | --- |
 | `vectorization` | `3.861 ms` | `0.053 ms` | `72.64x` | Python-heavy preprocessing becomes vectorized |
-| `storage_cpu` | `111.652 ms` | `53.898 ms` | `2.07x` | storage path stops starving the device |
+
+Result status: the earlier `storage_cpu` result is retired because this revision changes its measured workload and verification contract. Remeasure the repaired pair before publishing another result.
 
 The headline win here is often preprocessing, not raw storage hardware. The `ai` pair now stays in the chapter as an informational overlap/control demo instead of a canonical speedup claim.
 
@@ -81,7 +82,7 @@ python -m cli.aisp bench run --targets ch05 --profile minimal
 - `python baseline_storage_cpu.py --inspect` exposes CPU wait time > GPU time; `optimized_storage_cpu.py` reverses the ratio with >=80% GPU utilization.
 - `python -m ch05.gpudirect_storage_example` uses the same tensors for both access orders and checks every measured row and label.
 - `python -m ch05.gds_cufile_minimal /tmp/gds_test_file.bin 1048576 --generate` checks the selected mount and reports `SKIPPED:` when direct GDS is unavailable.
-- `python -m ch05.compare` remains useful for inspecting the `ai` overlap/control demo, but canonical chapter claims should come from `vectorization` and `storage_cpu`.
+- `python -m ch05.compare` remains useful for inspecting the `ai` overlap/control demo. The current canonical performance claim comes from `vectorization`. Remeasure `storage_cpu` before publishing a replacement result.
 
 ## Notes
 - The RLE pair expands 256-element runs into the same 1,048,576 values. The CPU path uses the encoded run lengths. The GPU path specializes for that fixed length and times data already on the device. Verification checks every value.

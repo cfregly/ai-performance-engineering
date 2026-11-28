@@ -54,37 +54,6 @@
       },
       "type": "python"
     },
-    "cublaslt_gemm_cuda": {
-      "example": "cublaslt_gemm_cuda",
-      "metadata": {
-        "best_optimization": "optimized_cublaslt_gemm",
-        "best_optimization_file": "optimized_cublaslt_gemm.cu",
-        "best_optimization_speedup": 157.97388887778158,
-        "best_optimization_technique": "optimized_cublaslt_gemm",
-        "best_optimization_time_ms": 0.0033344666666666667,
-        "optimization_goal": "speed"
-      },
-      "metrics": {
-        "baseline_p75_ms": 0.526733,
-        "baseline_p90_ms": 0.526733,
-        "baseline_time_ms": 0.5267586666666667,
-        "best_optimized_p75_ms": 0.0033296,
-        "best_optimized_p90_ms": 0.0033296,
-        "best_optimized_speedup": 157.97388887778158,
-        "best_optimized_time_ms": 0.0033344666666666667,
-        "best_speedup": 157.97388887778158,
-        "is_regression": false
-      },
-      "provenance": {
-        "git_commit": "4fe709b0cf0876851d645e87c589d44dc5a59a91",
-        "hardware_key": "2x_b200",
-        "iterations": 20,
-        "profile_name": "none",
-        "timestamp": "2026-01-03T06:07:26.723243",
-        "warmup_iterations": 5
-      },
-      "type": "cuda"
-    },
     "cublaslt_gemm_fp16_cuda": {
       "example": "cublaslt_gemm_fp16_cuda",
       "metadata": {

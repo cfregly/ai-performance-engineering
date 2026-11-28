@@ -21,8 +21,9 @@ Representative validated results from `artifacts/runs/20260303_163946__bench__pr
 
 | Target | Baseline | Optimized | Measured delta |
 | --- | ---: | ---: | ---: |
-| `cluster_group_single_cta` | `2.203 ms` | `0.031 ms` | `71.42x` |
 | `batch` | `10.061 ms` | `0.185 ms` | `54.44x` |
+
+Result status: the earlier `cluster_group_single_cta` result is retired because this revision changes its measured workload and full-output contract. Remeasure the repaired pair before publishing another result.
 
 These are good chapter-level "does the optimization concept work?" numbers, not universal hardware ceilings.
 `book-after/ch10.md` is centered on intra-kernel pipelines, warp specialization, persistent kernels, and cluster workflows, so the canonical Chapter 10 surface stays anchored on targets such as `double_buffered_pipeline`, `pipeline_3stage`, `warp_specialized_pipeline`, and `cluster_group`.

@@ -1400,6 +1400,8 @@ ENTRIES["ch03"] = chapter_entry(
                 | `gemm` | `0.548 ms` | `0.189 ms` | `2.90x` | comparison GEMM shows how host/runtime launch overhead caps achievable FLOP/s |
                 | `double_buffered_batch_provisioning` | `1.734 ms` | `1.076 ms` | `1.61x` | double-buffered provisioning overlaps batch copies with compute |
 
+                Result status: the earlier `rack_prep` expectation is retired because this revision changes its timing clock and full-device synchronization. Remeasure the repaired pair before publishing another result.
+
                 The magnitude is smaller than the headline CUDA chapters, but the lesson is important: host tuning changes are often prerequisite wins, not optional polish.
                 `gemm` is intentionally a comparison workload for host/runtime overhead, while `rack_prep` is the more chapter-native staged-copy example for locality-aware host preparation. Structured metrics mark `gemm` with `story.comparison_pair=1` and `story.chapter_native_exemplar=0`, and structured story metadata marks it as a supplementary comparison pair with chapter-native targets like `pageable_copy` and `rack_prep`, so downstream reports can keep that distinction explicit."""
             ),
@@ -1514,6 +1516,8 @@ ENTRIES["ch04"] = chapter_entry(
                 | `grace_blackwell_locality` | `5.082 ms` | `0.317 ms` | `16.01x` | locality-aware placement |
                 | `bandwidth_benchmark_suite` | `4.704 ms` | `2.685 ms` | `1.75x` | cleaner communication path |
 
+                Result status: the earlier multi-GPU `nvlink_multigpu` and `bandwidth_benchmark_suite_multigpu` expectations are retired because this revision changes their multi-device timing boundary. Remeasure the repaired pairs before publishing another result.
+
                 The chapter has both huge "remove obvious framework overhead" wins and smaller communication-optimization wins. Those should not be read as one uniform scaling story."""
             ),
         ),
@@ -1617,7 +1621,7 @@ ENTRIES["ch04"] = chapter_entry(
         "`python compare.py --examples dataparallel_multigpu` shows the optimized pair overlapping compute and communication with lower latency.",
         "`python -m cli.aisp bench run --targets ch04:disaggregated_multigpu --profile none` launches two local worker ranks, reports CUDA-event iteration timing from rank 0, and verifies both ranks' complete prefill-plus-decode outputs.",
         "`python -m cli.aisp bench run --targets ch04:nixl_tier_handoff --profile minimal --single-gpu` verifies the Chapter 4 NIXL-style tier handoff analogue on the same selected-block workload.",
-        "`python -m cli.aisp bench run --targets ch04:bandwidth_benchmark_suite_multigpu --profile minimal` surfaces >=250 GB/s links on connected GPU pairs and highlights any slow hops on a host with >=2 visible GPUs.",
+        "`python -m cli.aisp bench run --targets ch04:bandwidth_benchmark_suite_multigpu --profile minimal` reports per-link bandwidth and highlights relative slow hops on a host with at least two visible GPUs. Requalify any absolute bandwidth threshold after the timing repair.",
         "NVSHMEM samples now run only on real multi-GPU symmetric-memory hosts; unsupported environments fail fast with `SKIPPED:` instead of publishing fallback timings.",
     ],
     notes=[
@@ -1669,7 +1673,8 @@ ENTRIES["ch05"] = chapter_entry(
                 | Target | Baseline | Optimized | Measured delta | What changed |
                 | --- | ---: | ---: | ---: | --- |
                 | `vectorization` | `3.861 ms` | `0.053 ms` | `72.64x` | Python-heavy preprocessing becomes vectorized |
-                | `storage_cpu` | `111.652 ms` | `53.898 ms` | `2.07x` | storage path stops starving the device |
+
+                Result status: the earlier `storage_cpu` result is retired because this revision changes its measured workload and verification contract. Remeasure the repaired pair before publishing another result.
 
                 The headline win here is often preprocessing, not raw storage hardware. The `ai` pair now stays in the chapter as an informational overlap/control demo instead of a canonical speedup claim."""
             ),
@@ -1725,7 +1730,7 @@ ENTRIES["ch05"] = chapter_entry(
         "`python baseline_storage_cpu.py --inspect` exposes CPU wait time > GPU time; `optimized_storage_cpu.py` reverses the ratio with >=80% GPU utilization.",
         "`python -m ch05.gpudirect_storage_example` uses the same tensors for both access orders and checks every measured row and label.",
         "`python -m ch05.gds_cufile_minimal /tmp/gds_test_file.bin 1048576 --generate` checks the selected mount and reports `SKIPPED:` when direct GDS is unavailable.",
-        "`python -m ch05.compare` remains useful for inspecting the `ai` overlap/control demo, but canonical chapter claims should come from `vectorization` and `storage_cpu`.",
+        "`python -m ch05.compare` remains useful for inspecting the `ai` overlap/control demo. The current canonical performance claim comes from `vectorization`. Remeasure `storage_cpu` before publishing a replacement result.",
     ],
     notes=[
         'The RLE pair expands 256-element runs into the same 1,048,576 values. The CPU path uses the encoded run lengths. The GPU path specializes for that fixed length and times data already on the device. Verification checks every value.',
@@ -1776,8 +1781,9 @@ ENTRIES["ch06"] = chapter_entry(
                 | Target | Baseline | Optimized | Measured delta | What changed |
                 | --- | ---: | ---: | ---: | --- |
                 | `add` | `172.202 ms` | `0.044 ms` | `3881.04x` | naive add path replaced with a true CUDA implementation |
-                | `attention_ilp` | `140.603 ms` | `0.529 ms` | `265.82x` | the attention-score inner loop moves from one dependent chain per thread to four independent chains |
                 | `autotuning` | `63.881 ms` | `16.310 ms` | `3.92x` | schedule selection finds a materially better kernel config |
+
+                Result status: the earlier `attention_ilp` result is retired because this revision changes its measured workload and verification contract. Remeasure the repaired pair before publishing another result.
 
                 This chapter has the biggest synthetic-looking wins in the repo because many baselines are intentionally pedagogical. They are still useful, but they should be read as controlled teaching deltas, not production uplift guarantees."""
             ),
@@ -2110,6 +2116,8 @@ ENTRIES["ch09"] = chapter_entry(
                 | `memory_bound` | `3.491 ms` | `0.205 ms` | `17.05x` | less wasted memory movement on a bandwidth-limited workload |
                 | `sdpa_attention` | `0.762 ms` | `0.446 ms` | `1.71x` | attention path with improved compute/memory balance |
 
+                Result status: the earlier `cublaslt_gemm` expectations are retired because this revision changes the baseline kernel, inputs, and measured output coverage. Remeasure the repaired pair before publishing another result.
+
                 The right chapter-level read is not that every CUTLASS or Triton change is dramatic. It is that arithmetic-intensity gains and fusion gains show up very differently depending on whether the workload is math-limited or traffic-limited."""
             ),
         ),
@@ -2184,7 +2192,7 @@ ENTRIES["ch09"] = chapter_entry(
     ],
     validation=[
         "`python -m cli.aisp bench run --targets ch09:compute_bound ch09:memory_bound --profile minimal` reports `roofline.arithmetic_intensity` of about 1 FLOP/byte for both compute_bound arms, 0.125 for baseline_memory_bound and 16 for the fused optimized_memory_bound. Only the fused memory_bound arm crosses its ridge point, and only on B200 (`roofline.is_compute_bound` = 1).",
-        "`python -m cli.aisp bench run --targets ch09:cublaslt_gemm --profile minimal` confirms the optimized path improving throughput over the baseline on the same device.",
+        "`python -m cli.aisp bench run --targets ch09:cublaslt_gemm --profile minimal` reruns the repaired pair on the same device. Treat its performance as unpublished until the new result passes the current correctness and timing gates.",
         "`python -m cli.aisp bench verify --targets ch09:fused_l2norm` checks the complete outputs against the pair's numerical contract.",
     ],
     notes=[
@@ -2234,8 +2242,9 @@ ENTRIES["ch10"] = chapter_entry(
 
                 | Target | Baseline | Optimized | Measured delta |
                 | --- | ---: | ---: | ---: |
-                | `cluster_group_single_cta` | `2.203 ms` | `0.031 ms` | `71.42x` |
                 | `batch` | `10.061 ms` | `0.185 ms` | `54.44x` |
+
+                Result status: the earlier `cluster_group_single_cta` result is retired because this revision changes its measured workload and full-output contract. Remeasure the repaired pair before publishing another result.
 
                 These are good chapter-level "does the optimization concept work?" numbers, not universal hardware ceilings.
                 `book-after/ch10.md` is centered on intra-kernel pipelines, warp specialization, persistent kernels, and cluster workflows, so the canonical Chapter 10 surface stays anchored on targets such as `double_buffered_pipeline`, `pipeline_3stage`, `warp_specialized_pipeline`, and `cluster_group`."""
@@ -2349,6 +2358,8 @@ ENTRIES["ch11"] = chapter_entry(
                 | `streams` | `15.035 ms` | `8.073 ms` | `1.86x` | basic overlap instead of more serialized launches |
                 | `stream_ordered_kv_cache` | `3.153 ms` | `2.103 ms` | `1.50x` | ordered KV updates with less idle time |
                 | `warp_specialization_multistream` | `17.530 ms` | `10.500 ms` | `1.67x` | multistream warp specialization path |
+
+                Result status: the earlier native `warp_specialized_multistream` and `warp_specialized_two_pipelines_driver` expectations are retired because this revision changes their baseline allocation and driver workloads. The `warp_specialization_multistream` row above is a separate target.
 
                 These are not "big baseline mistake" wins. They are the more realistic kind of concurrency gains where overlap helps, but only when the work graph actually allows it."""
             ),
@@ -2490,9 +2501,10 @@ ENTRIES["ch12"] = chapter_entry(
 
                 | Target | Baseline | Optimized | Measured delta | What changed |
                 | --- | ---: | ---: | ---: | --- |
-                | `cuda_graphs` | `529.532 ms` | `125.874 ms` | `4.21x` | graph replay instead of repeated eager launch overhead |
                 | `kernel_fusion` | `1.776 ms` | `0.654 ms` | `2.72x` | fewer launches through fused graph-friendly execution |
                 | `work_queue` | `2.100 ms` | `0.442 ms` | `4.75x` | GPU-resident work queue path |
+
+                Result status: the earlier `cuda_graphs` result is retired because this revision changes its measured workload and verification contract. Remeasure the repaired pair before publishing another result.
 
                 This chapter is useful because it separates "graphs help" from "graphs help on a workload that is actually stable enough to benefit." The work-queue target also keeps the chapter from being only about graph replay."""
             ),
@@ -2815,8 +2827,9 @@ ENTRIES["ch14"] = chapter_entry(
                 | Target | Baseline | Optimized | Measured delta | What changed |
                 | --- | ---: | ---: | ---: | --- |
                 | `model_compile_reduced_precision` | `29.873 ms` | `7.978 ms` | `3.74x` | eager reduced precision vs reduced precision + `torch.compile` |
-                | `regional_triton` | `1.944 ms` | `0.863 ms` | `2.25x` | regional compilation and Triton fusion |
                 | `triton_persistent` | `0.830 ms` | `0.086 ms` | `9.68x` | persistent Triton kernel scheduling |
+
+                Result status: the earlier `regional_triton` result is retired because this revision changes its measured workload and full-output contract. Remeasure the repaired pair before publishing another result.
 
                 These are chapter-level proof points, not vendor peak numbers. The chapter is most useful when you separate "compiler removes Python/graph overhead" from "kernel schedule removes memory-movement overhead." """
             ),
@@ -2876,7 +2889,7 @@ ENTRIES["ch14"] = chapter_entry(
         "`inspect_compiled_code.py` dumps Triton/PTX/Graph captures for any target; edit the helper to introspect new workloads.",
         "`requirements.txt` includes the shared `requirements_latest.txt` pins for stable PyTorch and Triton wheels aligned with the CUDA 13 toolchain.",
         "For repo-native supporting examples that fill the training hot-path gaps without changing this chapter's primary compile narrative, see `labs/training_hotpath`.",
-        "`cublas_vs_cutlass` is a supplementary comparison pair. Chapter-native performance claims stay anchored on `model_compile_reduced_precision`, `regional_triton`, and `triton_persistent`.",
+        "`cublas_vs_cutlass` is a supplementary comparison pair. Current chapter-native performance claims stay anchored on `model_compile_reduced_precision` and `triton_persistent`. Remeasure `regional_triton` before publishing a replacement result.",
     ],
     trailing_sections=[FAST_CU_RELATED_SECTION],
 )
@@ -3435,6 +3448,8 @@ ENTRIES["ch18"] = chapter_entry(
                 | `tensor_cores` | `3.805 ms` | `0.243 ms` | `15.65x` | tensor-core decode kernel |
                 | `rope_q_cache` | `106.429 ms` | `4.523 ms` | `23.53x` | cache-aware rope/Q-path reuse |
 
+                Result status: the earlier `vllm_decode_graphs` expectations are retired because this revision changes the real baseline work, input bank, and retained decode output. Remeasure the repaired pair before publishing another result.
+
                 The `eos_early_exit` row is from `artifacts/runs/codex_ch18_eos_early_exit_light_20260630_214000/`. The chapter has a mix of "moderate but real" improvements and "big kernel-level" improvements. Treat those as different stories rather than averaging them together into one headline number. `flexdecoding` is the chapter-native work-reduction story: the baseline scores the full KV cache with a sliding-window mask, while the optimized path trims the decode step down to the active window before attention. Re-measure it on your hardware before treating the chapter numbers as a decision threshold."""
             ),
         ),
@@ -3544,6 +3559,8 @@ ENTRIES["ch19"] = chapter_entry(
                 | `dynamic_quantized_cache` | `1.710 ms` | `1.517 ms` | `1.13x` | adaptive-bitwidth quantized refresh over the same full-cache footprint, with CPU-side verification output so the optimized path no longer pays a large GPU memory penalty |
                 | `memory_double_buffering` | `5.536 ms` | `2.809 ms` | `1.97x` | double-buffered memory path |
                 | `mxfp8_moe` | `16.037 ms` | `2.080 ms` | `7.71x` | lower-precision MoE path with materially better execution behavior |
+
+                Result status: the earlier `kv_prefetch_overlap_cuda` expectations are retired because this revision changes host allocation, warmup, and the multi-stream timing boundary. Remeasure the repaired pair before publishing another result.
 
                 The historical `memory_double_buffering` row predates the matched FP16 MLP and full-microbatch output checks. In the current pair, both arms use the same model, pinned inputs, and preallocated outputs. The baseline serializes transfers and compute in one stream, and the optimized arm overlaps them with two streams and two input buffers.
 

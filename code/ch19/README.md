@@ -25,6 +25,8 @@ Representative validated results from current expectation baselines and recent s
 | `memory_double_buffering` | `5.536 ms` | `2.809 ms` | `1.97x` | double-buffered memory path |
 | `mxfp8_moe` | `16.037 ms` | `2.080 ms` | `7.71x` | lower-precision MoE path with materially better execution behavior |
 
+Result status: the earlier `kv_prefetch_overlap_cuda` expectations are retired because this revision changes host allocation, warmup, and the multi-stream timing boundary. Remeasure the repaired pair before publishing another result.
+
 The historical `memory_double_buffering` row predates the matched FP16 MLP and full-microbatch output checks. In the current pair, both arms use the same model, pinned inputs, and preallocated outputs. The baseline serializes transfers and compute in one stream, and the optimized arm overlaps them with two streams and two input buffers.
 
 This chapter is where "low precision" should be read as a systems decision, not just a dtype choice. Some wins come from lower math cost, others from lower memory traffic or better overlap.
