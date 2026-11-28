@@ -83,7 +83,7 @@ def generate_input(
             scale_b_permuted: [32, 4, rest_n, 4, rest_k, l] - Input scale factors in torch.float8e4m3fn data type
             c: [m, 1, l] - Output vector in torch.float16 data type
     """
-    torch.manual_seed(seed)
+    generator = torch.Generator(device="cuda").manual_seed(seed)
 
     # GEMV N dimension is always 1
     n = 1
@@ -92,17 +92,17 @@ def generate_input(
     
     # Generate uint8 tensor, then convert to float4e2m1fn_x2 data type
     a_ref = torch.randint(
-        0, 4, (l, m, k // 2), dtype=torch.uint8, device="cuda"
+        0, 4, (l, m, k // 2), dtype=torch.uint8, device="cuda", generator=generator
     ).permute(1, 2, 0)
     # Pad b tensor's N dimension to 128 to call torch._scaled_mm for nvfp4 dot product computation
     b_ref = torch.randint(
-        0, 4, (l, n_padded_128, k // 2), dtype=torch.uint8, device="cuda"
+        0, 4, (l, n_padded_128, k // 2), dtype=torch.uint8, device="cuda", generator=generator
     ).permute(1, 2, 0)
     a_ref = a_ref.view(torch.float4_e2m1fn_x2)
     b_ref = b_ref.view(torch.float4_e2m1fn_x2)
 
     # Create float16 output tensor
-    c_ref = torch.randn((l, m, n), dtype=torch.float16, device="cuda").permute(
+    c_ref = torch.randn((l, m, n), dtype=torch.float16, device="cuda", generator=generator).permute(
         1, 2, 0
     )
     
@@ -114,7 +114,7 @@ def generate_input(
         ref_shape = (l, mn, sf_k)
         ref_permute_order = (1, 2, 0)
         # Init with uint8 tensor, then convert to float8_e4m3fn
-        ref_f8_random_int = torch.randint(0, 3, ref_shape, dtype=torch.int8, device='cuda')
+        ref_f8_random_int = torch.randint(0, 3, ref_shape, dtype=torch.int8, device='cuda', generator=generator)
         ref_f8_torch_tensor = ref_f8_random_int.to(dtype=torch.float8_e4m3fn)
         # permute to match ref_permute_order
         ref_f8_torch_tensor_permuted = ref_f8_torch_tensor.permute(*ref_permute_order)
@@ -134,7 +134,7 @@ def generate_input(
         # Which is needed by the CuTe customized kernel
         mma_permute_order = (3, 4, 1, 5, 2, 0)
         # Generate a random int8 tensor, then convert to float8_e4m3fn
-        rand_int_tensor = torch.randint(0, 3, mma_shape, dtype=torch.int8, device='cuda')
+        rand_int_tensor = torch.randint(0, 3, mma_shape, dtype=torch.int8, device='cuda', generator=generator)
         reordered_f8_torch_tensor = rand_int_tensor.to(dtype=torch.float8_e4m3fn)
         # Permute according to mma_permute_order
         reordered_f8_torch_tensor = reordered_f8_torch_tensor.permute(*mma_permute_order)

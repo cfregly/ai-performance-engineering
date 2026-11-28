@@ -8,7 +8,7 @@ from typing import Dict, List, Optional, Tuple
 import torch
 
 from core.utils import logger  # noqa: E402
-from core.benchmark.verification import InputSignature, PrecisionFlags
+from core.benchmark.verification import InputSignature, PrecisionFlags, verification_input_seed
 from core.harness.benchmark_harness import (  # noqa: E402
     BaseBenchmark,
     BenchmarkConfig,
@@ -84,6 +84,7 @@ class OptimizedMXFP8MoEBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._verification_payload = None
         self._enable_nvtx = False
         self._payload_parameter_count = 0
+        self._refresh_live_inputs = False
         self.register_workload_metadata(requests_per_iteration=1.0)
 
     @staticmethod
@@ -140,6 +141,7 @@ class OptimizedMXFP8MoEBenchmark(VerificationPayloadMixin, BaseBenchmark):
 
     def setup(self) -> None:
         require_blackwell("ch19 optimized_mxfp8_moe")
+        self._refresh_live_inputs = verification_input_seed.get() is not None
         self._maybe_log_missing_te()
         if not arch_config.USE_TE_FP8:
             raise RuntimeError("SKIPPED: MXFP8 path disabled via arch_config.USE_TE_FP8.")
@@ -310,18 +312,22 @@ class OptimizedMXFP8MoEBenchmark(VerificationPayloadMixin, BaseBenchmark):
             )
 
     def benchmark_fn(self) -> None:
-        with torch.inference_mode(), nvtx_range("mxfp8_moe_optimized", enable=self._enable_nvtx):
-            if self.use_cuda_graphs and self._graph is not None and self._graph_out is not None:
-                self._graph.replay()
-                self.output = self._graph_out
-            else:
-                self.output = self._forward_grouped()
+        with torch.inference_mode():
+            if self._refresh_live_inputs:
+                # Keep captured bucket addresses and refresh their contents.
+                torch.index_select(self.inputs, 0, self.bucket_token_ids, out=self.bucketed_inputs)
+            with nvtx_range("mxfp8_moe_optimized", enable=self._enable_nvtx):
+                if self.use_cuda_graphs and self._graph is not None and self._graph_out is not None:
+                    self._graph.replay()
+                    self.output = self._graph_out
+                else:
+                    self.output = self._forward_grouped()
         if self.output is None or self.inputs is None or self.weights is None:
             raise RuntimeError("benchmark_fn() must produce output")
 
     def capture_verification_payload(self) -> None:
         self._set_verification_payload(
-            inputs={"inputs": self.inputs},
+            inputs={"inputs": self.inputs, "weights": self.weights, "assignments": self.assignments},
             output=self.output.to(torch.float16) if self.output is not None else self.output,
             batch_size=self.num_tokens,
             parameter_count=self._payload_parameter_count,
@@ -335,11 +341,13 @@ class OptimizedMXFP8MoEBenchmark(VerificationPayloadMixin, BaseBenchmark):
             shapes={
                 "inputs": (self.num_tokens, self.hidden_dim),
                 "weights": (self.num_experts, self.ffn_dim, self.hidden_dim),
+                "assignments": (self.num_tokens * self.top_k,),
                 "output": (self.num_tokens, self.ffn_dim),
             },
             dtypes={
                 "inputs": str(torch.bfloat16),
                 "weights": str(torch.bfloat16),
+                "assignments": str(torch.int64),
                 "output": str(torch.float16),
             },
             batch_size=self.num_tokens,

@@ -291,7 +291,8 @@ def test_mxfp8_moe_benchmark_wrappers_use_inference_mode() -> None:
         (baseline_setup, baseline_benchmark, baseline_capture, "mxfp8_moe_baseline"),
         (optimized_setup, optimized_benchmark, optimized_capture, "mxfp8_moe_optimized"),
     ):
-        assert f'with torch.inference_mode(), nvtx_range("{label}", enable=self._enable_nvtx):' in benchmark_source
+        assert "with torch.inference_mode():" in benchmark_source
+        assert f'with nvtx_range("{label}", enable=self._enable_nvtx):' in benchmark_source
         assert "torch.no_grad()" not in benchmark_source
         assert "self._enable_nvtx = get_nvtx_enabled(config) if config else False" in setup_source
         assert "self._payload_parameter_count = self.weights.numel()" in setup_source

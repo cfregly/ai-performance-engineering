@@ -6,7 +6,7 @@ from typing import Dict, List, Optional
 
 import torch
 
-from core.benchmark.verification import InputSignature, PrecisionFlags
+from core.benchmark.verification import InputSignature, PrecisionFlags, verification_input_seed
 from core.harness.benchmark_harness import (  # noqa: E402
     BaseBenchmark,
     BenchmarkConfig,
@@ -70,10 +70,12 @@ class BaselineMXFP8MoEBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._verification_payload = None
         self._enable_nvtx = False
         self._payload_parameter_count = 0
+        self._refresh_live_inputs = False
         self.register_workload_metadata(requests_per_iteration=1.0)
 
     def setup(self) -> None:
         require_blackwell("ch19 baseline_mxfp8_moe")
+        self._refresh_live_inputs = verification_input_seed.get() is not None
         config = getattr(self, "_config", None) or self.get_config()
         self._enable_nvtx = get_nvtx_enabled(config) if config else False
         self.inputs = torch.randn(
@@ -131,14 +133,17 @@ class BaselineMXFP8MoEBenchmark(VerificationPayloadMixin, BaseBenchmark):
         )
 
     def benchmark_fn(self) -> None:
-        with torch.inference_mode(), nvtx_range("mxfp8_moe_baseline", enable=self._enable_nvtx):
-            self.output = self._run_naive()
+        with torch.inference_mode():
+            if self._refresh_live_inputs:
+                torch.index_select(self.inputs, 0, self.bucket_indices, out=self.bucketed_inputs)
+            with nvtx_range("mxfp8_moe_baseline", enable=self._enable_nvtx):
+                self.output = self._run_naive()
         if self.output is None or self.inputs is None or self.weights is None:
             raise RuntimeError("benchmark_fn() must produce output")
 
     def capture_verification_payload(self) -> None:
         self._set_verification_payload(
-            inputs={"inputs": self.inputs},
+            inputs={"inputs": self.inputs, "weights": self.weights, "assignments": self.assignments},
             output=self.output,
             batch_size=self.num_tokens,
             parameter_count=self._payload_parameter_count,
@@ -152,11 +157,13 @@ class BaselineMXFP8MoEBenchmark(VerificationPayloadMixin, BaseBenchmark):
             shapes={
                 "inputs": (self.num_tokens, self.hidden_dim),
                 "weights": (self.num_experts, self.ffn_dim, self.hidden_dim),
+                "assignments": (self.num_tokens,),
                 "output": (self.num_tokens, self.ffn_dim),
             },
             dtypes={
                 "inputs": str(torch.bfloat16),
                 "weights": str(torch.bfloat16),
+                "assignments": str(torch.int64),
                 "output": str(torch.float16),
             },
             batch_size=self.num_tokens,

@@ -16,7 +16,6 @@ from typing import Callable, List, Optional, Sequence, Tuple
 
 import torch
 
-from core.benchmark.verification import PrecisionFlags, simple_signature
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.benchmark.wrapper_utils import attach_benchmark_metadata
 from core.harness.benchmark_harness import (
@@ -183,6 +182,9 @@ class NVFP4GroupGemmBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._reference_outputs: list[torch.Tensor] = []
         self._last_output: Optional[output_t] = None
         self._verify_output: Optional[torch.Tensor] = None
+        self._live_a0: Optional[torch.Tensor] = None
+        self._reference_a0: Optional[torch.Tensor] = None
+        self.input_jitter_bounds = {"a0": (0, 256)}
         self._iter_graph: Optional[torch.cuda.CUDAGraph] = None
         self._iter_graph_last_output: Optional[output_t] = None
         self._capture_iter_graph = _resolve_capture_iter_graph(capture_iter_graph)
@@ -234,6 +236,15 @@ class NVFP4GroupGemmBenchmark(VerificationPayloadMixin, BaseBenchmark):
             maybe_data = self._prepare(self.data_list)
             if maybe_data is not None:
                 self.data_list = list(maybe_data)
+
+        logical_a0 = self._canonical_data[0][0][0][0].view(torch.uint8)
+        first_call = self.data_list[0]
+        if len(first_call) > 4 and "a_padded_tensors" in first_call[4]:
+            # Keep the view on the bytes read by the prepared TMA descriptor.
+            self._live_a0 = first_call[4]["a_padded_tensors"][0][: logical_a0.shape[0]].unsqueeze(-1)
+        else:
+            self._live_a0 = logical_a0
+        self._reference_a0 = logical_a0.clone()
 
         total_output_elements = sum(
             int(m) * int(n) * int(l)
@@ -298,13 +309,27 @@ class NVFP4GroupGemmBenchmark(VerificationPayloadMixin, BaseBenchmark):
     def capture_verification_payload(self) -> None:
         if not self.data_list or self._last_output is None:
             raise RuntimeError("benchmark_fn() must run before capture_verification_payload()")
+        if self._live_a0 is None or self._reference_a0 is None:
+            raise RuntimeError("Grouped GEMM inputs are unavailable")
+        verification_inputs = {"a0": self._live_a0}
+        for request, (matrices, scales, _, _) in enumerate(self._canonical_data):
+            for group, ((a, b, _), (scale_a, scale_b)) in enumerate(zip(matrices, scales, strict=True)):
+                suffix = f"{request}_{group}"
+                if request != 0 or group != 0:
+                    verification_inputs[f"packed_a_{suffix}"] = a.view(torch.uint8)
+                verification_inputs[f"packed_b_{suffix}"] = b.view(torch.uint8)
+                verification_inputs[f"scale_a_{suffix}"] = scale_a.view(torch.uint8)
+                verification_inputs[f"scale_b_{suffix}"] = scale_b.view(torch.uint8)
 
-        # Use FP4 A from the first group/input as the jitter probe input. Jitter check will likely
-        # skip for Float4/Float8 because torch.randn_like is not implemented, but output verification
-        # still provides strong protection.
-        a0 = self._canonical_data[0][0][0][0]
         actual_outputs = [c for data in self._canonical_data for _a, _b, c in data[0]]
-        assert_group_outputs(actual_outputs, self._reference_outputs)
+        expected_outputs = self._reference_outputs
+        if not torch.equal(self._live_a0, self._reference_a0):
+            (a, b, c), scales, reordered, size = (
+                field[0] for field in self._canonical_data[0]
+            )
+            changed_problem = ([(self._live_a0.view(a.dtype), b, c)], [scales], [reordered], [size])
+            expected_outputs = reference_group_gemm(changed_problem, write_output=False) + expected_outputs[1:]
+        assert_group_outputs(actual_outputs, expected_outputs)
 
         # Combine per-group outputs into a single tensor to avoid input-output aliasing on C buffers.
         if self._verify_output is None:
@@ -318,7 +343,7 @@ class NVFP4GroupGemmBenchmark(VerificationPayloadMixin, BaseBenchmark):
         combined = self._verify_output[:offset]
 
         self._set_verification_payload(
-            inputs={"a0": a0},
+            inputs=verification_inputs,
             output=combined,
             batch_size=self.case.g,
             parameter_count=0,
@@ -332,6 +357,8 @@ class NVFP4GroupGemmBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._reference_outputs = []
         self._last_output = None
         self._verify_output = None
+        self._live_a0 = None
+        self._reference_a0 = None
         self._iter_graph = None
         self._iter_graph_last_output = None
         torch.cuda.empty_cache()
@@ -349,20 +376,6 @@ class NVFP4GroupGemmBenchmark(VerificationPayloadMixin, BaseBenchmark):
         except (AssertionError, RuntimeError) as exc:
             return str(exc)
         return None
-
-    def get_input_signature(self) -> dict:
-        tf32_enabled = torch.cuda.is_available() and bool(torch.backends.cuda.matmul.allow_tf32)
-        return simple_signature(
-            batch_size=self.case.g,
-            dtype="float16",
-            groups=self.case.g,
-            total_m=sum(int(v) for v in self.case.m),
-            total_n=sum(int(v) for v in self.case.n),
-            total_k=sum(int(v) for v in self.case.k),
-            inputs_per_iteration=self.inputs_per_iteration,
-            seed=self.case.seed,
-            precision_flags=PrecisionFlags(fp16=True, fp8=True, tf32=tf32_enabled),
-        ).to_dict()
 
     def get_workload_metadata(self) -> Optional[WorkloadMetadata]:
         return self._workload

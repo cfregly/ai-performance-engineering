@@ -51,8 +51,6 @@ KERNEL_FUSION_SIGNATURE_MODULES = (
     "ch12.optimized_kernel_fusion_llm_reuse_static_tensor_and_simplify_setup",
 )
 TIMEOUT_PRONE_SIGNATURE_CASES = (
-    ("ch18.baseline_vllm_v1_integration", 8, (128,), "int64"),
-    ("ch18.optimized_vllm_v1_integration", 8, (128,), "int64"),
 )
 
 
@@ -5083,7 +5081,9 @@ def test_nvfp4_group_gemm_reuses_verification_output_buffer() -> None:
     assert "with torch.inference_mode():" in benchmark_section
     assert "if self._verify_output is None:" in capture_section
     assert "actual_outputs = [c for data in self._canonical_data for _a, _b, c in data[0]]" in capture_section
-    assert "assert_group_outputs(actual_outputs, self._reference_outputs)" in capture_section
+    assert "assert_group_outputs(actual_outputs, expected_outputs)" in capture_section
+    assert 'verification_inputs = {"a0": self._live_a0}' in capture_section
+    assert "reference_group_gemm(changed_problem, write_output=False)" in capture_section
     assert "for group_output in actual_outputs:" in capture_section
     assert "self._verify_output[offset:next_offset].copy_(flat_output)" in capture_section
     assert "combined = self._verify_output[:offset]" in capture_section
@@ -10652,6 +10652,7 @@ def test_ch18_vllm_v1_wrappers_reuse_token_id_buffers() -> None:
         benchmark.runner = SimpleNamespace(
             batch_size=8,
             max_tokens=128,
+            max_model_len=512,
             run=lambda batches=token_batches: {"token_ids": next(batches)},
         )
         benchmark._metrics = {}
@@ -10691,6 +10692,9 @@ def test_ch18_vllm_v1_wrappers_reuse_token_id_buffers() -> None:
         assert "torch.tensor(self.runner.batch_size)" not in source
         assert "torch.tensor(self.runner.max_tokens)" not in source
         assert "def _materialize_token_ids" in source
+        signature = benchmark.get_input_signature()
+        assert signature["shapes"]["prompt_ids"] == [8, 384]
+        assert signature["shapes"]["output"] == [8, 128]
         assert "torch.as_tensor(token_ids" not in source
         assert "self._result_payload" in source
         assert "def _store_token_preview" in source
@@ -18728,10 +18732,15 @@ def test_ch13_fp8_perchannel_wrappers_sample_verification_outputs() -> None:
 
         assert "self._verify_output_buffer: Optional[torch.Tensor] = None" in source
         assert "self._verify_output_buffer = torch.empty(" in setup_section
-        assert "min(128, self.seq_len)" in setup_section
         assert "dtype=torch.float32" in setup_section
-        assert "output_slice = self.output[" in capture_section
-        assert "self._verify_output_buffer.copy_(output_slice)" in capture_section
+        if filename.startswith(("baseline_", "optimized_")):
+            assert "self._verify_input = self.x.detach()" in setup_section
+            assert "min(128, self.seq_len)" not in setup_section
+            assert "self._verify_output_buffer.copy_(self.output)" in capture_section
+        else:
+            assert "min(128, self.seq_len)" in setup_section
+            assert "output_slice = self.output[" in capture_section
+            assert "self._verify_output_buffer.copy_(output_slice)" in capture_section
         assert "output=self._verify_output_buffer" in capture_section
         assert "output=self.output.detach().clone()" not in capture_section
         assert "output=self.output.detach().to(torch.float32).clone()" not in capture_section
@@ -22467,7 +22476,7 @@ def test_ch13_attention_wrappers_sample_verification_outputs() -> None:
             assert "torch.nn.attention.sdpa_kernel(" not in benchmark_section
 
 
-def test_ch13_fp4_perchannel_wrappers_sample_verification_outputs() -> None:
+def test_ch13_fp4_perchannel_wrappers_capture_complete_verification_outputs() -> None:
     for filename in ("baseline_fp4_perchannel.py", "optimized_fp4_perchannel.py"):
         source = (REPO_ROOT / "ch13" / filename).read_text(encoding="utf-8")
         setup_section = source.split("def setup", maxsplit=1)[1].split(
@@ -22489,10 +22498,10 @@ def test_ch13_fp4_perchannel_wrappers_sample_verification_outputs() -> None:
 
         assert "self._verify_output_buffer: Optional[torch.Tensor] = None" in source
         assert "self._verify_output_buffer = torch.empty(" in setup_section
-        assert "min(128, self.batch_size)" in setup_section
-        assert "min(256, self.hidden_dim)" in setup_section
-        assert "output_slice = self.output[" in capture_section
-        assert "self._verify_output_buffer.copy_(output_slice)" in capture_section
+        assert "self._verify_input = self.inputs.detach()" in setup_section
+        assert "min(128, self.batch_size)" not in setup_section
+        assert "min(256, self.hidden_dim)" not in setup_section
+        assert "self._verify_output_buffer.copy_(self.output)" in capture_section
         assert "output=self._verify_output_buffer" in capture_section
         assert "output=self.output.detach().clone()" not in capture_section
         assert ".detach().clone()" not in benchmark_section

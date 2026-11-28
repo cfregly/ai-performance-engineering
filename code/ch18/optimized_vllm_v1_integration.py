@@ -22,7 +22,6 @@ from typing import Any, Optional
 import torch
 
 from ch18.vllm_process_cleanup import shutdown_vllm_runtime
-from core.benchmark.verification import PrecisionFlags, simple_signature
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig, WorkloadMetadata
 from core.harness.serving_stack import (
@@ -213,6 +212,8 @@ class OptimizedVLLMV1Integration:
         self._tokens_prompt_cls: type[Any] | None = None
         self._serving_stack: ServingStackPins | None = None
         self._token_id_preview: list[int] = []
+        self._last_responses: list[Any] = []
+        self._verify_live_prompts = False
         self._result_payload: dict[str, Any] = {
             "mean_latency_ms": 0.0,
             "throughput_tokens_per_sec": 0.0,
@@ -315,37 +316,19 @@ class OptimizedVLLMV1Integration:
         )
         logger.info("Optimized config: CUDA graphs, prefix caching, chunked prefill")
 
+        from ch18.vllm_v1_workload import _engine_prompts, _tokenized_requests
+        from core.benchmark.verification import verification_input_seed
+
         tokenizer = self.llm.get_tokenizer()
-        base_ids = tokenizer.encode(
-            "Once upon a time in a land far away, ", add_special_tokens=False
+        self._verify_live_prompts = verification_input_seed.get() is not None
+        self.prompt_ids, self.prompt_lengths = _tokenized_requests(
+            tokenizer, self.batch_size, self.max_model_len - self.max_tokens,
         )
-        if not base_ids:
-            raise RuntimeError("Tokenizer returned empty token IDs for prefix")
-
-        max_prompt_len = self.max_model_len - self.max_tokens
-        suffix_ids: list[list[int]] = []
-        for i in range(self.batch_size):
-            ids = tokenizer.encode(f"there was a {i}.", add_special_tokens=False)
-            if not ids:
-                raise RuntimeError(f"Tokenizer returned empty token IDs for suffix {i}")
-            suffix_ids.append(ids)
-        max_suffix = max(len(ids) for ids in suffix_ids)
-        if max_suffix >= max_prompt_len:
-            raise RuntimeError(
-                "Suffix length exceeds max prompt length; reduce max_tokens or suffix text."
-            )
-
-        target_prefix_len = max_prompt_len - max_suffix
-        repeats = (target_prefix_len + len(base_ids) - 1) // len(base_ids)
-        prefix_ids = (base_ids * repeats)[:target_prefix_len]
-
+        self.prompt_vocab_size = len(tokenizer)
         tokens_prompt_cls = self._tokens_prompt_cls
         if tokens_prompt_cls is None:
             raise RuntimeError("setup() did not prepare vLLM TokensPrompt")
-        self.prompts = [
-            tokens_prompt_cls(prompt_token_ids=prefix_ids + suffix_ids[i])
-            for i in range(self.batch_size)
-        ]
+        self.prompts = _engine_prompts(tokens_prompt_cls, self.prompt_ids, self.prompt_lengths)
 
         # Sampling parameters
         sampling_params_cls = self._sampling_params_cls
@@ -360,16 +343,22 @@ class OptimizedVLLMV1Integration:
 
     def run(self) -> dict[str, Any]:
         """Execute optimized vLLM inference."""
+        prompts = self.prompts
+        if self._verify_live_prompts:
+            from ch18.vllm_v1_workload import _engine_prompts
+
+            prompts = _engine_prompts(self._tokens_prompt_cls, self.prompt_ids, self.prompt_lengths)
         torch.cuda.synchronize()
         start = time.perf_counter()
 
         # Generate (CUDA graphs will be used after warmup)
-        outputs = self.llm.generate(self.prompts, self.sampling_params, use_tqdm=False)
+        outputs = self.llm.generate(prompts, self.sampling_params, use_tqdm=False)
 
         torch.cuda.synchronize()
         end = time.perf_counter()
 
         elapsed = end - start
+        self._last_responses = outputs
 
         # Calculate metrics
         total_tokens = sum(len(output.outputs[0].token_ids) for output in outputs)
@@ -459,6 +448,7 @@ class OptimizedVLLMV1IntegrationBenchmark(VerificationPayloadMixin, BaseBenchmar
         if self._target_override_error is not None:
             raise ValueError(f"Invalid target override: {self._target_override_error}")
         self.runner.setup()
+        self.input_jitter_bounds = {"prompt_ids": (0, self.runner.prompt_vocab_size)}
         self._metrics = {}
         self.output = None
         self._last_token_ids = None
@@ -500,8 +490,15 @@ class OptimizedVLLMV1IntegrationBenchmark(VerificationPayloadMixin, BaseBenchmar
             or self._max_model_len_tensor is None
         ):
             raise RuntimeError("setup() must initialize verification metadata tensors")
+        from ch18.vllm_v1_workload import _complete_token_output
+
+        self.output = _complete_token_output(
+            self.runner._last_responses, self.runner.batch_size, self.runner.max_tokens,
+        )
         self._set_verification_payload(
             inputs={
+                "prompt_ids": self.runner.prompt_ids,
+                "prompt_lengths": self.runner.prompt_lengths,
                 "batch_size": self._batch_size_tensor,
                 "max_tokens": self._max_tokens_tensor,
                 "max_model_len": self._max_model_len_tensor,
@@ -539,16 +536,18 @@ class OptimizedVLLMV1IntegrationBenchmark(VerificationPayloadMixin, BaseBenchmar
     def get_workload_metadata(self) -> WorkloadMetadata | None:
         return WorkloadMetadata(
             requests_per_iteration=float(self.runner.batch_size),
-            tokens_per_iteration=float(self.runner.batch_size * self.runner.max_tokens),
+            tokens_per_iteration=float(
+                self._metrics.get("total_tokens", self.runner.batch_size * self.runner.max_tokens)
+            ),
         )
 
     def get_input_signature(self) -> dict:
-        tf32_enabled = torch.cuda.is_available() and bool(torch.backends.cuda.matmul.allow_tf32)
-        return simple_signature(
-            batch_size=self.runner.batch_size,
-            dtype="int64",
-            max_tokens=self.runner.max_tokens,
-            precision_flags=PrecisionFlags(bf16=True, tf32=tf32_enabled),
+        from ch18.vllm_v1_workload import _complete_token_signature
+
+        return _complete_token_signature(
+            self.runner.batch_size,
+            self.runner.max_model_len - self.runner.max_tokens,
+            self.runner.max_tokens,
         ).to_dict()
 
     def get_custom_metrics(self) -> dict[str, Any]:

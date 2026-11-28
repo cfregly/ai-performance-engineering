@@ -272,7 +272,8 @@ def test_vllm_benchmark_accepts_offline_model_and_context_overrides(
     assert workload.requests_per_iteration == 8.0
     assert workload.tokens_per_iteration == 1024.0
     signature = benchmark.get_input_signature()
-    assert signature["shapes"]["workload"] == [128]
+    assert signature["shapes"]["prompt_ids"] == [8, 1920]
+    assert signature["shapes"]["output"] == [8, 128]
 
     captured: dict[str, object] = {}
 
