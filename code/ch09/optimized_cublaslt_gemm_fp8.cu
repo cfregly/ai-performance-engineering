@@ -147,16 +147,18 @@ int main() {
                                                          &workspaceSize,
                                                          sizeof(workspaceSize)));
 
-    // Query the top-K candidate algorithms and auto-tune (time each, pick the fastest):
-    // cuBLASLt's first-ranked heuristic is not always the fastest for a given shape.
-    constexpr int kMaxAlgos = 8;
-    cublasLtMatmulHeuristicResult_t heuristicResults[kMaxAlgos] = {};
+    // Query exactly the top-ranked heuristic so every measured process follows the same
+    // selection policy without setup-time timing noise.
+    constexpr int kRequestedAlgos = 1;
+    cublasLtMatmulHeuristicResult_t heuristicResults[kRequestedAlgos] = {};
     int returnedResults = 0;
     CUBLASLT_CHECK(cublasLtMatmulAlgoGetHeuristic(ltHandle, matmulDesc, layoutA, layoutB, layoutC, layoutC,
-                                                   preference, kMaxAlgos, heuristicResults, &returnedResults));
+                                                   preference, kRequestedAlgos, heuristicResults, &returnedResults));
     if (returnedResults == 0) {
-        std::cerr << "No suitable algorithm found for FP8 GEMM" << std::endl;
-        return 1;
+        std::cerr << "SKIPPED: No cuBLASLt FP8 batched GEMM algorithm for this "
+                     "device and layout"
+                  << std::endl;
+        return 3;
     }
 
     // One batched matmul over all kBatchCount matrices (col-major: operand A = d_B, operand B = d_A;
@@ -168,33 +170,15 @@ int main() {
                                        algo, d_workspace, workspaceSize, stream));
     };
 
-    // Auto-tune over the returned candidates: warmup + a few timed iters each, pick the fastest.
-    cudaEvent_t tstart, tstop;
-    CUDA_CHECK(cudaEventCreate(&tstart));
-    CUDA_CHECK(cudaEventCreate(&tstop));
-    int bestIdx = 0;
-    float bestMs = 1e30f;
-    for (int a = 0; a < returnedResults; ++a) {
-        run_with(&heuristicResults[a].algo);  // warmup
-        CUDA_CHECK(cudaStreamSynchronize(stream));
-        CUDA_CHECK(cudaEventRecord(tstart, stream));
-        for (int w = 0; w < 3; ++w) run_with(&heuristicResults[a].algo);
-        CUDA_CHECK(cudaEventRecord(tstop, stream));
-        CUDA_CHECK(cudaEventSynchronize(tstop));
-        float ms = 0.0f;
-        CUDA_CHECK(cudaEventElapsedTime(&ms, tstart, tstop));
-        if (ms < bestMs) { bestMs = ms; bestIdx = a; }
-    }
-    CUDA_CHECK(cudaEventDestroy(tstart));
-    CUDA_CHECK(cudaEventDestroy(tstop));
-    const cublasLtMatmulAlgo_t* bestAlgo = &heuristicResults[bestIdx].algo;
-    std::cout << "FP8 GEMM: auto-tuned over " << returnedResults
-              << " candidate(s), selected #" << bestIdx << std::endl;
+    // The exact rank-0 implementation may still change with the cuBLASLt version or device.
+    const cublasLtMatmulAlgo_t* selectedAlgo = &heuristicResults[0].algo;
+    std::cout << "FP8 GEMM: using heuristic rank #0 from " << returnedResults
+              << " candidate(s)" << std::endl;
 
     // Warmup
     {
         NVTX_RANGE("compute_math:ltmatmul");
-        run_with(bestAlgo);
+        run_with(selectedAlgo);
     }
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
@@ -210,7 +194,7 @@ int main() {
     CUDA_CHECK(cudaEventRecord(start, stream));
     for (int iter = 0; iter < kIterations; ++iter) {
         NVTX_RANGE("compute_math:ltmatmul");
-        run_with(bestAlgo);
+        run_with(selectedAlgo);
     }
     CUDA_CHECK(cudaEventRecord(stop, stream));
     CUDA_CHECK(cudaEventSynchronize(stop));

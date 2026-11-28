@@ -238,7 +238,8 @@ int main() {
     float avg_ms = ms / iterations;
 
     printf("Results:\n");
-    printf("  Time: %.3f ms\n", avg_ms);
+    printf("  Time: %.9f ms\n", avg_ms);
+    printf("AISP_DSMEM_BASELINE_TIME_MS: %.9f\n", avg_ms);
     printf("AISP_TIMED_REPEATS: %d\n", iterations);
 
     // Verify

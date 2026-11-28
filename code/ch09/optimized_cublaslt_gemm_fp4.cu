@@ -247,16 +247,15 @@ int main() {
     CUBLASLT_CHECK(cublasLtMatmulPreferenceSetAttribute(preference,
         CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &workspaceSize, sizeof(workspaceSize)));
 
-    // Request the top-K candidate algorithms (not just the first). cuBLASLt's first-ranked
-    // heuristic is not always the fastest for a given shape, so auto-tune: time each candidate
-    // and pick the fastest for the official run.
+    // Request exactly the top-ranked heuristic so every measured process follows the same
+    // selection policy without setup-time timing noise.
     std::cout << "Querying cuBLASLt for NVFP4 algorithms..." << std::endl;
-    constexpr int kMaxAlgos = 8;
-    cublasLtMatmulHeuristicResult_t heuristicResults[kMaxAlgos] = {};
+    constexpr int kRequestedAlgos = 1;
+    cublasLtMatmulHeuristicResult_t heuristicResults[kRequestedAlgos] = {};
     int returnedResults = 0;
     cublasStatus_t heuristicStatus = cublasLtMatmulAlgoGetHeuristic(
         ltHandle, matmulDesc, layoutA, layoutB, layoutC, layoutC,
-        preference, kMaxAlgos, heuristicResults, &returnedResults);
+        preference, kRequestedAlgos, heuristicResults, &returnedResults);
 
     if (heuristicStatus != CUBLAS_STATUS_SUCCESS || returnedResults == 0) {
         std::cerr << "SKIPPED: cuBLASLt NVFP4 algorithm unavailable on this driver/toolchain." << std::endl;
@@ -275,29 +274,11 @@ int main() {
                                       algo, d_workspace, workspaceSize, stream));
     };
 
-    // Auto-tune over the returned candidates: warmup + a few timed iters each, pick the fastest.
-    cudaEvent_t tstart, tstop;
-    CUDA_CHECK(cudaEventCreate(&tstart));
-    CUDA_CHECK(cudaEventCreate(&tstop));
-    int bestIdx = 0;
-    float bestMs = 1e30f;
-    for (int a = 0; a < returnedResults; ++a) {
-        run_with(&heuristicResults[a].algo);  // warmup
-        CUDA_CHECK(cudaStreamSynchronize(stream));
-        CUDA_CHECK(cudaEventRecord(tstart, stream));
-        for (int w = 0; w < 3; ++w) run_with(&heuristicResults[a].algo);
-        CUDA_CHECK(cudaEventRecord(tstop, stream));
-        CUDA_CHECK(cudaEventSynchronize(tstop));
-        float ms = 0.0f;
-        CUDA_CHECK(cudaEventElapsedTime(&ms, tstart, tstop));
-        if (ms < bestMs) { bestMs = ms; bestIdx = a; }
-    }
-    CUDA_CHECK(cudaEventDestroy(tstart));
-    CUDA_CHECK(cudaEventDestroy(tstop));
-    std::cout << "NVFP4 GEMM: auto-tuned over " << returnedResults
-              << " candidate(s), selected #" << bestIdx << ", running benchmark..." << std::endl;
-    const cublasLtMatmulAlgo_t* bestAlgo = &heuristicResults[bestIdx].algo;
-    auto run_batched = [&]() { run_with(bestAlgo); };
+    // The exact rank-0 implementation may still change with the cuBLASLt version or device.
+    std::cout << "NVFP4 GEMM: using heuristic rank #0 from " << returnedResults
+              << " candidate(s), running benchmark..." << std::endl;
+    const cublasLtMatmulAlgo_t* selectedAlgo = &heuristicResults[0].algo;
+    auto run_batched = [&]() { run_with(selectedAlgo); };
 
     // Warmup
     {

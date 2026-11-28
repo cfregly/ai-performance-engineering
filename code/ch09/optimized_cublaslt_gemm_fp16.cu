@@ -34,16 +34,6 @@
     }                                                                            \
   } while (0)
 
-#define CUBLAS_CHECK(call)                                                       \
-  do {                                                                           \
-    cublasStatus_t status = (call);                                              \
-    if (status != CUBLAS_STATUS_SUCCESS) {                                       \
-      std::cerr << "cuBLAS error " << __FILE__ << ":" << __LINE__ << " code "    \
-                << status << std::endl;                                          \
-      std::exit(EXIT_FAILURE);                                                   \
-    }                                                                            \
-  } while (0)
-
 #define CUBLASLT_CHECK(call)                                                     \
   do {                                                                           \
     cublasStatus_t status = (call);                                              \
@@ -101,9 +91,7 @@ int main() {
     CUDA_CHECK(cudaMemcpy(d_B, h_B, size_B, cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_C, h_C, size_C, cudaMemcpyHostToDevice));
 
-    // cuBLAS / cuBLASLt setup
-    cublasHandle_t blasHandle;
-    CUBLAS_CHECK(cublasCreate(&blasHandle));
+    // cuBLASLt setup
     cublasLtHandle_t ltHandle;
     CUBLASLT_CHECK(cublasLtCreate(&ltHandle));
 
@@ -151,8 +139,8 @@ int main() {
         &workspace_bytes,
         sizeof(workspace_bytes)));
 
-    constexpr int kMaxAlgos = 8;
-    cublasLtMatmulHeuristicResult_t heuristics[kMaxAlgos]{};
+    constexpr int kRequestedAlgos = 1;
+    cublasLtMatmulHeuristicResult_t heuristics[kRequestedAlgos]{};
     int returnedResults = 0;
     CUBLASLT_CHECK(cublasLtMatmulAlgoGetHeuristic(
         ltHandle,
@@ -162,11 +150,16 @@ int main() {
         Cdesc,
         Cdesc,
         preference,
-        kMaxAlgos,
+        kRequestedAlgos,
         heuristics,
         &returnedResults));
 
-    const bool use_cublas_fallback = (returnedResults == 0);
+    if (returnedResults == 0) {
+        std::cerr << "SKIPPED: No cuBLASLt FP16 batched GEMM algorithm for this "
+                     "device and layout"
+                  << std::endl;
+        return 3;
+    }
 
     void* workspace = nullptr;
     CUDA_CHECK(cudaMalloc(&workspace, workspace_bytes));
@@ -174,36 +167,22 @@ int main() {
     const float alpha = 1.0f;
     const float beta = 0.0f;
 
-    // Auto-tune over the returned cuBLASLt candidates: rank-0 is not always the fastest. Time each
-    // and pick the best for the timed loop. No-op when the cuBLAS fallback path is taken.
-    const cublasLtMatmulAlgo_t* bestAlgo = use_cublas_fallback ? nullptr : &heuristics[0].algo;
-    if (!use_cublas_fallback && returnedResults > 1) {
-        auto run_lt = [&](const cublasLtMatmulAlgo_t* algo) {
-            CUBLASLT_CHECK(cublasLtMatmul(ltHandle, operationDesc, &alpha, d_A, Adesc, d_B, Bdesc,
-                                          &beta, d_C, Cdesc, d_C, Cdesc, algo, workspace, workspace_bytes, 0));
-        };
-        cudaEvent_t ts, te;
-        CUDA_CHECK(cudaEventCreate(&ts));
-        CUDA_CHECK(cudaEventCreate(&te));
-        int bestIdx = 0;
-        float bestMs = 1e30f;
-        for (int a = 0; a < returnedResults; ++a) {
-            run_lt(&heuristics[a].algo);
-            CUDA_CHECK(cudaDeviceSynchronize());
-            CUDA_CHECK(cudaEventRecord(ts));
-            for (int w = 0; w < 3; ++w) run_lt(&heuristics[a].algo);
-            CUDA_CHECK(cudaEventRecord(te));
-            CUDA_CHECK(cudaEventSynchronize(te));
-            float ms = 0.0f;
-            CUDA_CHECK(cudaEventElapsedTime(&ms, ts, te));
-            if (ms < bestMs) { bestMs = ms; bestIdx = a; }
-        }
-        CUDA_CHECK(cudaEventDestroy(ts));
-        CUDA_CHECK(cudaEventDestroy(te));
-        bestAlgo = &heuristics[bestIdx].algo;
-        std::cout << "cuBLASLt FP16 GEMM: auto-tuned over " << returnedResults
-                  << " candidates, selected #" << bestIdx << std::endl;
+    // Use the deterministic heuristic rank instead of selecting from noisy setup timings.
+    // The exact implementation may still change with the cuBLASLt version or device.
+    const cublasLtMatmulAlgo_t* selectedAlgo = &heuristics[0].algo;
+    std::cout << "cuBLASLt FP16 GEMM: using heuristic rank #0 from "
+              << returnedResults << " candidate(s)" << std::endl;
+    auto run_lt = [&]() {
+        CUBLASLT_CHECK(cublasLtMatmul(
+            ltHandle, operationDesc, &alpha, d_A, Adesc, d_B, Bdesc, &beta,
+            d_C, Cdesc, d_C, Cdesc, selectedAlgo, workspace, workspace_bytes, 0));
+    };
+
+    {
+        NVTX_RANGE("warmup");
+        run_lt();
     }
+    CUDA_CHECK(cudaDeviceSynchronize());
 
     if (aisp_capture::enabled()) {
         // Match the baseline's finite nonzero half poison.
@@ -216,55 +195,8 @@ int main() {
 
     CUDA_CHECK(cudaEventRecord(start));
     for (int i = 0; i < iterations; ++i) {
-        if (!use_cublas_fallback) {
-            NVTX_RANGE("compute_math:ltmatmul");
-            CUBLASLT_CHECK(cublasLtMatmul(
-                ltHandle,
-                operationDesc,
-                &alpha,
-                d_A,
-                Adesc,
-                d_B,
-                Bdesc,
-                &beta,
-                d_C,
-                Cdesc,
-                d_C,
-                Cdesc,
-                bestAlgo,
-                workspace,
-                workspace_bytes,
-                0));
-        } else {
-            NVTX_RANGE("compute_math:cublas_strided_batched");
-            // Row-major fallback:
-            // C_row = A_row * B_row
-            // cublas (column-major) computes C_col = B_row^T * A_row^T with m=N, n=M.
-            CUBLAS_CHECK(cublasGemmStridedBatchedEx(
-                blasHandle,
-                CUBLAS_OP_N,
-                CUBLAS_OP_N,
-                N,
-                M,
-                K,
-                &alpha,
-                d_B,
-                CUDA_R_16F,
-                N,
-                strideB,
-                d_A,
-                CUDA_R_16F,
-                K,
-                strideA,
-                &beta,
-                d_C,
-                CUDA_R_16F,
-                N,
-                strideC,
-                batch_count,
-                CUBLAS_COMPUTE_32F,
-                CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-        }
+        NVTX_RANGE("compute_math:ltmatmul");
+        run_lt();
     }
     CUDA_CHECK(cudaEventRecord(stop));
     CUDA_CHECK(cudaEventSynchronize(stop));
@@ -304,7 +236,6 @@ int main() {
     CUBLASLT_CHECK(cublasLtMatrixLayoutDestroy(Cdesc));
     CUBLASLT_CHECK(cublasLtMatmulDescDestroy(operationDesc));
     CUBLASLT_CHECK(cublasLtDestroy(ltHandle));
-    CUBLAS_CHECK(cublasDestroy(blasHandle));
     CUDA_CHECK(cudaFree(d_A));
     CUDA_CHECK(cudaFree(d_B));
     CUDA_CHECK(cudaFree(d_C));

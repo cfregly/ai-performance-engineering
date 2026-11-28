@@ -351,7 +351,7 @@ int main(int argc, char** argv) {
         const float total_standard =
             std::accumulate(h_output.begin(), h_output.end(), 0.0f);
 
-        printf("  Time: %.3f ms\n", avg_standard);
+        printf("  Time: %.9f ms\n", avg_standard);
         printf("  Sum: %.3f (expected: %.3f)\n", total_standard, expected_total);
     }
     
@@ -401,7 +401,8 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaEventElapsedTime(&ms_dsmem, start, stop));
     float avg_dsmem = ms_dsmem / iterations;
 
-    printf("  Time: %.3f ms\n", avg_dsmem);
+    printf("  Time: %.9f ms\n", avg_dsmem);
+    printf("AISP_DSMEM_OPTIMIZED_TIME_MS: %.9f\n", avg_dsmem);
     printf("AISP_TIMED_REPEATS: %d\n", iterations);
 
     // Verify
