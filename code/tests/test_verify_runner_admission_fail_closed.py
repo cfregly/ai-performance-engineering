@@ -19,6 +19,7 @@ class _CpuVerificationBenchmark(VerificationPayloadMixin, BaseBenchmark):
         zero_output: bool = False,
         expected_zero_output: bool = False,
         zero_field_with_live_output: bool = False,
+        zero_dtype: torch.dtype = torch.float32,
         unavailable_reason: str | None = None,
         fail_on_setup_call: int | None = None,
     ) -> None:
@@ -26,6 +27,7 @@ class _CpuVerificationBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.device = torch.device("cpu")
         self.zero_output = zero_output
         self.zero_field_with_live_output = zero_field_with_live_output
+        self.zero_dtype = zero_dtype
         self.fail_on_setup_call = fail_on_setup_call
         self.setup_calls = 0
         self.benchmark_calls = 0
@@ -52,11 +54,19 @@ class _CpuVerificationBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.benchmark_calls += 1
         if self.zero_field_with_live_output:
             self.output = {
-                "zero_field": torch.zeros_like(self.input_tensor),
+                "zero_field": torch.zeros(
+                    self.input_tensor.shape,
+                    dtype=self.zero_dtype,
+                    device=self.input_tensor.device,
+                ),
                 "live_output": self.input_tensor * 2.0,
             }
         elif self.zero_output:
-            self.output = torch.zeros_like(self.input_tensor)
+            self.output = torch.zeros(
+                self.input_tensor.shape,
+                dtype=self.zero_dtype,
+                device=self.input_tensor.device,
+            )
         else:
             self.output = self.input_tensor * 2.0
 
@@ -156,6 +166,26 @@ def test_undeclared_all_zero_outputs_fail_the_discriminating_check(
     )
 
 
+@pytest.mark.parametrize("dtype", (torch.int64, torch.bool))
+def test_undeclared_all_zero_discrete_outputs_fail_the_discriminating_check(
+    tmp_path: Path,
+    dtype: torch.dtype,
+) -> None:
+    zeros = torch.zeros((2, 4), dtype=dtype)
+
+    result = _runner(tmp_path).compare_perf_outputs(
+        zeros,
+        zeros.clone(),
+        (0.0, 0.0),
+        require_discriminating_tolerance=True,
+    )
+
+    assert result.passed is False
+    assert result.rejection_reason == (
+        "Output 'output' is all zero without an explicit expected-zero contract"
+    )
+
+
 def test_zero_elements_inside_a_nonzero_output_need_no_declaration(tmp_path: Path) -> None:
     output = {
         "mixed": torch.tensor([0.0, 2.0, 0.0], dtype=torch.float32),
@@ -172,17 +202,64 @@ def test_zero_elements_inside_a_nonzero_output_need_no_declaration(tmp_path: Pat
     assert result.passed is True
 
 
+@pytest.mark.parametrize("dtype", (torch.int64, torch.bool))
+def test_declared_zero_discrete_field_passes_primitive_comparison_with_live_sibling(
+    tmp_path: Path,
+    dtype: torch.dtype,
+) -> None:
+    expected = {
+        "zero_field": torch.zeros((2, 4), dtype=dtype),
+        "live_output": torch.tensor([3.0], dtype=torch.float32),
+    }
+
+    result = _runner(tmp_path).compare_perf_outputs(
+        expected,
+        {name: tensor.clone() for name, tensor in expected.items()},
+        (0.0, 0.0),
+        require_discriminating_tolerance=True,
+        expected_zero_outputs=("zero_field",),
+    )
+
+    assert result.passed is True
+
+
+def test_declared_zero_bool_field_rejects_a_true_value(tmp_path: Path) -> None:
+    expected = {
+        "zero_field": torch.zeros((2, 4), dtype=torch.bool),
+        "live_output": torch.tensor([3.0], dtype=torch.float32),
+    }
+    actual = {name: tensor.clone() for name, tensor in expected.items()}
+    actual["zero_field"][-1, -1] = True
+
+    result = _runner(tmp_path).compare_perf_outputs(
+        expected,
+        actual,
+        (0.0, 0.0),
+        require_discriminating_tolerance=True,
+        expected_zero_outputs=("zero_field",),
+    )
+
+    assert result.passed is False
+    assert result.rejection_reason == (
+        "Expected-zero output 'zero_field' contains nonzero values"
+    )
+
+
+@pytest.mark.parametrize("zero_dtype", (torch.float32, torch.int64, torch.bool))
 def test_declared_zero_field_passes_when_sibling_output_proves_liveness(
     tmp_path: Path,
+    zero_dtype: torch.dtype,
 ) -> None:
     runner = _runner(tmp_path)
     baseline = _CpuVerificationBenchmark(
         expected_zero_output=True,
         zero_field_with_live_output=True,
+        zero_dtype=zero_dtype,
     )
     optimized = _CpuVerificationBenchmark(
         expected_zero_output=True,
         zero_field_with_live_output=True,
+        zero_dtype=zero_dtype,
     )
 
     result = runner.verify_pair(baseline, optimized)
@@ -201,15 +278,21 @@ def test_declared_zero_field_passes_when_sibling_output_proves_liveness(
     assert cached.expected_zero_outputs == ("zero_field",)
 
 
-def test_declared_zero_only_output_does_not_prove_measured_work(tmp_path: Path) -> None:
+@pytest.mark.parametrize("zero_dtype", (torch.float32, torch.int64, torch.bool))
+def test_declared_zero_only_output_does_not_prove_measured_work(
+    tmp_path: Path,
+    zero_dtype: torch.dtype,
+) -> None:
     runner = _runner(tmp_path)
     baseline = _CpuVerificationBenchmark(
         zero_output=True,
         expected_zero_output=True,
+        zero_dtype=zero_dtype,
     )
     optimized = _CpuVerificationBenchmark(
         zero_output=True,
         expected_zero_output=True,
+        zero_dtype=zero_dtype,
     )
 
     result = runner.verify_pair(baseline, optimized)
@@ -223,6 +306,26 @@ def test_declared_zero_only_output_does_not_prove_measured_work(tmp_path: Path) 
         ),
         "expected_zero_outputs": ["output"],
     }
+
+
+@pytest.mark.parametrize("zero_dtype", (torch.int64, torch.bool))
+def test_undeclared_zero_only_discrete_output_fails_full_admission(
+    tmp_path: Path,
+    zero_dtype: torch.dtype,
+) -> None:
+    runner = _runner(tmp_path)
+    result = runner.verify_pair(
+        _CpuVerificationBenchmark(zero_output=True, zero_dtype=zero_dtype),
+        _CpuVerificationBenchmark(zero_output=True, zero_dtype=zero_dtype),
+        config=_skip_advisory_checks(),
+    )
+
+    assert result.passed is False
+    assert result.reason == "output_mismatch"
+    assert result.comparison_details is not None
+    assert result.comparison_details.rejection_reason == (
+        "Output 'output' is all zero without an explicit expected-zero contract"
+    )
 
 
 def test_pair_requires_matching_expected_zero_declarations(tmp_path: Path) -> None:

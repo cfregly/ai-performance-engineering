@@ -943,6 +943,7 @@ class BenchmarkConfig:
     deterministic: bool = field(default_factory=lambda: _get_default_value("deterministic", False))
     seed: Optional[int] = field(default_factory=lambda: _get_default_value("seed", None))
     capture_input_hashes: bool = False
+    capture_verify_output: bool = False
     """Capture Python input values outside timing for a measured comparison."""
     device: Optional[torch.device] = None  # Not in BenchmarkDefaults (runtime-specific)
     expected_device_uuid: Optional[str] = None
@@ -3349,8 +3350,8 @@ class BenchmarkHarness:
             default_bench_config = BenchmarkConfig()
             locked_fields = set(getattr(config, "locked_fields", ()) or ())
             for key, value in bench_config.__dict__.items():
-                # Skip private/internal fields and None values.
-                if key.startswith("_") or value is None:
+                # A nullable setup budget can explicitly disable the setup gate.
+                if key.startswith("_") or (value is None and key != "setup_timeout_seconds"):
                     continue
 
                 # The lock set is run-level authority. A benchmark config must
@@ -4088,7 +4089,8 @@ class BenchmarkHarness:
                 errors.append(error_msg)
                 if stderr:
                     stderr_preview = stderr[:500] if len(stderr) > 500 else stderr
-                    errors.append(f"Stderr: {stderr_preview}")
+                    stderr_excerpt = " | ".join(stderr_preview.splitlines())
+                    errors.append(f"Subprocess stderr: {stderr_excerpt}")
                     if LOGGER_AVAILABLE:
                         logger.error(f"Benchmark '{benchmark_name}' subprocess failed with return code {process.returncode}")
                         logger.error(f"Stderr preview: {stderr_preview}")
@@ -5127,6 +5129,10 @@ class BenchmarkHarness:
                         benchmark._verification_input_hashes = hash_verification_inputs(
                             benchmark.get_verify_inputs()
                         )
+                    if (
+                        (config.capture_verify_output or config.capture_input_hashes)
+                        and getattr(benchmark, "capture_spec", None) is None
+                    ):
                         benchmark._thread_verify_output = snapshot_verify_output(
                             benchmark.get_verify_output()
                         )
@@ -5618,10 +5624,11 @@ class BenchmarkHarness:
                         if prepare is not None:
                             with torch.profiler.record_function("prepare_timed_iteration:profile"):
                                 prepare()
-                        wall_start = time.perf_counter()
-                        start_event.record()
-                        result = fn()
-                        end_event.record()
+                        with torch.profiler.record_function("compute_kernel:profile"):
+                            wall_start = time.perf_counter()
+                            start_event.record()
+                            result = fn()
+                            end_event.record()
                         torch.cuda.synchronize(self.device)
                         wall_ms = (time.perf_counter() - wall_start) * 1000
                         elapsed_ms = start_event.elapsed_time(end_event)
@@ -5635,9 +5642,10 @@ class BenchmarkHarness:
                         if prepare is not None:
                             with torch.profiler.record_function("prepare_timed_iteration:profile"):
                                 prepare()
-                        start_time = time.perf_counter()
-                        result = fn()
-                        end_time = time.perf_counter()
+                        with torch.profiler.record_function("compute_kernel:profile"):
+                            start_time = time.perf_counter()
+                            result = fn()
+                            end_time = time.perf_counter()
                         elapsed_ms = (end_time - start_time) * 1000
                         times_ms.append(elapsed_ms)
                         with torch.profiler.record_function("finalize_iteration_metrics:profile"):
@@ -5769,7 +5777,7 @@ class BenchmarkHarness:
                 )
             if config.enable_cuda_graph and self.device.type != "cuda":
                 raise RuntimeError("SKIPPED: harness CUDA Graph timing requires a CUDA device")
-        if timing_mode == "graphed" and config.capture_input_hashes:
+        if timing_mode == "graphed" and (config.capture_input_hashes or config.capture_verify_output):
             raise RuntimeError(
                 "The graphed timing supplement replays the workload after frame measurement. "
                 "Use default timing for verified comparisons and run the supplement as a separate diagnostic."
@@ -6956,10 +6964,13 @@ def compare_benchmarks(
     Returns:
         Dictionary with comparison metrics including regression detection
     """
+    from core.benchmark.verified_comparison import (
+        compare_verified_benchmark_runs, require_comparison_available,
+    )
+
+    require_comparison_available(baseline, optimized)
     if harness is None:
         harness = BenchmarkHarness()
-    
-    from core.benchmark.verified_comparison import compare_verified_benchmark_runs
 
     baseline_run = harness.benchmark_with_manifest(baseline, capture_input_hashes=True)
     optimized_run = harness.benchmark_with_manifest(optimized, capture_input_hashes=True)
@@ -7052,57 +7063,50 @@ def benchmark_main(
     benchmark = get_benchmark_fn()
     bench_name = name or getattr(benchmark, 'name', None) or benchmark.__class__.__name__
     
-    # Setup
     benchmark.setup()
-    
-    # Check for CUDA
-    cuda_available = torch.cuda.is_available()
-    if cuda_available:
-        torch.cuda.synchronize()
-    
-    # Warmup
-    for _ in range(warmup):
-        benchmark.benchmark_fn()
-        if cuda_available:
-            torch.cuda.synchronize()
-    
-    # Check if benchmark reports its own timing (e.g., CudaBinaryBenchmark parses kernel time from output)
-    use_reported_time = bool(getattr(benchmark, "use_reported_time", False))
-    
-    # Timed runs - use CUDA events for GPU timing (accurate), perf_counter for CPU only
     times_ms: List[float] = []
-    if cuda_available:
-        # GPU: use CUDA Events for accurate GPU timing
-        start_event = torch.cuda.Event(enable_timing=True)
-        end_event = torch.cuda.Event(enable_timing=True)
-        torch.cuda.synchronize()  # sync once before timing loop
-        
-        for _ in range(iterations):
-            start_event.record()
+    try:
+        device = torch.device(benchmark.device)
+        is_cuda = device.type == "cuda"
+        if is_cuda:
+            torch.cuda.synchronize(device)
+        for _ in range(warmup):
             benchmark.benchmark_fn()
-            if force_sync:
-                torch.cuda.synchronize()
-            end_event.record()
-            end_event.synchronize()
-            elapsed_ms = start_event.elapsed_time(end_event)
-            
-            # Use benchmark-reported time if available (e.g., parsed from CUDA binary output)
+            if is_cuda:
+                torch.cuda.synchronize(device)
+
+        use_reported_time = bool(getattr(benchmark, "use_reported_time", False))
+        prepare = getattr(benchmark, "prepare_timed_iteration", None)
+        start_event = torch.cuda.Event(enable_timing=True) if is_cuda else None
+        end_event = torch.cuda.Event(enable_timing=True) if is_cuda else None
+        stream = torch.cuda.current_stream(device) if is_cuda else None
+
+        for _ in range(iterations):
+            if callable(prepare):
+                prepare()
+            wall_start = time.perf_counter()
+            if start_event is not None:
+                start_event.record(stream)
+            result = benchmark.benchmark_fn()
+            if is_cuda and force_sync:
+                torch.cuda.synchronize(device)
+            if end_event is not None:
+                end_event.record(stream)
+                end_event.synchronize()
+            wall_ms = (time.perf_counter() - wall_start) * 1000
+            elapsed_ms = (
+                start_event.elapsed_time(end_event)
+                if start_event is not None and end_event is not None
+                else wall_ms
+            )
             if use_reported_time:
                 reported = getattr(benchmark, "last_time_ms", None)
                 if reported is not None:
                     elapsed_ms = reported
-            
+            BenchmarkHarness._finalize_timed_iteration(benchmark, result, elapsed_ms, wall_ms)
             times_ms.append(elapsed_ms)
-    else:
-        # CPU: use perf_counter (only valid for CPU-only benchmarks)
-        for _ in range(iterations):
-            start = time.perf_counter()
-            benchmark.benchmark_fn()
-            elapsed_ms = (time.perf_counter() - start) * 1000
-            times_ms.append(elapsed_ms)
-    
-    # Teardown
-    benchmark.teardown()
+    finally:
+        benchmark.teardown()
     
     # Report results
     mean = sum(times_ms) / len(times_ms) if times_ms else 0.0

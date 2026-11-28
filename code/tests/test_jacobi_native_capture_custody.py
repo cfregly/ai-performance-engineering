@@ -9,12 +9,14 @@ from pathlib import Path
 import shlex
 import shutil
 import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
 import torch
 
 from core.benchmark.cuda_binary_benchmark import BinaryRunResult
+from core.benchmark.skip_reason import extract_benchmark_skip_reason
 from core.benchmark.verification import ToleranceSpec, coerce_input_signature
 from core.benchmark.verify_runner import (
     VerifyConfig,
@@ -30,6 +32,52 @@ CODE_ROOT = Path(__file__).resolve().parents[1]
 LAB_ROOT = CODE_ROOT / "labs" / "multi_gpu_communication"
 CAPTURE_HEADER_DIR = CODE_ROOT / "core" / "common" / "headers"
 CXX_COMMAND = shlex.split(os.environ.get("CXX", "c++"))
+
+
+def _write_fixture_receipt(binary: Path) -> None:
+    receipt = {
+        "schema": "multi_gpu_communication.build.v1",
+        "binary_sha256": sha256(binary.read_bytes()).hexdigest(),
+        "source_sha256": native_common.source_hashes(),
+        "with_nccl": False,
+        "with_nvshmem": False,
+    }
+    binary.with_name(binary.name + ".build.json").write_text(json.dumps(receipt), encoding="utf-8")
+
+
+def _fixture_result(workload: native_common.NativeWorkload) -> dict:
+    return {
+        "schema": native_common.SCHEMA,
+        "status": "passed",
+        "stopping_policy": "fixed_iterations",
+        "backend": workload.backend,
+        "schedule": workload.schedule,
+        "registered_buffers": False,
+        "graph": False,
+        "nx": workload.nx,
+        "ny": workload.ny,
+        "iterations": workload.iterations,
+        "warmup": workload.warmup,
+        "ranks": workload.ranks,
+        "checked_owned_elements": workload.nx * (workload.ny - 2),
+        "checked_halo_elements": 2 * workload.ranks * workload.nx,
+        "setup_ms": 0.1,
+        "allocation_ms": 0.1,
+        "registration_ms": 0.0,
+        "allocation_registration_ms": 0.1,
+        "capture_ms": 0.0,
+        "warmup_ms": 0.0,
+        "graph_warmup_ms": 0.0,
+        "steady_ms": 1.0,
+        "time_per_iteration_ms": 1.0,
+        "verification_ms": 0.1,
+        "cleanup_ms": 0.1,
+        "max_abs_error": 0.0,
+        "rank_mapping": [
+            {"rank": 0, "owned_rows": 1},
+            {"rank": 1, "owned_rows": 1},
+        ],
+    }
 
 
 def test_verified_wrapper_requests_an_nvtx_disabled_performance_build(
@@ -186,26 +234,7 @@ def test_invoke_native_preserves_named_dumps_and_owns_helper_capture_directory(
     )
     binary = tmp_path / "jacobi_native"
     binary.write_bytes(b"cpu-custody-fixture")
-    source_hashes = native_common.source_hashes()
-    receipt = {
-        "schema": "multi_gpu_communication.build.v1",
-        "binary_sha256": sha256(binary.read_bytes()).hexdigest(),
-        "source_sha256": {
-            name: source_hashes[name]
-            for name in (
-                "jacobi_contract.hpp",
-                "jacobi_native.cu",
-                "Makefile",
-                "../../core/common/headers/cuda_capture.cuh",
-            )
-        },
-        "with_nccl": False,
-        "with_nvshmem": False,
-    }
-    binary.with_name("jacobi_native.build.json").write_text(
-        json.dumps(receipt),
-        encoding="utf-8",
-    )
+    _write_fixture_receipt(binary)
     json_out = tmp_path / "named-result.json"
     dump_input = tmp_path / "arbitrary-starting-state.bin"
     dump_output = tmp_path / "arbitrary-final-state.bin"
@@ -225,39 +254,7 @@ def test_invoke_native_preserves_named_dumps_and_owns_helper_capture_directory(
         dump_output.write_bytes(bytes(output_bytes))
         (capture_dir / "input_initial_fields.bin").write_bytes(bytes(input_bytes))
         (capture_dir / "output_final_mesh.bin").write_bytes(bytes(output_bytes))
-        payload = {
-            "schema": "multi_gpu_communication.v1",
-            "status": "passed",
-            "stopping_policy": "fixed_iterations",
-            "backend": workload.backend,
-            "schedule": workload.schedule,
-            "registered_buffers": False,
-            "graph": False,
-            "nx": workload.nx,
-            "ny": workload.ny,
-            "iterations": workload.iterations,
-            "warmup": workload.warmup,
-            "ranks": workload.ranks,
-            "checked_owned_elements": workload.nx * (workload.ny - 2),
-            "checked_halo_elements": 2 * workload.ranks * workload.nx,
-            "setup_ms": 0.1,
-            "allocation_ms": 0.1,
-            "registration_ms": 0.0,
-            "allocation_registration_ms": 0.1,
-            "capture_ms": 0.0,
-            "warmup_ms": 0.0,
-            "graph_warmup_ms": 0.0,
-            "steady_ms": 1.0,
-            "time_per_iteration_ms": 1.0,
-            "verification_ms": 0.1,
-            "cleanup_ms": 0.1,
-            "max_abs_error": 0.0,
-            "rank_mapping": [
-                {"rank": 0, "owned_rows": 1},
-                {"rank": 1, "owned_rows": 1},
-            ],
-        }
-        json_out.write_text(json.dumps(payload), encoding="utf-8")
+        json_out.write_text(json.dumps(_fixture_result(workload)), encoding="utf-8")
         stdout = "\n".join(
             (
                 "TIME_MS: 1.0",
@@ -286,6 +283,156 @@ def test_invoke_native_preserves_named_dumps_and_owns_helper_capture_directory(
     assert dump_output.is_file()
     assert result["capture_records"][0].endswith("build=perf")
     assert result["process_exit_code"] == 0
+
+
+@pytest.mark.skipif(
+    not CXX_COMMAND or shutil.which(CXX_COMMAND[0]) is None,
+    reason="C++ compiler is required",
+)
+def test_measured_wrapper_uses_one_native_capture_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    benchmark = NativeJacobiBenchmark(overlapped=False)
+    benchmark.apply_target_overrides(
+        ["--backend", "mpi", "--nx", "3", "--ny", "4", "--steps", "1", "--native-warmup", "0"],
+    )
+    source = (LAB_ROOT / "jacobi_native.cu").read_text(encoding="utf-8")
+    writer_start = source.index("void write_field_artifacts(")
+    writer_end = source.index("std::size_t write_initial_fields(", writer_start)
+    # Compile the production host writer without the CUDA and MPI kernels.
+    driver = tmp_path / "capture_driver.cpp"
+    driver.write_text(
+        """
+#include "cuda_capture.cuh"
+#include <cassert>
+#include <filesystem>
+#include <fstream>
+#include <stdexcept>
+#include <vector>
+"""
+        + source[writer_start:writer_end]
+        + """
+int main(int argc, char** argv) {
+    std::string result_path, dump_input, dump_output;
+    for (int index = 1; index < argc; index += 2) {
+        const std::string option = argv[index];
+        if (option == "--json-out") result_path = argv[index + 1];
+        if (option == "--dump-input") dump_input = argv[index + 1];
+        if (option == "--dump-output") dump_output = argv[index + 1];
+    }
+    assert(!result_path.empty());
+    const std::vector<float> field{4, 5, 8, 2, 1, 6, 4, 5, 8, 2, 1, 6, 4, 5, 8, 2, 1, 6};
+    auto input = field;
+    input.insert(input.end(), field.begin(), field.end());
+    const std::vector<float> output{4, 3.5f, 8, 2, 4.5f, 6, 4, 3.5f, 8, 2, 4.5f, 6};
+    write_field_artifacts("input", "initial_fields", "2,18", input, dump_input);
+    write_field_artifacts("output", "final_mesh", "4,3", output, dump_output);
+    std::ofstream(result_path) << R"result("""
+        + json.dumps(_fixture_result(benchmark.workload))
+        + """)result";
+    std::puts("TIME_MS: 1.0");
+    if (aisp_capture::enabled()) {
+        assert(aisp_capture::emit_tensor_record("input", "initial_fields", "float32", "2,18", 144));
+        assert(aisp_capture::emit_tensor_record("output", "final_mesh", "float32", "4,3", 48));
+    }
+}
+""",
+        encoding="utf-8",
+    )
+    binary = tmp_path / "jacobi_native"
+    subprocess.run(
+        [*CXX_COMMAND, "-std=c++17", "-I", str(CAPTURE_HEADER_DIR), str(driver), "-o", str(binary)],
+        check=True,
+    )
+    _write_fixture_receipt(binary)
+    launcher = tmp_path / "mpirun"
+    launcher.write_text('#!/bin/sh\nshift 2\nexec "$@"\n', encoding="utf-8")
+    launcher.chmod(0o700)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    benchmark._directory = tmp_path
+    benchmark.exec_path = binary
+
+    measured = benchmark._run_once(capture_provenance="measured_invocation")
+
+    assert measured.time_ms == 1.0
+    capture = tmp_path / "sample_1"
+    result = json.loads((capture / "result.json").read_text())
+    assert "--dump-input" not in result["command"]
+    assert "--dump-output" not in result["command"]
+    assert {path.name for path in capture.iterdir()} == {
+        "result.json", "input_initial_fields.bin", "output_final_mesh.bin",
+    }
+    initial = torch.tensor([[4, 5, 8], [2, 1, 6]] * 6, dtype=torch.float32)
+    expected = torch.tensor([[4, 3.5, 8], [2, 4.5, 6]] * 2, dtype=torch.float32)
+    assert (capture / "input_initial_fields.bin").read_bytes() == initial.numpy().tobytes()
+    assert (capture / "output_final_mesh.bin").read_bytes() == expected.numpy().tobytes()
+    receipt = benchmark._native_capture_receipt
+    assert receipt is not None
+    assert receipt["measured_invocation"] is True
+    assert receipt["reported_time_ms"] == measured.time_ms
+    assert receipt["tensors"][0]["sha256"] == sha256(initial.numpy().tobytes()).hexdigest()
+    assert receipt["tensors"][1]["sha256"] == sha256(expected.numpy().tobytes()).hexdigest()
+
+    standalone_output = tmp_path / "standalone.f32"
+    standalone = native_common.invoke_native(
+        benchmark.workload, binary=binary, launcher=str(launcher),
+        json_out=tmp_path / "standalone.json", dump_output=standalone_output,
+    )
+    assert "capture_records" not in standalone
+    assert standalone_output.read_bytes() == expected.numpy().tobytes()
+
+    named_dir = tmp_path / "named-capture"
+    named = native_common.invoke_native(
+        benchmark.workload, binary=binary, launcher=str(launcher),
+        json_out=named_dir / "result.json",
+        dump_input=named_dir / "input_initial_fields.bin",
+        dump_output=named_dir / "output_final_mesh.bin",
+    )
+    assert named["capture_records"] == result["capture_records"]
+    assert (named_dir / "input_initial_fields.bin").read_bytes() == initial.numpy().tobytes()
+    assert (named_dir / "output_final_mesh.bin").read_bytes() == expected.numpy().tobytes()
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "message", "should_skip"),
+    [
+        (3, "SKIPPED: rank 0: unsupported capability", True),
+        (3, "WARNING: SKIPPED: optional probe", False),
+        (1, "SKIPPED: optional probe", False),
+        (3, "SKIPPED: optional probe\nFAIL FAST: native setup failed", False),
+    ],
+)
+def test_mpi_exit_must_bind_a_canonical_capability_skip(
+    tmp_path: Path, exit_code: int, message: str, should_skip: bool,
+) -> None:
+    binary = tmp_path / "jacobi_native"
+    binary.write_bytes(b"CPU process custody fixture")
+    _write_fixture_receipt(binary)
+    launcher = tmp_path / "mpi_launcher"
+    stream = "sys.stderr" if should_skip else "sys.stdout"
+    launcher.write_text(
+        f"#!{sys.executable}\nimport sys\nprint({message!r}, file={stream})\nsys.exit({exit_code})\n",
+        encoding="utf-8",
+    )
+    launcher.chmod(0o700)
+    json_out = tmp_path / "result.json"
+
+    error_type = native_common.NativeUnavailable if should_skip else RuntimeError
+    with pytest.raises(error_type) as error:
+        native_common.invoke_native(
+            native_common.NativeWorkload(backend="mpi"),
+            binary=binary,
+            json_out=json_out,
+            launcher=str(launcher),
+        )
+
+    assert not json_out.exists()
+    if should_skip:
+        assert str(error.value) == message
+    else:
+        assert type(error.value) is RuntimeError
+        assert f"subprocess exited with code {exit_code}" in str(error.value)
+        assert extract_benchmark_skip_reason((str(error.value),)) is None
 
 
 def _captured_benchmark(tmp_path: Path) -> tuple[NativeJacobiBenchmark, dict[str, torch.Tensor]]:
@@ -402,8 +549,9 @@ def test_jacobi_source_keeps_named_dumps_and_uses_common_capture_records() -> No
     assert "aisp_capture::write_host_tensor_file(" in source
     assert source.count("aisp_capture::emit_tensor_record(") == 2
     assert "build=perf" not in source
-    assert "std::ofstream file(solver.options.dump_input" in source
-    assert "std::ofstream file(options.dump_output" in source
+    assert "std::ofstream file(dump_path" in source
+    assert 'write_field_artifacts("input", "initial_fields", shape, fields, solver.options.dump_input)' in source
+    assert 'write_field_artifacts("output", "final_mesh", shape, output, options.dump_output)' in source
     assert source.index('std::cout << "TIME_MS: "') < source.index(
         "aisp_capture::emit_tensor_record("
     )

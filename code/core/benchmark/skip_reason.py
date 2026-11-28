@@ -7,7 +7,11 @@ import re
 
 _SKIP_MARKER = re.compile(
     r"^(?:\[rank\d+\]:\s*)?(?:(?:RuntimeError|NotImplementedError|Benchmark execution failed|"
-    r"Setup failed|Warmup failed|Stderr|WARNING):\s*)*SKIPPED:\s*(.*)$",
+    r"Setup failed|Warmup failed):\s*)*SKIPPED:\s*(.*)$",
+)
+_FAILURE_MARKER = re.compile(
+    r"\bfail fast:|\b(?:subprocess|torchrun) exited with code\b|\bsubprocess stdin closed early:",
+    re.IGNORECASE,
 )
 _TORCHRUN_SKIP_PREFIX = "AISP_TORCHRUN_SKIP_V1 "
 TORCHRUN_SKIP_EXIT_CODE = 3
@@ -18,13 +22,21 @@ _TORCHRUN_FAILURE = re.compile(
 )
 
 
+def has_benchmark_failure_marker(messages: Iterable[str]) -> bool:
+    """Identify explicit execution failures that take priority over capability messages."""
+    return any(_FAILURE_MARKER.search(message) is not None for message in messages)
+
+
 def extract_benchmark_skip_reason(messages: Iterable[str]) -> str | None:
-    """Return the first explicit SKIPPED marker and its optional reason."""
+    """Read the primary message of each error for a capability skip."""
+    messages = tuple(messages)
+    if has_benchmark_failure_marker(messages):
+        return None
     for message in messages:
-        for line in message.splitlines():
-            match = _SKIP_MARKER.fullmatch(line.strip())
-            if match:
-                return match[1].strip() or "Benchmark reported SKIPPED"
+        first_line = message.lstrip().partition("\n")[0]
+        match = _SKIP_MARKER.fullmatch(first_line.strip())
+        if match:
+            return match[1].strip() or "Benchmark reported SKIPPED"
     return None
 
 

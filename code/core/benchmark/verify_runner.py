@@ -120,6 +120,19 @@ def _checksum_output_tensors(outputs: Mapping[str, torch.Tensor]) -> str:
     return "-".join(_hash_tensor(outputs[name])[:16] for name in sorted(outputs))
 
 
+def _supports_expected_zero_output(tensor: torch.Tensor) -> bool:
+    """Return whether an exact-zero contract is meaningful for this dtype."""
+    if tensor.is_floating_point() or tensor.dtype == torch.bool:
+        return True
+    if tensor.is_complex() or tensor.is_quantized:
+        return False
+    try:
+        torch.iinfo(tensor.dtype)
+    except TypeError:
+        return False
+    return True
+
+
 @dataclass
 class GoldenOutput:
     """Cached baseline output for verification comparison.
@@ -744,9 +757,10 @@ class VerifyRunner:
             )
         for name in names:
             tensor = outputs[name]
-            if not tensor.is_floating_point():
+            if not _supports_expected_zero_output(tensor):
                 raise TypeError(
-                    f"Expected-zero output {name!r} must be a floating-point tensor"
+                    f"Expected-zero output {name!r} must be a floating-point, "
+                    "integer, or bool tensor"
                 )
             if tensor.numel() == 0 or bool(torch.count_nonzero(tensor)):
                 raise ValueError(
@@ -994,6 +1008,49 @@ class VerifyRunner:
                     continue
                 except Exception:
                     return _details(passed=False, tolerance_used=tol)
+
+            check_zero_contract = (
+                name in expected_zero_names or require_discriminating_tolerance
+            )
+            if check_zero_contract and exp_tensor.numel() and act_tensor.numel():
+                expected_supports_zero = _supports_expected_zero_output(exp_tensor)
+                actual_supports_zero = _supports_expected_zero_output(act_tensor)
+                if name in expected_zero_names and not (
+                    expected_supports_zero and actual_supports_zero
+                ):
+                    return _details(
+                        passed=False,
+                        tolerance_used=tol,
+                        rejection_reason=(
+                            f"Expected-zero output {name!r} must be a floating-point, "
+                            "integer, or bool tensor"
+                        ),
+                    )
+                if expected_supports_zero and actual_supports_zero:
+                    expected_is_zero = not bool(torch.count_nonzero(exp_tensor))
+                    actual_is_zero = not bool(torch.count_nonzero(act_tensor))
+                    if name in expected_zero_names:
+                        if not expected_is_zero or not actual_is_zero:
+                            return _details(
+                                passed=False,
+                                tolerance_used=tol,
+                                rejection_reason=(
+                                    f"Expected-zero output {name!r} contains nonzero values"
+                                ),
+                            )
+                    elif (
+                        require_discriminating_tolerance
+                        and expected_is_zero
+                        and actual_is_zero
+                    ):
+                        return _details(
+                            passed=False,
+                            tolerance_used=tol,
+                            rejection_reason=(
+                                f"Output {name!r} is all zero without an explicit "
+                                "expected-zero contract"
+                            ),
+                        )
             
             # Standard numeric comparison
             if exp_tensor.is_floating_point():
@@ -1011,40 +1068,6 @@ class VerifyRunner:
                             tolerance_used=tol,
                             rejection_reason=f"Output {name!r} contains non-finite values",
                         )
-                check_zero_contract = (
-                    name in expected_zero_names or require_discriminating_tolerance
-                )
-                expected_is_zero = (
-                    not bool(torch.count_nonzero(exp_tensor))
-                    if check_zero_contract
-                    else False
-                )
-                actual_is_zero = (
-                    not bool(torch.count_nonzero(act_tensor))
-                    if check_zero_contract
-                    else False
-                )
-                if name in expected_zero_names:
-                    if not expected_is_zero or not actual_is_zero:
-                        return _details(
-                            passed=False,
-                            tolerance_used=tol,
-                            rejection_reason=(
-                                f"Expected-zero output {name!r} contains nonzero values"
-                            ),
-                        )
-                elif (
-                    require_discriminating_tolerance
-                    and expected_is_zero
-                    and actual_is_zero
-                ):
-                    return _details(
-                        passed=False,
-                        tolerance_used=tol,
-                        rejection_reason=(
-                            f"Output {name!r} is all zero without an explicit expected-zero contract"
-                        ),
-                    )
                 if require_discriminating_tolerance and (tol.rtol or tol.atol):
                     low, high = torch.aminmax(exp_tensor)
                     magnitude = max(abs(float(low)), abs(float(high)))

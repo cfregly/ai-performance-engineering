@@ -12,9 +12,12 @@ import shutil
 import subprocess
 from typing import Any
 
+from core.benchmark.skip_reason import extract_benchmark_skip_reason
+
 
 LAB_DIR = Path(__file__).resolve().parent
 SCHEMA = "multi_gpu_communication.v1"
+_NATIVE_UNAVAILABLE_EXIT_CODE = 3
 NATIVE_METRIC_FIELDS = (
     "setup_ms",
     "allocation_ms",
@@ -177,18 +180,36 @@ def invoke_native(
     json_out: Path,
     dump_output: Path | None = None,
     dump_input: Path | None = None,
+    capture_dir: Path | None = None,
     launcher: str = "mpirun",
     launcher_args: tuple[str, ...] = (),
 ) -> dict[str, Any]:
-    """Run to completion and require a fresh result and the requested complete output."""
+    """Run to completion and validate fresh named dumps or measured capture artifacts."""
     arguments = workload.arguments()
     binary = binary.resolve()
     json_out = json_out.resolve()
+    dump_input = dump_input.resolve() if dump_input is not None else None
+    dump_output = dump_output.resolve() if dump_output is not None else None
     if dump_input is not None and dump_output is None:
         raise ValueError("Native input capture requires a complete-output artifact")
-    paths = [json_out, *(path.resolve() for path in (dump_input, dump_output) if path is not None)]
+    paths = [json_out, *(path for path in (dump_input, dump_output) if path is not None)]
     if len(set(paths)) != len(paths):
         raise ValueError("Native result, input, and output artifacts must use different paths")
+    if capture_dir is None and dump_input is not None:
+        capture_dir = dump_input.parent
+    capture_paths = None
+    if capture_dir is not None:
+        capture_dir = capture_dir.resolve()
+        capture_input = capture_dir / "input_initial_fields.bin"
+        capture_output = capture_dir / "output_final_mesh.bin"
+        capture_paths = (capture_input, capture_output)
+        if (
+            json_out in capture_paths
+            or dump_input == capture_output
+            or dump_output == capture_input
+        ):
+            raise ValueError("Native result and capture tensors must use different paths")
+        paths.extend(capture_paths)
     if not binary.is_file():
         raise NativeUnavailable(f"SKIPPED: Native binary is missing. Build {LAB_DIR}/jacobi_native first")
     receipt_path = binary.with_name(binary.name + ".build.json")
@@ -215,26 +236,16 @@ def invoke_native(
     executable = shutil.which(launcher)
     if executable is None:
         raise NativeUnavailable(f"SKIPPED: MPI launcher {launcher!r} is unavailable")
-    managed_paths = list(paths)
-    capture_dir = None
-    if dump_input is not None:
-        capture_dir = dump_input.resolve().parent
-        managed_paths.extend(
-            (
-                capture_dir / "input_initial_fields.bin",
-                capture_dir / "output_final_mesh.bin",
-            )
-        )
-    for path in dict.fromkeys(managed_paths):
+    for path in dict.fromkeys(paths):
         if path.exists():
             raise FileExistsError(f"Refusing to reuse an existing native artifact: {path}")
         path.parent.mkdir(parents=True, exist_ok=True)
     command = [executable, *launcher_args, "-np", str(workload.ranks), str(binary),
                *arguments, "--json-out", str(json_out)]
     if dump_output is not None:
-        command.extend(["--dump-output", str(dump_output.resolve())])
+        command.extend(["--dump-output", str(dump_output)])
     if dump_input is not None:
-        command.extend(["--dump-input", str(dump_input.resolve())])
+        command.extend(["--dump-input", str(dump_input)])
     environment = os.environ.copy()
     environment.pop("AISP_CAPTURE_DIR", None)
     if capture_dir is not None:
@@ -247,32 +258,33 @@ def invoke_native(
         env=environment,
     )
     if completed.returncode != 0:
-        lines = (completed.stdout + "\n" + completed.stderr).splitlines()
-        skip = next((line[line.index("SKIPPED:"):] for line in lines if "SKIPPED:" in line), None)
-        if skip is not None:
-            raise NativeUnavailable(skip)
-        raise RuntimeError(f"Native run failed with exit {completed.returncode}\n{completed.stdout}\n{completed.stderr}")
+        if completed.returncode == _NATIVE_UNAVAILABLE_EXIT_CODE:
+            reason = extract_benchmark_skip_reason((completed.stdout, completed.stderr))
+            if reason is not None:
+                raise NativeUnavailable(f"SKIPPED: {reason}")
+        raise RuntimeError(
+            f"Native MPI subprocess exited with code {completed.returncode}\n"
+            f"{completed.stdout}\n{completed.stderr}"
+        )
     if not json_out.is_file():
         raise RuntimeError("The native process exited without its requested result artifact")
     if hashlib.sha256(binary.read_bytes()).hexdigest() != binary_hash or source_hashes() != sources:
         raise RuntimeError("Native source or binary changed during MPI execution")
     result = json.loads(json_out.read_text())
     validate_result(result, workload)
+    output_bytes = workload.nx * workload.ny * 4
+    input_bytes = 2 * workload.initial_field_elements * 4
     if dump_output is not None:
-        expected_bytes = workload.nx * workload.ny * 4
-        if not dump_output.is_file() or dump_output.stat().st_size != expected_bytes:
+        if not dump_output.is_file() or dump_output.stat().st_size != output_bytes:
             raise RuntimeError("The native process did not retain the complete timed float32 output")
     if dump_input is not None:
-        expected_bytes = 2 * workload.initial_field_elements * 4
-        if not dump_input.is_file() or dump_input.stat().st_size != expected_bytes:
+        if not dump_input.is_file() or dump_input.stat().st_size != input_bytes:
             raise RuntimeError("The native process did not retain both complete starting fields")
-        assert capture_dir is not None
-        capture_input = capture_dir / "input_initial_fields.bin"
-        capture_output = capture_dir / "output_final_mesh.bin"
-        if not capture_input.is_file() or capture_input.stat().st_size != expected_bytes:
+    if capture_paths is not None:
+        capture_input, capture_output = capture_paths
+        if not capture_input.is_file() or capture_input.stat().st_size != input_bytes:
             raise RuntimeError("The native capture helper did not retain both complete starting fields")
-        expected_output_bytes = workload.nx * workload.ny * 4
-        if not capture_output.is_file() or capture_output.stat().st_size != expected_output_bytes:
+        if not capture_output.is_file() or capture_output.stat().st_size != output_bytes:
             raise RuntimeError("The native capture helper did not retain the complete timed output")
         result["capture_records"] = _capture_records_with_timing(
             completed.stdout, result["time_per_iteration_ms"]

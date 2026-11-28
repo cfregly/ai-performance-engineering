@@ -163,6 +163,18 @@ def test_threaded_comparison_retains_training_outputs_before_teardown() -> None:
     assert optimized._thread_verify_output["updated_parameters"][1] == 7.0
 
 
+def test_thread_output_capture_does_not_require_input_hashing() -> None:
+    harness = _cpu_harness()
+    harness.config.capture_verify_output = True
+    benchmark = _CpuComparisonBenchmark()
+
+    run = harness.benchmark_with_manifest(benchmark)
+
+    assert not run.result.errors
+    torch.testing.assert_close(benchmark._thread_verify_output, torch.arange(32, dtype=torch.float32) * 2)
+    assert not hasattr(benchmark, "_verification_input_hashes")
+
+
 @pytest.mark.parametrize(
     ("baseline_declares", "optimized_declares", "reason"),
     [(True, True, None), (True, False, "expected_zero_outputs_mismatch"), (False, False, "all zero")],
@@ -199,6 +211,40 @@ def test_harness_verify_reports_a_hold_before_reading_signatures() -> None:
     result = _cpu_harness().verify(_CpuComparisonBenchmark(), HeldBenchmark())
     assert not result.passed
     assert "pending matched accuracy calibration" in result.reason
+
+
+@pytest.mark.parametrize("held_arm", ["baseline", "optimized"])
+def test_public_compare_reports_a_hold_before_running_either_arm(held_arm) -> None:
+    baseline = _CpuComparisonBenchmark()
+    optimized = _CpuComparisonBenchmark()
+    held = {"baseline": baseline, "optimized": optimized}[held_arm]
+    held.comparison_unavailable_reason = "pending matched accuracy calibration"
+
+    with pytest.raises(VerifiedComparisonError, match="comparison_unavailable"):
+        compare_benchmarks(baseline, optimized, harness=_cpu_harness())
+
+    assert baseline.benchmark_calls == optimized.benchmark_calls == 0
+    assert baseline.input_tensor is optimized.input_tensor is None
+
+
+@pytest.mark.parametrize("locked", [False, True])
+def test_harness_setup_observes_the_merged_benchmark_setup_budget(locked) -> None:
+    class BudgetBenchmark(_CpuComparisonBenchmark):
+        def get_config(self):
+            return BenchmarkConfig(setup_timeout_seconds=None)
+
+        def setup(self):
+            self.observed_setup_budget = self._config.setup_timeout_seconds
+            super().setup()
+
+    benchmark = BudgetBenchmark()
+    harness = _cpu_harness()
+    if locked:
+        harness.config.locked_fields = ["setup_timeout_seconds"]
+    expected = harness.config.setup_timeout_seconds if locked else None
+
+    assert not harness.benchmark(benchmark).errors
+    assert benchmark.observed_setup_budget == expected
 
 
 def test_public_compare_rejects_different_inputs_with_equal_outputs() -> None:

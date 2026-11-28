@@ -1,9 +1,12 @@
 from pathlib import Path
+from textwrap import dedent
 
 import pytest
+import torch
 
 from core.benchmark.expectations import COMPARISON_VERIFICATION_VERSION
 from core.benchmark.skip_reason import extract_benchmark_skip_reason
+from core.harness.benchmark_harness import BenchmarkConfig, BenchmarkHarness, ExecutionMode
 from core.harness.run_benchmarks import (
     _collect_all_skipped_optimization_reason,
     _format_failed_no_speedup,
@@ -14,11 +17,19 @@ from core.harness.run_benchmarks import (
     generate_markdown_report,
 )
 from tests.comparison_fixtures import comparison_receipts
+from core.utils.chapter_compare_template import load_benchmark
 
 
 @pytest.mark.parametrize("message, expected", [
     ("Kernel failed after a skipped workspace allocation", None),
     ("RuntimeError: Kernel failed after log entry SKIPPED: previous test", None),
+    ("Benchmark execution failed: setup crashed\nTraceback: Traceback (most recent call last):\n"
+     "RuntimeError: SKIPPED: previous optional device probe", None),
+    ("Benchmark execution failed: setup crashed\nTraceback: Triton is missing required TMA", None),
+    ("WARNING: SKIPPED: optional setup probe", None),
+    ("capture_verification_payload() failed: FAIL FAST: paged_attn verification buffers are not initialized", None),
+    ("Subprocess exited with code -11\nStderr: WARNING: SKIPPED: optional probe\nSegmentation fault", None),
+    ("Subprocess exited with code 1\nTriton version is missing TMA while reporting the crash", None),
     ("SKIPPED: device capability is missing", "device capability is missing"),
     ("[rank1]: RuntimeError: SKIPPED: missing peer access", "missing peer access"),
     ("Benchmark execution failed: RuntimeError: SKIPPED: helper requires a supported device", "helper requires a supported device"),
@@ -26,6 +37,66 @@ from tests.comparison_fixtures import comparison_receipts
 def test_hardware_skip_requires_a_canonical_marker(message: str, expected: str | None) -> None:
     assert extract_benchmark_skip_reason([message]) == expected
     assert check_hardware_limitation(message) == expected
+
+
+@pytest.mark.parametrize("action", ["crash", "nested_skip", "genuine_skip"])
+def test_isolated_worker_skip_requires_a_successfully_transported_capability_result(tmp_path, action):
+    path = tmp_path / "worker.py"
+    path.write_text(dedent(f"""
+        import os
+        import sys
+        import torch
+        from core.harness.benchmark_harness import BaseBenchmark
+
+        class WorkerBenchmark(BaseBenchmark):
+            allow_cpu = True
+
+            def __init__(self):
+                super().__init__()
+                self.device = torch.device("cpu")
+
+            def setup(self):
+                pass
+
+            def benchmark_fn(self):
+                if {action!r} == "genuine_skip":
+                    raise RuntimeError("SKIPPED: required device feature is absent")
+                if {action!r} == "nested_skip":
+                    try:
+                        raise RuntimeError("SKIPPED: optional setup probe")
+                    except RuntimeError as probe:
+                        raise RuntimeError("measurement failed") from probe
+                print("WARNING: SKIPPED: optional setup probe", file=sys.stderr, flush=True)
+                print("SKIPPED: copied from an earlier optional probe", file=sys.stderr, flush=True)
+                os._exit(7)
+
+        def get_benchmark():
+            return WorkerBenchmark()
+    """))
+    benchmark = load_benchmark(path)
+    assert benchmark is not None
+    config = BenchmarkConfig(
+        device=torch.device("cpu"),
+        use_subprocess=True,
+        execution_mode=ExecutionMode.SUBPROCESS,
+        warmup=5,
+        iterations=1,
+        adaptive_iterations=False,
+        enable_profiling=False,
+        enable_memory_tracking=False,
+        enforce_environment_validation=False,
+        lock_gpu_clocks=False,
+        detect_setup_precomputation=False,
+    )
+    harness = BenchmarkHarness(config=config)
+    if action == "genuine_skip":
+        with pytest.raises(RuntimeError, match="SKIPPED: required device feature is absent"):
+            harness.benchmark(benchmark)
+    else:
+        result = harness.benchmark(benchmark)
+        expected = "Subprocess exited with code 7" if action == "crash" else "measurement failed"
+        assert any(expected in error for error in result.errors)
+        assert check_hardware_limitation("\n".join(result.errors)) is None
 
 
 def test_should_fail_no_speedup_only_for_speed_goal_below_threshold() -> None:

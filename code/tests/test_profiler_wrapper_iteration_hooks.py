@@ -13,7 +13,7 @@ from typing import Any, Callable
 import pytest
 import torch
 
-from core.harness.benchmark_harness import BenchmarkConfig
+from core.harness.benchmark_harness import BenchmarkConfig, BenchmarkHarness
 from core.profiling.profiler_wrapper import (
     create_benchmark_wrapper,
     render_ncu_python_profile_wrapper,
@@ -24,6 +24,26 @@ from core.utils.python_entrypoints import load_module_from_path
 
 
 CODE_ROOT = Path(__file__).resolve().parents[1]
+_PROFILE_PHASES = [
+    "prepare_timed_iteration:profile",
+    "compute_kernel:profile",
+    "finalize_iteration_metrics:profile",
+]
+
+
+def _assert_profile_phases(trace_path: Path, expected_iterations: int | None = None) -> None:
+    trace = json.loads(trace_path.read_text(encoding="utf-8"))
+    phases = sorted(
+        (event for event in trace["traceEvents"] if event.get("name") in _PROFILE_PHASES),
+        key=lambda event: event["ts"],
+    )
+    count, remainder = divmod(len(phases), len(_PROFILE_PHASES))
+    assert count > 0 and remainder == 0
+    if expected_iterations is not None:
+        assert count == expected_iterations
+    assert [event["name"] for event in phases] == _PROFILE_PHASES * count
+    for previous, following in zip(phases, phases[1:]):
+        assert previous["ts"] + previous["dur"] <= following["ts"]
 
 
 _HOOK_BENCHMARK_SOURCE = r'''
@@ -240,6 +260,30 @@ def test_profile_wrappers_match_warmup_and_measured_hook_lifecycle(
     finalize_events = [event for event in events if event["event"] == "finalize"]
     assert [event["elapsed_ms"] for event in finalize_events] == [7.5] * measured_count
     assert all(event["wall_elapsed_ms"] > 0 for event in finalize_events)
+    if render is _render_torch:
+        _assert_profile_phases(tmp_path / "trace.json", expected_iterations=measured_count)
+
+
+def test_in_process_torch_profile_labels_the_timed_workload(tmp_path: Path) -> None:
+    benchmark_path = tmp_path / "explicit_cpu.py"
+    benchmark_path.write_text(_EXPLICIT_CPU_BENCHMARK_SOURCE, encoding="utf-8")
+    benchmark = load_module_from_path("explicit_cpu_trace", benchmark_path).get_benchmark()
+    config = BenchmarkConfig(
+        device=torch.device("cpu"),
+        profile_type="minimal",
+        profiling_output_dir=str(tmp_path),
+        iterations=8,
+    )
+    benchmark.setup()
+    try:
+        timings, outputs = BenchmarkHarness(config=config)._benchmark_with_profiling(
+            benchmark.benchmark_fn, config,
+        )
+    finally:
+        benchmark.teardown()
+
+    assert len(timings) == config.iterations
+    _assert_profile_phases(Path(outputs["pytorch_trace"]))
 
 
 def test_explicit_cpu_torch_wrapper_ignores_available_cuda_host(

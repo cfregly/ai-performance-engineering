@@ -134,13 +134,11 @@ class NativeJacobiBenchmark(CudaBinaryBenchmark):
             raise RuntimeError("setup() must complete before running native Jacobi")
         self._invocations += 1
         directory = self._directory / f"sample_{self._invocations}"
-        capture = capture_provenance is not None
         result = invoke_native(
             self.workload,
             binary=self.exec_path,
             json_out=directory / "result.json",
-            dump_input=directory / "input_initial_fields.bin" if capture else None,
-            dump_output=directory / "output_final_mesh.bin" if capture else None,
+            capture_dir=directory if capture_provenance is not None else None,
         )
         if capture_provenance is not None:
             self._load_native_capture(

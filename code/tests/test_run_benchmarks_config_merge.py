@@ -379,6 +379,20 @@ def test_merge_allows_benchmark_timeouts_to_widen_defaults() -> None:
     assert merged.setup_timeout_seconds == 999
 
 
+def test_merge_respects_a_benchmark_setup_without_a_budget_and_a_run_level_lock() -> None:
+    base = _base_config()
+    override = _DummyBenchmark(BenchmarkConfig(setup_timeout_seconds=None))
+    for locked in (set(), {"setup_timeout_seconds"}):
+        merged = _merge_benchmark_config(
+            base_config=base,
+            benchmark_obj=override,
+            defaults_obj=BenchmarkDefaults(),
+            locked_fields=locked,
+        )
+        expected = base.setup_timeout_seconds if locked else None
+        assert merged.get_effective_timeout("setup") == expected
+
+
 def test_merge_locks_explicit_cli_profiler_timeouts() -> None:
     base = _base_config(nsys_timeout_seconds=540, ncu_timeout_seconds=7200)
     locked = _compute_locked_fields(

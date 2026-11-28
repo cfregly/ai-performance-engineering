@@ -635,7 +635,7 @@ class CudaBinaryBenchmark(VerificationPayloadMixin, BaseBenchmark):
             if skip_message is not None:
                 raise RuntimeError(skip_message)
             raise RuntimeError(
-                f"{self.exec_path.name} exited with code {completed.returncode}.\n"
+                f"Native subprocess exited with code {completed.returncode}: {self.exec_path.name}\n"
                 f"stdout:\n{completed.stdout}\n"
                 f"stderr:\n{completed.stderr}"
             )

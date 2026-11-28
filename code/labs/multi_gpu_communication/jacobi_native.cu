@@ -481,6 +481,25 @@ double max_rank(double local) {
     return maximum;
 }
 
+void write_field_artifacts(const char* role, const char* name, const std::string& shape,
+                           const std::vector<float>& values, const std::string& dump_path) {
+    const auto bytes = values.size() * sizeof(float);
+    const bool captured = aisp_capture::write_host_tensor_file(
+        role, name, "float32", shape.c_str(), values.data(), bytes);
+    if (dump_path.empty()) return;
+    if (captured) {
+        // A standalone named dump can already be the captured file.
+        const auto capture_path = std::filesystem::path(aisp_capture::capture_dir()) /
+                                  (std::string(role) + "_" + name + ".bin");
+        if (std::filesystem::weakly_canonical(dump_path) ==
+            std::filesystem::weakly_canonical(capture_path)) return;
+    }
+    std::ofstream file(dump_path, std::ios::binary);
+    file.write(reinterpret_cast<const char*>(values.data()), bytes);
+    file.close();
+    if (!file) throw std::runtime_error("Cannot write complete Jacobi field " + dump_path);
+}
+
 std::size_t write_initial_fields(
     const NativeJacobi& solver, const std::array<std::vector<float>, 2>& local_fields
 ) {
@@ -504,14 +523,8 @@ std::size_t write_initial_fields(
                               counts.data(), offsets.data(), MPI_FLOAT, 0, MPI_COMM_WORLD));
     }
     if (solver.rank == 0) {
-        const auto bytes = fields.size() * sizeof(float);
-        std::ofstream file(solver.options.dump_input, std::ios::binary);
-        file.write(reinterpret_cast<const char*>(fields.data()), bytes);
-        file.close();
-        if (!file) throw std::runtime_error("Cannot write complete input " + solver.options.dump_input);
         const auto shape = std::string("2,") + std::to_string(elements_per_field);
-        aisp_capture::write_host_tensor_file(
-            "input", "initial_fields", "float32", shape.c_str(), fields.data(), bytes);
+        write_field_artifacts("input", "initial_fields", shape, fields, solver.options.dump_input);
     }
     return elements_per_field;
 }
@@ -526,12 +539,15 @@ int main(int argc, char** argv) {
     try {
         auto options = parse_options(argc, argv);
         configure_standalone_capture_directory(options);
-        std::array<int, 11> configuration{options.nx, options.ny, options.iterations, options.warmup,
+        const bool capture = aisp_capture::enabled();
+        const bool save_input = capture || !options.dump_input.empty();
+        const bool save_output = capture || !options.dump_output.empty();
+        std::array<int, 12> configuration{options.nx, options.ny, options.iterations, options.warmup,
             options.backend == "mpi" ? 0 : (options.backend == "nccl" ? 1 : 2),
             options.schedule == "serialized" ? 0 : 1, options.registered, options.graph,
-            options.cuda_aware_mpi_asserted, !options.dump_input.empty(), !options.dump_output.empty()};
-        std::array<int, 11> minimum{};
-        std::array<int, 11> maximum{};
+            options.cuda_aware_mpi_asserted, capture, save_input, save_output};
+        std::array<int, 12> minimum{};
+        std::array<int, 12> maximum{};
         MPI_CHECK(MPI_Allreduce(configuration.data(), minimum.data(), configuration.size(), MPI_INT, MPI_MIN, MPI_COMM_WORLD));
         MPI_CHECK(MPI_Allreduce(configuration.data(), maximum.data(), configuration.size(), MPI_INT, MPI_MAX, MPI_COMM_WORLD));
         if (minimum != maximum) throw std::invalid_argument("Every rank must use the same workload and communication options");
@@ -558,7 +574,7 @@ int main(int argc, char** argv) {
             graph_warmup_ms = max_rank((MPI_Wtime() - graph_warmup_start) * 1000.0);
         }
         std::array<std::vector<float>, 2> initial_fields;
-        if (!options.dump_input.empty()) {
+        if (save_input) {
             for (int index = 0; index < 2; ++index) {
                 auto& snapshot = initial_fields[index];
                 snapshot.resize(solver.initial.size());
@@ -592,10 +608,9 @@ int main(int argc, char** argv) {
         MPI_CHECK(MPI_Allreduce(&correct, &all_correct, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD));
         max_error = max_rank(max_error);
         const double verification_ms = max_rank((MPI_Wtime() - verification_start) * 1000.0);
-        const auto input_elements_per_field = options.dump_input.empty()
-            ? 0 : write_initial_fields(solver, initial_fields);
+        const auto input_elements_per_field = save_input ? write_initial_fields(solver, initial_fields) : 0;
 
-        if (!options.dump_output.empty()) {
+        if (save_output) {
             std::vector<int> counts(ranks);
             std::vector<int> offsets(ranks);
             for (int peer = 0; peer < ranks; ++peer) {
@@ -617,14 +632,8 @@ int main(int argc, char** argv) {
                             options.nx, output.data());
                 std::copy_n(output.data() + options.nx, options.nx,
                             output.data() + static_cast<std::size_t>(options.ny - 1) * options.nx);
-                const auto bytes = output.size() * sizeof(float);
-                std::ofstream file(options.dump_output, std::ios::binary);
-                file.write(reinterpret_cast<const char*>(output.data()), bytes);
-                file.close();
-                if (!file) throw std::runtime_error("Cannot write complete-output artifact " + options.dump_output);
                 const auto shape = aisp_capture::shape_2d(options.ny, options.nx);
-                aisp_capture::write_host_tensor_file(
-                    "output", "final_mesh", "float32", shape.c_str(), output.data(), bytes);
+                write_field_artifacts("output", "final_mesh", shape, output, options.dump_output);
             }
         }
         std::array<double, 2> mapping{static_cast<double>(solver.domain.rows), static_cast<double>(solver.device)};
@@ -699,7 +708,7 @@ int main(int argc, char** argv) {
             if (all_correct) {
                 std::cout << "TIME_MS: " << time_per_iteration_ms << std::endl;
             }
-            if (all_correct && input_elements_per_field && aisp_capture::enabled()) {
+            if (all_correct && input_elements_per_field && capture) {
                 const auto input_shape = std::string("2,") + std::to_string(input_elements_per_field);
                 const auto output_shape = aisp_capture::shape_2d(options.ny, options.nx);
                 const bool input_emitted = aisp_capture::emit_tensor_record(

@@ -87,24 +87,27 @@ def _run_profile_iteration(
     workload_range,
     start_event=None,
     end_event=None,
+    torch_trace=False,
 ):
     """Mirror one harness measurement while keeping hooks outside timed work."""
+    from contextlib import nullcontext as _nullcontext
     import time as _time
 
     profile_device = torch.device(profile_device)
     _nvtx_enabled = torch.version.cuda is not None
+    _record_range = torch.profiler.record_function if torch_trace else _nullcontext
     _prepare = getattr(benchmark, "prepare_timed_iteration", None)
     if callable(_prepare):
         with nvtx_range(
             "prepare_timed_iteration:profile",
             enable=_nvtx_enabled,
-        ):
+        ), _record_range("prepare_timed_iteration:profile"):
             _prepare()
 
     _wall_start = _time.perf_counter()
     if start_event is not None:
         start_event.record()
-    with nvtx_range(workload_range, enable=_nvtx_enabled):
+    with nvtx_range(workload_range, enable=_nvtx_enabled), _record_range(workload_range):
         _result = benchmark.benchmark_fn()
     if end_event is not None:
         end_event.record()
@@ -128,7 +131,7 @@ def _run_profile_iteration(
         with nvtx_range(
             "finalize_iteration_metrics:profile",
             enable=_nvtx_enabled,
-        ):
+        ), _record_range("finalize_iteration_metrics:profile"):
             _metrics = _finalize()
         if _metrics is not None:
             if _result is None:
@@ -586,6 +589,7 @@ def _run_profile() -> None:
                 workload_range="compute_kernel:profile",
                 start_event=_profile_start_event,
                 end_event=_profile_end_event,
+                torch_trace=True,
             )
             prof.step()
         benchmark.teardown()

@@ -426,6 +426,14 @@ def _timing_summary(run: BenchmarkRun) -> dict[str, float]:
     }
 
 
+def require_comparison_available(*benchmarks: Any) -> None:
+    """Raise the reason a benchmark is held before using or executing its results."""
+    for benchmark in benchmarks:
+        reason = getattr(benchmark, "comparison_unavailable_reason", None)
+        if reason:
+            raise VerifiedComparisonError("comparison_unavailable", reason)
+
+
 def compare_verified_benchmark_runs(
     baseline: Any,
     optimized: Any,
@@ -437,10 +445,7 @@ def compare_verified_benchmark_runs(
 ) -> dict[str, Any]:
     """Compare two completed runs without executing either benchmark again."""
 
-    for benchmark in (baseline, optimized):
-        reason = getattr(benchmark, "comparison_unavailable_reason", None)
-        if reason:
-            raise VerifiedComparisonError("comparison_unavailable", reason)
+    require_comparison_available(baseline, optimized)
 
     if not isinstance(baseline_run, BenchmarkRun):
         raise TypeError("baseline_run must be a BenchmarkRun")
@@ -486,4 +491,5 @@ __all__ = [
     "VerifiedComparisonError",
     "calculate_speed_metrics",
     "compare_verified_benchmark_runs",
+    "require_comparison_available",
 ]

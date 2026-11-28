@@ -108,7 +108,7 @@ try:
 except ImportError:  # pragma: no cover - optional dependency during docs builds
     detect_supported_arch = None  # type: ignore[assignment]
 from core.benchmark.timing_parser import parse_kernel_time_ms
-from core.benchmark.skip_reason import extract_benchmark_skip_reason
+from core.benchmark.skip_reason import extract_benchmark_skip_reason, has_benchmark_failure_marker
 from core.analysis.llm_patch_promotion import select_best_verified_llm_patch
 from core.analysis.performance_analyzer import measured_optimizations, qualified_speedup
 from core.harness.llm_patch_worker import (
@@ -1922,32 +1922,15 @@ def check_hardware_limitation(error_msg: str) -> Optional[str]:
     - torch.compile timeouts: Should reduce model size, not skip
     - Device-side asserts: Already handled with reset_cuda_state()
     """
-    error_lower = error_msg.lower()
-    
-    # FAIL FAST markers - keep serving-stack mismatches as hard errors.
-    if 'fail fast:' in error_lower:
-        # Serving runtime/ABI/version mismatches must fail hard so strict sweeps
-        # do not silently pass with skipped serving examples.
-        if (
-            "serving stack mismatch" in error_lower
-            or "vllm abi mismatch" in error_lower
-            or "vllm import failed" in error_lower
-            or "vllm._c failed to import" in error_lower
-            or "requires vllm execution" in error_lower
-        ):
-            return None
-        # Extract the reason after "FAIL FAST:"
-        idx = error_lower.find('fail fast:')
-        reason = error_msg[idx + len('fail fast:'):].strip()
-        # Truncate at first period or newline for cleaner display
-        if '.' in reason:
-            reason = reason[:reason.index('.') + 1]
-        return f"SKIPPED (software limitation): {reason}"
+    if has_benchmark_failure_marker([error_msg]):
+        return None
     
     # Treat explicit SKIPPED markers as hardware limitations.
     explicit_skip = extract_benchmark_skip_reason([error_msg])
     if explicit_skip:
         return explicit_skip
+
+    error_lower = error_msg.lstrip().partition("\n")[0].lower()
     
     # Device-side assert cascades - these should be prevented by reset_cuda_state()
     # But if they still occur, it's a transient state issue, not a hardware limitation
@@ -5287,7 +5270,9 @@ def _merge_benchmark_config(
             if field.name == "locked_fields":
                 continue
             value = getattr(override, field.name, None)
-            if value is None:
+            if value is None and (
+                field.name != "setup_timeout_seconds" or not hasattr(override, field.name)
+            ):
                 continue
             if field.name in locked_fields:
                 continue
@@ -6159,6 +6144,7 @@ def _test_chapter_impl(
                 merged.single_gpu = True
                 merged.locked_fields = sorted(set(merged.locked_fields) | {"single_gpu"})
         merged.capture_input_hashes = verify_input
+        merged.capture_verify_output = verify_output
         logger.info("merged config launch_via=%s execution_mode=%s", merged.launch_via, merged.execution_mode)
         local_harness = BenchmarkHarness(mode=BenchmarkMode.CUSTOM, config=merged)
         return local_harness.benchmark_with_manifest(benchmark_obj, run_id=run_id), merged
