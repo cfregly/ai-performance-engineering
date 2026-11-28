@@ -81,7 +81,9 @@ class OptimizedGraphBreakControlFlowBenchmark(VerificationPayloadMixin, BaseBenc
 
         self.compiled_model = compile_model(
             self.model,
-            mode="max-autotune",
+            # Both measured branch results remain live until post-timing
+            # capture, so their compiled calls need independent output storage.
+            mode="max-autotune-no-cudagraphs",
             fullgraph=True,  # Optimized: require a single capturable graph
             dynamic=False,
             backend="inductor",

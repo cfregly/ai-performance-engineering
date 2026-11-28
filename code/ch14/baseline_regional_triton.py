@@ -69,7 +69,7 @@ class BaselineRegionalTritonBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.batch_size = 8
         self.sequence_schedule: List[int] = [128, 256, 384, 512]
         self._step = 0
-        self._verify_fixed_shape = False
+        self._verify_all_shapes = False
         self.model: Optional[nn.Module] = None
         self._compiled_model: Optional[nn.Module] = None
         self.inputs: Dict[int, torch.Tensor] = {}
@@ -80,6 +80,11 @@ class BaselineRegionalTritonBenchmark(VerificationPayloadMixin, BaseBenchmark):
         )
         self.output = None
         self._last_input: Optional[torch.Tensor] = None
+        self._verify_sequence_lengths: List[int] = []
+        self._measured_sequence_lengths: List[int] = []
+        self._latest_sequence_length: Optional[int] = None
+        self._measured_capture_started = False
+        self._verify_output_buffer: Optional[torch.Tensor] = None
         self.parameter_count: int = 0
         self._verification_payload = None
         self.register_workload_metadata(
@@ -89,12 +94,26 @@ class BaselineRegionalTritonBenchmark(VerificationPayloadMixin, BaseBenchmark):
 
     def setup(self) -> None:
         self._step = 0
-        self._verify_fixed_shape = verification_input_seed.get() is not None
-        # Keep the live perturbation on the input shape already executed.
-        active_schedule = self.sequence_schedule[:1] if self._verify_fixed_shape else self.sequence_schedule
+        self._verify_all_shapes = verification_input_seed.get() is not None
+        self._verify_sequence_lengths.clear()
+        self._measured_sequence_lengths.clear()
+        self._latest_sequence_length = None
+        self._measured_capture_started = False
+        requests_per_iteration = (
+            float(len(self.sequence_schedule)) if self._verify_all_shapes else 1.0
+        )
+        tokens_per_iteration = (
+            float(self.batch_size * sum(self.sequence_schedule))
+            if self._verify_all_shapes
+            else float(
+                self.batch_size
+                * sum(self.sequence_schedule)
+                / len(self.sequence_schedule)
+            )
+        )
         self._workload = WorkloadMetadata(
-            requests_per_iteration=1.0,
-            tokens_per_iteration=float(self.batch_size * sum(active_schedule) / len(active_schedule)),
+            requests_per_iteration=requests_per_iteration,
+            tokens_per_iteration=tokens_per_iteration,
         )
         self.model = TinyTransformerBlock(
             hidden=self.hidden,
@@ -120,6 +139,11 @@ class BaselineRegionalTritonBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 device=self.device,
                 dtype=torch.bfloat16,
             )
+        self._verify_output_buffer = torch.empty(
+            self.batch_size * sum(self.sequence_schedule) * self.hidden,
+            device=self.device,
+            dtype=torch.float32,
+        )
         self.parameter_count = sum(p.numel() for p in self.model.parameters())
 
         # Warmup the compiled model to amortize any remaining JIT cost
@@ -135,13 +159,57 @@ class BaselineRegionalTritonBenchmark(VerificationPayloadMixin, BaseBenchmark):
 
     def _next_sequence_length(self) -> int:
         seq = self.sequence_schedule[self._step % len(self.sequence_schedule)]
-        if not self._verify_fixed_shape:
-            self._step += 1
+        self._step += 1
         return seq
+
+    def _output_slice(self, seq_len: int) -> torch.Tensor:
+        if self._verify_output_buffer is None:
+            raise RuntimeError("Verification output buffer is not initialized")
+        seq_index = self.sequence_schedule.index(seq_len)
+        start = self.batch_size * self.hidden * sum(self.sequence_schedule[:seq_index])
+        end = start + self.batch_size * self.hidden * seq_len
+        return self._verify_output_buffer[start:end]
+
+    def _retain_output(self, seq_len: int, output: torch.Tensor) -> None:
+        destination = self._output_slice(seq_len)
+        if destination.numel() != output.numel():
+            raise RuntimeError(f"Unexpected output size for sequence bucket {seq_len}")
+        destination.copy_(output.reshape(-1))
+        if seq_len not in self._verify_sequence_lengths:
+            self._verify_sequence_lengths.append(seq_len)
+
+    def prepare_timed_iteration(self) -> None:
+        if self._verify_all_shapes or self._measured_capture_started:
+            return
+        self._verify_sequence_lengths.clear()
+        self._measured_sequence_lengths.clear()
+        self._latest_sequence_length = None
+        self._measured_capture_started = True
+
+    def finalize_iteration_metrics(self) -> None:
+        if self._verify_all_shapes:
+            return None
+        if self._latest_sequence_length is None or self.output is None:
+            raise RuntimeError("Timed iteration must produce an output")
+        self._retain_output(self._latest_sequence_length, self.output)
+        self._measured_sequence_lengths.append(self._latest_sequence_length)
+        return None
 
     def benchmark_fn(self) -> None:
         if self._compiled_model is None:
             raise RuntimeError("Model not initialized")
+
+        if self._verify_all_shapes:
+            self._verify_sequence_lengths.clear()
+            with torch.inference_mode(), self._nvtx_range("baseline_regional_triton"):
+                for seq_len in self.sequence_schedule:
+                    self.output = self._compiled_model(self.inputs[seq_len])
+                    self._retain_output(seq_len, self.output)
+            self._latest_sequence_length = self.sequence_schedule[-1]
+            self._last_input = self.inputs[self.sequence_schedule[-1]]
+            self._payload_dtype = self._last_input.dtype
+            return
+
         seq_len = self._next_sequence_length()
         x = self.inputs[seq_len]
 
@@ -150,15 +218,48 @@ class BaselineRegionalTritonBenchmark(VerificationPayloadMixin, BaseBenchmark):
             self.output = self._compiled_model(x)
         if self.output is None or self._last_input is None:
             raise RuntimeError("benchmark_fn() must produce output")
-        dtype = self._last_input.dtype
-        self._payload_dtype = dtype
+        self._latest_sequence_length = seq_len
+        self._payload_dtype = self._last_input.dtype
 
     def capture_verification_payload(self) -> None:
+        if self._verify_output_buffer is None or not self._verify_sequence_lengths:
+            raise RuntimeError("benchmark_fn() must be called before verification")
         dtype = self._payload_dtype
+        if self._verify_all_shapes:
+            if set(self._verify_sequence_lengths) != set(self.sequence_schedule):
+                raise RuntimeError("Verification must execute every sequence bucket")
+        elif self._measured_sequence_lengths:
+            self._workload = WorkloadMetadata(
+                requests_per_iteration=1.0,
+                tokens_per_iteration=float(
+                    self.batch_size
+                    * sum(self._measured_sequence_lengths)
+                    / len(self._measured_sequence_lengths)
+                ),
+            )
+            self.register_workload_metadata(
+                requests_per_iteration=self._workload.requests_per_iteration,
+                tokens_per_iteration=self._workload.tokens_per_iteration,
+            )
+        packed_sequence_lengths = [
+            seq_len
+            for seq_len in self.sequence_schedule
+            if seq_len in self._verify_sequence_lengths
+        ]
+        output_parts = [self._output_slice(seq_len) for seq_len in packed_sequence_lengths]
+        verify_output = (
+            self._verify_output_buffer
+            if packed_sequence_lengths == self.sequence_schedule
+            else torch.cat(output_parts)
+        )
+        verify_inputs = {
+            f"input_{seq_len}": self.inputs[seq_len]
+            for seq_len in packed_sequence_lengths
+        }
         self._set_verification_payload(
-            inputs={"input": self._last_input},
-            output=self.output.detach(),
-            batch_size=self._last_input.shape[0],
+            inputs=verify_inputs,
+            output=verify_output,
+            batch_size=self.batch_size,
             parameter_count=self.parameter_count,
             precision_flags={
                 "fp16": dtype == torch.float16,
@@ -173,6 +274,11 @@ class BaselineRegionalTritonBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.model = None
         self._compiled_model = None
         self.inputs.clear()
+        self._verify_sequence_lengths.clear()
+        self._measured_sequence_lengths.clear()
+        self._latest_sequence_length = None
+        self._measured_capture_started = False
+        self._verify_output_buffer = None
         super().teardown()
 
     def get_config(self) -> BenchmarkConfig:

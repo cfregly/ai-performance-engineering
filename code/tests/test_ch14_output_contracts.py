@@ -1,0 +1,241 @@
+from __future__ import annotations
+
+from contextlib import nullcontext
+
+import pytest
+import torch
+
+from ch14 import baseline_graph_break_control_flow as baseline_graph_break
+from ch14 import optimized_graph_break_control_flow as optimized_graph_break
+from ch14.baseline_graph_break_control_flow import BaselineGraphBreakControlFlowBenchmark
+from ch14.baseline_regional_triton import BaselineRegionalTritonBenchmark
+from ch14.optimized_graph_break_control_flow import OptimizedGraphBreakControlFlowBenchmark
+from ch14.optimized_regional_triton import OptimizedRegionalTritonBenchmark
+
+
+REGIONAL_BENCHMARK_TYPES = (
+    BaselineRegionalTritonBenchmark,
+    OptimizedRegionalTritonBenchmark,
+)
+
+GRAPH_BREAK_BENCHMARKS = (
+    (baseline_graph_break, BaselineGraphBreakControlFlowBenchmark),
+    (optimized_graph_break, OptimizedGraphBreakControlFlowBenchmark),
+)
+
+
+@pytest.mark.parametrize("benchmark_module,benchmark_type", GRAPH_BREAK_BENCHMARKS)
+def test_graph_break_compile_disables_cudagraph_output_reuse(
+    monkeypatch: pytest.MonkeyPatch,
+    benchmark_module,
+    benchmark_type,
+) -> None:
+    compile_calls = []
+
+    def compile_control(model, **kwargs):
+        compile_calls.append(kwargs)
+        return model
+
+    monkeypatch.setattr(benchmark_module, "compile_model", compile_control)
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: True)
+    benchmark = benchmark_type()
+    benchmark.batch_size = 2
+    benchmark.hidden_size = 8
+    benchmark.depth = 1
+    benchmark.allow_cpu = True
+    benchmark._synchronize = lambda: None
+
+    try:
+        benchmark.setup()
+    finally:
+        benchmark.teardown()
+
+    assert len(compile_calls) == 1
+    assert compile_calls[0]["mode"] == "max-autotune-no-cudagraphs"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.parametrize(
+    "benchmark_type",
+    (BaselineGraphBreakControlFlowBenchmark, OptimizedGraphBreakControlFlowBenchmark),
+)
+def test_graph_break_default_compiled_path_preserves_both_branch_outputs(
+    benchmark_type,
+) -> None:
+    benchmark = benchmark_type()
+
+    try:
+        benchmark.setup()
+        assert benchmark.b_pos is not None
+        assert benchmark.b_neg is not None
+        benchmark.b_pos = torch.ones_like(benchmark.b_pos)
+        benchmark.b_neg = torch.full_like(benchmark.b_neg, -2)
+        benchmark.benchmark_fn()
+        torch.cuda.synchronize()
+        assert benchmark.model is not None
+        assert benchmark.a is not None
+        assert benchmark.b_pos is not None
+        assert benchmark.b_neg is not None
+        assert benchmark.output is not None
+        with torch.inference_mode():
+            eager_positive = benchmark.model(benchmark.a, benchmark.b_pos)
+            eager_negative = benchmark.model(benchmark.a, benchmark.b_neg)
+
+        positive, negative = benchmark.output
+        assert positive.untyped_storage().data_ptr() != negative.untyped_storage().data_ptr()
+        assert not torch.equal(positive, negative)
+        torch.testing.assert_close(positive, eager_positive, rtol=0.5, atol=5.0)
+        torch.testing.assert_close(negative, eager_negative, rtol=0.5, atol=5.0)
+        benchmark.capture_verification_payload()
+
+        output = benchmark.get_verify_output()
+        assert output.shape == (2, 1024, 2048)
+        assert torch.isfinite(output).all()
+    finally:
+        benchmark.teardown()
+
+
+def _configure_regional_contract_control(benchmark_type):
+    benchmark = benchmark_type()
+    benchmark.batch_size = 2
+    benchmark.hidden = 3
+    benchmark.sequence_schedule = [2, 3, 4, 5]
+    benchmark.inputs = {
+        seq_len: torch.arange(
+            benchmark.batch_size * seq_len * benchmark.hidden,
+            dtype=torch.float32,
+        ).reshape(benchmark.batch_size, seq_len, benchmark.hidden)
+        for seq_len in benchmark.sequence_schedule
+    }
+    benchmark._compiled_model = lambda value: value + 1
+    benchmark._verify_output_buffer = torch.empty(
+        benchmark.batch_size * sum(benchmark.sequence_schedule) * benchmark.hidden,
+        dtype=torch.float32,
+    )
+    benchmark._nvtx_range = lambda _name: nullcontext()
+    return benchmark
+
+
+@pytest.mark.parametrize("benchmark_type", REGIONAL_BENCHMARK_TYPES)
+def test_regional_triton_verification_captures_every_scheduled_shape(
+    benchmark_type,
+) -> None:
+    benchmark = _configure_regional_contract_control(benchmark_type)
+    benchmark._verify_all_shapes = True
+
+    benchmark.benchmark_fn()
+    benchmark.capture_verification_payload()
+
+    assert list(benchmark.get_verify_inputs()) == [
+        "input_2",
+        "input_3",
+        "input_4",
+        "input_5",
+    ]
+    expected = torch.cat(
+        [
+            (benchmark.inputs[seq_len] + 1).reshape(-1)
+            for seq_len in benchmark.sequence_schedule
+        ]
+    )
+    torch.testing.assert_close(benchmark.get_verify_output(), expected)
+
+    benchmark.inputs[2].add_(3)
+    benchmark.benchmark_fn()
+    benchmark.capture_verification_payload()
+    assert not torch.equal(benchmark.get_verify_output(), expected)
+
+
+@pytest.mark.parametrize("benchmark_type", REGIONAL_BENCHMARK_TYPES)
+def test_regional_triton_timing_keeps_one_shape_per_scheduled_iteration(
+    benchmark_type,
+) -> None:
+    benchmark = _configure_regional_contract_control(benchmark_type)
+    seen_shapes = []
+
+    def record_shape(value: torch.Tensor) -> torch.Tensor:
+        seen_shapes.append(tuple(value.shape))
+        return value + 1
+
+    benchmark._compiled_model = record_shape
+    benchmark._verify_all_shapes = False
+    benchmark._step = 10
+
+    benchmark.prepare_timed_iteration()
+    for _ in range(8):
+        benchmark.benchmark_fn()
+        benchmark.finalize_iteration_metrics()
+    benchmark.capture_verification_payload()
+
+    assert seen_shapes == [
+        (2, 4, 3),
+        (2, 5, 3),
+        (2, 2, 3),
+        (2, 3, 3),
+    ] * 2
+    assert list(benchmark.get_verify_inputs()) == [
+        "input_2",
+        "input_3",
+        "input_4",
+        "input_5",
+    ]
+    torch.testing.assert_close(
+        benchmark.get_verify_output(),
+        torch.cat(
+            [
+                (benchmark.inputs[seq_len] + 1).reshape(-1)
+                for seq_len in benchmark.sequence_schedule
+            ]
+        ),
+    )
+    assert benchmark.get_workload_metadata().tokens_per_iteration == 7
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.parametrize("benchmark_type", REGIONAL_BENCHMARK_TYPES)
+def test_regional_triton_compiled_path_retains_timed_and_direct_shape_outputs(
+    benchmark_type,
+) -> None:
+    benchmark = benchmark_type()
+    benchmark.batch_size = 2
+    benchmark.hidden = 128
+    benchmark.num_heads = 4
+    benchmark.mlp_hidden = 256
+    benchmark.sequence_schedule = [16, 32, 48, 64]
+
+    try:
+        benchmark.setup()
+        benchmark.prepare_timed_iteration()
+        for _ in benchmark.sequence_schedule:
+            benchmark.benchmark_fn()
+            torch.cuda.synchronize()
+            benchmark.finalize_iteration_metrics()
+        benchmark.capture_verification_payload()
+        assert list(benchmark.get_verify_inputs()) == [
+            "input_16",
+            "input_32",
+            "input_48",
+            "input_64",
+        ]
+
+        benchmark._verify_all_shapes = True
+        benchmark.benchmark_fn()
+        torch.cuda.synchronize()
+        benchmark.capture_verification_payload()
+
+        assert list(benchmark.get_verify_inputs()) == [
+            "input_16",
+            "input_32",
+            "input_48",
+            "input_64",
+        ]
+        expected_numel = (
+            benchmark.batch_size
+            * sum(benchmark.sequence_schedule)
+            * benchmark.hidden
+        )
+        output = benchmark.get_verify_output()
+        assert output.numel() == expected_numel
+        assert torch.isfinite(output).all()
+    finally:
+        benchmark.teardown()

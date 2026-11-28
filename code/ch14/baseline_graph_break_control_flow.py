@@ -86,7 +86,9 @@ class BaselineGraphBreakControlFlowBenchmark(VerificationPayloadMixin, BaseBench
 
         self.compiled_model = compile_model(
             self.model,
-            mode="max-autotune",
+            # Both measured branch results remain live until post-timing
+            # capture, so their compiled calls need independent output storage.
+            mode="max-autotune-no-cudagraphs",
             fullgraph=False,  # Baseline: allow graph breaks and eager fallbacks
             dynamic=False,
             backend="inductor",
