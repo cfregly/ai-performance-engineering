@@ -1,21 +1,219 @@
+"""Exercise launch, rank receipts, and delivery ordering on real CPU tensors."""
+
+from __future__ import annotations
+
+import importlib
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
 import torch
+import torch.distributed as dist
 
-from ch04.symmetric_memory_perf_common import build_square_verification_probe
+from ch04 import symmetric_memory_perf_worker as worker
+from ch04.baseline_symmetric_memory_perf_multigpu import BaselineSymmetricMemoryPerfBenchmark
+from ch04.optimized_symmetric_memory_perf_multigpu import OptimizedSymmetricMemoryPerfBenchmark
+from ch04.symmetric_memory_perf_common import (
+    SYMMETRIC_MEMORY_PERF_LAUNCH_WALL_NS_ENV,
+    SYMMETRIC_MEMORY_PERF_RESULT_DIR_ENV,
+    make_rank_distinct_input,
+)
+from core.benchmark.verified_comparison import require_matching_python_inputs
+from core.benchmark.verification import hash_verification_inputs
+from core.harness.benchmark_harness import BenchmarkConfig
+
+CODE_ROOT = Path(__file__).resolve().parents[1]
+ELEMENTS = 9
+SIZE_MB = ELEMENTS * 4 / (1024 * 1024)
+INNER_REPETITIONS = 3
+INPUT_SEED = 714
+WARMUP = 5
+MEASURED = 3
 
 
-def test_build_square_verification_probe_uses_available_numel_for_small_buffers() -> None:
-    tensor = torch.arange(16_384, dtype=torch.float32)
+class _CpuEvent:
+    def __init__(self, label: str, trace: list[str]) -> None:
+        self.label = label
+        self.trace = trace
+        self.timestamp = 0
 
-    probe, probe_numel = build_square_verification_probe(tensor)
+    def record(self) -> None:
+        self.trace.append(self.label)
+        self.timestamp = time.perf_counter_ns()
 
-    assert probe_numel == 16_384
-    assert tuple(probe.shape) == (128, 128)
+    def synchronize(self) -> None:
+        assert self.timestamp
+
+    def elapsed_time(self, end: _CpuEvent) -> float:
+        return (end.timestamp - self.timestamp) / 1e6
 
 
-def test_build_square_verification_probe_caps_probe_at_256_square() -> None:
-    tensor = torch.arange(200_000, dtype=torch.float32)
+class _CpuInboxHandle:
+    def __init__(self, rank: int, folder: Path, trace: list[str]) -> None:
+        self.rank = rank
+        self.trace = trace
+        self.sample = 0
+        self.buffer = self._mapped_slot(folder / f"inbox-{rank}")
+        self.peer = self._mapped_slot(folder / f"inbox-{1 - rank}")
 
-    probe, probe_numel = build_square_verification_probe(tensor)
+    @staticmethod
+    def _mapped_slot(path: Path) -> torch.Tensor:
+        return torch.from_file(str(path), shared=True, size=ELEMENTS, dtype=torch.float32)
 
-    assert probe_numel == 256 * 256
-    assert tuple(probe.shape) == (256, 256)
+    def barrier(self, *, channel: int) -> None:
+        if channel == 0:
+            self.sample += 1
+            assert torch.isnan(self.buffer).all()
+        self.trace.append(f"fence:{channel}")
+        dist.barrier()
+
+    def copy_(self, source: torch.Tensor, *, non_blocking: bool) -> None:
+        assert non_blocking
+        if self.rank == 0 and self.sample == int(os.environ["AISP_SYMMEM_TEST_OMIT_SAMPLE"]):
+            self.trace.append("omitted")
+            return
+        self.trace.append("put")
+        self.peer.copy_(source)
+
+
+def _initialize_cpu_rank(benchmark, trace: list[str]) -> torch.Tensor:
+    dist.init_process_group("gloo")
+    benchmark.rank, benchmark.world_size = dist.get_rank(), dist.get_world_size()
+    benchmark.device = torch.device("cpu")
+    benchmark._timing_pair = (_CpuEvent("start", trace), _CpuEvent("end", trace))
+    benchmark._inner_iterations = INNER_REPETITIONS
+    benchmark._inner_iteration_range = range(INNER_REPETITIONS)
+    # Different prior draws in the two independently launched arms must not
+    # change the source derived from the selected harness seed.
+    if isinstance(benchmark, OptimizedSymmetricMemoryPerfBenchmark):
+        torch.rand(7)
+    return make_rank_distinct_input(ELEMENTS, benchmark.device, benchmark.rank)
+
+
+class _CpuBaseline(BaselineSymmetricMemoryPerfBenchmark):
+    def setup(self) -> None:
+        self.tensor = _initialize_cpu_rank(self, [])
+        self.recv_tensor = torch.empty_like(self.tensor)
+        self._verify_input = self.tensor.clone()
+        self._verify_output_buffer = torch.empty_like(self.recv_tensor)
+
+
+class _CpuOptimized(OptimizedSymmetricMemoryPerfBenchmark):
+    def setup(self) -> None:
+        self.trace: list[str] = []
+        self.local_tensor = _initialize_cpu_rank(self, self.trace)
+        folder = Path(os.environ[SYMMETRIC_MEMORY_PERF_RESULT_DIR_ENV])
+        handle = _CpuInboxHandle(self.rank, folder, self.trace)
+        self.handle = handle
+        self._inbox = handle.buffer
+        self._peer_inbox = handle
+        self._verify_input = self.local_tensor.clone()
+        self._verify_output_buffer = torch.empty_like(self._inbox)
+
+    def validate_result(self) -> str | None:
+        folder = Path(os.environ[SYMMETRIC_MEMORY_PERF_RESULT_DIR_ENV])
+        assert torch.equal(self.local_tensor, self._verify_input)
+        assert self.local_tensor.data_ptr() != self._inbox.data_ptr()
+        (folder / f"trace-{self.rank}.json").write_text(json.dumps(self.trace), encoding="utf-8")
+        return super().validate_result()
+
+
+def _run_rank_fixture() -> None:
+    for variant, factory in (("baseline", _CpuBaseline), ("optimized", _CpuOptimized)):
+        module_name, _ = worker._VARIANTS[variant]
+        importlib.import_module(module_name).get_benchmark = lambda factory=factory: factory(SIZE_MB)
+    worker.main()
+
+
+def _launch_cpu_workers(tmp_path: Path, variant: str, *, omit: int = 0):
+    benchmark_type = (
+        BaselineSymmetricMemoryPerfBenchmark if variant == "baseline"
+        else OptimizedSymmetricMemoryPerfBenchmark
+    )
+    parent = benchmark_type(SIZE_MB)
+    spec = parent.get_torchrun_spec(BenchmarkConfig(nproc_per_node=2, warmup=WARMUP, iterations=MEASURED))
+    result_dir = Path(spec.env[SYMMETRIC_MEMORY_PERF_RESULT_DIR_ENV])
+    for rank in range(2):
+        (result_dir / f"inbox-{rank}").write_bytes(bytes(ELEMENTS * 4))
+    launch_ns = time.time_ns()
+    environment = {
+        **os.environ,
+        **spec.env,
+        "CUDA_VISIBLE_DEVICES": "",
+        "GLOO_SOCKET_IFNAME": "lo0" if sys.platform == "darwin" else "lo",
+        SYMMETRIC_MEMORY_PERF_LAUNCH_WALL_NS_ENV: str(launch_ns),
+        "AISP_SYMMEM_TEST_OMIT_SAMPLE": str(WARMUP + omit if omit else 0),
+    }
+    with socket.socket() as rendezvous:
+        rendezvous.bind(("127.0.0.1", 0))
+        rendezvous_port = rendezvous.getsockname()[1]
+    command = [
+        sys.executable, "-m", "torch.distributed.run", "--rdzv-backend=static", "--nproc-per-node=2",
+        "--master-addr=127.0.0.1", f"--master-port={rendezvous_port}",
+        "--module", "core.harness.torchrun_wrapper", "--aisp-target-script", str(Path(__file__).resolve()),
+        "--aisp-expected-torch-seed", str(INPUT_SEED), *spec.script_args,
+    ]
+    completed = subprocess.run(command, cwd=CODE_ROOT, env=environment, text=True, capture_output=True)
+    finish_ns = time.time_ns()
+    (tmp_path / f"{variant}-{omit}.stdout").write_text(completed.stdout, encoding="utf-8")
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert completed.stdout.count("rank0 time_per_iter_ms:") == 1
+    retained = tmp_path / f"{variant}-{omit}-receipts"
+    retained.mkdir()
+    for path in (*result_dir.glob("rank-*.pt"), *result_dir.glob("trace-*.json")):
+        shutil.copyfile(path, retained / path.name)
+    return parent, result_dir, {"launch_wall_ns": launch_ns, "finish_wall_ns": finish_ns, "returncode": 0}
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="CPU worker lifecycle requires Gloo")
+def test_worker_receipts_bind_full_ring_outputs_to_rank_sources(tmp_path: Path) -> None:
+    parents = []
+    for variant in ("baseline", "optimized"):
+        parent, result_dir, receipt = _launch_cpu_workers(tmp_path, variant)
+        parents.append(parent)
+        payloads = [
+            torch.load(result_dir / f"rank-{rank}.pt", weights_only=True) for rank in range(2)
+        ]
+        assert all(payload["input_seed"] == INPUT_SEED for payload in payloads)
+        assert not torch.equal(payloads[0]["verify_inputs"]["tensor"], payloads[1]["verify_inputs"]["tensor"])
+        for rank, payload in enumerate(payloads):
+            source = payloads[1 - rank]["verify_inputs"]["tensor"]
+            assert torch.equal(payload["measured_outputs"], source.expand(MEASURED, -1))
+            if variant == "optimized":
+                trace = json.loads((result_dir / f"trace-{rank}.json").read_text())
+                sample = ["fence:0", "start", *(["put"] * INNER_REPETITIONS), "fence:1", "end"]
+                assert trace == sample * (WARMUP + MEASURED)
+        parent.consume_symmetric_memory_perf_child_results(**receipt)
+        assert parent._symmetric_memory_perf_result_bundle == {
+            "ranks": [0, 1], "input_seed": INPUT_SEED, "measured_iterations": MEASURED,
+        }
+        inputs = parent.get_verify_inputs()
+        assert inputs["tensor"].shape == (2, ELEMENTS)
+        parent._verification_input_hashes = hash_verification_inputs(inputs)
+    baseline, optimized = parents
+    assert require_matching_python_inputs(baseline, optimized)["input_values_match"]
+    assert torch.equal(baseline.get_verify_output(), optimized.get_verify_output())
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="CPU worker lifecycle requires Gloo")
+def test_late_missing_put_is_rejected_even_when_the_final_sample_succeeds(tmp_path: Path) -> None:
+    parent, result_dir, receipt = _launch_cpu_workers(tmp_path, "optimized", omit=2)
+    rank0 = torch.load(result_dir / "rank-0.pt", weights_only=True)
+    rank1 = torch.load(result_dir / "rank-1.pt", weights_only=True)
+    expected = rank0["verify_inputs"]["tensor"]
+    assert torch.equal(rank1["measured_outputs"][0], expected)
+    assert torch.isnan(rank1["measured_outputs"][1]).all()
+    assert torch.equal(rank1["measured_outputs"][2], expected)
+    with pytest.raises(RuntimeError, match="sample 2 at rank 1.*sender rank 0"):
+        parent.consume_symmetric_memory_perf_child_results(**receipt)
+    assert result_dir.is_dir()
+
+
+if __name__ == "__main__":
+    _run_rank_fixture()

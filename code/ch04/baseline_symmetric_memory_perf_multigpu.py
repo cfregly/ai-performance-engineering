@@ -14,7 +14,6 @@ from typing import Dict, List, Optional, Tuple
 import torch
 import torch.distributed as dist
 
-from ch04.symmetric_memory_perf_common import build_square_verification_probe
 from ch04.symmetric_memory_perf_common import (
     SYMMETRIC_MEMORY_PERF_BASELINE_NVTX_RANGE,
     SYMMETRIC_MEMORY_PERF_RESULT_CALLBACK,
@@ -79,7 +78,6 @@ class BaselineSymmetricMemoryPerfBenchmark(
         self._verify_input: Optional[torch.Tensor] = None
         self._verify_output: Optional[torch.Tensor] = None
         self._verify_output_buffer: Optional[torch.Tensor] = None
-        self._verify_numel = 0
 
     def setup(self) -> None:
         """Initialize distributed and allocate tensor."""
@@ -88,16 +86,27 @@ class BaselineSymmetricMemoryPerfBenchmark(
         
         self.rank, self.world_size, device_id = init_distributed()
         device = torch.device("cuda", device_id)
+        self.device = device
         self.tensor = make_rank_distinct_input(self.numel, device, self.rank)
         self.recv_tensor = torch.empty_like(self.tensor)
-        self._verify_input, self._verify_numel = build_square_verification_probe(self.tensor)
-        self._verify_output_buffer = torch.empty_like(self._verify_input, dtype=torch.float32)
+        self._verify_input = self.tensor.detach().clone()
+        self._verify_output_buffer = torch.empty_like(self.recv_tensor)
         self._timing_pair = (
             torch.cuda.Event(enable_timing=True),
             torch.cuda.Event(enable_timing=True),
         )
         self._inner_iteration_range = range(self._inner_iterations)
-        torch.cuda.synchronize()
+        self._synchronize()
+
+    def prepare_timed_iteration(self) -> None:
+        """Clear the receive buffer before the timed NCCL exchange."""
+        if self.recv_tensor is None:
+            raise RuntimeError("Receive buffer not initialized")
+        self._verify_output = None
+        self._verification_payload = None
+        self.recv_tensor.fill_(float("nan"))
+        dist.barrier()
+        self._synchronize()
 
     def benchmark_fn(self) -> Optional[Dict[str, float]]:
         """Run NCCL P2P send/recv and measure performance."""
@@ -128,7 +137,7 @@ class BaselineSymmetricMemoryPerfBenchmark(
             return None
         elapsed_ms_value = elapsed_ms(self._pending_timing_pair)
         self._pending_timing_pair = None
-        bytes_per_iter = self.size_mb * 1024 * 1024 * 2
+        bytes_per_iter = self.numel * 4 * 2
         bytes_moved = bytes_per_iter * self._inner_iterations
         gbps = (bytes_moved / (elapsed_ms_value / 1000.0)) / 1e9 if elapsed_ms_value > 0 else 0.0
         self._last_avg_ms = elapsed_ms_value
@@ -142,14 +151,12 @@ class BaselineSymmetricMemoryPerfBenchmark(
             raise RuntimeError("Verification buffers not initialized")
         if self._verify_output is None:
             raise RuntimeError("Timed receive output was not produced")
-        probe = self._verify_input
-        output_source = self._verify_output[: self._verify_numel].view_as(probe).detach()
-        self._verify_output_buffer.copy_(output_source)
+        self._verify_output_buffer.copy_(self._verify_output)
 
         self._set_verification_payload(
-            inputs={"tensor": probe},
+            inputs={"tensor": self._verify_input},
             output=self._verify_output_buffer,
-            batch_size=int(probe.shape[0]),
+            batch_size=1,
             parameter_count=0,
             precision_flags={
                 "fp16": False,
@@ -157,7 +164,7 @@ class BaselineSymmetricMemoryPerfBenchmark(
                 "fp8": False,
                 "tf32": torch.backends.cuda.matmul.allow_tf32 if torch.cuda.is_available() else False,
             },
-            output_tolerance=(1e-5, 1e-5),
+            output_tolerance=(0.0, 0.0),
             signature_overrides={"world_size": self.world_size},
         )
 
@@ -170,10 +177,9 @@ class BaselineSymmetricMemoryPerfBenchmark(
         self.recv_tensor = None
         self._timing_pair = None
         self._pending_timing_pair = None
+        self._verify_input = None
         self._verify_output = None
         self._verify_output_buffer = None
-        if dist.is_initialized():
-            dist.barrier()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
@@ -211,6 +217,7 @@ class BaselineSymmetricMemoryPerfBenchmark(
         env = self.prepare_symmetric_memory_perf_child_result(
             variant="baseline",
             world_size=nproc_per_node,
+            measured_iterations=int(effective_config.iterations),
         )
         return TorchrunLaunchSpec(
             timing_source="rank0_time_per_iter_ms",
@@ -248,6 +255,8 @@ class BaselineSymmetricMemoryPerfBenchmark(
             return None
         if self.tensor is None:
             return "Tensor not initialized"
+        if self._verify_input is None or not torch.equal(self.tensor, self._verify_input):
+            return "Rank-local transfer source changed after setup"
         if self._last_avg_ms <= 0:
             return "No timing recorded"
         return None

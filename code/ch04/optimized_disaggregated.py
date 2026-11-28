@@ -21,7 +21,7 @@ from core.harness.benchmark_harness import (
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 
 class OptimizedDisaggregatedBenchmark(VerificationPayloadMixin, BaseBenchmark):
-    """Reuse each phase's buffers and replay both fixed shapes through the harness CUDA graph."""
+    """Reuse each phase's buffers and replay both fixed shapes in one CUDA graph."""
 
     multi_gpu_required = False
     story_metadata = {
@@ -39,6 +39,9 @@ class OptimizedDisaggregatedBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.decode_input = None
         self.prefill_output = None
         self.output = None
+        self._phase_output_buffers: tuple[torch.Tensor, torch.Tensor] | None = None
+        self._captured_phase_inputs: dict[str, torch.Tensor] | None = None
+        self._phase_graph: torch.cuda.CUDAGraph | None = None
         self.is_distributed = False
         self.rank = 0
         self.world_size = 1
@@ -54,6 +57,12 @@ class OptimizedDisaggregatedBenchmark(VerificationPayloadMixin, BaseBenchmark):
     
     def setup(self) -> None:
         """Setup: Initialize separate models for prefill and decode."""
+        self._phase_graph = None
+        self._captured_phase_inputs = None
+        self._phase_output_buffers = None
+        self._verification_payload = None
+        self.prefill_output = None
+        self.output = None
         # Only initialize distributed when launched under torchrun.
         if dist.is_available() and "RANK" in os.environ and "WORLD_SIZE" in os.environ:
             local_rank = resolve_local_rank()
@@ -88,49 +97,115 @@ class OptimizedDisaggregatedBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.prefill_input = torch.randn(self.batch_size, self.prefill_len, self.hidden_dim, device=self.device)
         self.decode_input = torch.randn(self.batch_size, 1, self.hidden_dim, device=self.device)
         self._synchronize()
+        if self.device.type == "cuda":
+            self._capture_phase_graph()
+        else:
+            with torch.inference_mode():
+                self._phase_output_buffers = self._run_phases()
+        assert self._phase_output_buffers is not None
+        prefill_buffer, decode_buffer = self._phase_output_buffers
+        if prefill_buffer.data_ptr() == decode_buffer.data_ptr():
+            raise RuntimeError("Disaggregated phase outputs must use distinct reusable buffers")
         self.register_workload_metadata(
             requests_per_iteration=self._workload.requests_per_iteration,
             tokens_per_iteration=self._workload.tokens_per_iteration,
         )
     
-    def benchmark_fn(self) -> None:
-        """Benchmark: Disaggregated inference."""
+    def _run_phase(self, model: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
+        output = model(inputs)
+        if self.is_distributed:
+            dist.all_reduce(output, op=dist.ReduceOp.SUM)
+            output.div_(self.world_size)
+        return output
+
+    def _run_phases(self) -> tuple[torch.Tensor, torch.Tensor]:
         assert self.prefill_model is not None and self.decode_model is not None
         assert self.prefill_input is not None and self.decode_input is not None
-        with self._nvtx_range("optimized_disaggregated"):
-            with torch.inference_mode():
-                # Process prefill with its phase-specific model replica.
-                prefill_output = self.prefill_model(self.prefill_input)
-                
-                # Synchronize prefill across GPUs
-                if self.is_distributed:
-                    dist.all_reduce(prefill_output, op=dist.ReduceOp.SUM)
-                    prefill_output.div_(self.world_size)
-                
-                # Process decode with its phase-specific model replica.
-                decode_output = self.decode_model(self.decode_input)
-                
-                # Synchronize decode across GPUs
-                if self.is_distributed:
-                    dist.all_reduce(decode_output, op=dist.ReduceOp.SUM)
-                    decode_output.div_(self.world_size)
-                self.prefill_output = prefill_output
-                self.output = decode_output
+        return (
+            self._run_phase(self.prefill_model, self.prefill_input),
+            self._run_phase(self.decode_model, self.decode_input),
+        )
 
-    def capture_verification_payload(self) -> None:
+    def _capture_phase_graph(self) -> None:
+        with torch.cuda.device(self.device), torch.inference_mode():
+            current_stream = torch.cuda.current_stream(self.device)
+            capture_stream = torch.cuda.Stream(device=self.device)
+            capture_stream.wait_stream(current_stream)
+            with torch.cuda.stream(capture_stream):
+                for _ in range(3):
+                    self._phase_output_buffers = self._run_phases()
+            capture_stream.synchronize()
+
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=capture_stream):
+                captured_outputs = self._run_phases()
+            assert self._phase_output_buffers is not None
+            for warmed, captured in zip(self._phase_output_buffers, captured_outputs, strict=True):
+                if warmed.data_ptr() != captured.data_ptr():
+                    raise RuntimeError("Disaggregated graph capture replaced a reusable phase output")
+            current_stream.wait_stream(capture_stream)
+        self._captured_phase_inputs = self._phase_inputs()
+        self._phase_graph = graph
+
+    def prepare_timed_iteration(self) -> None:
+        """Invalidate both warmed destinations outside the replay timing window."""
+        if self._phase_output_buffers is None:
+            raise RuntimeError("Disaggregated phase outputs are not initialized")
+        self.prefill_output = None
+        self.output = None
+        self._verification_payload = None
+        with torch.inference_mode():
+            for output in self._phase_output_buffers:
+                output.fill_(float("nan"))
+        self._synchronize()
+
+    def benchmark_fn(self) -> None:
+        """Replay both phases on the stream used by the harness timing events."""
+        with self._nvtx_range("optimized_disaggregated"):
+            if self._phase_graph is not None and self._phase_output_buffers is not None:
+                self._phase_graph.replay()
+                self.prefill_output, self.output = self._phase_output_buffers
+            elif self.device.type == "cuda":
+                raise RuntimeError("Disaggregated CUDA graph is not initialized")
+            else:
+                with torch.inference_mode():
+                    self.prefill_output, self.output = self._run_phases()
+
+    def finalize_iteration_metrics(self) -> None:
+        self._require_measured_outputs()
+
+    def _require_measured_outputs(self) -> tuple[torch.Tensor, torch.Tensor]:
+        prefill_output = self.prefill_output
+        decode_output = self.output
+        if prefill_output is None or decode_output is None:
+            raise RuntimeError("Disaggregated benchmark did not produce both phase outputs")
+        if not torch.isfinite(prefill_output).all().item():
+            raise RuntimeError("Disaggregated prefill output was not completely written or is nonfinite")
+        if not torch.isfinite(decode_output).all().item():
+            raise RuntimeError("Disaggregated decode output was not completely written or is nonfinite")
+        return prefill_output, decode_output
+
+    def _phase_inputs(self) -> dict[str, torch.Tensor]:
         if (
             self.prefill_model is None or self.decode_model is None or self.prefill_input is None
-            or self.decode_input is None or self.prefill_output is None or self.output is None
+            or self.decode_input is None
         ):
-            raise RuntimeError("setup() and benchmark_fn() must be called before capture_verification_payload()")
+            raise RuntimeError("setup() must be called before capture_verification_payload()")
+        return {
+            "prefill": self.prefill_input,
+            "decode": self.decode_input,
+            **disaggregated_phase_parameters(self.prefill_model, phase="prefill"),
+            **disaggregated_phase_parameters(self.decode_model, phase="decode"),
+        }
+
+    def capture_verification_payload(self) -> None:
+        prefill_output, decode_output = self._require_measured_outputs()
+        inputs = self._captured_phase_inputs
+        if inputs is None:
+            inputs = self._phase_inputs()
         self._set_verification_payload(
-            inputs={
-                "prefill": self.prefill_input,
-                "decode": self.decode_input,
-                **disaggregated_phase_parameters(self.prefill_model, phase="prefill"),
-                **disaggregated_phase_parameters(self.decode_model, phase="decode"),
-            },
-            output=torch.cat((self.prefill_output, self.output), dim=1).to(dtype=torch.float32),
+            inputs=inputs,
+            output=torch.cat((prefill_output, decode_output), dim=1).to(dtype=torch.float32),
             batch_size=int(self.batch_size),
             parameter_count=self._payload_parameter_count,
             precision_flags={
@@ -145,6 +220,9 @@ class OptimizedDisaggregatedBenchmark(VerificationPayloadMixin, BaseBenchmark):
     
     def teardown(self) -> None:
         """Teardown: Clean up resources."""
+        self._phase_graph = None
+        self._phase_output_buffers = None
+        self._captured_phase_inputs = None
         self.prefill_model = None
         self.decode_model = None
         self.prefill_input = None
@@ -160,8 +238,6 @@ class OptimizedDisaggregatedBenchmark(VerificationPayloadMixin, BaseBenchmark):
         return BenchmarkConfig(
             iterations=10,
             warmup=5,
-            # Replay both fixed-shape inference phases with their full outputs.
-            enable_cuda_graph=True,
         )
     
     def validate_result(self) -> Optional[str]:

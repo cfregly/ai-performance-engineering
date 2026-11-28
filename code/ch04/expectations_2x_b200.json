@@ -1964,35 +1964,6 @@
       },
       "type": "python"
     },
-    "symmetric_memory_perf_multigpu": {
-      "example": "symmetric_memory_perf_multigpu",
-      "metadata": {
-        "best_optimization": "optimized_symmetric_memory_perf_multigpu",
-        "best_optimization_file": "optimized_symmetric_memory_perf_multigpu.py",
-        "best_optimization_speedup": 1.5878513019129112,
-        "best_optimization_technique": "optimized_symmetric_memory_perf_multigpu",
-        "best_optimization_time_ms": 701.7895460128784,
-        "optimization_goal": "speed"
-      },
-      "metrics": {
-        "baseline_p75_ms": 1114.33744430542,
-        "baseline_time_ms": 1114.33744430542,
-        "best_optimized_p75_ms": 701.7895460128784,
-        "best_optimized_speedup": 1.5878513019129112,
-        "best_optimized_time_ms": 701.7895460128784,
-        "best_speedup": 1.5878513019129112,
-        "is_regression": false
-      },
-      "provenance": {
-        "git_commit": "4882bda8d5f98894f3026fe0b5da3f89b3e25079",
-        "hardware_key": "2x_b200",
-        "iterations": 20,
-        "profile_name": "none",
-        "timestamp": "2026-01-06T10:04:34.074513",
-        "warmup_iterations": 5
-      },
-      "type": "python"
-    },
     "tensor_parallel": {
       "example": "tensor_parallel",
       "metadata": {

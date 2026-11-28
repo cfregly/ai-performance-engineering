@@ -9,19 +9,18 @@ from __future__ import annotations
 import datetime
 import os
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Optional, Tuple
 
 import torch
 import torch.distributed as dist
 
-from ch04.symmetric_memory_perf_common import build_square_verification_probe
 from ch04.symmetric_memory_perf_common import (
     SYMMETRIC_MEMORY_PERF_OPTIMIZED_NVTX_RANGE,
     SYMMETRIC_MEMORY_PERF_RESULT_CALLBACK,
     SymmetricMemoryPerfChildResultMixin,
     make_rank_distinct_input,
 )
-from core.benchmark.cuda_event_timing import max_elapsed_ms
+from core.benchmark.cuda_event_timing import elapsed_ms
 from core.benchmark.metrics import compute_memory_transfer_metrics
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.common.device_utils import resolve_local_rank
@@ -31,11 +30,7 @@ from core.harness.benchmark_harness import (
     LaunchVia,
     TorchrunLaunchSpec,
 )
-from core.optimization.symmetric_memory_patch import (
-    SymmetricMemoryHandle,
-    create_symmetric_memory_handle,
-    symmetric_memory_available,
-)
+from core.optimization.symmetric_memory_patch import SymmetricMemoryHandle, symmetric_memory_available
 
 
 def init_distributed() -> Tuple[int, int, int]:
@@ -70,16 +65,9 @@ class OptimizedSymmetricMemoryPerfBenchmark(
         self.size_mb = size_mb
         self.numel = int((size_mb * 1024 * 1024) / 4)  # float32
         self.local_tensor: Optional[torch.Tensor] = None
-        self.peer_buffer: Optional[torch.Tensor] = None
-        self.prev_buffer: Optional[torch.Tensor] = None
         self.handle: Optional[SymmetricMemoryHandle] = None
-        self._buffer_count = 2
-        self._local_buffers: Optional[torch.Tensor] = None
-        self._peer_buffers: Optional[torch.Tensor] = None
-        self._prev_buffers: Optional[torch.Tensor] = None
-        self._copy_streams: Optional[Tuple[torch.cuda.Stream, torch.cuda.Stream]] = None
-        self._buffer_events: Optional[List[Tuple[torch.cuda.Event, torch.cuda.Event]]] = None
-        self._buffer_inflight: Optional[List[bool]] = None
+        self._inbox: Optional[torch.Tensor] = None
+        self._peer_inbox: Optional[torch.Tensor] = None
         self.rank = 0
         self.world_size = 1
         self.peer_rank = 0
@@ -88,21 +76,12 @@ class OptimizedSymmetricMemoryPerfBenchmark(
         self._bytes_transferred = 0.0
         self._inner_iterations = 2000
         self._inner_iteration_range = range(self._inner_iterations)
-        self._timing_pairs: List[tuple[torch.cuda.Event, torch.cuda.Event]] = []
-        self._empty_timing_pairs: List[tuple[torch.cuda.Event, torch.cuda.Event]] = []
-        self._pending_timing_pairs: List[tuple[torch.cuda.Event, torch.cuda.Event]] = self._empty_timing_pairs
-        self._stream_timing_pairs: List[tuple[torch.cuda.Stream, tuple[torch.cuda.Event, torch.cuda.Event]]] = []
-        self._timing_pair_count = 0
-        self._stream_timing_pair_count = 0
+        self._timing_pair: Optional[tuple[torch.cuda.Event, torch.cuda.Event]] = None
+        self._pending_timing_pair: Optional[tuple[torch.cuda.Event, torch.cuda.Event]] = None
         self.register_workload_metadata(requests_per_iteration=1.0)
         self._verify_input: Optional[torch.Tensor] = None
         self._verify_output: Optional[torch.Tensor] = None
         self._verify_output_buffer: Optional[torch.Tensor] = None
-        self._verify_numel = 0
-        self._local_buffer: Optional[torch.Tensor] = None
-        self._peer_buffer: Optional[torch.Tensor] = None
-        self._prev_buffer: Optional[torch.Tensor] = None
-        self._recv_buffer: Optional[torch.Tensor] = None
 
     def setup(self) -> None:
         """Initialize distributed and allocate symmetric memory."""
@@ -121,81 +100,63 @@ class OptimizedSymmetricMemoryPerfBenchmark(
             raise RuntimeError("SKIPPED: SymmetricMemory peer-put requires world_size >= 2")
 
         device = torch.device("cuda", device_id)
+        self.device = device
         self.local_tensor = make_rank_distinct_input(self.numel, device, self.rank)
 
-        # Create symmetric memory handle for direct peer access.
-        self.handle = create_symmetric_memory_handle(self.local_tensor)
+        # Only the inbox is peer writable. The source remains local and immutable.
+        self.handle = SymmetricMemoryHandle(torch.zeros_like(self.local_tensor))
+        if not callable(getattr(self.handle, "barrier", None)):
+            raise RuntimeError("SKIPPED: SymmetricMemory handle has no device delivery barrier")
         self.peer_rank = (self.rank + 1) % self.world_size
-        self._local_buffer = self.handle.buffer
-        self._peer_buffer = self.handle.get_buffer(self.peer_rank)
-        self._prev_buffer = self.handle.get_buffer((self.rank - 1) % self.world_size)
-        self._recv_buffer = torch.empty_like(self._local_buffer)
-        self._verify_input, self._verify_numel = build_square_verification_probe(self._local_buffer)
-        self._verify_output_buffer = torch.empty_like(self._verify_input, dtype=torch.float32)
-        if self._copy_streams is None:
-            self._copy_streams = (
-                torch.cuda.Stream(device=device),
-                torch.cuda.Stream(device=device),
-            )
-        self._timing_pairs = [
-            (
-                torch.cuda.Event(enable_timing=True),
-                torch.cuda.Event(enable_timing=True),
-            )
-            for _ in range(2)
-        ]
-        self._stream_timing_pairs = list(zip(self._copy_streams, self._timing_pairs, strict=True))
-        self._timing_pair_count = len(self._timing_pairs)
-        self._stream_timing_pair_count = len(self._stream_timing_pairs)
+        self._inbox = self.handle.buffer
+        self._peer_inbox = self.handle.get_buffer(self.peer_rank)
+        self._verify_input = self.local_tensor.detach().clone()
+        self._verify_output_buffer = torch.empty_like(self._inbox)
+        self._timing_pair = (
+            torch.cuda.Event(enable_timing=True),
+            torch.cuda.Event(enable_timing=True),
+        )
         self._inner_iteration_range = range(self._inner_iterations)
-        
-        torch.cuda.synchronize()
+        self._synchronize()
+
+    def prepare_timed_iteration(self) -> None:
+        """Clear the inbox and order the clear before any peer starts writing."""
+        if self._inbox is None or self.handle is None:
+            raise RuntimeError("Symmetric-memory inbox not initialized")
+        self._verify_output = None
+        self._verification_payload = None
+        self._inbox.fill_(float("nan"))
+        self.handle.barrier(channel=0)
+        self._synchronize()
 
     def benchmark_fn(self) -> Optional[Dict[str, float]]:
         """Run direct peer copy via SymmetricMemory and measure performance."""
         if (
-            self._local_buffer is None
-            or self._peer_buffer is None
-            or self._prev_buffer is None
-            or self._recv_buffer is None
+            self.local_tensor is None
+            or self.handle is None
+            or self._inbox is None
+            or self._peer_inbox is None
         ):
             raise RuntimeError("Tensors not initialized")
 
-        timing_pairs = self._timing_pairs
-        if (
-            self._copy_streams is None
-            or self._timing_pair_count < 2
-            or self._stream_timing_pair_count < 2
-        ):
+        if self._timing_pair is None:
             raise RuntimeError("Timing events not initialized")
-        send_stream, recv_stream = self._copy_streams
-        current_stream = torch.cuda.current_stream()
-        send_stream.wait_stream(current_stream)
-        recv_stream.wait_stream(current_stream)
-        for stream, (start_event, _) in self._stream_timing_pairs:
-            with torch.cuda.stream(stream):
-                start_event.record()
+        start, end = self._timing_pair
+        start.record()
         for _ in self._inner_iteration_range:
-            with torch.cuda.stream(send_stream):
-                self._peer_buffer.copy_(self._local_buffer, non_blocking=True)
-            with torch.cuda.stream(recv_stream):
-                self._recv_buffer.copy_(self._prev_buffer, non_blocking=True)
-        current_stream.wait_stream(send_stream)
-        current_stream.wait_stream(recv_stream)
-        with torch.cuda.stream(send_stream):
-            timing_pairs[0][1].record()
-        with torch.cuda.stream(recv_stream):
-            timing_pairs[1][1].record()
-        self._pending_timing_pairs = timing_pairs
-        self._verify_output = self._recv_buffer
+            self._peer_inbox.copy_(self.local_tensor, non_blocking=True)
+        self.handle.barrier(channel=1)
+        end.record()
+        self._pending_timing_pair = (start, end)
+        self._verify_output = self._inbox
         return None
 
     def finalize_iteration_metrics(self) -> Optional[Dict[str, float]]:
-        if not self._pending_timing_pairs:
+        if self._pending_timing_pair is None:
             return None
-        elapsed_ms_value = max_elapsed_ms(self._pending_timing_pairs)
-        self._pending_timing_pairs = self._empty_timing_pairs
-        bytes_per_iter = self.size_mb * 1024 * 1024 * 2
+        elapsed_ms_value = elapsed_ms(self._pending_timing_pair)
+        self._pending_timing_pair = None
+        bytes_per_iter = self.numel * 4 * 2
         bytes_moved = bytes_per_iter * self._inner_iterations
         gbps = (bytes_moved / (elapsed_ms_value / 1000.0)) / 1e9 if elapsed_ms_value > 0 else 0.0
         self._last_avg_ms = elapsed_ms_value
@@ -209,14 +170,12 @@ class OptimizedSymmetricMemoryPerfBenchmark(
             raise RuntimeError("Verification buffers not initialized")
         if self._verify_output is None:
             raise RuntimeError("Timed receive output was not produced")
-        probe = self._verify_input
-        output_source = self._verify_output[: self._verify_numel].view_as(probe).detach()
-        self._verify_output_buffer.copy_(output_source)
+        self._verify_output_buffer.copy_(self._verify_output)
 
         self._set_verification_payload(
-            inputs={"tensor": probe},
+            inputs={"tensor": self._verify_input},
             output=self._verify_output_buffer,
-            batch_size=int(probe.shape[0]),
+            batch_size=1,
             parameter_count=0,
             precision_flags={
                 "fp16": False,
@@ -224,7 +183,7 @@ class OptimizedSymmetricMemoryPerfBenchmark(
                 "fp8": False,
                 "tf32": torch.backends.cuda.matmul.allow_tf32 if torch.cuda.is_available() else False,
             },
-            output_tolerance=(1e-5, 1e-5),
+            output_tolerance=(0.0, 0.0),
             signature_overrides={"world_size": self.world_size},
         )
 
@@ -234,28 +193,14 @@ class OptimizedSymmetricMemoryPerfBenchmark(
     def teardown(self) -> None:
         """Cleanup distributed resources."""
         self.local_tensor = None
-        self.peer_buffer = None
-        self.prev_buffer = None
+        self._inbox = None
+        self._peer_inbox = None
         self.handle = None
-        self._local_buffers = None
-        self._peer_buffers = None
-        self._prev_buffers = None
-        self._copy_streams = None
-        self._buffer_events = None
-        self._buffer_inflight = None
-        self._timing_pairs = []
-        self._pending_timing_pairs = self._empty_timing_pairs
-        self._stream_timing_pairs = []
-        self._timing_pair_count = 0
-        self._stream_timing_pair_count = 0
+        self._timing_pair = None
+        self._pending_timing_pair = None
+        self._verify_input = None
         self._verify_output = None
         self._verify_output_buffer = None
-        self._local_buffer = None
-        self._peer_buffer = None
-        self._prev_buffer = None
-        self._recv_buffer = None
-        if dist.is_initialized():
-            dist.barrier()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
@@ -293,6 +238,7 @@ class OptimizedSymmetricMemoryPerfBenchmark(
         env = self.prepare_symmetric_memory_perf_child_result(
             variant="optimized",
             world_size=nproc_per_node,
+            measured_iterations=int(effective_config.iterations),
         )
         return TorchrunLaunchSpec(
             timing_source="rank0_time_per_iter_ms",
@@ -328,12 +274,12 @@ class OptimizedSymmetricMemoryPerfBenchmark(
         """Validate benchmark ran successfully."""
         if self._symmetric_memory_perf_result_bundle is not None:
             return None
-        if self.local_tensor is None or self._local_buffer is None:
-            return "Local buffer not initialized"
-        if self._peer_buffer is None:
-            return "Peer buffer not initialized"
-        if self._recv_buffer is None:
-            return "Receive buffer not initialized"
+        if self.local_tensor is None:
+            return "Local source not initialized"
+        if self._verify_input is None or not torch.equal(self.local_tensor, self._verify_input):
+            return "Rank-local transfer source changed after setup"
+        if self._peer_inbox is None or self._inbox is None:
+            return "Symmetric-memory inbox not initialized"
         if self._last_avg_ms <= 0:
             return "No timing recorded"
         return None

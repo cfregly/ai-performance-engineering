@@ -11,6 +11,7 @@ from ch04.baseline_disaggregated import BaselineDisaggregatedBenchmark
 from ch04.optimized_disaggregated import OptimizedDisaggregatedBenchmark
 from core.benchmark.verification import hash_verification_inputs
 from core.benchmark.verified_comparison import VerifiedComparisonError, require_matching_python_inputs
+from core.harness.benchmark_harness import BenchmarkHarness
 from tests.protection_test_utils import preserve_rng_state
 
 
@@ -38,6 +39,9 @@ def _setup_cpu_benchmark(benchmark, seed: int) -> None:
 
 
 def _run_and_capture(benchmark) -> None:
+    prepare = getattr(benchmark, "prepare_timed_iteration", None)
+    if prepare is not None:
+        prepare()
     benchmark.benchmark_fn()
     benchmark.capture_verification_payload()
     inputs = benchmark.get_verify_inputs()
@@ -54,7 +58,7 @@ def test_full_prefill_and_decode_outputs_match_and_refresh(seed):
             _run_and_capture(benchmark)
         baseline, optimized = benchmarks
         assert require_matching_python_inputs(baseline, optimized)["input_values_match"] is True
-        assert optimized.get_config().enable_cuda_graph
+        assert not optimized.get_config().enable_cuda_graph
         assert "fixed-shape CUDA graph replay" in optimized.get_story_metadata()["comparison_reason"]
         for benchmark, same_storage in ((baseline, True), (optimized, False)):
             inputs = benchmark.get_verify_inputs()
@@ -128,6 +132,141 @@ def test_disaggregated_receipt_keeps_the_consumed_cached_weight() -> None:
         torch.testing.assert_close(benchmark.get_verify_output(), expected_output, rtol=0.0, atol=0.0)
     finally:
         benchmark.teardown()
+
+
+def test_setup_warmup_cannot_publish_phase_outputs() -> None:
+    optimized = OptimizedDisaggregatedBenchmark()
+    try:
+        _setup_cpu_benchmark(optimized, seed=42)
+        assert optimized._phase_output_buffers is not None
+        assert all(torch.isfinite(buffer).all() for buffer in optimized._phase_output_buffers)
+        with pytest.raises(RuntimeError, match="did not produce both phase outputs"):
+            optimized.capture_verification_payload()
+    finally:
+        optimized.teardown()
+
+
+class _OmitOneDisaggregatedPhase(OptimizedDisaggregatedBenchmark):
+    """Leave the selected phase's reusable buffer untouched."""
+
+    omit_next_eager_phase: str | None = None
+    omit_phase_during_capture: str | None = None
+
+    def _run_phase(self, model: torch.nn.Module, inputs: torch.Tensor) -> torch.Tensor:
+        index = 0 if model is self.prefill_model else 1
+        phase = PHASES[index]
+        if phase == self.omit_next_eager_phase:
+            self.omit_next_eager_phase = None
+        elif not (
+            phase == self.omit_phase_during_capture
+            and torch.cuda.is_current_stream_capturing()
+        ):
+            return super()._run_phase(model, inputs)
+        assert self._phase_output_buffers is not None
+        return self._phase_output_buffers[index]
+
+
+@pytest.mark.parametrize("phase", PHASES)
+def test_custom_timing_rejects_unwritten_phase_before_a_later_sample(phase: str) -> None:
+    baseline = BaselineDisaggregatedBenchmark()
+    optimized = _OmitOneDisaggregatedPhase()
+    try:
+        for arm in (baseline, optimized):
+            _setup_cpu_benchmark(arm, seed=42)
+            _run_and_capture(arm)
+        assert require_matching_python_inputs(baseline, optimized)["input_values_match"]
+        torch.testing.assert_close(
+            baseline.get_verify_output(), optimized.get_verify_output(), rtol=1e-5, atol=1e-5,
+        )
+
+        config = optimized.get_config()
+        config.device = torch.device("cpu")
+        config.iterations = 2
+        config.warmup = 0
+        # This diagnostic exercises the real timing hooks on macOS as well.
+        config.enforce_environment_validation = False
+        harness = BenchmarkHarness(config=config)
+        index = PHASES.index(phase)
+        assert optimized._phase_output_buffers is not None
+        previously_written = optimized._phase_output_buffers[index]
+        assert torch.isfinite(previously_written).all()
+        optimized.omit_next_eager_phase = phase
+
+        with pytest.raises(RuntimeError, match=f"{phase} output was not completely written"):
+            harness._benchmark_without_profiling(optimized.benchmark_fn, config)
+
+        assert optimized.omit_next_eager_phase is None
+        assert torch.isnan(previously_written).all()
+        with pytest.raises(RuntimeError, match=f"{phase} output was not completely written"):
+            optimized.capture_verification_payload()
+
+        times, _ = harness._benchmark_without_profiling(optimized.benchmark_fn, config)
+        assert len(times) == 2
+        optimized.capture_verification_payload()
+        torch.testing.assert_close(
+            baseline.get_verify_output(), optimized.get_verify_output(), rtol=1e-5, atol=1e-5,
+        )
+    finally:
+        baseline.teardown()
+        optimized.teardown()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph replay requires an NVIDIA GPU")
+@pytest.mark.parametrize("omitted_phase", (None, *PHASES))
+def test_cuda_graph_measured_replay_writes_each_phase(omitted_phase: str | None) -> None:
+    baseline = BaselineDisaggregatedBenchmark()
+    optimized = _OmitOneDisaggregatedPhase()
+    optimized.omit_phase_during_capture = omitted_phase
+    try:
+        for arm in (baseline, optimized):
+            arm.device = torch.device("cuda")
+            arm.batch_size = 1
+            arm.prefill_len = 3
+            torch.manual_seed(42)
+            torch.cuda.manual_seed_all(42)
+            arm.setup()
+        _run_and_capture(baseline)
+        assert optimized._phase_graph is not None
+        assert optimized._captured_phase_inputs is not None
+        assert optimized._phase_output_buffers is not None
+        for buffer in optimized._phase_output_buffers:
+            assert torch.isfinite(buffer).all()
+        start = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
+
+        def replay() -> float:
+            optimized.prepare_timed_iteration()
+            start.record()
+            optimized.benchmark_fn()
+            end.record()
+            end.synchronize()
+            optimized.finalize_iteration_metrics()
+            return start.elapsed_time(end)
+
+        if omitted_phase is not None:
+            with pytest.raises(RuntimeError, match=f"{omitted_phase} output was not completely written"):
+                replay()
+            return
+        graph_prefill = optimized.prefill_input
+        assert graph_prefill is not None
+        graph_decode_bias = optimized.decode_model.fc2.bias
+        assert graph_decode_bias is not None
+        optimized.prefill_input = torch.zeros_like(graph_prefill)
+        optimized.decode_model.fc2.bias = torch.nn.Parameter(torch.zeros_like(graph_decode_bias))
+        assert replay() > 0
+        assert replay() > 0
+        optimized.capture_verification_payload()
+        inputs = optimized.get_verify_inputs()
+        assert inputs["prefill"].data_ptr() == graph_prefill.data_ptr()
+        assert inputs["decode.fc2.bias"].data_ptr() == graph_decode_bias.data_ptr()
+        optimized._verification_input_hashes = hash_verification_inputs(inputs)
+        assert require_matching_python_inputs(baseline, optimized)["input_values_match"]
+        torch.testing.assert_close(
+            baseline.get_verify_output(), optimized.get_verify_output(), rtol=1e-5, atol=1e-5,
+        )
+    finally:
+        baseline.teardown()
+        optimized.teardown()
 
 
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="CPU Gloo is required for DDP wrapping")

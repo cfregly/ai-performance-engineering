@@ -356,21 +356,23 @@ def test_symmetric_memory_perf_worker_profiles_only_measured_iterations() -> Non
         and ast.unparse(node.iter) == "range(args.iterations)"
     )
     assert warmup.end_lineno < profile_range.lineno < measured.lineno
-    assert any(
-        isinstance(node, ast.Call)
-        and ast.unparse(node.func) == "torch.cuda.synchronize"
-        for node in ast.walk(profile_range)
-    )
-    assert any(
-        isinstance(node, ast.Call)
-        and ast.unparse(node.func) == "benchmark.benchmark_fn"
-        for node in ast.walk(profile_range)
-    )
-    assert any(
-        isinstance(node, ast.Call)
-        and ast.unparse(node.func) == "measured_times_ms.append"
-        for node in ast.walk(profile_range)
-    )
+    measured_calls = [
+        ast.unparse(node.value.func)
+        for node in measured.body
+        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
+    ]
+    assert measured_calls == [
+        "benchmark.prepare_timed_iteration",
+        "benchmark.finalize_iteration_metrics",
+        "measured_times_ms.append",
+        "benchmark.capture_verification_payload",
+        "measured_outputs.append",
+    ]
+    sample_range = measured.body[1]
+    assert isinstance(sample_range, ast.With)
+    assert ast.unparse(sample_range.items[0].context_expr) == "nvtx_range('measure:symmetric_memory_perf_sample', enable=True)"
+    assert len(sample_range.body) == 1
+    assert ast.unparse(sample_range.body[0]) == "benchmark.benchmark_fn()"
 
 
 def test_symmetric_memory_perf_timing_aggregates_real_measured_samples() -> None:
@@ -442,7 +444,7 @@ def test_symmetric_memory_perf_callback_checks_actual_output_and_canonical_dtype
     dtype_name: str,
 ) -> None:
     module = importlib.import_module("ch04.baseline_symmetric_memory_perf_multigpu")
-    benchmark = module.get_benchmark()
+    benchmark = module.BaselineSymmetricMemoryPerfBenchmark(size_mb=16 / (1024 * 1024))
     result_dir = tmp_path / "results"
     result_dir.mkdir()
     token = "unit-test-token"
@@ -453,24 +455,26 @@ def test_symmetric_memory_perf_callback_checks_actual_output_and_canonical_dtype
         "token": token,
         "variant": "baseline",
         "world_size": 2,
+        "measured_iterations": 2,
         "retention": "pending-child-result",
     }
     input_tensors = [
-        torch.arange(4, dtype=torch.float32).view(2, 2) + rank * 10
+        torch.arange(4, dtype=torch.float32) + rank * 10
         for rank in range(2)
     ]
     signature = InputSignature(
-        shapes={"tensor": (2, 2), "output": (2, 2)},
+        shapes={"tensor": (4,), "output": (4,)},
         dtypes={"tensor": dtype_name, "output": dtype_name},
-        batch_size=2,
+        batch_size=1,
         parameter_count=0,
         precision_flags=PrecisionFlags(),
         world_size=2,
     )
     for rank in range(2):
-        output = input_tensors[(rank - 1) % 2].clone()
+        sender_source = input_tensors[(rank - 1) % 2]
+        output = sender_source.clone()
         if rank == invalid_rank:
-            output[0, 0] += 1
+            output[-1] += 1
         torch.save(
             {
                 "schema": SYMMETRIC_MEMORY_PERF_RESULT_SCHEMA,
@@ -480,10 +484,11 @@ def test_symmetric_memory_perf_callback_checks_actual_output_and_canonical_dtype
                 "world_size": 2,
                 "launch_wall_ns": launch_wall_ns,
                 "created_wall_ns": 20,
+                "input_seed": 42,
                 "verify_inputs": {"tensor": input_tensors[rank]},
-                "verify_output": output,
+                "measured_outputs": torch.stack((sender_source, output)),
                 "input_signature": signature.to_dict(),
-                "output_tolerance": [1e-5, 1e-5],
+                "output_tolerance": [0.0, 0.0],
             },
             result_dir / f"rank-{rank}.pt",
         )
@@ -494,7 +499,9 @@ def test_symmetric_memory_perf_callback_checks_actual_output_and_canonical_dtype
             finish_wall_ns=finish_wall_ns,
             returncode=0,
         )
-        torch.testing.assert_close(benchmark._subprocess_verify_output, input_tensors[1])
+        torch.testing.assert_close(
+            benchmark._subprocess_verify_output, torch.stack(input_tensors[::-1]),
+        )
         assert benchmark._subprocess_input_signature.dtypes == {
             "tensor": "float32", "output": "float32"
         }
@@ -502,7 +509,7 @@ def test_symmetric_memory_perf_callback_checks_actual_output_and_canonical_dtype
     expected_error = (
         "signature dtype mismatch"
         if dtype_name == "float16"
-        else rf"does not match its measured sender input at rank {invalid_rank}"
+        else rf"sample 2 at rank {invalid_rank} does not match the immutable source"
     )
     with pytest.raises(RuntimeError, match=expected_error):
         benchmark.consume_symmetric_memory_perf_child_results(

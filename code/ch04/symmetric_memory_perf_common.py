@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import math
 import os
 import shutil
 import tempfile
 import time
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
 
@@ -28,35 +28,28 @@ SYMMETRIC_MEMORY_PERF_RESULT_DIR_ENV = "AISP_SYMMETRIC_MEMORY_PERF_RESULT_DIR"
 SYMMETRIC_MEMORY_PERF_RESULT_TOKEN_ENV = "AISP_SYMMETRIC_MEMORY_PERF_RESULT_TOKEN"
 SYMMETRIC_MEMORY_PERF_VARIANT_ENV = "AISP_SYMMETRIC_MEMORY_PERF_VARIANT"
 SYMMETRIC_MEMORY_PERF_LAUNCH_WALL_NS_ENV = "AISP_TORCHRUN_RESULT_LAUNCH_WALL_NS"
-SYMMETRIC_MEMORY_PERF_RESULT_SCHEMA = "aisp.symmetric-memory-perf.child-result.v1"
+SYMMETRIC_MEMORY_PERF_RESULT_SCHEMA = "aisp.symmetric-memory-perf.child-result.v2"
+
+
+def rank_source_seed(device: torch.device) -> int:
+    """Read the harness seed for the device that owns the source."""
+    if device.type == "cuda":
+        with torch.cuda.device(device):
+            return torch.cuda.initial_seed()
+    return torch.initial_seed()
 
 
 def make_rank_distinct_input(numel: int, device: torch.device, rank: int) -> torch.Tensor:
-    """Keep peer transfers distinguishable even with identical per-rank seeds."""
-    return torch.randn(numel, device=device, dtype=torch.float32).add_(float(rank))
-
-
-def build_square_verification_probe(
-    tensor: torch.Tensor,
-    *,
-    max_elements: int = 256 * 256,
-) -> tuple[torch.Tensor, int]:
-    """Return the largest square probe view that fits within the tensor."""
-    available = int(tensor.numel())
-    if available <= 0:
-        raise ValueError("Verification probe requires a non-empty tensor")
-
-    probe_numel = min(available, max_elements)
-    side = math.isqrt(probe_numel)
-    if side <= 0:
-        raise ValueError("Verification probe side length must be positive")
-    probe_numel = side * side
-    return tensor[:probe_numel].view(side, side).detach(), probe_numel
+    """Build the same rank source in each independently launched arm."""
+    generator = torch.Generator(device=device).manual_seed(rank_source_seed(device))
+    source = torch.randn(numel, device=device, dtype=torch.float32, generator=generator)
+    return source.add_(float(rank))
 
 
 class SymmetricMemoryPerfChildResultMixin:
     """Transport fresh, measured worker outputs back to a torchrun parent."""
 
+    numel: int
     _symmetric_memory_perf_result_context: dict[str, Any] | None = None
     _symmetric_memory_perf_result_bundle: dict[str, Any] | None = None
 
@@ -65,6 +58,7 @@ class SymmetricMemoryPerfChildResultMixin:
         *,
         variant: str,
         world_size: int,
+        measured_iterations: int,
     ) -> dict[str, str]:
         if variant not in {"baseline", "optimized"}:
             raise ValueError(f"Unsupported symmetric-memory perf variant: {variant!r}")
@@ -72,6 +66,8 @@ class SymmetricMemoryPerfChildResultMixin:
             raise RuntimeError(
                 "SKIPPED: symmetric_memory_perf child results require world_size >= 2"
             )
+        if measured_iterations <= 0:
+            raise ValueError("Symmetric-memory perf requires measured iterations")
 
         result_dir = Path(tempfile.mkdtemp(prefix="aisp-symmetric-memory-perf-result-"))
         token = uuid.uuid4().hex
@@ -80,6 +76,7 @@ class SymmetricMemoryPerfChildResultMixin:
             "token": token,
             "variant": variant,
             "world_size": int(world_size),
+            "measured_iterations": int(measured_iterations),
             "retention": "pending-child-result",
         }
         self._symmetric_memory_perf_result_bundle = None
@@ -119,6 +116,7 @@ class SymmetricMemoryPerfChildResultMixin:
             )
 
         expected_world_size = int(context["world_size"])
+        expected_iterations = int(context["measured_iterations"])
         paths = sorted(result_dir.glob("rank-*.pt"))
         if len(paths) != expected_world_size:
             context["retention"] = "retained-incomplete-rank-quorum"
@@ -128,6 +126,7 @@ class SymmetricMemoryPerfChildResultMixin:
                 f"artifacts retained at {result_dir}"
             )
 
+        context["retention"] = "retained-child-validation-failure"
         payloads: list[dict[str, Any]] = []
         seen_ranks: set[int] = set()
         for path in paths:
@@ -143,7 +142,10 @@ class SymmetricMemoryPerfChildResultMixin:
             if int(payload.get("world_size", -1)) != expected_world_size:
                 raise RuntimeError(f"Child-result world-size mismatch at {path}")
             rank = int(payload.get("rank", -1))
-            if rank < 0 or rank >= expected_world_size or rank in seen_ranks:
+            if (
+                rank < 0 or rank >= expected_world_size or rank in seen_ranks
+                or path.name != f"rank-{rank}.pt"
+            ):
                 raise RuntimeError(f"Invalid or duplicate child-result rank at {path}")
             seen_ranks.add(rank)
             created_wall_ns = int(payload.get("created_wall_ns", 0))
@@ -152,22 +154,29 @@ class SymmetricMemoryPerfChildResultMixin:
             if int(payload.get("launch_wall_ns", 0)) != int(launch_wall_ns):
                 raise RuntimeError(f"Child-result launch identity mismatch at {path}")
             verify_inputs = payload.get("verify_inputs")
-            verify_output = payload.get("verify_output")
+            measured_outputs = payload.get("measured_outputs")
             if not isinstance(verify_inputs, dict) or set(verify_inputs) != {"tensor"}:
                 raise RuntimeError(f"Child-result inputs are missing at {path}")
             if not all(isinstance(value, torch.Tensor) for value in verify_inputs.values()):
                 raise RuntimeError(f"Child-result inputs must be tensors at {path}")
-            if not isinstance(verify_output, torch.Tensor) or verify_output.numel() == 0:
-                raise RuntimeError(f"Child-result output is missing at {path}")
             verify_input = verify_inputs["tensor"]
-            if verify_output.shape != verify_input.shape:
-                raise RuntimeError(f"Child-result output shape mismatch at {path}")
-            if verify_output.dtype != verify_input.dtype:
-                raise RuntimeError(f"Child-result output dtype mismatch at {path}")
+            if verify_input.shape != (self.numel,) or verify_input.dtype != torch.float32:
+                raise RuntimeError(f"Child-result did not retain the full float32 source at {path}")
+            if (
+                not isinstance(measured_outputs, torch.Tensor)
+                or measured_outputs.shape != (expected_iterations, self.numel)
+                or measured_outputs.dtype != verify_input.dtype
+            ):
+                raise RuntimeError(f"Child-result measured output coverage mismatch at {path}")
             payloads.append(payload)
 
         payloads.sort(key=lambda payload: int(payload["rank"]))
         rank0 = payloads[0]
+        input_seed = rank0.get("input_seed")
+        if type(input_seed) is not int or any(
+            payload.get("input_seed") != input_seed for payload in payloads
+        ):
+            raise RuntimeError("Symmetric-memory perf ranks did not use the same input seed")
         signature: InputSignature | None = None
         for rank, payload in enumerate(payloads):
             path = result_dir / f"rank-{rank}.pt"
@@ -183,7 +192,8 @@ class SymmetricMemoryPerfChildResultMixin:
                     f"Child-result signature world-size mismatch at rank {rank}"
                 )
             verify_input = payload["verify_inputs"]["tensor"]
-            verify_output = payload["verify_output"]
+            measured_outputs = payload["measured_outputs"]
+            verify_output = measured_outputs[-1]
             if rank_signature.shapes != {
                 "tensor": tuple(verify_input.shape),
                 "output": tuple(verify_output.shape),
@@ -201,35 +211,39 @@ class SymmetricMemoryPerfChildResultMixin:
                     f"Child-result input signatures differ across ranks at rank {rank}"
                 )
 
-            tolerance = payload.get("output_tolerance")
-            if not isinstance(tolerance, tuple | list) or len(tolerance) != 2:
-                raise RuntimeError(f"Invalid child-result output tolerance at {path}")
-            rtol, atol = float(tolerance[0]), float(tolerance[1])
-            if rtol < 0 or atol < 0 or not math.isfinite(rtol + atol):
-                raise RuntimeError(f"Invalid child-result output tolerance at {path}")
+            if payload.get("output_tolerance") != [0.0, 0.0]:
+                raise RuntimeError(f"Child-result peer transfers require exact output equality at {path}")
             sender_rank = (rank - 1) % expected_world_size
             sender_input = payloads[sender_rank]["verify_inputs"]["tensor"]
-            if not torch.allclose(
-                verify_output,
-                sender_input,
-                rtol=rtol,
-                atol=atol,
-            ):
+            if torch.equal(verify_input, sender_input):
                 raise RuntimeError(
-                    "Child-result output does not match its measured sender input "
-                    f"at rank {rank}"
+                    f"Child-result sources for rank {rank} and sender rank {sender_rank} are identical"
                 )
+            for sample, observed in enumerate(measured_outputs, start=1):
+                if not torch.equal(observed, sender_input):
+                    raise RuntimeError(
+                        f"Child-result sample {sample} at rank {rank} does not match "
+                        f"the immutable source of sender rank {sender_rank}. "
+                        f"Artifacts retained at {result_dir}"
+                    )
         if signature is None:
             raise RuntimeError("Symmetric-memory perf input signature is missing")
-        tolerance = rank0["output_tolerance"]
-
-        self._subprocess_verify_inputs = cast(
-            dict[str, torch.Tensor], rank0["verify_inputs"]
+        sources = torch.stack([payload["verify_inputs"]["tensor"] for payload in payloads])
+        received = torch.stack([payload["measured_outputs"][-1] for payload in payloads])
+        self._subprocess_verify_inputs = {"tensor": sources}
+        self._subprocess_verify_output = received
+        self._subprocess_output_tolerance = (0.0, 0.0)
+        self._subprocess_input_signature = replace(
+            signature,
+            batch_size=expected_world_size,
+            shapes={"tensor": tuple(sources.shape), "output": tuple(received.shape)},
+            ranks=list(range(expected_world_size)),
         )
-        self._subprocess_verify_output = cast(torch.Tensor, rank0["verify_output"])
-        self._subprocess_output_tolerance = (float(tolerance[0]), float(tolerance[1]))
-        self._subprocess_input_signature = signature
-        self._symmetric_memory_perf_result_bundle = rank0
+        self._symmetric_memory_perf_result_bundle = {
+            "ranks": sorted(seen_ranks),
+            "input_seed": input_seed,
+            "measured_iterations": expected_iterations,
+        }
         try:
             shutil.rmtree(result_dir)
         except OSError:
@@ -273,6 +287,7 @@ def write_symmetric_memory_perf_child_result(
     variant: str,
     rank: int,
     world_size: int,
+    measured_outputs: list[torch.Tensor],
 ) -> None:
     result_dir_value = os.environ.get(SYMMETRIC_MEMORY_PERF_RESULT_DIR_ENV)
     token = os.environ.get(SYMMETRIC_MEMORY_PERF_RESULT_TOKEN_ENV)
@@ -285,11 +300,11 @@ def write_symmetric_memory_perf_child_result(
             f"Symmetric-memory perf child variant mismatch: {expected_variant!r} != {variant!r}"
         )
 
+    source_inputs = benchmark.get_verify_inputs()
     verify_inputs = {
         name: tensor.detach().cpu()
-        for name, tensor in benchmark.get_verify_inputs().items()
+        for name, tensor in source_inputs.items()
     }
-    verify_output = benchmark.get_verify_output().detach().cpu()
     result_dir = Path(result_dir_value)
     result_dir.mkdir(parents=True, exist_ok=True)
     payload = {
@@ -300,8 +315,9 @@ def write_symmetric_memory_perf_child_result(
         "world_size": int(world_size),
         "launch_wall_ns": int(launch_wall_ns),
         "created_wall_ns": time.time_ns(),
+        "input_seed": rank_source_seed(source_inputs["tensor"].device),
         "verify_inputs": verify_inputs,
-        "verify_output": verify_output,
+        "measured_outputs": torch.stack(measured_outputs),
         "input_signature": benchmark.get_input_signature().to_dict(),
         "output_tolerance": list(benchmark.get_output_tolerance()),
     }

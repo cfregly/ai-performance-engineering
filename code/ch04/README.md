@@ -28,7 +28,9 @@ The table records historical results from `artifacts/runs/20260303_163946__bench
 
 Result status: the earlier multi-GPU `nvlink_multigpu` and `bandwidth_benchmark_suite_multigpu` expectations are retired because this revision changes their multi-device timing boundary. Remeasure the repaired pairs before publishing another result.
 
-The earlier single-GPU `disaggregated` expectations are retired. The current comparison uses reusable phase replicas and fixed-shape CUDA graph replay in the optimized arm. It verifies the live weights of both phases and their complete outputs. Run it again on B200 before publishing a timing.
+The earlier single-GPU `disaggregated` expectations are retired. The optimized arm captures both phase replicas after eager warmup. It poisons both reusable outputs before each timed replay and checks them after timing. Verification retains the live inputs and weights of each phase. Run it again on B200 before publishing a timing.
+
+The earlier `symmetric_memory_perf_multigpu` expectations are retired. The peer-put arm now keeps each sender's input in separate storage and uses a symmetric receive buffer. Remeasure both arms after verifying delivery on two B200s.
 
 The chapter has both huge "remove obvious framework overhead" wins and smaller communication-optimization wins. Those should not be read as one uniform scaling story.
 

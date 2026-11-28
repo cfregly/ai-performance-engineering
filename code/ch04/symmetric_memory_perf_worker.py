@@ -68,17 +68,24 @@ def main() -> None:
     try:
         benchmark.setup()
         for _ in range(args.warmup):
+            benchmark.prepare_timed_iteration()
             benchmark.benchmark_fn()
             benchmark.finalize_iteration_metrics()
 
-        torch.cuda.synchronize()
+        benchmark._synchronize()
         measured_times_ms: list[float] = []
+        measured_outputs: list[torch.Tensor] = []
         with nvtx_range(profile_range, enable=True):
             for _ in range(args.iterations):
-                benchmark.benchmark_fn()
+                benchmark.prepare_timed_iteration()
+                with nvtx_range("measure:symmetric_memory_perf_sample", enable=True):
+                    benchmark.benchmark_fn()
                 benchmark.finalize_iteration_metrics()
                 measured_times_ms.append(float(benchmark._last_avg_ms))
-            torch.cuda.synchronize()
+                benchmark.capture_verification_payload()
+                measured_outputs.append(
+                    benchmark.get_verify_output().detach().to(device="cpu", copy=True)
+                )
         mean_iteration_ms = _mean_measured_iteration_ms(measured_times_ms)
 
         validation_error = benchmark.validate_result()
@@ -87,7 +94,6 @@ def main() -> None:
                 f"Symmetric-memory perf {args.variant} validation failed: "
                 f"{validation_error}"
             )
-        benchmark.capture_verification_payload()
         rank = dist.get_rank()
         world_size = dist.get_world_size()
         write_symmetric_memory_perf_child_result(
@@ -95,6 +101,7 @@ def main() -> None:
             variant=args.variant,
             rank=rank,
             world_size=world_size,
+            measured_outputs=measured_outputs,
         )
         dist.barrier()
         if rank == 0:
