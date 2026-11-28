@@ -3292,6 +3292,7 @@ class BenchmarkHarness:
             "_subprocess_output_tolerance",
             "_subprocess_output_tolerances",
             "_subprocess_input_signature",
+            "_subprocess_native_capture_receipt",
             "_applied_config_receipt",
         ):
             vars(benchmark).pop(transport_attr, None)
@@ -4239,6 +4240,11 @@ class BenchmarkHarness:
                         sig_data = result_dict.get("input_signature")
                         if sig_data is not None:
                             benchmark._subprocess_input_signature = sig_data
+                        native_capture = result_dict.get("native_capture")
+                        if native_capture is not None:
+                            if not isinstance(native_capture, dict):
+                                raise TypeError("Native capture receipt from worker must be a dictionary")
+                            benchmark._subprocess_native_capture_receipt = native_capture
                         if stderr:
                             _maybe_write_subprocess_stderr(stderr, benchmark_name, config)
                     else:
@@ -5820,6 +5826,7 @@ class BenchmarkHarness:
             min_total_duration_ms = getattr(config, 'min_total_duration_ms', 100.0)
             max_adaptive_iterations = getattr(config, 'max_adaptive_iterations', 10000)
             target_iterations = config.iterations  # Fixed iterations (or initial if adaptive)
+            prepare_final_iteration = getattr(benchmark_obj, "prepare_final_timed_iteration", None)
             if use_adaptive and max_adaptive_iterations < target_iterations:
                 raise ValueError("max_adaptive_iterations must be >= iterations for adaptive CUDA timing")
             total_duration_ms = 0.0
@@ -6047,7 +6054,9 @@ class BenchmarkHarness:
                             _run_single_iteration()
                     else:
                         # Fixed iterations mode (original behavior)
-                        for _ in range(config.iterations):
+                        for index in range(config.iterations):
+                            if index + 1 == config.iterations and callable(prepare_final_iteration):
+                                prepare_final_iteration()
                             _run_single_iteration()
             
             # Stream audit check - verify all streams are properly synchronized
@@ -6150,7 +6159,10 @@ class BenchmarkHarness:
                     warnings.warn(message, RuntimeWarning)
         else:
             # CPU: use high-resolution timer
-            for _ in range(config.iterations):
+            prepare_final_iteration = getattr(benchmark_obj, "prepare_final_timed_iteration", None)
+            for index in range(config.iterations):
+                if index + 1 == config.iterations and callable(prepare_final_iteration):
+                    prepare_final_iteration()
                 start_time = time.perf_counter()
                 with self._nvtx_range(range_name):
                     result = fn()

@@ -17,6 +17,7 @@ from core.benchmark.cuda_binary_benchmark import (
     NativeTensorCaptureSpec,
 )
 from core.benchmark.verification import verification_input_seed
+from core.harness.benchmark_harness import BenchmarkConfig, BenchmarkHarness
 from core.benchmark.verify_runner import (
     GoldenOutput,
     GoldenOutputCache,
@@ -44,7 +45,7 @@ counter = Path(sys.argv[1])
 input_offset = float(sys.argv[2])
 count = int(counter.read_text()) + 1 if counter.exists() else 1
 counter.write_text(str(count))
-print("TIME_MS: 1.25")
+print(f"TIME_MS: {count + 0.25}")
 capture_dir = os.environ.get("AISP_CAPTURE_DIR")
 if capture_dir:
     directory = Path(capture_dir)
@@ -84,6 +85,8 @@ def _fake_benchmark(
         capture_spec=_capture_spec(),
     )
     benchmark.exec_path = Path(sys.executable)
+    benchmark.device = torch.device("cpu")
+    benchmark.get_config = lambda: BenchmarkConfig(device=benchmark.device, warmup=5)
     benchmark.register_workload_metadata(custom_units_per_iteration=16.0, custom_unit_name="FLOPs")
     return benchmark, counter
 
@@ -126,7 +129,26 @@ def test_setup_detects_direct_verification_context(tmp_path: Path, monkeypatch) 
     assert benchmark._capture_direct_verification_invocation is True
 
 
-def test_normal_harness_capture_is_labeled_fresh_replay(tmp_path: Path) -> None:
+def test_harness_capture_uses_its_last_timed_sample(tmp_path: Path) -> None:
+    benchmark, counter = _fake_benchmark(tmp_path)
+    config = BenchmarkConfig(
+        device=torch.device("cpu"), iterations=3, warmup=5,
+        enforce_environment_validation=False,
+    )
+    harness = BenchmarkHarness(config=config)
+    harness._warmup(benchmark.benchmark_fn, config.warmup, config)
+
+    samples, _ = harness._benchmark_custom(benchmark.benchmark_fn, config)
+    benchmark.capture_verification_payload()
+
+    assert counter.read_text() == "8"
+    assert samples == [6.25, 7.25, 8.25]
+    hashes, receipt = VerifyRunner(cache_dir=tmp_path / "cache").get_measured_native_capture(benchmark)
+    assert hashes and receipt
+    assert receipt["reported_time_ms"] == samples[-1]
+
+
+def test_standalone_capture_is_labeled_fresh_replay(tmp_path: Path) -> None:
     benchmark, counter = _fake_benchmark(tmp_path)
 
     benchmark.benchmark_fn()

@@ -470,7 +470,7 @@ class VerifyRunner:
         self._last_baseline_equivalence: Optional[SignatureEquivalenceSpec] = None
         self._last_evaluation_provenance: Optional[EvaluationProvenance] = None
 
-    def _extract_native_capture_identity(
+    def get_measured_native_capture(
         self,
         benchmark: Any,
     ) -> tuple[Optional[Dict[str, str]], Optional[Dict[str, Any]]]:
@@ -489,7 +489,7 @@ class VerifyRunner:
             raise RuntimeError(f"Unsupported native capture protocol: {receipt.get('protocol')!r}")
         if receipt.get("provenance") != "measured_invocation" or receipt.get("measured_invocation") is not True:
             raise RuntimeError(
-                "Direct verification requires full native outputs from the measured invocation. "
+                "Verification requires full native outputs from the measured invocation. "
                 f"Received provenance={receipt.get('provenance')!r}"
             )
         binary_digest = receipt.get("binary_sha256")
@@ -1020,6 +1020,7 @@ class VerifyRunner:
             "_subprocess_output_tolerance",
             "_subprocess_output_tolerances",
             "_subprocess_input_signature",
+            "_subprocess_native_capture_receipt",
         ):
             vars(benchmark).pop(transport_attr, None)
 
@@ -1709,7 +1710,7 @@ class VerifyRunner:
                 capture_output_tolerance=True,
             )
             try:
-                native_input_hashes, native_capture_receipt = self._extract_native_capture_identity(
+                native_input_hashes, native_capture_receipt = self.get_measured_native_capture(
                     baseline
                 )
             except RuntimeError as exc:
@@ -1860,7 +1861,7 @@ class VerifyRunner:
             )
             evaluation_provenance = self._last_evaluation_provenance
             try:
-                native_input_hashes, native_capture_receipt = self._extract_native_capture_identity(
+                native_input_hashes, native_capture_receipt = self.get_measured_native_capture(
                     optimized
                 )
             except RuntimeError as exc:

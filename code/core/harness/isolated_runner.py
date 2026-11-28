@@ -405,6 +405,9 @@ def run_benchmark(input_data: Dict[str, Any]) -> Dict[str, Any]:
                         if hasattr(signature_obj, "to_dict")
                         else copy.deepcopy(signature_obj)
                     )
+                    native_receipt = getattr(benchmark, "get_native_capture_receipt", None)
+                    if callable(native_receipt):
+                        capture_state["native_capture"] = native_receipt()
                     capture_state["captured"] = True
                 except Exception as exc:
                     capture_state["error"] = f"Failed to capture verification artifacts pre-teardown: {exc}"
@@ -494,6 +497,7 @@ def run_benchmark(input_data: Dict[str, Any]) -> Dict[str, Any]:
                     else None
                 ),
                 "input_signature": signature,
+                "native_capture": capture_state.get("native_capture"),
                 "errors": bench_result.errors or [],
             }
             return result_payload

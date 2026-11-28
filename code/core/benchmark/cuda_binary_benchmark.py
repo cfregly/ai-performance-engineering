@@ -291,6 +291,7 @@ class CudaBinaryBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._captured_inputs: Optional[dict[str, torch.Tensor]] = None
         self._captured_outputs: Optional[dict[str, torch.Tensor]] = None
         self._native_capture_receipt: Optional[dict[str, object]] = None
+        self._capture_next_invocation = False
         self._capture_direct_verification_invocation = False
     
     # ------------------------------------------------------------------ Helper API
@@ -653,6 +654,7 @@ class CudaBinaryBenchmark(VerificationPayloadMixin, BaseBenchmark):
     def setup(self) -> None:
         """Build the executable once before benchmarking."""
         self._clear_native_capture()
+        self._capture_next_invocation = False
         self._capture_direct_verification_invocation = bool(
             getattr(self, "capture_spec", None) is not None
             and verification_input_seed.get() is not None
@@ -663,14 +665,17 @@ class CudaBinaryBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 raise RuntimeError(f"SKIPPED: CUDA Pipeline API unavailable ({reason})")
         self._build_binary(verify_mode=False)
     
+    def prepare_final_timed_iteration(self) -> None:
+        """Capture the final sample from a fixed-count timing run."""
+        self._capture_next_invocation = getattr(self, "capture_spec", None) is not None
+
     def benchmark_fn(self) -> None:
         """Launch the executable and record its runtime."""
-        provenance = (
-            "measured_invocation"
-            if self._capture_direct_verification_invocation
-            else None
+        capture = self._capture_direct_verification_invocation or self._capture_next_invocation
+        self._capture_next_invocation = False
+        self._last_result = self._run_once(
+            capture_provenance="measured_invocation" if capture else None,
         )
-        self._last_result = self._run_once(capture_provenance=provenance)
 
     def capture_verification_payload(self) -> None:
         """Capture native tensors without relabeling a replay as measured output."""
@@ -681,9 +686,8 @@ class CudaBinaryBenchmark(VerificationPayloadMixin, BaseBenchmark):
             return
         if self._last_result is None:
             raise RuntimeError("benchmark_fn() must run before native output capture")
-        # The ordinary benchmark harness cannot currently signal its last measured
-        # subprocess invocation in advance. Preserve that limitation explicitly by
-        # labeling this same-binary capture as a fresh replay.
+        # A standalone caller can request a replay. It has no measured sample
+        # to attach, so the receipt labels it separately.
         self._run_once(capture_provenance="fresh_replay")
     
     def teardown(self) -> None:
@@ -702,9 +706,10 @@ class CudaBinaryBenchmark(VerificationPayloadMixin, BaseBenchmark):
 
     def get_native_capture_receipt(self) -> Optional[dict[str, object]]:
         """Return custody metadata for the most recent full-tensor capture."""
-        if getattr(self, "_native_capture_receipt", None) is None:
-            return None
-        return dict(self._native_capture_receipt)
+        receipt = getattr(self, "_subprocess_native_capture_receipt", None)
+        if receipt is None:
+            receipt = getattr(self, "_native_capture_receipt", None)
+        return dict(receipt) if receipt is not None else None
     
     def get_config(self) -> BenchmarkConfig:
         """Configure harness to use CPU timers (subprocess measures wall time)."""
