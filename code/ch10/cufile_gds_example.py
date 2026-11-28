@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""Compare a host-staged file read with cuFile on a GDS-capable Linux mount.
+"""Measure host-staged and cuFile reads on a GDS-capable Linux mount.
 
 Both paths read the same file with O_DIRECT and write the same number of
-bytes to a CUDA buffer. Allocation, registration and verification are
-outside the measured interval. TMPDIR selects the mount for the test file.
+bytes to a CUDA buffer. Each path is warmed and verified independently.
+Allocation, registration, warmup and verification are outside the measured
+interval. TMPDIR selects the mount for the test file.
 """
 
 from __future__ import annotations
 
 from contextlib import contextmanager
+import errno
 import hashlib
 import mmap
 import os
@@ -81,6 +83,52 @@ def _timing(size: int, seconds: float) -> tuple[float, float]:
     return size / seconds / 1e9, seconds * 1000
 
 
+_DIRECT_IO_UNAVAILABLE_ERRNOS = {
+    errno.EINVAL,
+    errno.EOPNOTSUPP,
+    errno.ENOTSUP,
+}
+
+
+def _raise_if_direct_io_unavailable(
+    exc: OSError,
+    filepath: str | Path,
+    operation: str,
+) -> None:
+    if exc.errno in _DIRECT_IO_UNAVAILABLE_ERRNOS:
+        raise GDSUnavailable(
+            f"O_DIRECT {operation} is unavailable for '{filepath}': {exc.strerror or exc}"
+        ) from exc
+
+
+def _open_direct(filepath: str | Path, flags: int, mode: int | None = None) -> int:
+    if not hasattr(os, "O_DIRECT"):
+        raise GDSUnavailable("This platform does not expose O_DIRECT")
+    try:
+        if mode is None:
+            return os.open(filepath, flags | os.O_DIRECT)
+        return os.open(filepath, flags | os.O_DIRECT, mode)
+    except OSError as exc:
+        _raise_if_direct_io_unavailable(exc, filepath, "open")
+        raise
+
+
+def _readv_direct(fd: int, buffer: mmap.mmap, filepath: str | Path) -> int:
+    try:
+        return os.readv(fd, [buffer])
+    except OSError as exc:
+        _raise_if_direct_io_unavailable(exc, filepath, "read")
+        raise
+
+
+def _prefault_host_buffer(buffer: mmap.mmap, size: int) -> None:
+    """Materialize every host page before either measured transfer."""
+    for offset in range(0, size, mmap.PAGESIZE):
+        buffer[offset] = 0
+    if size:
+        buffer[size - 1] = 0
+
+
 class GPUDirectStorageDemo:
     """Read a file through either path and validate the bytes in GPU memory."""
 
@@ -147,19 +195,25 @@ class GPUDirectStorageDemo:
         return str(path)
 
     def _read_traditional(self, filepath: str, device: int) -> tuple[torch.Tensor, float]:
-        if not hasattr(os, "O_DIRECT"):
-            raise GDSUnavailable("This platform does not expose O_DIRECT")
         size = os.path.getsize(filepath)
         cuda_device = torch.device("cuda", device)
         target = torch.empty(size, dtype=torch.uint8, device=cuda_device)
-        fd = os.open(filepath, os.O_RDONLY | os.O_DIRECT)
+        fd = _open_direct(filepath, os.O_RDONLY)
         try:
             with mmap.mmap(-1, size) as aligned_host_buffer:
+                _prefault_host_buffer(aligned_host_buffer, size)
                 host_tensor = torch.frombuffer(aligned_host_buffer, dtype=torch.uint8)
                 try:
+                    warmup_count = _readv_direct(fd, aligned_host_buffer, filepath)
+                    if warmup_count == size:
+                        target.copy_(host_tensor)
+                    torch.cuda.synchronize(cuda_device)
+                    _require_complete_transfer(warmup_count, size, "POSIX warmup read")
+                    os.lseek(fd, 0, os.SEEK_SET)
+
                     torch.cuda.synchronize(cuda_device)
                     start = time.perf_counter()
-                    count = os.readv(fd, [aligned_host_buffer])
+                    count = _readv_direct(fd, aligned_host_buffer, filepath)
                     if count == size:
                         target.copy_(host_tensor)
                     torch.cuda.synchronize(cuda_device)
@@ -182,9 +236,13 @@ class GPUDirectStorageDemo:
         with torch.cuda.device(cuda_device):
             self.require_direct_gds()
             target = torch.empty(size, dtype=torch.uint8, device=cuda_device)
-            fd = os.open(filepath, os.O_RDONLY | os.O_DIRECT)
+            fd = _open_direct(filepath, os.O_RDONLY)
             try:
                 with self._file_handle(fd) as handle:
+                    warmup_count = cufile.read(handle, target.data_ptr(), size, 0, 0)
+                    torch.cuda.synchronize(cuda_device)
+                    _require_complete_transfer(warmup_count, size, "cuFile warmup read")
+
                     torch.cuda.synchronize(cuda_device)
                     start = time.perf_counter()
                     count = cufile.read(handle, target.data_ptr(), size, 0, 0)
@@ -221,7 +279,7 @@ class GPUDirectStorageDemo:
             self.require_direct_gds()
             with tempfile.TemporaryDirectory(dir=destination.parent) as workdir:
                 temporary = Path(workdir) / "write.bin"
-                fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_DIRECT, 0o600)
+                fd = _open_direct(temporary, os.O_WRONLY | os.O_CREAT, 0o600)
                 try:
                     with self._file_handle(fd) as handle:
                         torch.cuda.synchronize(data.device)
@@ -239,42 +297,37 @@ class GPUDirectStorageDemo:
         return _timing(size, elapsed)
 
     def benchmark_comparison(self, size_mb: int = 256) -> dict:
-        """Time both readers before checking their complete GPU buffers."""
+        """Return separate verified measurements without a fixed-order ratio."""
         filepath = self.create_test_file(size_mb)
         try:
-            baseline, baseline_elapsed = self._read_traditional(filepath, 0)
-            try:
-                direct, direct_elapsed = self._read_gds(filepath, 0)
-            except GDSUnavailable as exc:
-                direct = None
-                unavailable_reason = str(exc)
-
             expected_digest = _file_digest(filepath)
-            _verify_read(baseline, expected_digest)
-            throughput, latency = _timing(baseline.numel(), baseline_elapsed)
-            results = {
-                "traditional": {
+            results = {"traditional": None, "gds": None}
+
+            try:
+                baseline, baseline_elapsed = self._read_traditional(filepath, 0)
+            except GDSUnavailable as exc:
+                results["traditional_unavailable_reason"] = str(exc)
+            else:
+                _verify_read(baseline, expected_digest)
+                throughput, latency = _timing(baseline.numel(), baseline_elapsed)
+                results["traditional"] = {
                     "throughput_gbps": throughput,
                     "latency_ms": latency,
                     "verified_bytes": baseline.numel(),
-                },
-                "gds": None,
-            }
-            if direct is None:
-                results["gds_unavailable_reason"] = unavailable_reason
-                return results
+                }
 
-            _verify_read(direct, expected_digest)
-            gds_throughput, gds_latency = _timing(direct.numel(), direct_elapsed)
-            results["gds"] = {
-                "throughput_gbps": gds_throughput,
-                "latency_ms": gds_latency,
-                "verified_bytes": direct.numel(),
-            }
-            results["improvement"] = {
-                "throughput_pct": (gds_throughput / throughput - 1) * 100,
-                "latency_pct": (1 - gds_latency / latency) * 100,
-            }
+            try:
+                direct, direct_elapsed = self._read_gds(filepath, 0)
+            except GDSUnavailable as exc:
+                results["gds_unavailable_reason"] = str(exc)
+            else:
+                _verify_read(direct, expected_digest)
+                gds_throughput, gds_latency = _timing(direct.numel(), direct_elapsed)
+                results["gds"] = {
+                    "throughput_gbps": gds_throughput,
+                    "latency_ms": gds_latency,
+                    "verified_bytes": direct.numel(),
+                }
             return results
         finally:
             Path(filepath).unlink()
@@ -287,11 +340,10 @@ class GPUDirectStorageDemo:
                     f"{label} O_DIRECT read verified {result['verified_bytes']:,} bytes "
                     f"in {result['latency_ms']:.3f} ms ({result['throughput_gbps']:.3f} GB/s)"
                 )
-        if results["gds"] is None:
-            print(f"GPUDirect comparison unavailable. {results['gds_unavailable_reason']}.")
-        else:
-            improvement = results["improvement"]["throughput_pct"]
-            print(f"Verified throughput change for this file and mount was {improvement:+.1f}%.")
+            else:
+                reason = results[f"{key}_unavailable_reason"]
+                print(f"{label} measurement unavailable. {reason}.")
+        print("Measurements are reported independently. No fixed-order speedup is computed.")
 
     def cleanup(self) -> None:
         if self.driver_initialized:
