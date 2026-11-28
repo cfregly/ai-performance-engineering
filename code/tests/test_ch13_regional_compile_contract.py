@@ -52,6 +52,19 @@ def _run_normal_iterations(benchmark, *, warmup: int, iterations: int) -> None:
         benchmark.finalize_iteration_metrics()
 
 
+def _assert_measured_inputs(benchmark) -> None:
+    assert benchmark.model is not None
+    expected = {f"input_{length}": benchmark.inputs[length] for length in benchmark.sequence_schedule}
+    expected.update({
+        f"model.{name}": tensor
+        for name, tensor in benchmark.model.state_dict(keep_vars=True).items()
+    })
+    actual = benchmark.get_verify_inputs()
+    assert actual.keys() == expected.keys()
+    for name, tensor in expected.items():
+        assert actual[name] is tensor, name
+
+
 def test_regional_compile_matches_compiler_flags_and_changes_only_scope(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -227,12 +240,7 @@ def test_regional_compile_verification_captures_every_sequence_bucket(
         benchmark.capture_verification_payload()
 
         assert benchmark._verify_sequence_lengths == [4, 8, 12, 16]
-        assert list(benchmark.get_verify_inputs()) == [
-            "input_4",
-            "input_8",
-            "input_12",
-            "input_16",
-        ]
+        _assert_measured_inputs(benchmark)
         expected = torch.cat(
             [
                 benchmark._verify_outputs[seq_len].float().reshape(-1)
@@ -306,12 +314,7 @@ def test_regional_compile_normal_capture_retains_every_measured_bucket(
         benchmark.capture_verification_payload()
 
         assert benchmark._verify_sequence_lengths == [4, 8, 12, 16]
-        assert list(benchmark.get_verify_inputs()) == [
-            "input_4",
-            "input_8",
-            "input_12",
-            "input_16",
-        ]
+        _assert_measured_inputs(benchmark)
         expected = torch.cat(
             [
                 retained_outputs[seq_len].float().reshape(-1)
@@ -378,6 +381,52 @@ def test_regional_compile_direct_verifier_jitter_keeps_all_shapes(
 
     assert passed
     assert reason is None
+
+
+def test_regional_compile_rejects_changed_weights_with_equal_outputs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cpu_compile = torch.compile
+    monkeypatch.setattr(
+        torch, "compile", lambda target, **kwargs: cpu_compile(target, **{**kwargs, "backend": "aot_eager"})
+    )
+    baseline = _small_benchmark(baseline_module.BaselineFullGraphCompileBenchmark)
+    optimized = _small_benchmark(optimized_module.OptimizedRegionalCompileBenchmark)
+    measured_outputs = []
+
+    def expose_fault(benchmark, *, change_weight: bool) -> None:
+        run_setup = benchmark.setup
+        capture_payload = benchmark.capture_verification_payload
+
+        def setup() -> None:
+            run_setup()
+            with torch.no_grad():
+                # Disable the projected branches so both arms return the same residual.
+                benchmark.model.attn.out_proj.weight.zero_()
+                benchmark.model.attn.out_proj.bias.zero_()
+                benchmark.model.mlp.fc2.weight.zero_()
+                benchmark.model.mlp.fc2.bias.zero_()
+                if change_weight:
+                    benchmark.model.mlp.fc1.weight[0, 0].add_(1)
+
+        def capture() -> None:
+            capture_payload()
+            measured_outputs.append(benchmark.get_verify_output())
+
+        monkeypatch.setattr(benchmark, "setup", setup)
+        monkeypatch.setattr(benchmark, "capture_verification_payload", capture)
+
+    expose_fault(baseline, change_weight=False)
+    expose_fault(optimized, change_weight=True)
+    result = VerifyRunner(cache_dir=tmp_path, persist_golden=False).verify_pair(
+        baseline, optimized,
+        VerifyConfig(seed=20261128, skip_jitter_check=True, skip_fresh_input_check=True),
+    )
+
+    expected, actual = measured_outputs
+    torch.testing.assert_close(actual, expected, rtol=0.0, atol=0.0)
+    assert not result.passed
+    assert result.details["mismatched_inputs"] == ["model.mlp.fc1.weight"]
 
 
 def test_regional_compile_packed_output_detects_nonfirst_bucket_error(

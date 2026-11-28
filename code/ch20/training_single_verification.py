@@ -6,6 +6,25 @@ import torch
 from torch import nn
 
 
+def snapshot_training_inputs(
+    model: nn.Module, optimizer: torch.optim.Optimizer
+) -> dict[str, torch.Tensor]:
+    """Retain the measured trajectory's starting model and optimizer tensors."""
+    original_model = getattr(model, "_orig_mod", model)
+    inputs = {
+        f"model.{name}": tensor.detach().to(device="cpu", copy=True)
+        for name, tensor in original_model.state_dict().items()
+    }
+    for name, parameter in original_model.named_parameters():
+        # AdamW creates its moments on the first update. An empty state has no
+        # moment tensors to capture.
+        for state_name, tensor in optimizer.state.get(parameter, {}).items():
+            if not isinstance(tensor, torch.Tensor):
+                raise RuntimeError(f"AdamW input state {state_name} for {name} is not a tensor")
+            inputs[f"adamw.{name}.{state_name}"] = tensor.detach().to(device="cpu", copy=True)
+    return inputs
+
+
 def capture_training_state(
     model: nn.Module,
     optimizer: torch.optim.Optimizer,

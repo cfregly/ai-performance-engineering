@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+from pathlib import Path
 
 import pytest
 import torch
@@ -14,6 +15,9 @@ from ch20.optimized_training_single import (
     OptimizedTrainingSingleBenchmark,
     SimpleModel as OptimizedSimpleModel,
 )
+from core.benchmark.verification import hash_verification_inputs
+from core.benchmark.verified_comparison import VerifiedComparisonError, require_matching_python_inputs
+from core.benchmark.verify_runner import VerifyConfig, VerifyRunner
 
 
 BENCHMARKS = (
@@ -60,6 +64,7 @@ def test_training_single_retains_complete_sixth_step_output_without_replay(
 
     hook = benchmark.model.register_forward_hook(count_forward)
     try:
+        benchmark.prepare_timed_iteration()
         benchmark.benchmark_fn()
         assert forward_calls == 6
         assert benchmark.output is not None
@@ -77,9 +82,12 @@ def test_training_single_retains_complete_sixth_step_output_without_replay(
         assert forward_calls == 6
 
         verify_inputs = benchmark.get_verify_inputs()
-        assert set(verify_inputs) == {"inputs", "targets"}
+        expected_weights = {f"model.{name}" for name in initial_parameters}
+        assert set(verify_inputs) == {"inputs", "targets", *expected_weights}
         assert verify_inputs["inputs"].data_ptr() == benchmark.inputs.data_ptr()
         assert verify_inputs["targets"].data_ptr() == benchmark.targets.data_ptr()
+        for name, parameter in initial_parameters.items():
+            assert torch.equal(verify_inputs[f"model.{name}"], parameter), name
 
         verify_output = benchmark.get_verify_output()
         expected_parameters = {
@@ -148,7 +156,8 @@ def test_training_single_capture_routes_only_measured_tensors(
     assert "self.model(" not in capture_source
     assert "fc1.weight" not in capture_source
     assert "output=self.output" in capture_source
-    assert 'inputs={"inputs": self.inputs, "targets": self.targets}' in capture_source
+    assert 'inputs={"inputs": self.inputs, "targets": self.targets, **self._measured_start}' in capture_source
+    assert "snapshot_training_inputs" not in benchmark_source
 
 
 def test_training_single_uses_matched_ieee_adamw_with_compile_only() -> None:
@@ -183,15 +192,91 @@ def test_training_single_parameter_keys_unwrap_the_original_model() -> None:
         seed=20261128,
     )
     try:
+        benchmark.model = _CompiledLikeWrapper(benchmark.model)
+        benchmark.prepare_timed_iteration()
         benchmark.benchmark_fn()
         benchmark.capture_verification_payload()
-        assert benchmark.model is not None
-        benchmark.model = _CompiledLikeWrapper(benchmark.model)
 
+        verify_inputs = benchmark.get_verify_inputs()
         verify_output = benchmark.get_verify_output()
 
+        assert "model.fc1.weight" in verify_inputs
+        assert "model.fc2.weight" in verify_inputs
+        assert not any("_orig_mod" in name for name in verify_inputs)
         assert "model.fc1.weight" in verify_output
         assert "model.fc2.weight" in verify_output
         assert not any("_orig_mod" in name for name in verify_output)
     finally:
         benchmark.teardown()
+
+
+def test_training_single_jitter_restarts_the_measured_trajectory(tmp_path: Path) -> None:
+    benchmark = BaselineTrainingSingleBenchmark()
+    benchmark.device = torch.device("cpu")
+    benchmark.batch_size = 4
+    benchmark.hidden_dim = 32
+    runner = VerifyRunner(cache_dir=tmp_path, persist_golden=False)
+
+    passed, reason = runner._run_live_jitter_check(benchmark, VerifyConfig(seed=20261128))
+
+    assert passed
+    assert reason is None
+    assert not any(name.startswith("adamw.") for name in benchmark.get_verify_inputs())
+
+
+@pytest.mark.parametrize("changed_input", [None, "model.fc1.weight", "adamw.fc1.weight.exp_avg"])
+def test_training_single_compares_warmed_start_with_equal_predictions(
+    changed_input: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cpu_compile = torch.compile
+    monkeypatch.setattr(torch, "compile", lambda model, **_kwargs: cpu_compile(model, backend="aot_eager"))
+    baseline = BaselineTrainingSingleBenchmark()
+    optimized = OptimizedTrainingSingleBenchmark()
+    try:
+        for benchmark in (baseline, optimized):
+            torch.manual_seed(20261128)
+            benchmark.device = torch.device("cpu")
+            benchmark.batch_size = 4
+            benchmark.hidden_dim = 32
+            benchmark.setup()
+            # A zero input makes the first layer's weights invisible to the predictions.
+            benchmark.inputs.zero_()
+            benchmark.benchmark_fn()
+            model = getattr(benchmark.model, "_orig_mod", benchmark.model)
+            parameter = model.fc1.weight
+            adamw = benchmark.optimizer.state[parameter]
+            if benchmark is optimized:
+                with torch.no_grad():
+                    if changed_input == "model.fc1.weight":
+                        parameter[0, 0].add_(1)
+                    elif changed_input == "adamw.fc1.weight.exp_avg":
+                        adamw["exp_avg"][0, 0].add_(1)
+            starting_weight = parameter.detach().clone()
+            starting_moments = {name: value.clone() for name, value in adamw.items()}
+            for _ in range(2):
+                benchmark.prepare_timed_iteration()
+                benchmark.benchmark_fn()
+            benchmark.capture_verification_payload()
+            inputs = benchmark.get_verify_inputs()
+            assert inputs["model.fc1.weight"].data_ptr() != parameter.data_ptr()
+            torch.testing.assert_close(inputs["model.fc1.weight"], starting_weight, rtol=0.0, atol=0.0)
+            for name, value in starting_moments.items():
+                torch.testing.assert_close(inputs[f"adamw.fc1.weight.{name}"], value, rtol=0.0, atol=0.0)
+            assert inputs["adamw.fc1.weight.step"].item() == benchmark.train_steps
+            assert adamw["step"].item() == 3 * benchmark.train_steps
+            benchmark._verification_input_hashes = hash_verification_inputs(inputs)
+
+        baseline_output = baseline.get_verify_output()
+        optimized_output = optimized.get_verify_output()
+        for name in ("predictions", "loss"):
+            torch.testing.assert_close(optimized_output[name], baseline_output[name], rtol=0.0, atol=0.0)
+        if changed_input is None:
+            assert require_matching_python_inputs(baseline, optimized)["input_values_match"] is True
+        else:
+            with pytest.raises(VerifiedComparisonError) as error:
+                require_matching_python_inputs(baseline, optimized)
+            assert error.value.code == "input_values_mismatch"
+            assert error.value.evidence["mismatched_inputs"] == [changed_input]
+    finally:
+        baseline.teardown()
+        optimized.teardown()

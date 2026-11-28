@@ -210,7 +210,7 @@ class BaselineFullGraphCompileBenchmark(VerificationPayloadMixin, BaseBenchmark)
             raise RuntimeError("benchmark_fn() must produce output for verification")
 
     def capture_verification_payload(self) -> None:
-        if self._verify_output_buffer is None:
+        if self._verify_output_buffer is None or self.model is None:
             raise RuntimeError("benchmark_fn() must run before capture_verification_payload()")
         output_buffer = self._verify_output_buffer.reshape(-1)
         if self._verify_all_shapes:
@@ -251,10 +251,15 @@ class BaselineFullGraphCompileBenchmark(VerificationPayloadMixin, BaseBenchmark)
             f"input_{seq_len}": self.inputs[seq_len]
             for seq_len in self.sequence_schedule
         }
+        verify_inputs.update({
+            f"model.{name}": tensor
+            for name, tensor in self.model.state_dict(keep_vars=True).items()
+        })
         self._set_verification_payload(
             inputs=verify_inputs,
             output=verify_output,
             batch_size=self.batch_size,
+            parameter_count=sum(parameter.numel() for parameter in self.model.parameters()),
             precision_flags={
                 "fp16": False,
                 "bf16": True,

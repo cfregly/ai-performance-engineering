@@ -14,7 +14,11 @@ import torch
 import torch.nn as nn
 
 
-from ch20.training_single_verification import capture_training_state, training_output_tolerances
+from ch20.training_single_verification import (
+    capture_training_state,
+    snapshot_training_inputs,
+    training_output_tolerances,
+)
 from core.benchmark.verification import verification_input_seed
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig, WorkloadMetadata
@@ -58,8 +62,11 @@ class OptimizedTrainingSingleBenchmark(VerificationPayloadMixin, BaseBenchmark):
         )
         self._payload_parameter_count = 0
         self._verification_start: dict[str, torch.Tensor] | None = None
+        self._measured_start: dict[str, torch.Tensor] | None = None
     
     def setup(self) -> None:
+        self._verification_start = None
+        self._measured_start = None
         base_model = SimpleModel(hidden_dim=self.hidden_dim).to(self.device).float().train()
         self.model = torch.compile(base_model, mode="reduce-overhead")
         self._payload_parameter_count = sum(p.numel() for p in self.model.parameters())
@@ -76,7 +83,13 @@ class OptimizedTrainingSingleBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.loss = None
         self._train_step_range = range(self.train_steps)
         self._synchronize()
-    
+
+    def prepare_timed_iteration(self) -> None:
+        if self._measured_start is None:
+            if self.model is None or self.optimizer is None:
+                raise RuntimeError("setup() must initialize the model and AdamW before timing")
+            self._measured_start = snapshot_training_inputs(self.model, self.optimizer)
+
     def benchmark_fn(self) -> None:
         assert self.model is not None and self.inputs is not None and self.targets is not None
         assert self.optimizer is not None and self.criterion is not None
@@ -101,8 +114,10 @@ class OptimizedTrainingSingleBenchmark(VerificationPayloadMixin, BaseBenchmark):
             or self.loss is None
         ):
             raise RuntimeError("setup() and benchmark_fn() must be called before capture_verification_payload()")
+        if self._measured_start is None:
+            raise RuntimeError("The starting training state was not captured before timing")
         self._set_verification_payload(
-            inputs={"inputs": self.inputs, "targets": self.targets},
+            inputs={"inputs": self.inputs, "targets": self.targets, **self._measured_start},
             output=self.output,
             batch_size=self.batch_size,
             parameter_count=self._payload_parameter_count,
@@ -114,6 +129,7 @@ class OptimizedTrainingSingleBenchmark(VerificationPayloadMixin, BaseBenchmark):
         if self.model is not None and self.optimizer is not None and self._verification_start is not None:
             self.model.load_state_dict(self._verification_start)
             self.optimizer.state.clear()
+            self._measured_start = None
 
     def get_verify_output(self) -> dict[str, torch.Tensor]:
         """Return the measured predictions, loss, model and AdamW state."""
@@ -132,6 +148,7 @@ class OptimizedTrainingSingleBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.targets = None
         self.optimizer = None
         self._verification_start = None
+        self._measured_start = None
         self.criterion = None
         self.output = None
         self.loss = None
