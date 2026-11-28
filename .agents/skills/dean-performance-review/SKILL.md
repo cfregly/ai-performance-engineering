@@ -55,7 +55,8 @@ with the repo harness or triage bundle.
 
 For a benchmark pair, identify what each arm consumes and produces in the measured
 invocation. Check actual logical inputs, including shape, dtype, values, and
-precision. On multi-GPU paths, give each source distinguishable values and
+precision. Confirm that the timed samples cover every shape in the advertised
+workload. On multi-GPU paths, distinguish sources in every copied chunk and
 include completion on every participating device in the measured boundary.
 
 For benchmark classes, run the static hot-path checks as part of the normal linter:
@@ -137,8 +138,10 @@ layout changes behind a narrow module boundary. Add or update:
 
 Run the focused tests, syntax/import validation, the static benchmark linter, and a
 real repo invocation when feasible. Verify output from the measured invocation
-and exercise a failure that would otherwise pass, such as an unwritten buffer or a
-copy from the wrong GPU. Check the CLI and launcher paths that consume the evidence.
+in full. Use a completed-work counter when fewer iterations could produce the
+same final values. Exercise a failure that would otherwise pass, such as an
+unwritten buffer or a chunk copied from the wrong GPU. Check the CLI and launcher
+paths that consume the evidence.
 
 Use the assigned GPUs. Check their UUIDs against the scheduler allocation before
 launching and isolate performance runs, profiling, and clock changes from other
