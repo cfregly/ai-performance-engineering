@@ -23,9 +23,10 @@ Representative validated results from current expectation baselines and recent s
 | --- | ---: | ---: | ---: | --- |
 | `dynamic_quantized_cache` | `1.710 ms` | `1.517 ms` | `1.13x` | adaptive-bitwidth quantized refresh over the same full-cache footprint, with CPU-side verification output so the optimized path no longer pays a large GPU memory penalty |
 | `memory_double_buffering` | `5.536 ms` | `2.809 ms` | `1.97x` | double-buffered memory path |
-| `mxfp8_moe` | `16.037 ms` | `2.080 ms` | `7.71x` | lower-precision MoE path with materially better execution behavior |
 
 Result status: the earlier `kv_prefetch_overlap_cuda` expectations are retired because this revision changes host allocation, warmup, and the multi-stream timing boundary. Remeasure the repaired pair before publishing another result.
+
+The `mxfp8_moe` and `fp4_weight_quantization` ratios are retired. Those pairs and `nvfp4_training` await matched B200 runs with a calibrated output policy.
 
 The historical `memory_double_buffering` row predates the matched FP16 MLP and full-microbatch output checks. In the current pair, both arms use the same model, pinned inputs, and preallocated outputs. The baseline serializes transfers and compute in one stream, and the optimized arm overlaps them with two streams and two input buffers.
 
