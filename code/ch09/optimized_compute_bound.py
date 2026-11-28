@@ -136,7 +136,7 @@ class OptimizedComputeBoundBenchmark(VerificationPayloadMixin, BaseBenchmark):
         if self.model is None or self.input is None or self.output is None or self._verify_output_buffer is None:
             raise RuntimeError("benchmark_fn() must produce output before verification")
         if not torch.isfinite(self.output).all():
-            raise RuntimeError("Timed compute-bound replay did not write its full output")
+            raise RuntimeError("Timed vector MLP replay did not write its full output")
         self._verify_output_buffer.copy_(self.output)
         self._set_verification_payload(
             inputs={

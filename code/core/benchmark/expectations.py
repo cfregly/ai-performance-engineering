@@ -1179,9 +1179,9 @@ class ExpectationsStore:
                 )],
             )
 
-        # Check provenance consistency if entry already exists
-        if existing and not self._allow_mixed_provenance:
-            existing_provenance = existing.get("provenance")
+        # Advisory timing still identifies the run configuration behind this row.
+        if previous and not self._allow_mixed_provenance:
+            existing_provenance = previous.get("provenance")
             if existing_provenance:
                 existing_prov = RunProvenance.from_dict(existing_provenance)
                 mismatch_fields = entry.provenance.mismatch_fields(existing_prov)

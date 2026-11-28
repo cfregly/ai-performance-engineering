@@ -35,6 +35,7 @@ from core.analysis.analyze_expectations import classify_entry
 from core.benchmark import bench_commands
 from core.benchmark.defaults import get_defaults
 from core.benchmark.expectations import (
+    COMPARISON_VERIFICATION_VERSION,
     MAX_MEAN_SKEW_RATIO,
     UPDATE_EXPECTATIONS_HELP_TEXT,
     ExpectationEntry,
@@ -567,7 +568,10 @@ def test_provenance_records_and_compares_the_override_argv() -> None:
     )
 
 
-def test_override_run_cannot_replace_a_default_run_bar_without_a_mixed_provenance_write(tmp_path: Path) -> None:
+@pytest.mark.parametrize("version", [None, COMPARISON_VERIFICATION_VERSION], ids=["advisory", "current"])
+def test_override_run_cannot_replace_a_default_run_bar_without_a_mixed_provenance_write(
+    tmp_path: Path, version: int | None,
+) -> None:
     def entry(argv: list[str] | None) -> ExpectationEntry:
         return ExpectationEntry(
             example="flash_sdp",
@@ -576,6 +580,7 @@ def test_override_run_cannot_replace_a_default_run_bar_without_a_mixed_provenanc
             baseline_time_ms=10.0,
             best_optimized_time_ms=5.0,
             provenance=_provenance(argv),
+            comparison_verification_version=version,
         )
 
     store = ExpectationsStore(tmp_path, "b200")
@@ -595,6 +600,24 @@ def test_override_run_cannot_replace_a_default_run_bar_without_a_mixed_provenanc
     mixed.save()
     stored = json.loads((tmp_path / "expectations_b200.json").read_text(encoding="utf-8"))
     assert stored["examples"]["flash_sdp"]["provenance"]["target_override_argv"] == override_argv
+
+
+def test_advisory_expectation_does_not_gate_a_new_measurement_with_the_same_provenance(tmp_path: Path) -> None:
+    store = ExpectationsStore(tmp_path, "b200")
+    entry = ExpectationEntry(
+        example="flash_sdp",
+        type="python",
+        optimization_goal="speed",
+        baseline_time_ms=10.0,
+        best_optimized_time_ms=2.0,
+        provenance=_provenance(None),
+    )
+    assert store.update_entry(entry.example, entry).status == "updated"
+    entry.comparison_verification_version = COMPARISON_VERIFICATION_VERSION
+    entry.best_optimized_time_ms = 5.0
+    result = store.update_entry(entry.example, entry)
+    assert result.status == "updated"
+    assert "Historical expectation is advisory" in result.message
 
 
 # ---------------------------------------------------------------------------
