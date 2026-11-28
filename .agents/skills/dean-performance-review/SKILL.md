@@ -173,7 +173,13 @@ When inputs, outputs, or admission semantics change, advance the comparison
 verification version. Feed a receipt from the previous contract to the report
 reader, export, and expectation writer. Keep older measurements available for
 diagnosis. Exclude them from current rankings when a newer run rejects the same
-comparison.
+comparison on matched hardware and validity settings. Check that a skip on
+different or unknown hardware leaves existing results eligible.
+
+In the normal launcher, test a known capability skip and a real worker failure
+after a skip warning. Keep failure status tied to the worker exit and its
+structured result. Reproduce a missing operation after warmup when repeatedly
+writing the same buffer could hide lost work.
 
 Report these fields:
 

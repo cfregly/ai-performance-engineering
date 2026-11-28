@@ -29,17 +29,135 @@ def test_generate_report_requires_local_json_input(
 
 from tests.comparison_fixtures import comparison_receipts, comparison_summary
 
-def _write_results(path: Path, timestamp: str, run_id: str | None, rows: list[dict]) -> None:
+def _write_results(path: Path, timestamp: str, run_id: str | None, rows: list[dict], **metadata) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({
         "run_id": run_id,
         "timestamp": timestamp,
         "results": [{"chapter": "ch01", "benchmarks": rows}],
+        **metadata,
     }), encoding="utf-8")
 
 
 def _verified_optimization(speedup: float, time_ms: float) -> dict:
     return {"status": "succeeded", "speedup": speedup, "time_ms": time_ms, **comparison_receipts()}
+
+
+def _write_cohort_run(
+    root: Path, run_id: str, date: str, *, model: str | None, profile: str | None,
+    status: str, sidecar: bool = False, event_run_id: str | None = None,
+) -> None:
+    run_dir = root / "artifacts" / "runs" / run_id
+    results = run_dir / "results" / "benchmark_test_results.json"
+    row = {"example": "gemm", "type": "python", "status": status, "baseline_file": "baseline_gemm.py"}
+    if status == "succeeded":
+        row.update(baseline_time_ms=12.0, best_speedup=2.0, optimizations=[_verified_optimization(2.0, 6.0)])
+    _write_results(results, date, run_id, [row])
+
+    if model is not None:
+        manifest = {"target_label": "ch01:gemm", "variant": "baseline", "file": "baseline_gemm.py", "manifest": {
+            "hardware": {"gpu_model": model} if model != "cpu" else {},
+            "config": {"device": "cpu"} if model == "cpu" else {"device": "cuda:0"},
+        }}
+        if profile is not None and event_run_id is None:
+            manifest["manifest"]["config"]["validity_profile"] = profile
+        if sidecar:
+            (run_dir / "manifest.json").write_text(json.dumps({"run_id": run_id, "manifests": [manifest]}), encoding="utf-8")
+        else:
+            payload = json.loads(results.read_text(encoding="utf-8"))
+            payload["results"][0]["manifests"] = [manifest]
+            results.write_text(json.dumps(payload), encoding="utf-8")
+    if profile is not None:
+        events = run_dir / "logs" / "benchmark_events.jsonl"
+        events.parent.mkdir()
+        events.write_text(json.dumps({
+            "event_type": "run_start", "run_id": event_run_id or run_id, "validity_profile": profile,
+        }) + "\n", encoding="utf-8")
+
+
+@pytest.mark.parametrize("new_status", ["skipped", "failed_verification"])
+@pytest.mark.parametrize(("new_model", "new_profile", "same_cohort"), [
+    ("B200", "strict", True),
+    ("NVIDIA B200", "portable", False),
+    ("NVIDIA H100", "strict", False),
+    ("cpu", "portable", False),
+    (None, "portable", False),
+    (None, "strict", False),
+    ("NVIDIA B200", None, False),
+    (None, None, False),
+])
+def test_report_supersession_uses_the_recorded_hardware_and_validity_profile(
+    tmp_path: Path, new_model: str | None, new_profile: str | None, same_cohort: bool, new_status: str
+) -> None:
+    _write_cohort_run(tmp_path, "prior", "2026-01-01", model="NVIDIA B200", profile="strict", status="succeeded")
+    _write_cohort_run(
+        tmp_path, "later", "2026-01-02", model=new_model, profile=new_profile,
+        status=new_status, event_run_id="later",
+    )
+
+    data = load_benchmark_data(bench_roots=[tmp_path])
+
+    assert len(data["latest_outcomes"]) == (1 if same_cohort else 2)
+    assert data["summary"]["qualified"] == (0 if same_cohort else 1)
+    assert data["summary"]["avg_speedup"] == data["summary"]["max_speedup"] == (0.0 if same_cohort else 2.0)
+    (diagnostic,) = data["diagnostics"]
+    assert diagnostic["run_id"] == "later"
+    assert diagnostic.get("validity_profile") == new_profile
+    if same_cohort:
+        assert data["benchmarks"] == []
+        (prior,) = data["superseded_benchmarks"]
+        assert prior["newer_diagnostic"]["run_id"] == "later"
+        assert prior["newer_diagnostic"]["status"] == new_status
+    else:
+        assert data["superseded_benchmarks"] == []
+        (prior,) = data["benchmarks"]
+    assert (prior["hardware_key"], prior["validity_profile"], prior["speedup"]) == ("b200", "strict", 2.0)
+
+
+def test_report_retains_two_proven_cohorts_and_ignores_an_unbound_profile(tmp_path: Path) -> None:
+    _write_cohort_run(tmp_path, "b200", "2026-01-01", model="NVIDIA B200", profile="strict", status="succeeded")
+    _write_cohort_run(
+        tmp_path, "h100", "2026-01-02", model="NVIDIA H100", profile="portable", status="succeeded", sidecar=True,
+    )
+    _write_cohort_run(
+        tmp_path, "unbound", "2026-01-03", model="NVIDIA B200", profile="strict",
+        status="skipped", event_run_id="other_run",
+    )
+
+    data = load_benchmark_data(bench_roots=[tmp_path])
+
+    assert data["summary"]["qualified"] == 2
+    assert data["superseded_benchmarks"] == []
+    (diagnostic,) = data["diagnostics"]
+    assert diagnostic["hardware_key"] == "b200"
+    assert "validity_profile" not in diagnostic
+    entries = PerformanceAnalyzer(lambda: data).get_categorized_leaderboards()["leaderboards"]["speed"]["entries"]
+    assert {(row["name"], row["hardware_key"], row["validity_profile"]) for row in entries} == {
+        ("ch01:gemm", "b200", "strict"), ("ch01:gemm", "h100", "portable"),
+    }
+
+
+def test_report_cannot_use_expectation_provenance_to_attach_a_skip_to_an_actual_cohort(tmp_path: Path) -> None:
+    _write_cohort_run(tmp_path, "known", "2026-01-01", model="NVIDIA B200", profile="strict", status="succeeded")
+    _write_cohort_run(tmp_path, "unknown", "2026-01-01", model=None, profile=None, status="succeeded")
+    _write_results(
+        tmp_path / "artifacts" / "later" / "benchmark_test_results.json", "2026-01-02", "later", [{
+            "example": "gemm", "type": "python", "status": "skipped",
+            "expectation": {"entry": {
+                "example": "gemm",
+                "type": "python",
+                "provenance": {"hardware_key": "b200", "validity_profile": "strict"},
+            }},
+        }],
+    )
+
+    data = load_benchmark_data(bench_roots=[tmp_path])
+
+    assert {row["run_id"] for row in data["benchmarks"]} == {"known", "unknown"}
+    assert not data["superseded_benchmarks"]
+    (diagnostic,) = data["diagnostics"]
+    assert diagnostic["run_id"] == "later"
+    assert "hardware_key" not in diagnostic
 
 
 def test_latest_qualified_measurement_is_selected_and_failures_stay_visible(tmp_path: Path) -> None:
@@ -195,6 +313,7 @@ def test_discovery_keeps_superseded_measurements_out_of_current_results(
     old = tmp_path / "artifacts/a/benchmark_test_results.json"
     new = tmp_path / "artifacts/b/benchmark_test_results.json"
     alternate = tmp_path / "artifacts/c/benchmark_test_results.json"
+    cohort = {"hardware_key": "b200", "validity_profile": "strict"}
     qualified = {
         "status": "succeeded", "baseline_time_ms": 10.0, "best_speedup": 2.0,
         "optimizations": [_verified_optimization(2.0, 5.0)],
@@ -210,11 +329,11 @@ def test_discovery_keeps_superseded_measurements_out_of_current_results(
             "example": "old_only", **qualified, "best_speedup": 1.5,
             "optimizations": [_verified_optimization(1.5, 10.0 / 1.5)],
         },
-    ])
+    ], **cohort)
     _write_results(new, "2026-01-02T00:00:00Z", "later", [
         {"example": "broke", **failed}, {"example": "fixed", **qualified},
-    ])
-    _write_results(alternate, "2026-01-03T00:00:00Z", "latest", [{"example": "broke", **latest_result}])
+    ], **cohort)
+    _write_results(alternate, "2026-01-03T00:00:00Z", "latest", [{"example": "broke", **latest_result}], **cohort)
 
     data = load_benchmark_data(bench_roots=[tmp_path])
 

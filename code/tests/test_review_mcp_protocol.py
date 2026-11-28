@@ -54,7 +54,7 @@ def _benchmark_row(
     }
 
 
-def _write_benchmark_run(path: Path, run_id: str, timestamp: str, *rows: dict[str, Any]) -> None:
+def _write_benchmark_run(path: Path, run_id: str, timestamp: str, *rows: dict[str, Any], **metadata) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
         json.dumps(
@@ -62,6 +62,7 @@ def _write_benchmark_run(path: Path, run_id: str, timestamp: str, *rows: dict[st
                 "run_id": run_id,
                 "timestamp": timestamp,
                 "results": [{"chapter": "ch_test", "benchmarks": rows}],
+                **metadata,
             }
         ),
         encoding="utf-8",
@@ -375,12 +376,14 @@ def test_mcp_exports_keep_superseded_measurements_in_history(
     monkeypatch.setattr(performance_analyzer, "get_bench_roots", lambda **_kwargs: [tmp_path])
     first = tmp_path / "artifacts" / "earlier" / "benchmark_test_results.json"
     latest = tmp_path / "artifacts" / "later" / "benchmark_test_results.json"
-    _write_benchmark_run(first, "earlier", "2026-03-01T00:00:00Z", _benchmark_row("test_case", 1.2))
+    cohort = {"hardware_key": "b200", "validity_profile": "strict"}
+    _write_benchmark_run(first, "earlier", "2026-03-01T00:00:00Z", _benchmark_row("test_case", 1.2), **cohort)
     _write_benchmark_run(
         latest,
         "later",
         "2026-03-02T00:00:00Z",
         _benchmark_row("test_case", 99.0, "failed_verification", comparison_verified=False),
+        **cohort,
     )
 
     csv_path = tmp_path / "export.csv"

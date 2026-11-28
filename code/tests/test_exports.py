@@ -109,6 +109,8 @@ def benchmark_export_root(tmp_path: Path) -> Path:
         target.write_text(json.dumps({
             "run_id": run_id,
             "timestamp": date,
+            "hardware_key": "b200",
+            "validity_profile": "strict",
             "results": [{"chapter": "ch01", "benchmarks": rows}],
         }), encoding="utf-8")
     return tmp_path

@@ -11,6 +11,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional
 CODE_ROOT = Path(__file__).parent.parent.parent
 from core.benchmark.expectations import (
     SPEEDUP_TOLERANCE,
+    _slugify,
     comparison_summary_evidence,
     has_verified_comparison,
     has_verified_comparison_summary,
@@ -334,6 +335,109 @@ def _source_timestamp(data: dict, path: Path) -> tuple[float, str]:
         raise ValueError(f"Invalid timestamp in benchmark results {path}: {timestamp!r}") from exc
 
 
+def _object(value: Any) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _recorded_validity_profile(value: Any) -> Optional[str]:
+    profile = value.strip().lower() if isinstance(value, str) else None
+    return profile if profile in {"strict", "portable"} else None
+
+
+def _recorded_hardware_key(value: Any) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    key = _slugify(value).removeprefix("nvidia_")
+    return key if key and key not in {"unknown", "unavailable"} else None
+
+
+def _run_start_profile(source: Path, run_dir: Path, run_id: Optional[str]) -> Optional[str]:
+    if run_id is None:
+        return None
+    for path in (run_dir / "logs" / "benchmark_events.jsonl", source.parent / "benchmark_events.jsonl"):
+        try:
+            with path.open(encoding="utf-8") as events:
+                for line in events:
+                    try:
+                        event = _object(json.loads(line))
+                    except ValueError:
+                        continue
+                    if event.get("event_type") == "run_start" and event.get("run_id") == run_id:
+                        return _recorded_validity_profile(event.get("validity_profile"))
+        except (OSError, UnicodeError):
+            continue
+    return None
+
+
+def _recorded_baseline_manifests(data: dict, run_dir: Path, run_id: Optional[str]) -> dict[str, list[dict]]:
+    manifests: dict[str, list[dict]] = {}
+
+    def add(entries: Any) -> None:
+        if not isinstance(entries, list):
+            return
+        for entry in entries:
+            entry = _object(entry)
+            label = entry.get("target_label")
+            if isinstance(label, str) and entry.get("variant") == "baseline":
+                manifests.setdefault(label, []).append(entry)
+
+    chapters = data.get("results")
+    if isinstance(chapters, list):
+        for chapter in chapters:
+            add(_object(chapter).get("manifests"))
+    if run_id is not None and not manifests:
+        try:
+            manifest = read_benchmark_json(run_dir / "manifest.json")
+        except (OSError, ValueError):
+            return manifests
+        if manifest.get("run_id") == run_id:
+            add(manifest.get("manifests"))
+    return manifests
+
+
+def _reported_cohort(
+    data: dict, bench: dict, manifests: list[dict], run_start_profile: Optional[str]
+) -> tuple[Optional[str], Optional[str]]:
+    records = (data, bench)
+    hardware_keys = {
+        key for record in records
+        if (key := _recorded_hardware_key(record.get("hardware_key"))) is not None
+    }
+    profiles = {
+        profile for record in records
+        if (profile := _recorded_validity_profile(record.get("validity_profile"))) is not None
+    }
+    if run_start_profile is not None:
+        profiles.add(run_start_profile)
+
+    baseline_file = bench.get("baseline_file")
+    expected_suffix = ".cu" if bench.get("type") == "cuda" else ".py"
+    model_keys = set()
+    for entry in manifests:
+        filename = entry.get("file")
+        if isinstance(filename, str):
+            if isinstance(baseline_file, str) and Path(filename).name != Path(baseline_file).name:
+                continue
+            if Path(filename).suffix in {".py", ".cu"} and Path(filename).suffix != expected_suffix:
+                continue
+        measurement = _object(entry.get("manifest"))
+        config = _object(measurement.get("config"))
+        hardware = _object(measurement.get("hardware"))
+        if (profile := _recorded_validity_profile(config.get("validity_profile"))) is not None:
+            profiles.add(profile)
+        if (key := _recorded_hardware_key(hardware.get("hardware_key"))) is not None:
+            hardware_keys.add(key)
+        model = "cpu" if config.get("device") == "cpu" else _recorded_hardware_key(hardware.get("gpu_model"))
+        if model is not None:
+            model_keys.add(model)
+
+    # A recorded key can include device count. A model name alone has no such information.
+    keys = model_keys if "cpu" in model_keys else hardware_keys or model_keys
+    hardware_key = next(iter(keys)) if len(keys) == 1 else None
+    validity_profile = next(iter(profiles)) if len(profiles) == 1 else None
+    return hardware_key, validity_profile
+
+
 def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[List[Path]] = None) -> dict:
     """Select current results and retain superseded measurements and rejected rows separately."""
     if data_file is not None:
@@ -360,6 +464,9 @@ def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[
             run_id = data.get("run_id")
             if run_id is not None and (not isinstance(run_id, str) or not run_id.strip()):
                 raise ValueError(f"Invalid run_id in benchmark results {path}")
+            run_dir = path.parent.parent if path.parent.name == "results" else path.parent
+            manifests = _recorded_baseline_manifests(data, run_dir, run_id)
+            run_start_profile = _run_start_profile(path, run_dir, run_id)
             for chapter, bench in iter_benchmark_rows(
                 data, path, errors=ingest_errors if data_file is None else None
             ):
@@ -373,7 +480,14 @@ def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[
                     ingest_errors.append({"source_file": str(path), "error": str(exc)})
                     continue
 
-                key = (row["chapter"], row["name"], row["type"])
+                hardware_key, validity_profile = _reported_cohort(
+                    data, bench, manifests.get(f"{chapter}:{row['name']}", []), run_start_profile
+                )
+                if hardware_key is not None:
+                    row["hardware_key"] = hardware_key
+                if validity_profile is not None:
+                    row["validity_profile"] = validity_profile
+                key = (row["chapter"], row["name"], row["type"], hardware_key, validity_profile)
                 if is_qualified_benchmark(row):
                     destination = selected
                 else:
@@ -394,9 +508,10 @@ def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[
     superseded_benchmarks = []
     for key, (timestamp, rejected) in latest_rejected.items():
         qualified = selected.get(key)
+        cohort_is_known = None not in key[-2:]
         if qualified is None:
             latest_outcomes[key] = rejected
-        elif timestamp > qualified[0]:
+        elif timestamp > qualified[0] and cohort_is_known:
             latest_outcomes[key] = rejected
             superseded_benchmarks.append({
                 **qualified[1],
@@ -465,6 +580,7 @@ class PerformanceAnalyzer:
         throughput_benchmarks.sort(key=lambda x: x.get("speedup", 0), reverse=True)
 
         def format_benchmark(b, category):
+            cohort = {field: b[field] for field in ("hardware_key", "validity_profile") if b.get(field) is not None}
             if category == "memory":
                 return {
                     "rank": 0,
@@ -472,6 +588,7 @@ class PerformanceAnalyzer:
                     "primary_metric": f"-{b.get('memory_savings_pct', 0):.0f}%",
                     "secondary_metric": f"{b.get('speedup', 1):.2f}x speed",
                     "value": b.get("memory_savings_pct", 0) or 0,
+                    **cohort,
                 }
             return {
                 "rank": 0,
@@ -479,6 +596,7 @@ class PerformanceAnalyzer:
                 "primary_metric": f"{b.get('speedup', 1):.2f}x",
                 "secondary_metric": f"{b.get('memory_savings_pct', 0):.0f}% mem" if b.get("memory_savings_pct") else "",
                 "value": b.get("speedup", 1),
+                **cohort,
             }
 
         speed_board = [format_benchmark(b, "speed") for b in speed_benchmarks[:10]]
