@@ -76,6 +76,23 @@ def _build_moe_config(cfg: DisaggConfig) -> MoeInferenceConfig:
     )
 
 
+def _build_logical_metadata_inputs(cfg: DisaggConfig) -> Dict[str, torch.Tensor]:
+    """Represent the model and workload configuration with its actual values."""
+    return {
+        "vocab_size": torch.tensor([cfg.vocab_size], dtype=torch.int64),
+        "hidden_size": torch.tensor([cfg.hidden_size], dtype=torch.int64),
+        "ffn_size": torch.tensor([cfg.ffn_size], dtype=torch.int64),
+        "num_layers": torch.tensor([cfg.num_layers], dtype=torch.int64),
+        "num_moe_layers": torch.tensor([cfg.num_moe_layers], dtype=torch.int64),
+        "num_experts": torch.tensor([cfg.num_experts], dtype=torch.int64),
+        "top_k": torch.tensor([cfg.top_k], dtype=torch.int64),
+        "batch_size": torch.tensor([cfg.batch_size], dtype=torch.int64),
+        "requests_per_rank": torch.tensor([cfg.requests_per_rank], dtype=torch.int64),
+        "context_window": torch.tensor([cfg.context_window], dtype=torch.int64),
+        "decode_tokens": torch.tensor([cfg.decode_tokens], dtype=torch.int64),
+    }
+
+
 def _apply_profile_overrides(cfg: DisaggConfig) -> DisaggConfig:
     return DisaggConfig(
         vocab_size=cfg.vocab_size,
@@ -137,8 +154,8 @@ class _DisaggregatedInferenceSingleGPUBase(VerificationPayloadMixin, BaseBenchma
         self._next_token_buffer: Optional[torch.Tensor] = None
         self._next_token_values: Optional[torch.Tensor] = None
         self._metadata_inputs: Dict[str, torch.Tensor] = {}
-        self._verify_prompt_buffer: Optional[torch.Tensor] = None
         self._param_count = 0
+        self.input_jitter_bounds = {"prompts": (0, self.cfg.vocab_size)}
 
     def setup(self) -> None:
         if not torch.cuda.is_available():
@@ -153,11 +170,6 @@ class _DisaggregatedInferenceSingleGPUBase(VerificationPayloadMixin, BaseBenchma
             device=self.device,
             dtype=torch.long,
         )
-        self._verify_prompt_buffer = self._allocate_host_staging(
-            self.prompts[0].shape,
-            self.prompts.dtype,
-        )
-        self._verify_prompt_buffer.copy_(self.prompts[0], non_blocking=False)
         self._param_count = sum(p.numel() for p in self.prefill_model.parameters()) + sum(
             p.numel() for p in self.decode_model.parameters()
         )
@@ -189,13 +201,7 @@ class _DisaggregatedInferenceSingleGPUBase(VerificationPayloadMixin, BaseBenchma
         )
         self._next_token_buffer = torch.empty((self.cfg.batch_size, 1), dtype=torch.long, device=self.device)
         self._next_token_values = torch.empty((self.cfg.batch_size, 1), dtype=self.cfg.dtype, device=self.device)
-        meta_dtype = torch.float32
-        self._metadata_inputs = {
-            "decode_tokens": torch.zeros((self.cfg.decode_tokens,), dtype=meta_dtype),
-            "hidden_size": torch.zeros((self.cfg.hidden_size,), dtype=meta_dtype),
-            "num_layers": torch.zeros((self.cfg.num_layers,), dtype=meta_dtype),
-            "num_experts": torch.zeros((self.cfg.num_experts,), dtype=meta_dtype),
-        }
+        self._metadata_inputs = _build_logical_metadata_inputs(self.cfg)
         self._output = None
         torch.cuda.synchronize(self.device)
 
@@ -259,6 +265,13 @@ class _DisaggregatedInferenceSingleGPUBase(VerificationPayloadMixin, BaseBenchma
             raise RuntimeError("setup() must initialize verification output buffer")
         self._output = self._output_buffer
 
+    def _logical_verification_inputs(self) -> Dict[str, torch.Tensor]:
+        if self.prompts is None:
+            raise RuntimeError("setup() must initialize prompt tensors")
+        if not self._metadata_inputs:
+            raise RuntimeError("setup() must initialize verification metadata tensors")
+        return {"prompts": self.prompts, **self._metadata_inputs}
+
     def capture_verification_payload(self) -> None:
         if self.prompts is None:
             raise RuntimeError("benchmark_fn() must run before capture_verification_payload()")
@@ -269,18 +282,8 @@ class _DisaggregatedInferenceSingleGPUBase(VerificationPayloadMixin, BaseBenchma
                 raise RuntimeError("setup() must initialize verification output buffer")
             self._output = self._output_buffer
         tf32_enabled = torch.cuda.is_available() and bool(torch.backends.cuda.matmul.allow_tf32)
-        if not self._metadata_inputs:
-            raise RuntimeError("setup() must initialize verification metadata tensors")
-        if self._verify_prompt_buffer is None:
-            raise RuntimeError("setup() must initialize verification prompt buffer")
         self._set_verification_payload(
-            inputs={
-                "prompt": self._verify_prompt_buffer,
-                "decode_tokens": self._metadata_inputs["decode_tokens"],
-                "hidden_size": self._metadata_inputs["hidden_size"],
-                "num_layers": self._metadata_inputs["num_layers"],
-                "num_experts": self._metadata_inputs["num_experts"],
-            },
+            inputs=self._logical_verification_inputs(),
             output=self._output,
             batch_size=int(self._output.shape[0]),
             parameter_count=int(self._param_count),
@@ -312,7 +315,6 @@ class _DisaggregatedInferenceSingleGPUBase(VerificationPayloadMixin, BaseBenchma
         self._next_token_buffer = None
         self._next_token_values = None
         self._metadata_inputs = {}
-        self._verify_prompt_buffer = None
         torch.cuda.empty_cache()
 
     def get_config(self) -> BenchmarkConfig:

@@ -56,6 +56,25 @@ class RuntimeSchedulerWorkload:
                 dtype=torch.bfloat16,
             )
 
+    def verification_inputs(self) -> Dict[str, torch.Tensor]:
+        """Return every tensor read by the timed CPU, send, and GEMM work."""
+        inputs: Dict[str, torch.Tensor] = {}
+        # The captured output belongs to the last scenario. Put its GEMM inputs
+        # first so the live jitter check exercises a value that drives that output.
+        for scenario in reversed(self.scenarios):
+            a, b = self.gpu_buffers[scenario.name]
+            inputs[f"{scenario.name}.a"] = a
+            inputs[f"{scenario.name}.b"] = b
+        inputs.update(
+            {
+                "cpu_a": self.cpu_a,
+                "cpu_b": self.cpu_b,
+                "send_buffer": self.send_buffer,
+                "send_scale": self.send_scale,
+            }
+        )
+        return inputs
+
     def cpu_prepare(self) -> torch.Tensor:
         """Simulate host-side batch preparation cost."""
         # Matrix multiply uses real CPU work (no sleeps).

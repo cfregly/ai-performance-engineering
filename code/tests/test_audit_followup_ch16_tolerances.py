@@ -75,9 +75,10 @@ from ch16.optimized_regional_compilation import (
 )
 from ch16.optimized_runtime_scheduler import OptimizedRuntimeSchedulerBenchmark
 from ch16.piece_graphs_model import RegionalPieceGraph
+from ch16.runtime_scheduler_common import RuntimeSchedulerWorkload, SchedulerScenario
 from core.benchmark import verified_comparison
 from core.benchmark.quarantine import QuarantineManager
-from core.benchmark.verification import set_deterministic_seeds
+from core.benchmark.verification import hash_verification_inputs, set_deterministic_seeds
 from core.benchmark.verify_runner import VerifyConfig, VerifyRunner
 
 PRE_FIX_TOLERANCE = (0.1, 1.0)
@@ -215,17 +216,7 @@ def _scheduler(benchmark_cls, device: torch.device):
 
 
 def _scheduler_workload(bench) -> dict[str, torch.Tensor]:
-    workload = bench.workload
-    tensors = {
-        "cpu_a": workload.cpu_a,
-        "cpu_b": workload.cpu_b,
-        "send_buffer": workload.send_buffer,
-        "send_scale": workload.send_scale,
-    }
-    for name, (a, b) in workload.gpu_buffers.items():
-        tensors[f"{name}.a"] = a
-        tensors[f"{name}.b"] = b
-    return tensors
+    return bench.workload.verification_inputs()
 
 
 def _assert_same_state(first: torch.nn.Module, second: torch.nn.Module) -> None:
@@ -282,8 +273,11 @@ def test_runtime_scheduler_pair_draws_same_workload_and_verifies(
     baseline_workload = _scheduler_workload(baseline)
     optimized_workload = _scheduler_workload(optimized)
     assert list(baseline_workload) == list(optimized_workload)
+    assert next(iter(baseline_workload)) == "throughput.a"
     for name, tensor in baseline_workload.items():
         assert torch.equal(tensor, optimized_workload[name]), name
+        assert baseline.get_verify_inputs()[name] is tensor
+        assert optimized.get_verify_inputs()[name] is optimized_workload[name]
     assert baseline.get_output_tolerance() == RUNTIME_SCHEDULER_OUTPUT_TOLERANCE
     assert optimized.get_output_tolerance() == RUNTIME_SCHEDULER_OUTPUT_TOLERANCE
 
@@ -300,6 +294,31 @@ def test_runtime_scheduler_pair_draws_same_workload_and_verifies(
     assert not runner.compare_perf_outputs(expected, scaled, RUNTIME_SCHEDULER_OUTPUT_TOLERANCE).passed
 
 
+def test_runtime_scheduler_real_inputs_reject_dummy_equivalence() -> None:
+    scenarios = (
+        SchedulerScenario(
+            name="only",
+            concurrency=1,
+            decode_steps=1,
+            tokens_per_step=1,
+            stream_interval=1,
+            matmul_dim=4,
+        ),
+    )
+    torch.manual_seed(101)
+    first = RuntimeSchedulerWorkload(torch.device("cpu"), scenarios)
+    torch.manual_seed(202)
+    second = RuntimeSchedulerWorkload(torch.device("cpu"), scenarios)
+
+    dummy_hash = hash_verification_inputs({"dummy": torch.zeros(1)})
+    assert dummy_hash == hash_verification_inputs({"dummy": torch.zeros(1)})
+
+    first_hashes = hash_verification_inputs(first.verification_inputs())
+    second_hashes = hash_verification_inputs(second.verification_inputs())
+    assert list(first_hashes) == list(second_hashes)
+    assert any(first_hashes[name] != second_hashes[name] for name in first_hashes)
+
+
 def test_runtime_scheduler_pair_passes_verify_pair(
     scheduler_device: torch.device, runner: VerifyRunner
 ) -> None:
@@ -309,6 +328,8 @@ def test_runtime_scheduler_pair_passes_verify_pair(
     result = runner.verify_pair(baseline, optimized, VerifyConfig(seed=HARNESS_SEED))
 
     assert result.passed, (result.reason, result.details, result.comparison_details)
+    assert result.details["input_checks"]["input_values_match"]
+    assert result.details["input_checks"]["jitter_exercised"]
 
 
 def test_piece_graphs_model_split_is_exact_and_bound_admits_fp64_on_cpu(

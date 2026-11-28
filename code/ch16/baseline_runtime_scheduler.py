@@ -37,7 +37,6 @@ class BaselineRuntimeSchedulerBenchmark(VerificationPayloadMixin, BaseBenchmark)
         self.scenarios: Tuple[SchedulerScenario, ...] = ()
         self._custom_metrics: Dict[str, float] = {}
         self._enable_nvtx = False
-        self._verification_dummy: Optional[torch.Tensor] = None
         self._verification_output_buffer: Optional[torch.Tensor] = None
 
         # Pareto-like scenarios: latency-focused and throughput-focused.
@@ -75,7 +74,6 @@ class BaselineRuntimeSchedulerBenchmark(VerificationPayloadMixin, BaseBenchmark)
         self.workload = RuntimeSchedulerWorkload(self.device, self.scenarios)
         config = getattr(self, "_config", None) or self.get_config()
         self._enable_nvtx = get_nvtx_enabled(config) if config else False
-        self._verification_dummy = torch.zeros(1, device=self.device)
         max_dim = max(scenario.matmul_dim for scenario in self.scenarios)
         self._verification_output_buffer = torch.empty(
             max_dim,
@@ -118,7 +116,7 @@ class BaselineRuntimeSchedulerBenchmark(VerificationPayloadMixin, BaseBenchmark)
     def capture_verification_payload(self) -> None:
         if (
             self.output is None
-            or self._verification_dummy is None
+            or self.workload is None
             or self._verification_output_buffer is None
         ):
             raise RuntimeError("benchmark_fn() did not produce output")
@@ -128,7 +126,7 @@ class BaselineRuntimeSchedulerBenchmark(VerificationPayloadMixin, BaseBenchmark)
         ]
         verify_output.copy_(self.output)
         self._set_verification_payload(
-            inputs={"dummy": self._verification_dummy},
+            inputs=self.workload.verification_inputs(),
             output=verify_output,
             batch_size=1,
             parameter_count=0,

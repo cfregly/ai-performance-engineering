@@ -6048,7 +6048,7 @@ def test_ch16_cache_monitoring_uses_ordered_lru_and_monotonic_latency() -> None:
     assert "time.time()" not in demo_section
 
 
-def test_ch16_runtime_schedulers_cache_nvtx_and_verification_dummy() -> None:
+def test_ch16_runtime_schedulers_cache_nvtx_and_bind_logical_inputs() -> None:
     common_source = (REPO_ROOT / "ch16" / "runtime_scheduler_common.py").read_text(
         encoding="utf-8"
     )
@@ -6079,6 +6079,11 @@ def test_ch16_runtime_schedulers_cache_nvtx_and_verification_dummy() -> None:
     assert "torch.sum(chunk, dim=0, out=self._send_scalar)" in stream_send_section
     assert "self.send_buffer * self.send_scale" not in stream_send_section
     assert "float(torch.sum(chunk))" not in stream_send_section
+    assert "def verification_inputs(self) -> Dict[str, torch.Tensor]:" in common_source
+    assert "for scenario in reversed(self.scenarios):" in common_source
+    assert 'inputs[f"{scenario.name}.a"] = a' in common_source
+    assert '"cpu_a": self.cpu_a' in common_source
+    assert '"send_buffer": self.send_buffer' in common_source
 
     for filename, label in (
         ("baseline_runtime_scheduler.py", "runtime_scheduler_baseline"),
@@ -6103,18 +6108,17 @@ def test_ch16_runtime_schedulers_cache_nvtx_and_verification_dummy() -> None:
         )[0]
 
         assert "self._enable_nvtx = False" in source
-        assert "self._verification_dummy: Optional[torch.Tensor] = None" in source
+        assert "_verification_dummy" not in source
         assert "self._verification_output_buffer: Optional[torch.Tensor] = None" in source
         assert 'config = getattr(self, "_config", None) or self.get_config()' in setup_section
         assert "self._enable_nvtx = get_nvtx_enabled(config) if config else False" in setup_section
-        assert "self._verification_dummy = torch.zeros(1, device=self.device)" in setup_section
         assert "max_dim = max(scenario.matmul_dim for scenario in self.scenarios)" in setup_section
         assert "self._verification_output_buffer = torch.empty(" in setup_section
         assert f'with nvtx_range("{label}", enable=self._enable_nvtx):' in benchmark_section
         assert "with torch.inference_mode():" in run_section
         assert "get_config()" not in benchmark_section
         assert "get_nvtx_enabled(" not in benchmark_section
-        assert 'inputs={"dummy": self._verification_dummy}' in capture_section
+        assert "inputs=self.workload.verification_inputs()" in capture_section
         assert "verify_output = self._verification_output_buffer[" in capture_section
         assert "verify_output.copy_(self.output)" in capture_section
         assert "output=verify_output" in capture_section
@@ -20978,12 +20982,11 @@ def test_ch15_single_disaggregated_defers_output_cat_outside_hot_loop() -> None:
     assert "position=position" in source
     assert "for step in range(self.cfg.decode_tokens):" not in source
     assert "position=self.cfg.context_window + step" not in source
-    assert '"decode_tokens": torch.zeros((self.cfg.decode_tokens,), dtype=meta_dtype)' in setup_section
-    assert '"num_experts": torch.zeros((self.cfg.num_experts,), dtype=meta_dtype)' in setup_section
-    assert "self._verify_prompt_buffer: Optional[torch.Tensor] = None" in source
-    assert "self._verify_prompt_buffer = self._allocate_host_staging(" in setup_section
-    assert "self.prompts[0].shape" in setup_section
-    assert "self._verify_prompt_buffer.copy_(self.prompts[0], non_blocking=False)" in setup_section
+    assert "self._metadata_inputs = _build_logical_metadata_inputs(self.cfg)" in setup_section
+    assert '"decode_tokens": torch.tensor([cfg.decode_tokens], dtype=torch.int64)' in source
+    assert '"num_experts": torch.tensor([cfg.num_experts], dtype=torch.int64)' in source
+    assert 'self.input_jitter_bounds = {"prompts": (0, self.cfg.vocab_size)}' in source
+    assert "_verify_prompt_buffer" not in source
     assert "self._next_token_buffer = torch.empty((self.cfg.batch_size, 1), dtype=torch.long, device=self.device)" in setup_section
     assert "self._next_token_values = torch.empty((self.cfg.batch_size, 1), dtype=self.cfg.dtype, device=self.device)" in setup_section
     assert "self._pending_outputs = [torch.empty(0) for _ in range(self.cfg.requests_per_rank)]" not in setup_section
@@ -21017,9 +21020,8 @@ def test_ch15_single_disaggregated_defers_output_cat_outside_hot_loop() -> None:
     assert "for output in self._pending_outputs:" not in capture_section
     assert "self._output_buffer[output_offset : output_offset + output_rows].copy_(output)" not in capture_section
     assert "self._output = self._output_buffer" in capture_section
-    assert '"prompt": self._verify_prompt_buffer' in capture_section
-    assert '"decode_tokens": self._metadata_inputs["decode_tokens"]' in capture_section
-    assert '"num_experts": self._metadata_inputs["num_experts"]' in capture_section
+    assert 'return {"prompts": self.prompts, **self._metadata_inputs}' in source
+    assert "inputs=self._logical_verification_inputs()" in capture_section
     assert "self.prompts[0].detach().cpu()" not in capture_section
     assert "torch.zeros(" not in capture_section
     assert "self._request_output_counts = (0, 0)" in source
