@@ -29,10 +29,20 @@ class PersistentPrefillBaselineBenchmark(DecodeBenchmark):
             prefill_state = self.prefill_fn(self.gpu_prompt)
         self._prefilled_state = prefill_state.detach().clone()
         self._prefilled_tokens = self.gpu_prompt[:, -1].detach().clone()
+        self._last_prefill_state = self._prefilled_state
         self.register_workload_metadata(
             requests_per_iteration=float(self.cfg.batch_size),
             tokens_per_iteration=float(self.cfg.batch_size * self.cfg.decode_tokens),
         )
+
+    def _verification_inputs(self) -> dict[str, torch.Tensor]:
+        """Expose the persistent state and tokens consumed by timed decode."""
+        if self._prefilled_state is None or self._prefilled_tokens is None:
+            raise RuntimeError("setup() must run before capture_verification_payload()")
+        return {
+            "prefill_state": self._prefilled_state,
+            "decode_seed_token": self._prefilled_tokens,
+        }
 
     def benchmark_fn(self) -> None:
         if self._prefilled_state is None or self._prefilled_tokens is None:
@@ -52,6 +62,11 @@ class PersistentPrefillBaselineBenchmark(DecodeBenchmark):
                 self.current_tokens.copy_(next_token)
         if self.compute_stream is not None:
             current_stream.wait_stream(stream)
+
+    def teardown(self) -> None:
+        self._prefilled_state = None
+        self._prefilled_tokens = None
+        super().teardown()
 
 
 def get_benchmark() -> DecodeBenchmark:

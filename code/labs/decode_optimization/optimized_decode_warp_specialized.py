@@ -30,6 +30,7 @@ class CUDAGraphPersistentDecodeBenchmark(DecodeBenchmark):
             prefill_state = self.prefill_fn(self.gpu_prompt)
         self._prefilled_state = prefill_state.detach().clone()
         self._prefilled_tokens = self.gpu_prompt[:, -1].detach().clone()
+        self._last_prefill_state = self._prefilled_state
 
         # Decode-only benchmark: exclude prompt prefill from per-iteration workload.
         self.register_workload_metadata(
@@ -38,6 +39,15 @@ class CUDAGraphPersistentDecodeBenchmark(DecodeBenchmark):
         )
 
         self._capture_decode_graph()
+
+    def _verification_inputs(self) -> dict[str, torch.Tensor]:
+        """Expose the persistent state and tokens consumed by graph replay."""
+        if self._prefilled_state is None or self._prefilled_tokens is None:
+            raise RuntimeError("setup() must run before capture_verification_payload()")
+        return {
+            "prefill_state": self._prefilled_state,
+            "decode_seed_token": self._prefilled_tokens,
+        }
 
     def _capture_decode_graph(self) -> None:
         self._graph_stream = torch.cuda.Stream()

@@ -18,6 +18,9 @@ from labs.decode_optimization.baseline_decode_pinned import (
 from labs.decode_optimization.baseline_decode_prefix_state_cache import (
     get_benchmark as get_baseline_decode_prefix_state_cache,
 )
+from labs.decode_optimization.baseline_decode_warp_specialized import (
+    PersistentPrefillBaselineBenchmark,
+)
 from labs.decode_optimization.decode_common import DecodeBenchmark, DecodeConfig
 from labs.decode_optimization.optimized_decode_candidate_logits import (
     get_benchmark as get_optimized_decode_candidate_logits,
@@ -33,6 +36,9 @@ from labs.decode_optimization.optimized_decode_pinned import (
 )
 from labs.decode_optimization.optimized_decode_prefix_state_cache import (
     get_benchmark as get_optimized_decode_prefix_state_cache,
+)
+from labs.decode_optimization.optimized_decode_warp_specialized import (
+    CUDAGraphPersistentDecodeBenchmark,
 )
 from labs.decode_optimization.optimized_decode_ultimate import (
     get_benchmark as get_optimized_decode_ultimate,
@@ -478,7 +484,7 @@ def test_decode_compile_keeps_native_torch_functions_fullgraph(
     bench._refresh_static_custom_metrics()
 
     assert calls == [
-        ("_run_prefill_math", "reduce-overhead", True),
+        ("_run_prefill_math", "default", True),
         ("_run_decode_step_math", "reduce-overhead", True),
     ]
     assert bench.get_custom_metrics()["torch_compile_fullgraph"] == 1.0
@@ -909,6 +915,51 @@ def test_decode_pinned_pair_uses_transfer_heavy_workload_with_only_pin_state_cha
     assert optimized.cfg.use_pinned_host is True
     assert baseline.cfg.use_copy_stream is False
     assert optimized.cfg.use_copy_stream is False
+
+
+def test_decode_capture_completes_async_input_use_after_timing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bench = DecodeBenchmark(DecodeConfig(batch_size=2, prompt_tokens=4, hidden_size=8))
+    bench.gpu_prompt = torch.zeros((2, 4), dtype=torch.long)
+    bench.gpu_prompts = [bench.gpu_prompt]
+    bench.host_prompts = [torch.zeros((2, 4), dtype=torch.long)]
+    bench._last_prefill_state = torch.randn((2, 8))
+    bench.state_buffer = torch.randn((2, 8))
+    sync_calls = []
+    monkeypatch.setattr(bench, "_synchronize", lambda: sync_calls.append("completed"))
+
+    bench.capture_verification_payload()
+
+    assert sync_calls == ["completed"]
+    torch.testing.assert_close(bench.get_verify_output()[0], bench._last_prefill_state)
+    torch.testing.assert_close(bench.get_verify_output()[1], bench.state_buffer)
+
+
+@pytest.mark.parametrize(
+    "benchmark_type",
+    (PersistentPrefillBaselineBenchmark, CUDAGraphPersistentDecodeBenchmark),
+)
+def test_persistent_decode_capture_declares_actual_decode_only_inputs(
+    benchmark_type: type[DecodeBenchmark],
+) -> None:
+    bench = benchmark_type(
+        DecodeConfig(batch_size=2, prompt_tokens=4, decode_tokens=2, hidden_size=8)
+    )
+    bench.gpu_prompt = torch.zeros((2, 4), dtype=torch.long)
+    bench._prefilled_state = torch.randn((2, 8))
+    bench._prefilled_tokens = torch.randint(0, 8, (2,))
+    bench._last_prefill_state = bench._prefilled_state
+    bench.state_buffer = torch.randn((2, 8))
+
+    bench.capture_verification_payload()
+
+    assert set(bench.get_verify_inputs()) == {"prefill_state", "decode_seed_token"}
+    assert bench.get_verify_inputs()["prefill_state"] is bench._prefilled_state
+    assert bench.get_verify_inputs()["decode_seed_token"] is bench._prefilled_tokens
+    assert bench.get_input_signature().batch_size == 2
+    torch.testing.assert_close(bench.get_verify_output()[0], bench._prefilled_state)
+    torch.testing.assert_close(bench.get_verify_output()[1], bench.state_buffer)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for decode event setup")

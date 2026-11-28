@@ -682,9 +682,13 @@ class DecodeBenchmark(VerificationPayloadMixin, BaseBenchmark):
     # Compiled / graphed helpers
     def _maybe_compile(self) -> None:
         # NO FALLBACK - torch.compile must work
-        # When using explicit CUDA graphs, don't use reduce-overhead mode (which uses internal graphs)
-        # as this causes "Cannot prepare for replay during capturing stage" errors
-        compile_mode = "default" if self.cfg.use_cuda_graphs else "reduce-overhead"
+        # Keep the prefill result in ordinary Inductor-owned storage. The
+        # reduce-overhead CUDA Graph tree reuses its output storage during the
+        # later compiled decode calls, before post-timing verification can copy
+        # the complete prefill state. Decode still uses reduce-overhead when an
+        # explicit outer CUDA Graph is not active.
+        prefill_compile_mode = "default"
+        decode_compile_mode = "default" if self.cfg.use_cuda_graphs else "reduce-overhead"
         # Transformer Engine 2.9 marks module forwards with torch.compiler.disable.
         # Permit Dynamo to partition at those explicit TE boundaries while keeping
         # native PyTorch configurations strict and fully captured.
@@ -692,12 +696,12 @@ class DecodeBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._compile_fullgraph = not self._compile_te_partitioned
         self.prefill_fn = torch.compile(
             self._run_prefill_math,
-            mode=compile_mode,
+            mode=prefill_compile_mode,
             fullgraph=self._compile_fullgraph,
         )
         self.decode_fn = torch.compile(
             self._run_decode_step_math,
-            mode=compile_mode,
+            mode=decode_compile_mode,
             fullgraph=self._compile_fullgraph,
         )
         self._compile_error = None
@@ -1114,10 +1118,32 @@ class DecodeBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 "setup() and benchmark_fn() must be called before capture_verification_payload()"
             )
         self._finalize_output()
+        # A pinned host input may still back an asynchronous H2D transfer when
+        # live jitter returns from benchmark_fn(). Complete the measured work
+        # and the post-timing output copy before the verifier restores that
+        # host input. This synchronization is outside the timed benchmark path.
+        self._synchronize()
         if self.output is None:
             raise RuntimeError(
                 "benchmark_fn() must populate output before capture_verification_payload()"
             )
+        inputs = self._verification_inputs()
+        self._set_verification_payload(
+            inputs=inputs,
+            output=self.output,
+            batch_size=int(self.cfg.batch_size * self.cfg.prefetch_batches),
+            parameter_count=int(self.parameter_count),
+            precision_flags={
+                "fp16": self.dtype == torch.float16,
+                "bf16": self.dtype == torch.bfloat16,
+                "fp8": bool(self._fp8_enabled),
+                "tf32": bool(self._tf32_enabled),
+            },
+            output_tolerance=(0.1, 1.0),
+        )
+
+    def _verification_inputs(self) -> Dict[str, torch.Tensor]:
+        """Return the live tensors consumed by one measured iteration."""
         prompt_index = self.cfg.prefetch_batches - 1
         prompt_source = (
             self.gpu_prompts[prompt_index]
@@ -1135,19 +1161,7 @@ class DecodeBenchmark(VerificationPayloadMixin, BaseBenchmark):
         )
         if payload_sources:
             inputs["payload"] = payload_sources[prompt_index]
-        self._set_verification_payload(
-            inputs=inputs,
-            output=self.output,
-            batch_size=int(self.cfg.batch_size * self.cfg.prefetch_batches),
-            parameter_count=int(self.parameter_count),
-            precision_flags={
-                "fp16": self.dtype == torch.float16,
-                "bf16": self.dtype == torch.bfloat16,
-                "fp8": bool(self._fp8_enabled),
-                "tf32": bool(self._tf32_enabled),
-            },
-            output_tolerance=(0.1, 1.0),
-        )
+        return inputs
 
     def get_custom_streams(self) -> list[torch.cuda.Stream]:
         """Declare every side stream used by the timed decode path."""
