@@ -187,6 +187,19 @@ def test_public_compare_benchmarks_rejects_incorrect_full_output() -> None:
     assert exc_info.value.evidence["max_diff"] == pytest.approx(1.0)
 
 
+@pytest.mark.parametrize("tolerance", [(0.0, 64.0), (1.0, 0.0)])
+def test_public_compare_rejects_tolerance_that_accepts_zero_output(tolerance) -> None:
+    reference = torch.arange(32, dtype=torch.float32) * 2
+    assert torch.allclose(torch.zeros_like(reference), reference, rtol=tolerance[0], atol=tolerance[1])
+    baseline = _CpuComparisonBenchmark(output_tolerance=tolerance)
+    optimized = _CpuComparisonBenchmark(output_tolerance=tolerance)
+
+    with pytest.raises(VerifiedComparisonError, match="admits an all-zero output") as exc_info:
+        compare_benchmarks(baseline, optimized, harness=_cpu_harness())
+
+    assert exc_info.value.evidence["passed"] is False
+
+
 def test_public_compare_benchmarks_records_stricter_output_tolerance() -> None:
     baseline = _CpuComparisonBenchmark(output_tolerance=(0.0, 1.0))
     optimized = _CpuComparisonBenchmark(output_offset=0.5)

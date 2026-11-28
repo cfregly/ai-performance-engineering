@@ -3800,17 +3800,16 @@ class BenchmarkHarness:
         """Run verification on a baseline/optimized benchmark pair.
         
         This method verifies that baseline and optimized benchmarks:
-        1. Have equivalent input signatures (same workload)
+        1. Match their logical input values and signatures
         2. Produce equivalent outputs (within tolerance)
         3. Pass anti-hacking checks (fresh-input, jitter)
         
-        Verification runs with deterministic seeds (seed=42) and caches
-        baseline golden outputs for subsequent comparisons.
+        Verification generates a fresh baseline with a deterministic seed for each run.
         
         Args:
             baseline: The baseline benchmark instance
             optimized: The optimized benchmark instance  
-            force_recache: If True, regenerate baseline golden output
+            force_recache: Compatibility argument. Every run generates a fresh baseline.
             
         Returns:
             VerifyResult with verification outcome

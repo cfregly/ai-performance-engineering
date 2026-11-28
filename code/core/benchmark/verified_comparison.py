@@ -348,6 +348,7 @@ def _compare_outputs(
         output_tolerances
         if output_tolerances is not None
         else (effective_tolerance.rtol, effective_tolerance.atol),
+        require_discriminating_tolerance=True,
     )
     comparison_receipt = comparison.to_dict()
     comparison_receipt.update(
@@ -369,7 +370,7 @@ def _compare_outputs(
     else:
         comparison_receipt.pop("tolerance_used", None)
     if not comparison.passed:
-        detail = "Captured full timed outputs do not match"
+        detail = comparison.rejection_reason or "Captured full timed outputs do not match"
         if comparison.max_diff is not None:
             detail += f" (max_diff={comparison.max_diff})"
         raise VerifiedComparisonError(

@@ -18,8 +18,12 @@ from tests.test_e2e_failure_isolation_resume import _write_real_cpu_pair
         ("ch96", (1e-2, 0.0), 0.0, True, "failed_verification"),
         ("ch97", (0.0, 1.0), 0.5, False, "succeeded"),
         ("ch98", (0.0, 0.0), 0.5, True, "succeeded"),
+        ("ch99", (0.0, 0.0), 0.0, False, "comparison_unavailable"),
     ],
-    ids=["map-mismatch", "stricter", "looser-absolute", "looser-relative-with-map", "equal", "matching-map"],
+    ids=[
+        "map-mismatch", "stricter", "looser-absolute", "looser-relative-with-map",
+        "equal", "matching-map", "optimized-comparison-unavailable",
+    ],
 )
 def test_chapter_applies_pair_output_tolerance(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, chapter_name: str,
@@ -52,6 +56,13 @@ def test_chapter_applies_pair_output_tolerance(
                 "            graph_capture_memory_threshold_mb=90.0,",
             )
         )
+
+    unavailable_reason = "The optimized workload needs an output calibration"
+    if status == "comparison_unavailable":
+        optimized.write_text(optimized.read_text().replace(
+            "    allow_cpu = True",
+            f"    allow_cpu = True\n    comparison_unavailable_reason = {unavailable_reason!r}",
+        ))
 
     # Allow the chapter control plane to reach its CPU-enabled fixture.
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
@@ -86,6 +97,12 @@ def test_chapter_applies_pair_output_tolerance(
     entry, = result["benchmarks"]
     assert entry["status"] == status, entry
     variant, = entry["optimizations"]
+    if status == "comparison_unavailable":
+        assert entry["error"] == variant["error"] == unavailable_reason
+        assert variant["status"] == status
+        assert "timing_configuration" not in variant
+        assert "speedup" not in variant
+        return
     assert "baseline_story_metadata" not in entry
     assert "story_metadata" not in variant
     for timing in (entry["baseline_timing_configuration"], variant["timing_configuration"]):

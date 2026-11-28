@@ -7261,6 +7261,27 @@ def _test_chapter_impl(
                     continue
                 
                 optimized_benchmark = load_benchmark(optimized_path)
+                unavailable_reason = getattr(optimized_benchmark, "comparison_unavailable_reason", None)
+                if unavailable_reason:
+                    result_entry["optimizations"].append({
+                        "file": opt_name,
+                        "technique": technique,
+                        "status": "comparison_unavailable",
+                        "error": unavailable_reason,
+                    })
+                    logger.info("    %s", unavailable_reason)
+                    emit_event(
+                        event_logger,
+                        logger,
+                        "optimization_skip",
+                        chapter=chapter_name,
+                        example=example_name,
+                        example_type=example_type,
+                        optimization_file=opt_name,
+                        technique=technique,
+                        reason=unavailable_reason,
+                    )
+                    continue
                 opt_goal = None
                 
                 # Capture optimization goal from the OPTIMIZED benchmark (not baseline)
@@ -7643,6 +7664,7 @@ def _test_chapter_impl(
                                 output_tolerances
                                 if output_tolerances is not None
                                 else (effective_tolerance.rtol, effective_tolerance.atol),
+                                require_discriminating_tolerance=True,
                             )
                             verification_receipt.update({
                                 "passed": comparison.passed,
@@ -7656,9 +7678,11 @@ def _test_chapter_impl(
                                 verification_receipt["rtol"] = effective_tolerance.rtol
                                 verification_receipt["atol"] = effective_tolerance.atol
                             if not comparison.passed:
-                                reason = "Output mismatch"
+                                reason = comparison.rejection_reason or "Output mismatch"
+                                if comparison.rejection_reason:
+                                    verification_receipt["rejection_reason"] = comparison.rejection_reason
                                 if comparison.max_diff is not None:
-                                    reason = f"Output mismatch (max_diff={comparison.max_diff:.6f})"
+                                    reason += f" (max_diff={comparison.max_diff:.6f})"
                                 raise RuntimeError(reason)
                         except Exception as exc:
                             opt_result["status"] = "failed_verification"
@@ -8322,6 +8346,9 @@ def _test_chapter_impl(
             all_skipped_opt = bool(optimizations) and all(opt.get('status') == 'skipped' for opt in optimizations)
             any_failed_verification = any(opt.get('status') == 'failed_verification' for opt in optimizations)
             any_failed_error_opt = any(opt.get('status') == 'failed_error' for opt in optimizations)
+            unavailable_reasons = [
+                opt["error"] for opt in optimizations if opt.get("status") == "comparison_unavailable"
+            ]
 
             update_result = None
             if baseline_ok and has_success:
@@ -8853,6 +8880,11 @@ def _test_chapter_impl(
                 else:
                     result_entry['status'] = 'succeeded'
                     successful += 1
+            elif baseline_ok and unavailable_reasons and all(
+                opt.get("status") in {"comparison_unavailable", "skipped"} for opt in optimizations
+            ):
+                result_entry["status"] = "comparison_unavailable"
+                result_entry["error"] = " ".join(dict.fromkeys(unavailable_reasons))
             elif baseline_ok and (all_skipped_opt or not optimizations):
                 profiler_failures = _collect_required_profiler_failures(
                     result_entry,

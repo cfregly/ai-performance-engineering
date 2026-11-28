@@ -182,6 +182,21 @@ def get_benchmark() -> BaseBenchmark:
     assert receipt["passed"] is True
     assert receipt["baseline_tolerance"] == receipt["optimized_tolerance"] == receipt["tolerance_used"]
 
+    reason = "The optimized workload needs a measured output policy"
+    optimized_path.write_text(optimized_path.read_text().replace(
+        "    allow_cpu = True",
+        f"    allow_cpu = True\n    comparison_unavailable_reason = {reason!r}",
+    ))
+    proc = subprocess.run(
+        base_cmd + ["--json"], cwd=repo_code_root, capture_output=True, text=True,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    payload = json.loads(proc.stdout[proc.stdout.rfind(marker) + 1 :])
+    result, = payload["results"]
+    assert payload["summary"]["comparison_unavailable"] == 1
+    assert result["status"] == "comparison_unavailable"
+    assert result["reason"] == reason
+
 
 def test_bench_verify_cli_treats_skipped_runtime_error_as_skipped(tmp_path: Path) -> None:
     bench_root = tmp_path / "bench_root"

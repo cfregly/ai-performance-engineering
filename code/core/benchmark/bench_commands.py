@@ -3018,6 +3018,18 @@ if TYPER_AVAILABLE:
                             )
                             continue
 
+                        unavailable_reason = getattr(optimized, "comparison_unavailable_reason", None)
+                        if unavailable_reason:
+                            typer.echo(f"      {unavailable_reason}")
+                            unavailable_count += 1
+                            results.append({
+                                "chapter": chapter_slug_name,
+                                "pair": pair_name,
+                                "status": "comparison_unavailable",
+                                "reason": unavailable_reason,
+                            })
+                            continue
+
                         # Validate timing config matches (anti-gaming)
                         if not verify_config.skip_timing_validation:
                             timing_valid, timing_error = verify_runner._validate_timing_config(

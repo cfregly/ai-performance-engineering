@@ -874,6 +874,7 @@ class VerifyRunner:
         actual: Dict[str, torch.Tensor],
         tolerance: Optional[ToleranceSpec] = None,
         output_tolerances: Optional[OutputToleranceMap] = None,
+        require_discriminating_tolerance: bool = False,
     ) -> ComparisonDetails:
         """Compare expected and actual outputs.
         
@@ -882,6 +883,7 @@ class VerifyRunner:
             actual: Actual output tensors (from optimized)
             tolerance: Optional global tolerance override
             output_tolerances: Optional exact-keyed per-output tolerances
+            require_discriminating_tolerance: Reject tolerances that admit zero for nonzero output
             
         Returns:
             ComparisonDetails with comparison results
@@ -960,6 +962,21 @@ class VerifyRunner:
                     if not torch.allclose(exp_tensor, act_tensor, rtol=tol.rtol, atol=tol.atol):
                         return _details(passed=False, tolerance_used=tol)
                     continue
+                if require_discriminating_tolerance and (tol.rtol or tol.atol):
+                    low, high = torch.aminmax(exp_tensor)
+                    magnitude = max(abs(float(low)), abs(float(high)))
+                    if magnitude == 0:
+                        low, high = torch.aminmax(act_tensor)
+                        magnitude = max(abs(float(low)), abs(float(high)))
+                    if (
+                        0 < magnitude < math.inf
+                        and tol.atol + tol.rtol * magnitude >= magnitude
+                    ):
+                        return _details(
+                            passed=False,
+                            tolerance_used=tol,
+                            rejection_reason=f"Tolerance for {name!r} admits an all-zero output",
+                        )
                 # Use allclose with tolerances
                 diff = torch.abs(exp_tensor - act_tensor)
                 rel_diff = diff / (torch.abs(exp_tensor) + 1e-12)
@@ -1010,6 +1027,8 @@ class VerifyRunner:
         baseline_output: Union[torch.Tensor, Dict[str, torch.Tensor]],
         optimized_output: Union[torch.Tensor, Dict[str, torch.Tensor]],
         tolerance: Union[Tuple[float, float], OutputToleranceMap],
+        *,
+        require_discriminating_tolerance: bool = False,
     ) -> ComparisonDetails:
         """Compare already-captured perf-run outputs strictly.
 
@@ -1044,9 +1063,13 @@ class VerifyRunner:
                 expected,
                 actual,
                 output_tolerances=output_tolerances,
+                require_discriminating_tolerance=require_discriminating_tolerance,
             )
         tol_spec = ToleranceSpec(rtol=tolerance[0], atol=tolerance[1])
-        return self._compare_outputs(expected, actual, tol_spec)
+        return self._compare_outputs(
+            expected, actual, tol_spec,
+            require_discriminating_tolerance=require_discriminating_tolerance,
+        )
     
     def _run_with_seed(
         self,
@@ -2186,6 +2209,7 @@ class VerifyRunner:
                 outputs,
                 tolerance,
                 output_tolerances=output_tolerances,
+                require_discriminating_tolerance=True,
             )
             comparison.baseline_tolerance = baseline_tol
             comparison.optimized_tolerance = optimized_tol

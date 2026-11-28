@@ -992,12 +992,15 @@ class ComparisonDetails:
     output_tolerances: Optional[OutputToleranceMap] = None
     baseline_tolerance: Optional[ToleranceSpec] = None
     optimized_tolerance: Optional[ToleranceSpec] = None
+    rejection_reason: Optional[str] = None
     
     def to_dict(self) -> Dict[str, Any]:
         """Serialize to dictionary."""
         result: Dict[str, Any] = {
             "passed": self.passed,
         }
+        if self.rejection_reason is not None:
+            result["rejection_reason"] = self.rejection_reason
         if self.baseline_tolerance is not None:
             result["baseline_tolerance"] = self.baseline_tolerance.to_dict()
         if self.optimized_tolerance is not None:
