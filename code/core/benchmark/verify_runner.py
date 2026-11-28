@@ -1360,7 +1360,13 @@ class VerifyRunner:
         use_subprocess = bool(getattr(cfg, "use_subprocess", False))
         effective_visible = 1 if single_gpu and use_subprocess else visible_count
 
-        if required_world_size is not None:
+        minimum_visible_gpus = getattr(cfg, "minimum_visible_gpus", None)
+        if minimum_visible_gpus is not None:
+            if effective_visible < minimum_visible_gpus:
+                raise RuntimeError(
+                    f"SKIPPED: Requires at least {minimum_visible_gpus} visible GPUs, found {effective_visible}."
+                )
+        elif required_world_size is not None:
             if required_world_size <= 0:
                 raise RuntimeError(f"required_world_size must be positive, got {required_world_size}")
             if effective_visible and effective_visible != required_world_size:

@@ -982,6 +982,8 @@ class BenchmarkConfig:
     target_extra_args: Dict[str, List[str]] = field(default_factory=lambda: (_get_default_value("target_extra_args", {}) or {}).copy())
     multi_gpu_required: bool = field(default_factory=lambda: bool(_get_default_value("multi_gpu_required", False)))
     required_world_size: Optional[int] = field(default_factory=lambda: _get_default_value("required_world_size", None))
+    minimum_visible_gpus: Optional[int] = None
+    """Set when the number of visible devices differs from the process count."""
     single_gpu: bool = field(default_factory=lambda: bool(_get_default_value("single_gpu", False)))
     target_label: Optional[str] = None
     locked_fields: List[str] = field(default_factory=list)
@@ -1604,6 +1606,7 @@ class BenchmarkLaunchView:
     target_extra_args: MappingProxyType
     multi_gpu_required: bool
     required_world_size: Optional[int]
+    minimum_visible_gpus: Optional[int]
     single_gpu: bool
     backend_policy: str
     deterministic: bool
@@ -1728,6 +1731,7 @@ def _build_launch_view_from_mapping(values: Dict[str, Any]) -> BenchmarkLaunchVi
         ),
         multi_gpu_required=bool(values["multi_gpu_required"]),
         required_world_size=cast(Optional[int], values.get("required_world_size")),
+        minimum_visible_gpus=cast(Optional[int], values.get("minimum_visible_gpus")),
         single_gpu=bool(values["single_gpu"]),
         backend_policy=str(values["backend_policy"]),
         deterministic=bool(values["deterministic"]),
@@ -2581,6 +2585,8 @@ class BenchmarkHarness:
             if required <= 0:
                 raise ValueError(f"required_world_size must be positive, got {required}")
             return required, True
+        if getattr(config, "minimum_visible_gpus", None) is not None:
+            return 1, False
         multi_gpu_required = bool(
             getattr(config, "multi_gpu_required", False) or getattr(benchmark, "multi_gpu_required", False)
         )
@@ -2594,40 +2600,54 @@ class BenchmarkHarness:
             if getattr(benchmark, "device").type != "cuda":
                 return
         required, exact = self._resolve_world_size_requirement(benchmark, config)
+        minimum_visible_gpus = getattr(config, "minimum_visible_gpus", None)
+        if minimum_visible_gpus is not None and (
+            isinstance(minimum_visible_gpus, bool)
+            or not isinstance(minimum_visible_gpus, int)
+            or minimum_visible_gpus < 1
+        ):
+            raise ValueError("minimum_visible_gpus must be a positive integer")
         if getattr(config, "single_gpu", False) and required != 1:
             raise RuntimeError(
                 f"single_gpu=True conflicts with required_world_size={required}. "
                 "Unset --single-gpu or adjust required_world_size."
+            )
+        if getattr(config, "single_gpu", False) and minimum_visible_gpus is not None and minimum_visible_gpus > 1:
+            raise RuntimeError(
+                f"single_gpu=True conflicts with minimum_visible_gpus={minimum_visible_gpus}."
             )
 
         visible = self._visible_gpu_count()
         effective_visible = visible
         if getattr(config, "single_gpu", False) and getattr(config, "use_subprocess", False):
             effective_visible = 1
-
-        world_size_hint = self._world_size_hint(config)
-        if exact:
-            if effective_visible and effective_visible != required:
+        if minimum_visible_gpus is not None:
+            if effective_visible < minimum_visible_gpus:
+                raise RuntimeError(
+                    f"SKIPPED: Requires at least {minimum_visible_gpus} visible GPUs, found {effective_visible}."
+                )
+        elif effective_visible:
+            if exact and effective_visible != required:
                 raise RuntimeError(
                     f"World size mismatch: requires exactly {required} visible GPU(s), "
                     f"found {effective_visible}. Set CUDA_VISIBLE_DEVICES accordingly."
                 )
-            if world_size_hint and world_size_hint != required:
-                raise RuntimeError(
-                    f"World size mismatch: requires exactly {required} rank(s), "
-                    f"configured world_size={world_size_hint}."
-                )
-        else:
-            if effective_visible and effective_visible < required:
+            if not exact and effective_visible < required:
                 raise RuntimeError(
                     f"World size mismatch: requires >= {required} visible GPU(s), "
                     f"found {effective_visible}. Set CUDA_VISIBLE_DEVICES accordingly."
                 )
-            if world_size_hint and world_size_hint < required:
-                raise RuntimeError(
-                    f"World size mismatch: requires >= {required} rank(s), "
-                    f"configured world_size={world_size_hint}."
-                )
+        world_size_hint = self._world_size_hint(config)
+        if exact and world_size_hint and world_size_hint != required:
+            raise RuntimeError(
+                f"World size mismatch: requires exactly {required} rank(s), "
+                f"configured world_size={world_size_hint}."
+            )
+        if not exact and world_size_hint and world_size_hint < required:
+            raise RuntimeError(
+                f"World size mismatch: requires >= {required} rank(s), "
+                f"configured world_size={world_size_hint}."
+            )
 
     def _annotate_launch_metadata(
         self,
@@ -2867,7 +2887,10 @@ class BenchmarkHarness:
 
         world_size_hint = self._world_size_hint(config)
         multi_gpu_required = bool(spec.multi_gpu_required or getattr(config, "multi_gpu_required", False))
-        if multi_gpu_required and (world_size_hint is not None and world_size_hint < 2):
+        if (
+            multi_gpu_required and getattr(config, "minimum_visible_gpus", None) is None
+            and world_size_hint is not None and world_size_hint < 2
+        ):
             message = "SKIPPED: Multi-GPU benchmark requires nproc_per_node>=2."
             errors.append(message)
             raise RuntimeError(message)

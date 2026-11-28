@@ -60,6 +60,7 @@ class TorchrunScriptBenchmark(BaseBenchmark):
         config_arg_map: dict[str, str] | None = None,
         multi_gpu_required: bool = True,
         default_nproc_per_node: int | None = None,
+        minimum_visible_gpus: int | None = None,
         default_iterations: int | None = None,
         measurement_timeout_seconds: int | None = None,
         env: dict[str, str] | None = None,
@@ -72,6 +73,7 @@ class TorchrunScriptBenchmark(BaseBenchmark):
         self._config_arg_map = config_arg_map or {}
         self._multi_gpu_required = multi_gpu_required
         self._default_nproc_per_node = default_nproc_per_node
+        self._minimum_visible_gpus = minimum_visible_gpus
         self._default_iterations = default_iterations
         self._measurement_timeout_seconds = measurement_timeout_seconds
         self._env = dict(env) if env else {}
@@ -169,7 +171,7 @@ class TorchrunScriptBenchmark(BaseBenchmark):
             requested = torch.cuda.device_count()
         else:
             requested = int(self._default_nproc_per_node)
-        if self._multi_gpu_required and requested < 2:
+        if self._multi_gpu_required and self._minimum_visible_gpus is None and requested < 2:
             raise RuntimeError("multi_gpu_required benchmarks need >=2 GPUs")
         if torch.cuda.is_available():
             available = torch.cuda.device_count()
@@ -184,7 +186,10 @@ class TorchrunScriptBenchmark(BaseBenchmark):
             launch_via=LaunchVia.TORCHRUN,
             multi_gpu_required=self._multi_gpu_required,
             nproc_per_node=self._resolve_nproc_per_node(),
+            minimum_visible_gpus=self._minimum_visible_gpus,
         )
+        if self._minimum_visible_gpus is not None:
+            cfg.required_world_size = cfg.nproc_per_node
         if self._default_iterations is not None:
             cfg.iterations = int(self._default_iterations)
         if self._measurement_timeout_seconds is not None:
@@ -219,7 +224,9 @@ class TorchrunScriptBenchmark(BaseBenchmark):
         nproc = 1 if nproc is None else int(nproc)
         if nproc <= 0:
             raise RuntimeError("Training child-result verification requires nproc_per_node >= 1")
-        if self._multi_gpu_required and nproc < 2:
+        if self._minimum_visible_gpus is not None and nproc != self._resolve_nproc_per_node():
+            raise RuntimeError("Training child rank count differs from the declared launch")
+        if self._multi_gpu_required and self._minimum_visible_gpus is None and nproc < 2:
             raise RuntimeError(
                 "SKIPPED: Training child-result multi-GPU verification requires >=2 ranks"
             )

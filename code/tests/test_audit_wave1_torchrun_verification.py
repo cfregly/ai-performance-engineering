@@ -94,6 +94,38 @@ def linear_child_contract(world_size=1):
     )
 
 
+def test_torchrun_rank_count_and_visible_gpu_requirement_are_independent(tmp_path, monkeypatch):
+    benchmark = TorchrunScriptBenchmark(
+        script_path=tmp_path / "training.py",
+        multi_gpu_required=True,
+        default_nproc_per_node=1,
+        minimum_visible_gpus=2,
+        child_result_contract=linear_child_contract(),
+    )
+    config = benchmark.get_config()
+    harness = BenchmarkHarness(config=config)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
+    assert config.minimum_visible_gpus == 2
+    assert config.required_world_size == config.nproc_per_node == 1
+    harness._enforce_world_size_requirement(benchmark, config)
+
+    config.nproc_per_node = 2
+    with pytest.raises(RuntimeError, match="requires exactly 1 rank"):
+        harness._enforce_world_size_requirement(benchmark, config)
+    with pytest.raises(RuntimeError, match="rank count differs from the declared launch"):
+        benchmark.get_torchrun_spec(config)
+    config.nproc_per_node = 1
+
+    config.single_gpu = True
+    with pytest.raises(RuntimeError, match="conflicts with minimum_visible_gpus=2"):
+        harness._enforce_world_size_requirement(benchmark, config)
+    config.single_gpu = False
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    with pytest.raises(RuntimeError, match="Requires at least 2 visible GPUs"):
+        harness._enforce_world_size_requirement(benchmark, config)
+
+
 @pytest.mark.parametrize(
     "method",
     [
@@ -126,9 +158,9 @@ def test_generic_training_verification_is_unsupported(tmp_path, method, stale_pa
     assert benchmark._verification_payload is None
 
 
-@pytest.mark.parametrize("world_size", [1, 2])
+@pytest.mark.parametrize("world_size, minimum_visible_gpus", [(1, None), (2, None), (1, 2)])
 def test_opted_in_training_child_result_runs_real_torchrun_and_exposes_full_outputs(
-    tmp_path, world_size
+    tmp_path, monkeypatch, world_size, minimum_visible_gpus
 ):
     target = tmp_path / "verified_training_child.py"
     target.write_text(
@@ -157,8 +189,9 @@ def test_opted_in_training_child_result_runs_real_torchrun_and_exposes_full_outp
     )
     benchmark = TorchrunScriptBenchmark(
         script_path=target,
-        multi_gpu_required=False,
+        multi_gpu_required=minimum_visible_gpus is not None,
         default_nproc_per_node=world_size,
+        minimum_visible_gpus=minimum_visible_gpus,
         child_result_contract=linear_child_contract(world_size),
         name="verified-linear-training-child",
     )
@@ -166,6 +199,12 @@ def test_opted_in_training_child_result_runs_real_torchrun_and_exposes_full_outp
     config.iterations = 3
     config.seed = 1042
     config.nproc_per_node = world_size
+    if minimum_visible_gpus is not None:
+        # The actual child runs on CPU here. This mask exercises launch routing.
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+        config.minimum_visible_gpus = minimum_visible_gpus
+        config.multi_gpu_required = True
+        config.required_world_size = world_size
     config.rdzv_backend = "static"
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))

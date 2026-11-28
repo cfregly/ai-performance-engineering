@@ -483,7 +483,7 @@ def _routing_declared_in(nodes: List[ast.AST]) -> _StaticBenchmarkRouting:
                             declares_multi = declares_multi or ast.literal_eval(value) is True
                         except (ValueError, TypeError):
                             pass
-                    elif target.id == "required_world_size":
+                    elif target.id in {"required_world_size", "minimum_visible_gpus"}:
                         count = _literal_positive_int(value)
                         if count is not None:
                             gpu_counts.append(count)
@@ -505,6 +505,7 @@ def _routing_declared_in(nodes: List[ast.AST]) -> _StaticBenchmarkRouting:
                         pass
                 elif keyword.arg in {
                     "required_world_size",
+                    "minimum_visible_gpus",
                     "nproc_per_node",
                     "default_nproc_per_node",
                 }:

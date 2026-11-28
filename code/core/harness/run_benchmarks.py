@@ -6157,7 +6157,10 @@ def _test_chapter_impl(
         )
         if getattr(merged, "use_subprocess", False):
             required, exact = _resolve_required_world_size(benchmark_obj, merged)
-            if exact and required == 1 and not _is_multi_gpu_benchmark(benchmark_obj):
+            if (
+                exact and required == 1 and merged.minimum_visible_gpus is None
+                and not _is_multi_gpu_benchmark(benchmark_obj)
+            ):
                 merged.single_gpu = True
                 merged.locked_fields = sorted(set(merged.locked_fields) | {"single_gpu"})
         logger.info("merged config launch_via=%s execution_mode=%s", merged.launch_via, merged.execution_mode)
