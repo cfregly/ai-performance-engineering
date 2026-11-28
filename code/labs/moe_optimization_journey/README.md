@@ -33,15 +33,14 @@ MoE optimization is often told as a narrative, not a benchmarked sequence. This 
 - separate padded/quantized route for a more production-like fast path
 - designed to attribute wins to concrete optimization steps
 
-## Historical Delta (not requalified by this audit)
-Historical results, preserved without recertifying their source/accuracy contracts, from `artifacts/runs/20260302_full_strict_chapter_lab_singlegpu_v2/`:
+## Historical Delta
+The earlier `moe` and shared-level variant results are retired. The shared benchmark now verifies the measured input IDs, model weights, and full logits from the BF16 model. A current speedup requires fresh measurements on the corresponding hardware profile.
+
+The separate `moe_pad_quant` pair has a historical result from `artifacts/runs/20260302_full_strict_chapter_lab_singlegpu_v2/`. Its performance has yet to be requalified.
 
 | Target | Baseline | Optimized | Measured delta |
 | --- | ---: | ---: | ---: |
-| `moe` | `41.938 ms` | `1.217 ms` | `34.47x` |
 | `moe_pad_quant` | `4.681 ms` | `1.790 ms` | `2.62x` |
-
-These records do not establish that legacy wrappers named FP8, streams, or expert parallelism executed those techniques. Fresh correctness and profiler evidence is required before attributing or repeating these speedup claims.
 
 ## Profiler Evidence
 ```bash

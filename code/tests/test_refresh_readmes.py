@@ -264,6 +264,7 @@ def test_superseded_results_are_not_published_in_generated_readmes() -> None:
             "| `kv_transfer` | `1.224 ms` | `1.085 ms` | `1.13x` |",
             "| `kv_transfer_graphs` | `1.224 ms` | `0.315 ms` | `3.88x` |",
         ),
+        "labs/moe_optimization_journey": ("| `moe` | `41.938 ms` | `1.217 ms` | `34.47x` |",),
         "labs/parameterized_cuda_graphs": ("9.74x",),
     }
     for slug, rows in retired_rows.items():
@@ -279,10 +280,14 @@ def test_superseded_results_are_not_published_in_generated_readmes() -> None:
         "ch11": "the earlier native `warp_specialized_multistream` and `warp_specialized_two_pipelines_driver` expectations are retired",
         "ch18": "the earlier `vllm_decode_graphs` expectations are retired",
         "ch19": "The earlier `kv_prefetch_overlap_cuda` expectations are retired",
+        "labs/moe_optimization_journey": "The earlier `moe` and shared-level variant results are retired",
         "labs/parameterized_cuda_graphs": "requires every configured slot to execute during timing",
     }
     for slug, status_note in status_notes.items():
         assert status_note in _format_markdown(ENTRIES[slug])
+
+    moe_journey = _format_markdown(ENTRIES["labs/moe_optimization_journey"])
+    assert "| `moe_pad_quant` | `4.681 ms` | `1.790 ms` | `2.62x` |" in moe_journey
 
 
 def test_changed_workload_expectations_are_retired_across_hardware_profiles() -> None:
@@ -315,6 +320,11 @@ def test_changed_workload_expectations_are_retired_across_hardware_profiles() ->
         "labs/block_scaling": {"block_scaling"},
         "labs/flashattention4": {"best_available_attention", "best_available_attention_dense", "flashattention4", "flashattention4_alibi"},
         "labs/moe_cuda": {"kv_transfer", "kv_transfer_graphs"},
+        "labs/moe_optimization_journey": {
+            "moe", "moe_batched", "moe_bmm_fusion", "moe_compiled", "moe_cuda_graphs", "moe_expert_parallel",
+            "moe_fp8", "moe_fused", "moe_grouped", "moe_memefficient", "moe_parallel", "moe_permuted",
+            "moe_sorted", "moe_streams", "moe_triton",
+        },
     }
     for chapter, keys in retired_keys.items():
         expectation_paths = sorted((REPO_ROOT / chapter).glob("expectations_*.json"))
@@ -323,6 +333,12 @@ def test_changed_workload_expectations_are_retired_across_hardware_profiles() ->
             examples = json.loads(path.read_text(encoding="utf-8"))["examples"]
             stale = keys.intersection(examples)
             assert not stale, f"{path.relative_to(REPO_ROOT)} retains {sorted(stale)}"
+
+    moe_journey = REPO_ROOT / "labs/moe_optimization_journey"
+    for hardware in ("b200", "4x_gb200"):
+        path = moe_journey / f"expectations_{hardware}.json"
+        examples = json.loads(path.read_text(encoding="utf-8"))["examples"]
+        assert examples["moe_pad_quant"]["metadata"]["best_optimization_file"] == "optimized_moe_pad_quant.py"
 
 
 def test_concept_and_recompilation_guidance_survives_regeneration() -> None:
