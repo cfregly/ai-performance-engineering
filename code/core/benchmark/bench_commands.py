@@ -4584,25 +4584,27 @@ if TYPER_AVAILABLE:
         output: Optional[Path] = Option(None, "--output", "-o", help="Output file path"),
     ):
         """Export benchmark results to csv/markdown/json."""
-        from core.profile_artifacts import newer_benchmark_result_label
+        from core.profile_artifacts import benchmark_export_rows, newer_benchmark_result_label
 
         analyzer = _get_analyzer(data_file)
         data = analyzer._load_data()  # type: ignore[attr-defined]  # lightweight export
         fmt = format.lower()
         out_path = output or Path(f"export.{fmt}")
-        benchmarks = data.get("benchmarks", [])
 
         if fmt == "json":
             out_path.write_text(json.dumps(data, indent=2))
         elif fmt == "markdown":
-            lines = ["| Benchmark | Speedup | Baseline (ms) | Type | Newer Result |", "|---|---|---|---|---|"]
-            for b in benchmarks:
+            lines = [
+                "| Benchmark | Speedup | Baseline (ms) | Type | Newer Result | Evidence Scope |",
+                "|---|---|---|---|---|---|",
+            ]
+            for scope, b in benchmark_export_rows(data):
                 baseline = b.get("baseline_time_ms")
                 baseline_label = f"{baseline:.3f}" if baseline is not None else "n/a"
                 newer = newer_benchmark_result_label(b).replace("|", r"\|").replace("\n", " ")
                 lines.append(
                     f"| {b.get('chapter')}:{b.get('name')} | {b.get('speedup', 0):.2f}x | "
-                    f"{baseline_label} | {b.get('type', 'python')} | {newer} |"
+                    f"{baseline_label} | {b.get('type', 'python')} | {newer} | {scope} |"
                 )
             out_path.write_text("\n".join(lines))
         elif fmt == "csv":
@@ -4610,8 +4612,8 @@ if TYPER_AVAILABLE:
 
             with out_path.open("w", newline="") as f:
                 writer = csv.writer(f)
-                writer.writerow(["benchmark", "speedup", "baseline_ms", "type", "newer_result"])
-                for b in benchmarks:
+                writer.writerow(["benchmark", "speedup", "baseline_ms", "type", "newer_result", "evidence_scope"])
+                for scope, b in benchmark_export_rows(data):
                     baseline = b.get("baseline_time_ms")
                     writer.writerow(
                         [
@@ -4620,6 +4622,7 @@ if TYPER_AVAILABLE:
                             f"{baseline:.3f}" if baseline is not None else "",
                             b.get("type", "python"),
                             newer_benchmark_result_label(b),
+                            scope,
                         ]
                     )
         else:

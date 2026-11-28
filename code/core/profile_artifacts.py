@@ -57,22 +57,34 @@ def newer_benchmark_result_label(row: Dict[str, Any]) -> str:
     return f"{newer['status']} ({source})" if source else str(newer["status"])
 
 
+def benchmark_export_rows(data: Dict[str, Any]) -> List[Tuple[str, Dict[str, Any]]]:
+    """Label retained measurements for display, including older export layouts."""
+    current = []
+    historical = []
+    for row in data.get("benchmarks", []):
+        if row.get("newer_diagnostic"):
+            historical.append(("historical", row))
+        else:
+            current.append(("current", row))
+    historical.extend(("historical", row) for row in data.get("superseded_benchmarks", []))
+    return current + historical
+
+
 def export_benchmarks_csv(data: Dict[str, Any]) -> str:
     """Export benchmark results to CSV format."""
-    benchmarks = data.get("benchmarks", [])
-
     lines = [
-        "Benchmark,Baseline Time (ms),Optimized Time (ms),Speedup,Chapter/Lab,Status,Pair Role,Chapter Alignment,Story Note,Newer Result"
+        "Benchmark,Baseline Time (ms),Optimized Time (ms),Speedup,Chapter/Lab,Status,"
+        "Pair Role,Chapter Alignment,Story Note,Newer Result,Evidence Scope"
     ]
 
-    for b in benchmarks:
+    for scope, b in benchmark_export_rows(data):
         name = b.get("name", "Unknown")
         baseline = _csv_time(b.get("baseline_time_ms"))
         optimized = _csv_time(b.get("optimized_time_ms"))
         speedup = b.get("speedup", 1.0)
         chapter = b.get("chapter", "")
         newer = newer_benchmark_result_label(b).replace('"', '""')
-        if newer:
+        if scope == "historical":
             status = "Earlier qualified result"
         else:
             status = "✓ Optimized" if speedup > 1.1 else "⚠ Needs Work"
@@ -82,7 +94,7 @@ def export_benchmarks_csv(data: Dict[str, Any]) -> str:
 
         lines.append(
             f'"{name}",{baseline},{optimized},{speedup:.2f},"{chapter}","{status}",'
-            f'"{pair_role}","{chapter_alignment}","{story_note}","{newer}"'
+            f'"{pair_role}","{chapter_alignment}","{story_note}","{newer}","{scope}"'
         )
 
     return "\n".join(lines)
@@ -90,15 +102,13 @@ def export_benchmarks_csv(data: Dict[str, Any]) -> str:
 
 def export_detailed_csv(data: Dict[str, Any]) -> str:
     """Export detailed benchmark results including all metrics."""
-    benchmarks = data.get("benchmarks", [])
-
     lines = [
         "Benchmark,Chapter,Baseline Time (ms),Optimized Time (ms),Speedup,"
         "Baseline Memory (MB),Optimized Memory (MB),Memory Reduction (%),"
-        "Techniques Applied,LLM Patches,Patch Success Rate,Pair Role,Chapter Alignment,Story Note,Newer Result"
+        "Techniques Applied,LLM Patches,Patch Success Rate,Pair Role,Chapter Alignment,Story Note,Newer Result,Evidence Scope"
     ]
 
-    for b in benchmarks:
+    for scope, b in benchmark_export_rows(data):
         name = b.get("name", "Unknown")
         chapter = b.get("chapter", "")
         baseline = _csv_time(b.get("baseline_time_ms"))
@@ -121,7 +131,8 @@ def export_detailed_csv(data: Dict[str, Any]) -> str:
         lines.append(
             f'"{name}","{chapter}",{baseline},{optimized},{speedup:.2f},'
             f"{baseline_mem:.2f},{optimized_mem:.2f},{mem_reduction:.1f},"
-            f'"{techniques_str}",{llm_patches},{patch_success:.0f},"{pair_role}","{chapter_alignment}","{story_note}","{newer}"'
+            f'"{techniques_str}",{llm_patches},{patch_success:.0f},"{pair_role}","{chapter_alignment}",'
+            f'"{story_note}","{newer}","{scope}"'
         )
 
     return "\n".join(lines)

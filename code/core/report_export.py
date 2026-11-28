@@ -8,7 +8,33 @@ from datetime import datetime
 from html import escape
 from typing import Any, Dict
 
-from core.profile_artifacts import newer_benchmark_result_label
+from core.profile_artifacts import benchmark_export_rows, newer_benchmark_result_label
+
+
+def _benchmark_table(title: str, rows: list[dict[str, Any]], *, historical: bool = False) -> list[str]:
+    parts = [
+        f"<div class='card'><h2>{title}</h2><table><thead><tr>"
+        "<th>Benchmark</th><th>Baseline</th><th>Optimized</th><th>Speedup</th></tr></thead><tbody>"
+    ]
+    for row in rows:
+        speedup = row.get("speedup", 1.0)
+        badge = "success" if speedup >= 1.5 else "warning" if speedup >= 1.1 else "danger"
+        baseline = row.get("baseline_time_ms")
+        optimized = row.get("optimized_time_ms")
+        baseline_label = f"{baseline:.2f} ms" if baseline is not None else "n/a"
+        optimized_label = f"{optimized:.2f} ms" if optimized is not None else "n/a"
+        name = escape(str(row.get("name", "Unknown"))[:40])
+        if historical:
+            badge = "warning"
+            newer = newer_benchmark_result_label(row)
+            if newer:
+                name += f"<br><small>Newer result: {escape(newer)}</small>"
+        parts.append(
+            f"<tr><td>{name}</td><td>{baseline_label}</td>"
+            f"<td>{optimized_label}</td><td><span class='badge badge-{badge}'>{speedup:.2f}x</span></td></tr>"
+        )
+    parts.append("</tbody></table></div>")
+    return parts
 
 
 def generate_html_report(
@@ -20,13 +46,18 @@ def generate_html_report(
     efficiency: Dict[str, Any],
 ) -> str:
     """Generate a lightweight HTML report summarizing performance data."""
-    gpu_name = hw_caps.get("gpu", {}).get("name", "Unknown GPU")
+    gpu_name = escape(str(hw_caps.get("gpu", {}).get("name") or ""))
+    device_label = f"{gpu_name} | " if gpu_name else ""
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+    rows = benchmark_export_rows(benchmarks)
+    current = [row for scope, row in rows if scope == "current"]
+    historical = [row for scope, row in rows if scope == "historical"]
+    title = f"GPU Performance Report - {gpu_name}" if gpu_name else "GPU Performance Report"
 
     html_parts = [
         "<!DOCTYPE html>",
         "<html lang='en'><head><meta charset='UTF-8'><meta name='viewport' content='width=device-width, initial-scale=1.0'>",
-        f"<title>GPU Performance Report - {gpu_name}</title>",
+        f"<title>{title}</title>",
         "<style>",
         ":root{--bg:#0f0f14;--card:#1a1a24;--text:#fff;--muted:#a0a0b0;--success:#22c55e;--warn:#f59e0b;--danger:#ef4444;--primary:#8854d0;}",
         "*{margin:0;padding:0;box-sizing:border-box;} body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:var(--bg);color:var(--text);padding:2rem;line-height:1.6;}",
@@ -39,51 +70,53 @@ def generate_html_report(
         "</style></head><body><div class='container'>",
         "<div class='header'>",
         "<h1>🚀 GPU Performance Report</h1>",
-        f"<p class='subtitle'>{gpu_name} | Generated {timestamp}</p>",
+        f"<p class='subtitle'>{device_label}Generated {timestamp}</p>",
         "</div>",
         "<div class='grid'>",
-        f"<div class='card'><div class='stat'>{score.get('score',0)}/100</div><div class='label'>Optimization Score</div></div>",
-        f"<div class='card'><div class='stat'>{len(benchmarks.get('benchmarks',[]))}</div><div class='label'>Benchmarks</div></div>",
-        f"<div class='card'><div class='stat'>{efficiency.get('overall',{}).get('avg_flops_efficiency',0):.0f}%</div><div class='label'>Avg FLOPS Efficiency</div></div>",
-        f"<div class='card'><div class='stat'>${cost.get('summary',{}).get('total_savings',0):.2f}</div><div class='label'>Cost Savings/M ops</div></div>",
-        "</div>",
-        "<div class='card'><h2>📊 Top Benchmarks</h2><table><thead><tr><th>Benchmark</th><th>Baseline</th><th>Optimized</th><th>Speedup</th></tr></thead><tbody>",
+        f"<div class='card'><div class='stat'>{len(current)}</div><div class='label'>Current Benchmarks</div></div>",
     ]
 
-    for b in benchmarks.get("benchmarks", [])[:10]:
-        speedup = b.get("speedup", 1.0)
-        badge = "success" if speedup >= 1.5 else "warning" if speedup >= 1.1 else "danger"
-        baseline = b.get("baseline_time_ms")
-        optimized = b.get("optimized_time_ms")
-        baseline_label = f"{baseline:.2f} ms" if baseline is not None else "n/a"
-        optimized_label = f"{optimized:.2f} ms" if optimized is not None else "n/a"
-        newer = newer_benchmark_result_label(b)
-        name = escape(str(b.get("name", "Unknown"))[:40])
-        if newer:
-            badge = "warning"
-            name += f"<br><small>Newer result: {escape(newer)}</small>"
+    if (optimization_score := score.get("score")) is not None:
         html_parts.append(
-            f"<tr><td>{name}</td><td>{baseline_label}</td>"
-            f"<td>{optimized_label}</td><td><span class='badge badge-{badge}'>{speedup:.2f}x</span></td></tr>"
+            f"<div class='card'><div class='stat'>{optimization_score}/100</div>"
+            "<div class='label'>Optimization Score</div></div>"
+        )
+    if (average_efficiency := efficiency.get("overall", {}).get("avg_flops_efficiency")) is not None:
+        html_parts.append(
+            f"<div class='card'><div class='stat'>{average_efficiency:.0f}%</div>"
+            "<div class='label'>Avg FLOPS Efficiency</div></div>"
+        )
+    if (savings := cost.get("summary", {}).get("total_savings")) is not None:
+        html_parts.append(
+            f"<div class='card'><div class='stat'>${savings:.2f}</div>"
+            "<div class='label'>Cost Savings/M ops</div></div>"
         )
 
-    html_parts.append("</tbody></table></div>")
-
-    html_parts.append("<div class='card'><h2>🚨 Detected Bottlenecks</h2>")
-    for bn in bottlenecks.get("bottlenecks", [])[:5]:
-        severity_class = "danger" if bn.get("severity") == "high" else "warning"
-        html_parts.append(
-            f"<div style='margin-bottom:.75rem;'><div style='display:flex;justify-content:space-between;align-items:center;margin-bottom:.35rem;'>"
-            f"<strong>{bn.get('type','').replace('_',' ').title()}</strong>"
-            f"<span class='badge badge-{severity_class}'>{bn.get('percentage',0):.1f}%</span></div>"
-            f"<p style='color:var(--muted);'>{bn.get('description','')}</p></div>"
-        )
     html_parts.append("</div>")
+    html_parts.extend(_benchmark_table("📊 Top Benchmarks", current[:10]))
+    if historical:
+        html_parts.extend(_benchmark_table("Historical Measurements", historical, historical=True))
 
-    html_parts.append(
-        f"<div class='footer'><p>Generated by GPU Performance Lab</p>"
-        f"<p style='margin-top:.5rem;'>Hardware: {gpu_name} | Architecture: {hw_caps.get('architecture','unknown')}</p></div>"
-    )
+    if findings := bottlenecks.get("bottlenecks", []):
+        html_parts.append("<div class='card'><h2>🚨 Detected Bottlenecks</h2>")
+        for bn in findings[:5]:
+            severity_class = "danger" if bn.get("severity") == "high" else "warning"
+            kind = escape(str(bn.get("type", "")).replace("_", " ").title())
+            description = escape(str(bn.get("description", "")))
+            html_parts.append(
+                "<div style='margin-bottom:.75rem;'><div style='display:flex;justify-content:space-between;"
+                "align-items:center;margin-bottom:.35rem;'>"
+                f"<strong>{kind}</strong>"
+                f"<span class='badge badge-{severity_class}'>{bn.get('percentage',0):.1f}%</span></div>"
+                f"<p style='color:var(--muted);'>{description}</p></div>"
+            )
+        html_parts.append("</div>")
+
+    html_parts.append("<div class='footer'><p>Generated by GPU Performance Lab</p>")
+    if gpu_name:
+        architecture = escape(str(hw_caps.get("architecture", "unknown")))
+        html_parts.append(f"<p style='margin-top:.5rem;'>Hardware: {gpu_name} | Architecture: {architecture}</p>")
+    html_parts.append("</div>")
 
     html_parts.append("</div></body></html>")
     return "\n".join(html_parts)

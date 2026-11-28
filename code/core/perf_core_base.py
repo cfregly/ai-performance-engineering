@@ -261,6 +261,17 @@ class PerformanceCoreBase:
         data = self.load_benchmark_data()
         return profile_artifacts.export_detailed_csv(data)
 
+    def generate_html_report(self) -> str:
+        """Export retained benchmark measurements and trace findings as HTML."""
+        from core.profile_insights import detect_bottlenecks
+        from core.report_export import generate_html_report
+
+        data = self.load_benchmark_data()
+        flame_data = self.get_flame_graph_data()
+        kernel_data = profile_artifacts.load_kernel_breakdown(flame_data)
+        bottlenecks = detect_bottlenecks(flame_data, kernel_data, None)
+        return generate_html_report(data, hw_caps={}, bottlenecks=bottlenecks, score={}, cost={}, efficiency={})
+
     # ------------------------------------------------------------------
     # Profiling artifact helpers
     # ------------------------------------------------------------------
