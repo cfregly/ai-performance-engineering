@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 from pathlib import Path
+from tempfile import TemporaryFile
 
 CODE_ROOT = Path(__file__).resolve().parents[1]
 REPOSITORY_ROOT = CODE_ROOT.parent.resolve()
@@ -365,6 +366,36 @@ def _pytorch_source_script() -> str:
     )
 
 
+def _run_pytorch_source_script(
+    script: str,
+    requirements: Path,
+    *,
+    architecture: str = "x86_64",
+    env: dict[str, str] | None = None,
+    check: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    # Feed Bash from a file so script input and diagnostic output cannot block each other.
+    with TemporaryFile(mode="w+t", encoding="utf-8") as source:
+        source.write(script)
+        source.seek(0)
+        return subprocess.run(
+            [
+                "/bin/bash",
+                "-s",
+                "--",
+                str(requirements),
+                str(CODE_ROOT / "vllm_no_deps.pin"),
+                architecture,
+                str(CODE_ROOT / "vllm_source_build.json"),
+            ],
+            stdin=source,
+            check=check,
+            capture_output=True,
+            env=env,
+            text=True,
+        )
+
+
 def _resolve_pytorch_sources(
     requirements: Path,
     *,
@@ -392,22 +423,7 @@ def _resolve_pytorch_sources(
     env.pop("PYTORCH_TORCH_FIND_LINKS", None)
     if find_links_override is not None:
         env["PYTORCH_TORCH_FIND_LINKS"] = find_links_override
-    result = subprocess.run(
-        [
-            "/bin/bash",
-            "-s",
-            "--",
-            str(requirements),
-            str(CODE_ROOT / "vllm_no_deps.pin"),
-            architecture,
-            str(CODE_ROOT / "vllm_source_build.json"),
-        ],
-        input=script,
-        check=True,
-        capture_output=True,
-        env=env,
-        text=True,
-    )
+    result = _run_pytorch_source_script(script, requirements, architecture=architecture, env=env)
     return dict(
         line.removeprefix("SOURCE:").split("=", 1)
         for line in result.stdout.splitlines()
@@ -458,20 +474,10 @@ def test_nightly_requirements_select_nightly_sources(tmp_path: Path) -> None:
 
 def test_missing_requirements_fails_before_source_selection(tmp_path: Path) -> None:
     missing = tmp_path / "missing-requirements.txt"
-    result = subprocess.run(
-        [
-            "/bin/bash",
-            "-s",
-            "--",
-            str(missing),
-            str(CODE_ROOT / "vllm_no_deps.pin"),
-            "x86_64",
-            str(CODE_ROOT / "vllm_source_build.json"),
-        ],
-        input=_pytorch_source_script(),
-        capture_output=True,
+    result = _run_pytorch_source_script(
+        _pytorch_source_script(),
+        missing,
         check=False,
-        text=True,
     )
     assert result.returncode != 0
     assert f"Required pin file is missing: {missing}" in result.stderr
@@ -491,20 +497,11 @@ def test_aarch64_missing_torchao_cuda_wheel_fails_with_source_build_guidance() -
     preflight = 'require_torchao_cuda_wheel_support "${HOST_ARCH}"'
     assert preflight in setup
     assert setup.index(preflight) < setup.index("pip_install --require-hashes")
-    result = subprocess.run(
-        [
-            "/bin/bash",
-            "-s",
-            "--",
-            str(CODE_ROOT / "requirements_latest.txt"),
-            str(CODE_ROOT / "vllm_no_deps.pin"),
-            "aarch64",
-            str(CODE_ROOT / "vllm_source_build.json"),
-        ],
-        input=_pytorch_source_script() + f"\n{preflight}\n",
-        capture_output=True,
+    result = _run_pytorch_source_script(
+        _pytorch_source_script() + f"\n{preflight}\n",
+        CODE_ROOT / "requirements_latest.txt",
+        architecture="aarch64",
         check=False,
-        text=True,
     )
     assert result.returncode != 0
     assert "No official aarch64 CUDA wheel" in result.stderr
