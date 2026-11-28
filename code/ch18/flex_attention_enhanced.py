@@ -160,37 +160,26 @@ class DynamicSlidingWindowAttention(nn.Module):
         super().__init__()
         self.num_heads = num_heads
         self.base_window = base_window
-        
-        # Compute window size per head
-        self.window_sizes = []
-        for h in range(num_heads):
-            if h < num_heads // 4:
-                w = base_window
-            elif h < num_heads // 2:
-                w = base_window * 2
-            elif h < 3 * num_heads // 4:
-                w = base_window * 4
-            else:
-                w = 999999  # Full attention
-            self.window_sizes.append(w)
-
-        self.register_buffer(
-            "window_sizes_tensor",
-            torch.tensor(self.window_sizes, dtype=torch.int32),
-            persistent=False,
-        )
 
         def _mask_fn(b, h, q_idx, kv_idx):
-            # Different window per head
-            window_sizes = self.window_sizes_tensor
-            if window_sizes.device != q_idx.device:
-                window_sizes = window_sizes.to(q_idx.device)
-            if isinstance(h, torch.Tensor):
-                idx = h.to(torch.long)
-                window_size = torch.take(window_sizes, idx)
-            else:
-                window_size = window_sizes[int(h)]
-            window = (q_idx - kv_idx).abs() <= window_size
+            distance = (q_idx - kv_idx).abs()
+            first_group_end = self.num_heads // 4
+            second_group_end = self.num_heads // 2
+            third_group_end = 3 * self.num_heads // 4
+            window = (
+                ((h < first_group_end) & (distance <= self.base_window))
+                | (
+                    (h >= first_group_end)
+                    & (h < second_group_end)
+                    & (distance <= self.base_window * 2)
+                )
+                | (
+                    (h >= second_group_end)
+                    & (h < third_group_end)
+                    & (distance <= self.base_window * 4)
+                )
+                | (h >= third_group_end)
+            )
             causal = q_idx >= kv_idx
             return causal & window
 

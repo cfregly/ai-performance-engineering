@@ -130,6 +130,9 @@ def test_benchmark_retains_timed_output_and_reports_distinct_work() -> None:
     assert "V.double()" in source
     assert "sdpa_kernel([SDPBackend.MATH])" in source
     assert "assert_low_precision_attention_accuracy(actual, reference)" in source
+    assert "torch.take(" not in source
+    assert "(h < first_group_end) & (distance <= self.base_window)" in source
+    assert "(h >= third_group_end)" in source
     assert "CUDA device {device_index}: {device_name}" in source
     assert "Latency ratios across rows are not same-work speedups." in source
     assert "Speedup vs baseline" not in source
