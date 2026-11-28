@@ -279,8 +279,8 @@ int main(int argc, char** argv) {
     
     const bool has_clusters = prop.major >= 9;
     if (!has_clusters) {
-        printf("\nSKIP: DSMEM requires SM 9.0+ (current: SM %d.%d)\n", prop.major, prop.minor);
-        return 0;  // Skip gracefully, no fallback
+        printf("\nSKIPPED: DSMEM requires SM 9.0+ (current: SM %d.%d)\n", prop.major, prop.minor);
+        return 3;
     }
     
     // Problem size
