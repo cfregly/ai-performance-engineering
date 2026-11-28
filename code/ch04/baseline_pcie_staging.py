@@ -12,9 +12,14 @@ from core.harness.benchmark_harness import (  # noqa: E402
     WorkloadMetadata,
 )
 from core.benchmark.verification_mixin import VerificationPayloadMixin
+from ch04.transfer_verification import CompleteTransferVerificationMixin
 
 
-class BaselinePcieStagingBenchmark(VerificationPayloadMixin, BaseBenchmark):
+class BaselinePcieStagingBenchmark(
+    CompleteTransferVerificationMixin,
+    VerificationPayloadMixin,
+    BaseBenchmark,
+):
     """Supplementary comparison pair: pageable, blocking host staging over PCIe."""
 
     story_metadata = {
@@ -66,27 +71,14 @@ class BaselinePcieStagingBenchmark(VerificationPayloadMixin, BaseBenchmark):
     def capture_verification_payload(self) -> None:
         if self.data_gpu0 is None or self.data_gpu1 is None:
             raise RuntimeError("setup() and benchmark_fn() must be called before capture_verification_payload()")
-        probe = self.data_gpu0[: 256 * 256].view(256, 256)
-        output = self.data_gpu1[: 256 * 256].view(256, 256)
-        self._set_verification_payload(
-            inputs={"src": probe},
-            output=output,
-            batch_size=int(probe.shape[0]),
-            parameter_count=0,
-            precision_flags={
-                "fp16": False,
-                "bf16": False,
-                "fp8": False,
-                "tf32": torch.backends.cuda.matmul.allow_tf32 if torch.cuda.is_available() else False,
-            },
-            output_tolerance=(0.0, 0.0),
-        )
+        self._capture_complete_transfers(((self.data_gpu0, self.data_gpu1),))
     
     def teardown(self) -> None:
         """Teardown: Clean up resources."""
         self.data_gpu0 = None
         self.data_gpu1 = None
         self.host_buffer = None
+        self._clear_complete_transfer_capture()
         torch.cuda.empty_cache()
     
     def get_config(self) -> BenchmarkConfig:
@@ -127,7 +119,7 @@ class BaselinePcieStagingBenchmark(VerificationPayloadMixin, BaseBenchmark):
         """Return workload signature for input verification."""
         return super().get_input_signature()
 
-    def get_verify_output(self) -> torch.Tensor:
+    def get_verify_output(self) -> dict[str, torch.Tensor]:
         """Return output tensor for verification comparison."""
         return super().get_verify_output()
     

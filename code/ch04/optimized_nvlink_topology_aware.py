@@ -7,13 +7,18 @@ from typing import Optional
 import torch
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig, WorkloadMetadata
 from core.benchmark.verification_mixin import VerificationPayloadMixin
+from ch04.transfer_verification import CompleteTransferVerificationMixin
 
 
 def _resolve_device_index(device: torch.device) -> int:
     return 0 if device.index is None else int(device.index)
 
 
-class OptimizedNvlinkTopologyAwareBenchmark(VerificationPayloadMixin, BaseBenchmark):
+class OptimizedNvlinkTopologyAwareBenchmark(
+    CompleteTransferVerificationMixin,
+    VerificationPayloadMixin,
+    BaseBenchmark,
+):
     """Single-GPU copy using a non-blocking path."""
 
     def __init__(self):
@@ -67,21 +72,7 @@ class OptimizedNvlinkTopologyAwareBenchmark(VerificationPayloadMixin, BaseBenchm
     def capture_verification_payload(self) -> None:
         if self.src is None or self.dst is None:
             raise RuntimeError("setup() and benchmark_fn() must be called before capture_verification_payload()")
-        probe = self.src[: 256 * 256].view(256, 256)
-        output = self.dst[: 256 * 256].view(256, 256)
-        self._set_verification_payload(
-            inputs={"src": probe},
-            output=output,
-            batch_size=int(probe.shape[0]),
-            parameter_count=0,
-            precision_flags={
-                "fp16": True,
-                "bf16": False,
-                "fp8": False,
-                "tf32": False,
-            },
-            output_tolerance=(0.0, 0.0),
-        )
+        self._capture_complete_transfers(((self.src, self.dst),))
 
     def teardown(self) -> None:
         self.src = None
@@ -91,6 +82,7 @@ class OptimizedNvlinkTopologyAwareBenchmark(VerificationPayloadMixin, BaseBenchm
         self._dst_chunks = []
         self._host_chunks = []
         self._chunk_groups = []
+        self._clear_complete_transfer_capture()
         torch.cuda.empty_cache()
 
     def get_config(self) -> BenchmarkConfig:
@@ -113,7 +105,7 @@ class OptimizedNvlinkTopologyAwareBenchmark(VerificationPayloadMixin, BaseBenchm
             return "Buffers not initialized"
         return None
 
-    def get_verify_output(self) -> torch.Tensor:
+    def get_verify_output(self) -> dict[str, torch.Tensor]:
         """Return output tensor for verification comparison."""
         return super().get_verify_output()
 

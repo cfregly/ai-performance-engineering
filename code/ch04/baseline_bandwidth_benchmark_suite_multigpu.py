@@ -8,6 +8,7 @@ from core.benchmark.cuda_event_timing import max_elapsed_ms
 from core.benchmark.gpu_requirements import require_min_gpus
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig
 from core.benchmark.verification_mixin import VerificationPayloadMixin
+from ch04.transfer_verification import CompleteTransferVerificationMixin
 
 import time
 from typing import Optional
@@ -49,7 +50,11 @@ def measure_peer_bandwidth(
     return gb_per_iter / elapsed
 
 
-class BandwidthSuiteMultiGPU(VerificationPayloadMixin, BaseBenchmark):
+class BandwidthSuiteMultiGPU(
+    CompleteTransferVerificationMixin,
+    VerificationPayloadMixin,
+    BaseBenchmark,
+):
     multi_gpu_required = True
 
     def __init__(self) -> None:
@@ -146,21 +151,7 @@ class BandwidthSuiteMultiGPU(VerificationPayloadMixin, BaseBenchmark):
         self.finalize_iteration_metrics()
         if not self.pairs:
             raise RuntimeError("setup() and benchmark_fn() must be called before capture_verification_payload()")
-        probe = self.pairs[0][0][: 256 * 256].view(256, 256)
-        output = self.pairs[0][1][: 256 * 256].view(256, 256)
-        self._set_verification_payload(
-            inputs={"src": probe},
-            output=output,
-            batch_size=int(probe.shape[0]),
-            parameter_count=0,
-            precision_flags={
-                "fp16": False,
-                "bf16": False,
-                "fp8": False,
-                "tf32": torch.backends.cuda.matmul.allow_tf32 if torch.cuda.is_available() else False,
-            },
-            output_tolerance=(0.0, 0.0),
-        )
+        self._capture_complete_transfers(self.pairs)
 
     def get_config(self) -> BenchmarkConfig:
         return BenchmarkConfig(
@@ -176,7 +167,7 @@ class BandwidthSuiteMultiGPU(VerificationPayloadMixin, BaseBenchmark):
         self.finalize_iteration_metrics()
         return {"p2p_bandwidth_gbps": float(self.last_bandwidth_gbps or 0.0)}
 
-    def get_verify_output(self) -> torch.Tensor:
+    def get_verify_output(self) -> dict[str, torch.Tensor]:
         """Return output tensor for verification comparison."""
         return super().get_verify_output()
 

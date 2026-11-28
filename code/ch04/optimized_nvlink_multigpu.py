@@ -9,9 +9,14 @@ from core.benchmark.gpu_requirements import require_min_gpus
 
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig, WorkloadMetadata
 from core.benchmark.verification_mixin import VerificationPayloadMixin
+from ch04.transfer_verification import CompleteTransferVerificationMixin
 
 
-class OptimizedNVLinkBenchmark(VerificationPayloadMixin, BaseBenchmark):
+class OptimizedNVLinkBenchmark(
+    CompleteTransferVerificationMixin,
+    VerificationPayloadMixin,
+    BaseBenchmark,
+):
     """Optimized: direct P2P copies with peer access enabled."""
 
     multi_gpu_required = True
@@ -84,21 +89,7 @@ class OptimizedNVLinkBenchmark(VerificationPayloadMixin, BaseBenchmark):
     def capture_verification_payload(self) -> None:
         if not self.src or not self.dst:
             raise RuntimeError("setup() and benchmark_fn() must be called before capture_verification_payload()")
-        probe = self.src[0][: 256 * 256].view(256, 256)
-        output = self.dst[0][: 256 * 256].view(256, 256)
-        self._set_verification_payload(
-            inputs={"src": probe},
-            output=output,
-            batch_size=int(probe.shape[0]),
-            parameter_count=0,
-            precision_flags={
-                "fp16": False,
-                "bf16": False,
-                "fp8": False,
-                "tf32": torch.backends.cuda.matmul.allow_tf32 if torch.cuda.is_available() else False,
-            },
-            output_tolerance=(0.0, 0.0),
-        )
+        self._capture_complete_transfers(tuple(zip(self.src, self.dst, strict=True)))
 
     def teardown(self) -> None:
         self.src = []
@@ -106,6 +97,7 @@ class OptimizedNVLinkBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.streams = []
         self._copy_groups = []
         self._wait_groups = []
+        self._clear_complete_transfer_capture()
         torch.cuda.empty_cache()
 
     def get_config(self) -> BenchmarkConfig:

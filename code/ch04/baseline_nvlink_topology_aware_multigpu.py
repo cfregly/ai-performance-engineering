@@ -12,9 +12,14 @@ import torch
 from core.benchmark.gpu_requirements import require_min_gpus
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig, WorkloadMetadata
 from core.benchmark.verification_mixin import VerificationPayloadMixin
+from ch04.transfer_verification import CompleteTransferVerificationMixin
 
 
-class BaselineNvlinkTopologyAwareBenchmark(VerificationPayloadMixin, BaseBenchmark):
+class BaselineNvlinkTopologyAwareBenchmark(
+    CompleteTransferVerificationMixin,
+    VerificationPayloadMixin,
+    BaseBenchmark,
+):
     """Naive host-staged copies that ignore NVLink topology."""
 
     multi_gpu_required = True
@@ -84,27 +89,14 @@ class BaselineNvlinkTopologyAwareBenchmark(VerificationPayloadMixin, BaseBenchma
     def capture_verification_payload(self) -> None:
         if not self.src or not self.dst:
             raise RuntimeError("setup() and benchmark_fn() must be called before capture_verification_payload()")
-        probe = self.src[0][: 256 * 256].view(256, 256)
-        output = self.dst[0][: 256 * 256].view(256, 256)
-        self._set_verification_payload(
-            inputs={"src": probe},
-            output=output,
-            batch_size=int(probe.shape[0]),
-            parameter_count=0,
-            precision_flags={
-                "fp16": True,
-                "bf16": False,
-                "fp8": False,
-                "tf32": False,
-            },
-            output_tolerance=(0.0, 0.0),
-        )
+        self._capture_complete_transfers(tuple(zip(self.src, self.dst, strict=True)))
 
     def teardown(self) -> None:
         self.src = []
         self.dst = []
         self.host_buffers = []
         self._copy_groups = []
+        self._clear_complete_transfer_capture()
         torch.cuda.empty_cache()
 
     def get_config(self) -> BenchmarkConfig:
@@ -127,7 +119,7 @@ class BaselineNvlinkTopologyAwareBenchmark(VerificationPayloadMixin, BaseBenchma
             return "Buffers not initialized"
         return None
 
-    def get_verify_output(self) -> torch.Tensor:
+    def get_verify_output(self) -> dict[str, torch.Tensor]:
         return super().get_verify_output()
 
     def get_input_signature(self) -> dict:

@@ -223,12 +223,14 @@ class OptimizedGraceCoherentMemoryBenchmark(VerificationPayloadMixin, BaseBenchm
         self.bandwidth_gb_s: Optional[float] = None
         self.size_mb = size_mb
         self.output: Optional[torch.Tensor] = None
+        self._verify_input: Optional[torch.Tensor] = None
         self._verify_output_buffer: Optional[torch.Tensor] = None
 
     def setup(self) -> None:
         # Inputs use the RNG already seeded by the harness.
         self._impl.setup()
-        self._verify_output_buffer = torch.empty_like(self._impl.cpu_data[:1000])
+        self._verify_input = self._impl.cpu_data.detach().clone()
+        self._verify_output_buffer = torch.empty_like(self._impl.cpu_data)
         self.register_workload_metadata(
             requests_per_iteration=self._workload.requests_per_iteration,
             bytes_per_iteration=self._workload.bytes_per_iteration,
@@ -240,19 +242,21 @@ class OptimizedGraceCoherentMemoryBenchmark(VerificationPayloadMixin, BaseBenchm
         self.bandwidth_gb_s = self._workload.bytes_per_iteration / elapsed / 1e9
         self.output = None
 
+    def refresh_verification_inputs(self) -> None:
+        """Seed the live host buffer from the pre-sequence verification input."""
+        if self._verify_input is None:
+            raise RuntimeError("setup() must initialize the verification input")
+        self._impl.cpu_data.copy_(self._verify_input)
+
     def capture_verification_payload(self) -> None:
         # Compare the host buffer, which is where the baseline also leaves its result.
         if self.output is None:
-            if self._verify_output_buffer is None:
+            if self._verify_input is None or self._verify_output_buffer is None:
                 raise RuntimeError("setup() must be called before verification")
-            output_slice = self._impl.cpu_data[: self._verify_output_buffer.numel()].detach()
-            self._verify_output_buffer.copy_(output_slice)
+            self._verify_output_buffer.copy_(self._impl.cpu_data)
             self.output = self._verify_output_buffer
         self._set_verification_payload(
-            inputs={
-                "cpu_data": self._impl.cpu_data,
-                "gpu_data": self._impl.gpu_data,
-            },
+            inputs={"cpu_data": self._verify_input},
             output=self.output,
             batch_size=self._impl.cpu_data.shape[0],
             parameter_count=0,
@@ -270,6 +274,7 @@ class OptimizedGraceCoherentMemoryBenchmark(VerificationPayloadMixin, BaseBenchm
     def teardown(self) -> None:
         self._impl.cleanup()
         self.output = None
+        self._verify_input = None
         self._verify_output_buffer = None
         super().teardown()
 
