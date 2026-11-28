@@ -241,7 +241,7 @@ int main() {
         ltHandle, matmulDesc, layoutA, layoutB, layoutC, layoutC,
         preference, kRequestedAlgos, heuristicResults, &returnedResults);
     if (const int result = aisp::check_rank_zero_heuristic(heuristicStatus, returnedResults, heuristicResults[0],
-                                                         "per-channel NVFP4 GEMM"); result != 0) {
+                                                         "per-channel NVFP4 GEMM", /*algorithm_required=*/true); result != 0) {
         return result;
     }
 

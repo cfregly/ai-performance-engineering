@@ -35,6 +35,8 @@
 
 int main() {
     NVTX_RANGE("main");
+    int compute_major = 0;
+    CUDA_CHECK(cudaDeviceGetAttribute(&compute_major, cudaDevAttrComputeCapabilityMajor, 0));
     constexpr int M = 1024;
     constexpr int N = 1024;
     constexpr int K = 1024;
@@ -129,7 +131,7 @@ int main() {
         heuristics,
         &returnedResults);
     if (const int result = aisp::check_rank_zero_heuristic(heuristicStatus, returnedResults, heuristics[0],
-                                                         "FP32 batched GEMM"); result != 0) {
+                                                         "FP32 batched GEMM", compute_major >= 10); result != 0) {
         return result;
     }
     

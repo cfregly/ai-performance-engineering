@@ -47,6 +47,8 @@
 
 int main() {
     NVTX_RANGE("main");
+    int compute_major = 0;
+    CUDA_CHECK(cudaDeviceGetAttribute(&compute_major, cudaDevAttrComputeCapabilityMajor, 0));
     // Larger matrices for better tensor core utilization
     constexpr int M = 2048;
     constexpr int N = 2048;
@@ -155,7 +157,7 @@ int main() {
         heuristics,
         &returnedResults);
     if (const int result = aisp::check_rank_zero_heuristic(heuristicStatus, returnedResults, heuristics[0],
-                                                         "FP16 batched GEMM"); result != 0) {
+                                                         "FP16 batched GEMM", compute_major >= 10); result != 0) {
         return result;
     }
 

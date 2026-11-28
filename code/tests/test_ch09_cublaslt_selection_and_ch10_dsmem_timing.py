@@ -57,12 +57,15 @@ def test_cublaslt_heuristic_distinguishes_unavailable_results_from_errors(tmp_pa
             const auto ok = CUBLAS_STATUS_SUCCESS;
             const auto unavailable = CUBLAS_STATUS_NOT_SUPPORTED;
             const auto fault = CUBLAS_STATUS_INTERNAL_ERROR;
-            assert(check_rank_zero_heuristic(ok, 1, {ok}, "FP4") == 0);
-            assert(check_rank_zero_heuristic(ok, 0, {fault}, "FP4") == 3);
-            assert(check_rank_zero_heuristic(unavailable, 0, {ok}, "FP4") == 3);
-            assert(check_rank_zero_heuristic(ok, 1, {unavailable}, "FP4") == 3);
-            assert(check_rank_zero_heuristic(ok, 1, {fault}, "FP4") == 1);
-            assert(check_rank_zero_heuristic(fault, 0, {ok}, "FP4") == 1);
+            assert(check_rank_zero_heuristic(ok, 1, {ok}, "FP4", true) == 0);
+            assert(check_rank_zero_heuristic(ok, 0, {fault}, "FP4", false) == 3);
+            assert(check_rank_zero_heuristic(unavailable, 0, {ok}, "FP4", false) == 3);
+            assert(check_rank_zero_heuristic(ok, 1, {unavailable}, "FP4", false) == 3);
+            assert(check_rank_zero_heuristic(ok, 0, {fault}, "FP4", true) == 1);
+            assert(check_rank_zero_heuristic(unavailable, 0, {ok}, "FP4", true) == 1);
+            assert(check_rank_zero_heuristic(ok, 1, {unavailable}, "FP4", true) == 1);
+            assert(check_rank_zero_heuristic(ok, 1, {fault}, "FP4", true) == 1);
+            assert(check_rank_zero_heuristic(fault, 0, {ok}, "FP4", false) == 1);
         }
         """,
         encoding="utf-8",

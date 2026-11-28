@@ -44,6 +44,8 @@
 
 int main() {
     NVTX_RANGE("main");
+    int compute_major = 0;
+    CUDA_CHECK(cudaDeviceGetAttribute(&compute_major, cudaDevAttrComputeCapabilityMajor, 0));
     // Matrix dimensions - same as baseline for fair comparison
     constexpr int M = 4096;
     constexpr int N = 4096;
@@ -156,7 +158,7 @@ int main() {
     const auto heuristicStatus = cublasLtMatmulAlgoGetHeuristic(ltHandle, matmulDesc, layoutA, layoutB, layoutC, layoutC,
                                                    preference, kRequestedAlgos, heuristicResults, &returnedResults);
     if (const int result = aisp::check_rank_zero_heuristic(heuristicStatus, returnedResults, heuristicResults[0],
-                                                         "FP8 batched GEMM"); result != 0) {
+                                                         "FP8 batched GEMM", compute_major >= 10); result != 0) {
         return result;
     }
 
