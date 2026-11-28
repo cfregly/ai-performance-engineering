@@ -139,6 +139,8 @@ class GoldenOutput:
     seed: int
     tolerance: Optional["ToleranceSpec"] = None
     output_tolerances: Optional[OutputToleranceMap] = None
+    native_input_hashes: Optional[Dict[str, str]] = None
+    native_capture_receipt: Optional[Dict[str, Any]] = None
     
     def compute_checksum(self) -> str:
         """Compute checksum of outputs for integrity verification."""
@@ -201,6 +203,18 @@ class GoldenOutputCache:
                         f"Golden output cache entry '{name}' must be a torch.Tensor, got {type(value)}"
                     )
                 outputs[name] = value
+            native_input_hashes = data.get("native_input_hashes")
+            if native_input_hashes is not None and (
+                not isinstance(native_input_hashes, dict)
+                or not all(
+                    isinstance(name, str) and isinstance(digest, str)
+                    for name, digest in native_input_hashes.items()
+                )
+            ):
+                raise TypeError("Golden output cache native_input_hashes must be a string dictionary")
+            native_capture_receipt = data.get("native_capture_receipt")
+            if native_capture_receipt is not None and not isinstance(native_capture_receipt, dict):
+                raise TypeError("Golden output cache native_capture_receipt must be a dictionary")
             return GoldenOutput(
                 signature_hash=data["signature_hash"],
                 signature=data.get("signature"),
@@ -214,6 +228,8 @@ class GoldenOutputCache:
                     data.get("output_tolerances"),
                     source="golden output cache output_tolerances",
                 ),
+                native_input_hashes=native_input_hashes,
+                native_capture_receipt=native_capture_receipt,
             )
         except Exception:
             return None
@@ -237,6 +253,8 @@ class GoldenOutputCache:
             "cache_salt": self.cache_salt,
             "tolerance": self._dump_tolerance(golden.tolerance),
             "output_tolerances": output_tolerances_to_dict(golden.output_tolerances),
+            "native_input_hashes": golden.native_input_hashes,
+            "native_capture_receipt": golden.native_capture_receipt,
         }
         with open(path, "wb") as f:
             pickle.dump(data, f)
@@ -451,6 +469,104 @@ class VerifyRunner:
         self._last_baseline_cache_key: Optional[str] = None
         self._last_baseline_equivalence: Optional[SignatureEquivalenceSpec] = None
         self._last_evaluation_provenance: Optional[EvaluationProvenance] = None
+
+    def _extract_native_capture_identity(
+        self,
+        benchmark: Any,
+    ) -> tuple[Optional[Dict[str, str]], Optional[Dict[str, Any]]]:
+        """Validate measured-invocation custody for an opted-in native binary."""
+        capture_spec = getattr(benchmark, "capture_spec", None)
+        if capture_spec is None:
+            return None, None
+
+        getter = getattr(benchmark, "get_native_capture_receipt", None)
+        if not callable(getter):
+            raise RuntimeError("Opted-in native benchmark does not expose a capture receipt")
+        receipt = getter()
+        if not isinstance(receipt, dict):
+            raise RuntimeError("Opted-in native benchmark did not produce a capture receipt")
+        if receipt.get("protocol") != "fresh_perf_full_output_v1":
+            raise RuntimeError(f"Unsupported native capture protocol: {receipt.get('protocol')!r}")
+        if receipt.get("provenance") != "measured_invocation" or receipt.get("measured_invocation") is not True:
+            raise RuntimeError(
+                "Direct verification requires full native outputs from the measured invocation. "
+                f"Received provenance={receipt.get('provenance')!r}"
+            )
+        binary_digest = receipt.get("binary_sha256")
+        if (
+            not isinstance(binary_digest, str)
+            or len(binary_digest) != 64
+            or any(char not in "0123456789abcdef" for char in binary_digest)
+        ):
+            raise RuntimeError("Native capture receipt has an invalid performance-binary SHA-256")
+        reported_time_ms = receipt.get("reported_time_ms")
+        if (
+            isinstance(reported_time_ms, bool)
+            or not isinstance(reported_time_ms, (int, float))
+            or reported_time_ms <= 0
+        ):
+            raise RuntimeError("Native capture receipt has no positive measured invocation time")
+
+        tensor_records = receipt.get("tensors")
+        if not isinstance(tensor_records, list):
+            raise RuntimeError("Native capture receipt has no tensor records")
+        records_by_key: Dict[tuple[str, str], Dict[str, Any]] = {}
+        for record in tensor_records:
+            if not isinstance(record, dict):
+                raise RuntimeError("Native capture tensor record must be a dictionary")
+            role = record.get("role")
+            name = record.get("name")
+            if role not in {"input", "output"} or not isinstance(name, str):
+                raise RuntimeError(f"Invalid native capture tensor identity: {record!r}")
+            key = (role, name)
+            if key in records_by_key:
+                raise RuntimeError(f"Duplicate native capture tensor receipt: {key!r}")
+            records_by_key[key] = record
+
+        expected_records: Dict[tuple[str, str], Any] = {}
+        for role, specs in (("input", capture_spec.inputs), ("output", capture_spec.outputs)):
+            for tensor_spec in specs:
+                expected_records[(role, tensor_spec.name)] = tensor_spec
+        if set(records_by_key) != set(expected_records):
+            missing = sorted(set(expected_records) - set(records_by_key))
+            extra = sorted(set(records_by_key) - set(expected_records))
+            raise RuntimeError(
+                f"Native capture receipt tensor set mismatch: missing={missing}, extra={extra}"
+            )
+
+        input_hashes: Dict[str, str] = {}
+        role_bytes = {"input": 0, "output": 0}
+        for (role, name), tensor_spec in expected_records.items():
+            record = records_by_key[(role, name)]
+            expected_shape = [int(dim) for dim in tensor_spec.shape]
+            if record.get("dtype") != tensor_spec.dtype or record.get("shape") != expected_shape:
+                raise RuntimeError(f"Native capture receipt changed {role} tensor {name!r} metadata")
+            byte_count = record.get("bytes")
+            if byte_count != tensor_spec.byte_count:
+                raise RuntimeError(
+                    f"Native capture receipt changed {role} tensor {name!r} byte count: "
+                    f"{byte_count!r} != {tensor_spec.byte_count}"
+                )
+            digest = record.get("sha256")
+            if (
+                not isinstance(digest, str)
+                or len(digest) != 64
+                or any(char not in "0123456789abcdef" for char in digest)
+            ):
+                raise RuntimeError(f"Native capture receipt has an invalid hash for {role} tensor {name!r}")
+            role_bytes[role] += tensor_spec.byte_count
+            if role == "input":
+                input_hashes[name] = digest
+
+        if receipt.get("input_bytes") != role_bytes["input"]:
+            raise RuntimeError("Native capture receipt input byte total does not match tensor records")
+        if receipt.get("output_bytes") != role_bytes["output"]:
+            raise RuntimeError("Native capture receipt output byte total does not match tensor records")
+
+        # The receipt is JSON-compatible. Round-tripping gives the golden cache
+        # an immutable snapshot before later freshness checks rerun the benchmark.
+        receipt_snapshot = json.loads(json.dumps(receipt, sort_keys=True))
+        return input_hashes, receipt_snapshot
     
     def _extract_output(self, benchmark: Any) -> Dict[str, torch.Tensor]:
         """Extract output tensor from benchmark using ONLY get_verify_output().
@@ -1592,6 +1708,17 @@ class VerifyRunner:
                 config.seed,
                 capture_output_tolerance=True,
             )
+            try:
+                native_input_hashes, native_capture_receipt = self._extract_native_capture_identity(
+                    baseline
+                )
+            except RuntimeError as exc:
+                return VerifyResult(
+                    passed=False,
+                    reason=QuarantineReason.CUDA_VERIFY_FAILED.value,
+                    details={"error": str(exc)},
+                    timestamp=datetime.now(),
+                )
             if not getattr(baseline, "parameter_signature_only", False):
                 try:
                     self._validate_inputs_match_signature(signature, inputs)
@@ -1654,17 +1781,25 @@ class VerifyRunner:
                 seed=config.seed,
                 tolerance=baseline_tol,
                 output_tolerances=tolerance_snapshot.output_tolerances,
+                native_input_hashes=native_input_hashes,
+                native_capture_receipt=native_capture_receipt,
             )
             golden.checksum = golden.compute_checksum()
             self.cache.put(golden)
+
+            details: Optional[Dict[str, Any]] = None
+            if native_capture_receipt is not None:
+                details = {"native_capture": native_capture_receipt}
+            if self._last_evaluation_provenance is not None:
+                details = dict(details or {})
+                details["evaluation_provenance"] = self._last_evaluation_provenance.model_dump(mode="json")
 
             return VerifyResult.success(
                 signature_hash=sig_hash,
                 baseline_checksum=golden.checksum,
                 workload_delta=None,
                 seed_info=seed_info,
-                details={"evaluation_provenance": self._last_evaluation_provenance.model_dump(mode="json")}
-                if self._last_evaluation_provenance is not None else None,
+                details=details,
             )
 
         except Exception as e:
@@ -1724,6 +1859,17 @@ class VerifyRunner:
                 capture_output_tolerance=True,
             )
             evaluation_provenance = self._last_evaluation_provenance
+            try:
+                native_input_hashes, native_capture_receipt = self._extract_native_capture_identity(
+                    optimized
+                )
+            except RuntimeError as exc:
+                return VerifyResult(
+                    passed=False,
+                    reason=QuarantineReason.CUDA_VERIFY_FAILED.value,
+                    details={"error": str(exc)},
+                    timestamp=datetime.now(),
+                )
             if not getattr(optimized, "parameter_signature_only", False):
                 try:
                     self._validate_inputs_match_signature(signature, inputs)
@@ -1816,6 +1962,37 @@ class VerifyRunner:
                     reason=QuarantineReason.SIGNATURE_MISMATCH.value,
                     signature_hash=sig_hash,
                     details=details,
+                    timestamp=datetime.now(),
+                )
+
+            if (golden.native_input_hashes is None) != (native_input_hashes is None):
+                return VerifyResult(
+                    passed=False,
+                    reason=QuarantineReason.CUDA_VERIFY_FAILED.value,
+                    signature_hash=sig_hash,
+                    details={
+                        "error": (
+                            "Native full-output custody is missing from one arm. "
+                            "Re-run the opted-in baseline to replace any legacy golden output."
+                        ),
+                        "baseline_has_native_capture": golden.native_input_hashes is not None,
+                        "optimized_has_native_capture": native_input_hashes is not None,
+                    },
+                    timestamp=datetime.now(),
+                )
+            if (
+                native_input_hashes is not None
+                and golden.native_input_hashes != native_input_hashes
+            ):
+                return VerifyResult(
+                    passed=False,
+                    reason=QuarantineReason.SIGNATURE_MISMATCH.value,
+                    signature_hash=sig_hash,
+                    details={
+                        "error": "Native baseline and optimized input bytes do not match exactly",
+                        "baseline_native_input_hashes": golden.native_input_hashes,
+                        "optimized_native_input_hashes": native_input_hashes,
+                    },
                     timestamp=datetime.now(),
                 )
             
@@ -1959,6 +2136,13 @@ class VerifyRunner:
             if evaluation_provenance is not None:
                 details = dict(details or {})
                 details["evaluation_provenance"] = evaluation_provenance.model_dump(mode="json")
+            if native_capture_receipt is not None:
+                details = dict(details or {})
+                details["native_capture"] = {
+                    "baseline": golden.native_capture_receipt,
+                    "optimized": native_capture_receipt,
+                    "input_hashes_match": True,
+                }
 
             return VerifyResult.success(
                 signature_hash=sig_hash,

@@ -6,9 +6,10 @@ needed) and measures it by launching the executable from Python so the result
 can participate in the standardized harness / metrics pipeline.
 
 Verify Mode Support:
-    CUDA binaries can participate in verification by emitting checksums when
-    built with -DVERIFY=1. The harness parses "VERIFY_CHECKSUM: <float>" from
-    stdout and compares baseline vs optimized checksums.
+    Opted-in binaries emit complete inputs and outputs from the performance
+    executable after its device timing region. Direct verification captures
+    those tensors from the measured invocation. The older -DVERIFY=1 checksum
+    path remains available to benchmarks that have not migrated.
     
     Include cuda_verify.cuh in your CUDA code:
         #include "cuda_verify.cuh"
@@ -23,15 +24,16 @@ import re
 import subprocess
 import tempfile
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import Literal, Optional, Sequence
 
 import torch
 
 from core.benchmark.detect_sm import SM_MAP
 from core.benchmark.timing_parser import parse_kernel_time_ms
 from core.benchmark.tma_checks import require_tma_instructions
-from core.benchmark.verification import simple_signature
+from core.benchmark.verification import simple_signature, verification_input_seed
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.benchmark_harness import (
     BaseBenchmark,
@@ -40,7 +42,6 @@ from core.harness.benchmark_harness import (
     _terminate_process_group,
 )
 from core.harness.cuda_capabilities import pipeline_runtime_allowed
-
 
 # Default regex for parsing VERIFY_CHECKSUM from stdout
 VERIFY_CHECKSUM_REGEX = r"VERIFY_CHECKSUM:\s*([0-9.eE+-]+)"
@@ -63,6 +64,7 @@ def _run_subprocess_capture(
     *,
     cwd: Path,
     timeout: int,
+    env_overrides: Optional[dict[str, str]] = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run a subprocess while capturing stdout/stderr without pipe breakage.
 
@@ -76,6 +78,8 @@ def _run_subprocess_capture(
         env.setdefault("AISP_BENCHMARK_OWNER_RUN_ID", owner_run_id)
     if owner_pid:
         env.setdefault("AISP_BENCHMARK_OWNER_PID", owner_pid)
+    if env_overrides:
+        env.update(env_overrides)
     with tempfile.TemporaryFile() as stdout_file, tempfile.TemporaryFile() as stderr_file:
         process = subprocess.Popen(
             list(args),
@@ -147,12 +151,84 @@ class BinaryRunResult:
     raw_stderr: str
 
 
+_CAPTURE_DTYPES: dict[str, tuple[torch.dtype, int]] = {
+    "float16": (torch.float16, 2),
+    "float32": (torch.float32, 4),
+    "float64": (torch.float64, 8),
+    "bfloat16": (torch.bfloat16, 2),
+    "int8": (torch.int8, 1),
+    "uint8": (torch.uint8, 1),
+    "int16": (torch.int16, 2),
+    "int32": (torch.int32, 4),
+    "int64": (torch.int64, 8),
+}
+
+
+@dataclass(frozen=True)
+class NativeTensorCaptureSpec:
+    """Declare one complete tensor emitted by a native performance binary."""
+
+    name: str
+    dtype: str
+    shape: tuple[int, ...]
+
+    def __post_init__(self) -> None:
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", self.name):
+            raise ValueError(f"Invalid native capture tensor name: {self.name!r}")
+        if self.dtype not in _CAPTURE_DTYPES:
+            raise ValueError(
+                f"Unsupported native capture dtype {self.dtype!r}. "
+                f"Supported dtypes: {sorted(_CAPTURE_DTYPES)}"
+            )
+        if not self.shape or any(
+            isinstance(dim, bool) or not isinstance(dim, int) or dim <= 0
+            for dim in self.shape
+        ):
+            raise ValueError(f"Native capture shape must contain positive dimensions: {self.shape!r}")
+
+    @property
+    def torch_dtype(self) -> torch.dtype:
+        return _CAPTURE_DTYPES[self.dtype][0]
+
+    @property
+    def numel(self) -> int:
+        result = 1
+        for dim in self.shape:
+            result *= int(dim)
+        return result
+
+    @property
+    def byte_count(self) -> int:
+        return self.numel * _CAPTURE_DTYPES[self.dtype][1]
+
+
+@dataclass(frozen=True)
+class NativeCaptureSpec:
+    """Opt in to full-tensor capture from the native performance executable."""
+
+    inputs: tuple[NativeTensorCaptureSpec, ...]
+    outputs: tuple[NativeTensorCaptureSpec, ...]
+    protocol_version: int = 1
+
+    def __post_init__(self) -> None:
+        if self.protocol_version != 1:
+            raise ValueError("Only native capture protocol version 1 is supported")
+        if not self.inputs:
+            raise ValueError("Native capture requires at least one input tensor")
+        if not self.outputs:
+            raise ValueError("Native capture requires at least one output tensor")
+        names = [spec.name for spec in (*self.inputs, *self.outputs)]
+        if len(names) != len(set(names)):
+            raise ValueError(f"Native capture tensor names must be unique: {names!r}")
+
+
 class CudaBinaryBenchmark(VerificationPayloadMixin, BaseBenchmark):
     """Benchmark wrapper that builds and runs a CUDA executable.
     
-    Supports two build modes:
+    Supports two build modes and an opt-in runtime capture:
     - Perf mode (default): No -DVERIFY flag, optimized for timing
     - Verify mode: Built with -DVERIFY=1, emits checksums for verification
+    - Full capture: The perf binary writes declared tensors after device timing
     
     Attributes:
         verify_checksum_regex: Regex pattern for parsing VERIFY_CHECKSUM from stdout
@@ -184,6 +260,7 @@ class CudaBinaryBenchmark(VerificationPayloadMixin, BaseBenchmark):
         workload_params: Optional[dict] = None,
         time_regex: Optional[str] = None,
         verify_checksum_regex: Optional[str] = None,
+        capture_spec: Optional[NativeCaptureSpec] = None,
     ) -> None:
         super().__init__()
         self.chapter_dir = chapter_dir
@@ -198,6 +275,7 @@ class CudaBinaryBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.require_tma_instructions = require_tma_instructions
         self.use_reported_time = True
         self._workload_params = workload_params or {}
+        self.capture_spec = capture_spec
         
         # Verify mode support
         self.verify_checksum_regex = verify_checksum_regex or VERIFY_CHECKSUM_REGEX
@@ -209,6 +287,11 @@ class CudaBinaryBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.arch: Optional[str] = None
         self.exec_path: Optional[Path] = None
         self._last_result: Optional[BinaryRunResult] = None
+        self._capture_tempdir: Optional[tempfile.TemporaryDirectory[str]] = None
+        self._captured_inputs: Optional[dict[str, torch.Tensor]] = None
+        self._captured_outputs: Optional[dict[str, torch.Tensor]] = None
+        self._native_capture_receipt: Optional[dict[str, object]] = None
+        self._capture_direct_verification_invocation = False
     
     # ------------------------------------------------------------------ Helper API
     def _build_binary(self, verify_mode: bool = False, *, profile_mode: bool = False) -> Path:
@@ -369,16 +452,163 @@ class CudaBinaryBenchmark(VerificationPayloadMixin, BaseBenchmark):
             # If nm not available or times out, skip check
             return True, None
     
-    def _run_once(self) -> BinaryRunResult:
-        """Execute the compiled binary and parse its runtime."""
+    @staticmethod
+    def _sha256_file(path: Path) -> str:
+        digest = sha256()
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+
+    def _clear_native_capture(self) -> None:
+        self._captured_inputs = None
+        self._captured_outputs = None
+        self._native_capture_receipt = None
+        if getattr(self, "_capture_tempdir", None) is not None:
+            self._capture_tempdir.cleanup()
+            self._capture_tempdir = None
+
+    def _load_native_capture(
+        self,
+        *,
+        capture_dir: Path,
+        stdout: str,
+        provenance: Literal["measured_invocation", "fresh_replay"],
+        binary_sha256: str,
+        time_ms: float,
+    ) -> None:
+        capture_spec = self.capture_spec
+        if capture_spec is None:
+            raise RuntimeError("Native capture was requested without a capture_spec")
+
+        declared: dict[tuple[str, str], NativeTensorCaptureSpec] = {}
+        for role, specs in (("input", capture_spec.inputs), ("output", capture_spec.outputs)):
+            for spec in specs:
+                declared[(role, spec.name)] = spec
+
+        records: dict[tuple[str, str], dict[str, str]] = {}
+        for line in stdout.splitlines():
+            if not line.startswith("AISP_CAPTURE_V1 "):
+                continue
+            fields: dict[str, str] = {}
+            for token in line.split()[1:]:
+                if "=" not in token:
+                    raise RuntimeError(f"Malformed native capture record: {line!r}")
+                key, value = token.split("=", 1)
+                fields[key] = value
+            role = fields.get("role", "")
+            name = fields.get("name", "")
+            key = (role, name)
+            if role not in {"input", "output"} or not name:
+                raise RuntimeError(f"Malformed native capture role/name: {line!r}")
+            if key in records:
+                raise RuntimeError(f"Duplicate native capture record for {role} tensor {name!r}")
+            records[key] = fields
+
+        if set(records) != set(declared):
+            missing = sorted(set(declared) - set(records))
+            extra = sorted(set(records) - set(declared))
+            raise RuntimeError(
+                f"Native capture tensor set mismatch: missing={missing}, extra={extra}"
+            )
+
+        captured_inputs: dict[str, torch.Tensor] = {}
+        captured_outputs: dict[str, torch.Tensor] = {}
+        tensor_receipts: list[dict[str, object]] = []
+        for (role, name), spec in declared.items():
+            fields = records[(role, name)]
+            expected_shape = ",".join(str(int(dim)) for dim in spec.shape)
+            expected_file = f"{role}_{name}.bin"
+            expected_fields = {
+                "role": role,
+                "name": name,
+                "dtype": spec.dtype,
+                "shape": expected_shape,
+                "bytes": str(spec.byte_count),
+                "file": expected_file,
+                "phase": "post_timing",
+            }
+            for field_name, expected_value in expected_fields.items():
+                if fields.get(field_name) != expected_value:
+                    raise RuntimeError(
+                        f"Native capture {role} tensor {name!r} declared {field_name}="
+                        f"{fields.get(field_name)!r}, expected {expected_value!r}"
+                    )
+
+            tensor_path = capture_dir / expected_file
+            if not tensor_path.is_file():
+                raise RuntimeError(f"Native capture file is missing: {tensor_path}")
+            observed_bytes = tensor_path.stat().st_size
+            if observed_bytes != spec.byte_count:
+                raise RuntimeError(
+                    f"Native capture {role} tensor {name!r} has {observed_bytes} bytes, "
+                    f"expected {spec.byte_count}"
+                )
+            tensor_sha256 = self._sha256_file(tensor_path)
+            tensor = torch.from_file(
+                str(tensor_path),
+                shared=False,
+                size=spec.numel,
+                dtype=spec.torch_dtype,
+            ).clone().reshape(spec.shape)
+            destination = captured_inputs if role == "input" else captured_outputs
+            destination[name] = tensor
+            tensor_receipts.append(
+                {
+                    "role": role,
+                    "name": name,
+                    "dtype": spec.dtype,
+                    "shape": list(spec.shape),
+                    "bytes": observed_bytes,
+                    "sha256": tensor_sha256,
+                }
+            )
+
+        self._captured_inputs = captured_inputs
+        self._captured_outputs = captured_outputs
+        self._native_capture_receipt = {
+            "protocol": "fresh_perf_full_output_v1",
+            "protocol_version": capture_spec.protocol_version,
+            "provenance": provenance,
+            "measured_invocation": provenance == "measured_invocation",
+            "binary": str(self.exec_path),
+            "binary_sha256": binary_sha256,
+            "run_args": list(self.run_args),
+            "reported_time_ms": float(time_ms),
+            "input_bytes": sum(spec.byte_count for spec in capture_spec.inputs),
+            "output_bytes": sum(spec.byte_count for spec in capture_spec.outputs),
+            "tensors": tensor_receipts,
+        }
+
+    def _run_once(
+        self,
+        *,
+        capture_provenance: Optional[Literal["measured_invocation", "fresh_replay"]] = None,
+    ) -> BinaryRunResult:
+        """Execute the performance binary and parse its reported device time."""
         if self.exec_path is None:
             raise RuntimeError("Executable path not set (build step missing)")
-        
+
+        capture_dir: Optional[Path] = None
+        env_overrides: Optional[dict[str, str]] = None
+        binary_sha256_before: Optional[str] = None
+        if capture_provenance is not None:
+            if self.capture_spec is None:
+                raise RuntimeError("Native capture provenance requested without a capture_spec")
+            self._clear_native_capture()
+            self._capture_tempdir = tempfile.TemporaryDirectory(
+                prefix=f"aisp-{self.binary_name}-capture-"
+            )
+            capture_dir = Path(self._capture_tempdir.name)
+            env_overrides = {"AISP_CAPTURE_DIR": str(capture_dir)}
+            binary_sha256_before = self._sha256_file(self.exec_path)
+
         try:
             completed = _run_subprocess_capture(
                 [str(self.exec_path), *self.run_args],
                 cwd=self.chapter_dir,
                 timeout=self.timeout_seconds,
+                env_overrides=env_overrides,
             )
         except subprocess.TimeoutExpired:
             raise RuntimeError(f"Execution timeout: {self.exec_path.name} exceeded {self.timeout_seconds} seconds")
@@ -399,12 +629,34 @@ class CudaBinaryBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 f"Could not parse execution time from output of {self.exec_path.name}.\n"
                 f"stdout:\n{completed.stdout}"
             )
-        
+
+        if capture_provenance is not None:
+            if capture_dir is None or binary_sha256_before is None:
+                raise RuntimeError("Native capture directory or binary identity was not initialized")
+            binary_sha256_after = self._sha256_file(self.exec_path)
+            if binary_sha256_after != binary_sha256_before:
+                raise RuntimeError(
+                    "Native performance binary changed during capture: "
+                    f"before={binary_sha256_before}, after={binary_sha256_after}"
+                )
+            self._load_native_capture(
+                capture_dir=capture_dir,
+                stdout=completed.stdout,
+                provenance=capture_provenance,
+                binary_sha256=binary_sha256_before,
+                time_ms=time_ms,
+            )
+
         return BinaryRunResult(time_ms=time_ms, raw_stdout=completed.stdout, raw_stderr=completed.stderr)
     
     # ------------------------------------------------------------------ Benchmark API
     def setup(self) -> None:
         """Build the executable once before benchmarking."""
+        self._clear_native_capture()
+        self._capture_direct_verification_invocation = bool(
+            getattr(self, "capture_spec", None) is not None
+            and verification_input_seed.get() is not None
+        )
         if self.requires_pipeline_api:
             supported, reason = pipeline_runtime_allowed()
             if not supported:
@@ -413,19 +665,46 @@ class CudaBinaryBenchmark(VerificationPayloadMixin, BaseBenchmark):
     
     def benchmark_fn(self) -> None:
         """Launch the executable and record its runtime."""
-        self._last_result = self._run_once()
+        provenance = (
+            "measured_invocation"
+            if self._capture_direct_verification_invocation
+            else None
+        )
+        self._last_result = self._run_once(capture_provenance=provenance)
+
+    def capture_verification_payload(self) -> None:
+        """Capture native tensors without relabeling a replay as measured output."""
+        if (
+            getattr(self, "capture_spec", None) is None
+            or getattr(self, "_captured_outputs", None) is not None
+        ):
+            return
+        if self._last_result is None:
+            raise RuntimeError("benchmark_fn() must run before native output capture")
+        # The ordinary benchmark harness cannot currently signal its last measured
+        # subprocess invocation in advance. Preserve that limitation explicitly by
+        # labeling this same-binary capture as a fresh replay.
+        self._run_once(capture_provenance="fresh_replay")
     
     def teardown(self) -> None:
         """No runtime resources to release."""
-        pass
+        if getattr(self, "_capture_tempdir", None) is not None:
+            self._capture_tempdir.cleanup()
+            self._capture_tempdir = None
 
     def get_verify_inputs(self) -> dict[str, torch.Tensor]:
-        """Return a placeholder tensor for aliasing checks.
-
-        CUDA binaries do not expose runtime input tensors to the Python harness.
-        Verification uses checksum outputs emitted by the verify-mode binary.
-        """
+        """Return captured native inputs, or a legacy checksum placeholder."""
+        if getattr(self, "capture_spec", None) is not None:
+            if getattr(self, "_captured_inputs", None) is None:
+                raise RuntimeError("Native input tensors have not been captured")
+            return dict(self._captured_inputs)
         return {"placeholder": torch.zeros(1, dtype=torch.float32)}
+
+    def get_native_capture_receipt(self) -> Optional[dict[str, object]]:
+        """Return custody metadata for the most recent full-tensor capture."""
+        if getattr(self, "_native_capture_receipt", None) is None:
+            return None
+        return dict(self._native_capture_receipt)
     
     def get_config(self) -> BenchmarkConfig:
         """Configure harness to use CPU timers (subprocess measures wall time)."""
@@ -486,13 +765,11 @@ class CudaBinaryBenchmark(VerificationPayloadMixin, BaseBenchmark):
         )
     
     def get_output_tolerance(self) -> tuple[float, float]:
-        """Verification tolerance for checksum-based CUDA binaries.
+        """Verification tolerance for native CUDA outputs.
 
-        CUDA binaries typically emit a single checksum float when built with
-        `-DVERIFY=1`. For reduced-precision formats (FP8/FP4), small numeric
-        differences across implementations can accumulate into a noticeably
-        different checksum. Use dtype-aware tolerances to avoid false negatives
-        while still catching large correctness regressions.
+        Reduced-precision implementations can differ slightly while remaining
+        numerically valid. Use dtype-aware tolerances for complete captured
+        outputs and for older checksum-only benchmarks.
         """
         dtype = str(self._workload_params.get("dtype", "float32")).lower()
         if dtype in {"fp4", "nvfp4", "cuda_r_4f_e2m1"}:
@@ -512,20 +789,19 @@ class CudaBinaryBenchmark(VerificationPayloadMixin, BaseBenchmark):
             return (1e-3, 1e-3)
         return (1e-5, 1e-5)
     
-    def get_verify_output(self) -> "torch.Tensor":
-        """Return checksum tensor from last verify run.
-        
-        If verify binary hasn't been run, builds and runs it to get checksum.
-        Returns a tensor containing the checksum for comparison with optimized.
-        
-        Returns:
-            Tensor containing the checksum value
-        """
+    def get_verify_output(self) -> "torch.Tensor | dict[str, torch.Tensor]":
+        """Return complete captured outputs, or the legacy checksum tensor."""
         if self._last_result is None:
             raise RuntimeError(
                 "get_verify_output() requires benchmark_fn() to run before verification; "
                 "CUDA binaries emit checksums only when executed."
             )
+        if getattr(self, "capture_spec", None) is not None:
+            if getattr(self, "_captured_outputs", None) is None:
+                raise RuntimeError("Native output tensors have not been captured")
+            if len(self._captured_outputs) == 1:
+                return next(iter(self._captured_outputs.values()))
+            return dict(self._captured_outputs)
         if self._verify_checksum is None:
             try:
                 self.run_verify()
