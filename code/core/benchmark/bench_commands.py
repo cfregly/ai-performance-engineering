@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import shlex
 import signal
@@ -52,6 +53,7 @@ from core.analysis.performance_analyzer import (
     load_benchmark_data as load_benchmark_results,
 )
 from core.plugins.loader import load_plugin_apps
+from core.utils.python_entrypoints import load_module_from_path
 from core.utils.warning_filters import (
     suppress_known_cuda_capability_warnings,
     warn_optional_component_unavailable,
@@ -2729,8 +2731,6 @@ if TYPER_AVAILABLE:
         )
         from core.benchmark.quarantine import QuarantineManager
         from core.discovery import chapter_slug, discover_benchmarks
-        import importlib.util
-        import hashlib
 
         repo_root = Path(__file__).resolve().parents[2]
         active_bench_root = Path(bench_root).resolve() if bench_root else repo_root
@@ -2778,12 +2778,7 @@ if TYPER_AVAILABLE:
         def _load_benchmark_module(path: Path):
             """Load a Python benchmark module by path."""
             mod_id = hashlib.md5(str(path).encode()).hexdigest()[:12]
-            spec = importlib.util.spec_from_file_location(f"aisp_verify_{mod_id}", path)
-            if spec is None or spec.loader is None:
-                raise ImportError(f"Could not load spec for {path}")
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
-            return mod
+            return load_module_from_path(f"aisp_verify_{mod_id}", path)
 
         def _load_benchmark(path: Path):
             mod = _load_benchmark_module(path)

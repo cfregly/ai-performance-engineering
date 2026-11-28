@@ -650,6 +650,32 @@ class TestGoldenOutputCache:
         assert retrieved.outputs["output"].dtype == torch.bfloat16
         assert torch.equal(retrieved.outputs["output"], output)
     
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+    def test_cache_preserves_scalar_output_and_raw_byte_checksum(self, temp_cache_dir, dtype):
+        cache = GoldenOutputCache(temp_cache_dir)
+        vector = torch.tensor([1.25], dtype=dtype)
+        golden = GoldenOutput(
+            signature_hash="scalar",
+            signature=self._signature(),
+            outputs={"reduction": vector},
+            workload_metrics={"bytes_per_iter": 1000.0},
+            checksum="",
+            created_at=datetime.now(),
+            seed=42,
+        )
+        vector_checksum = golden.compute_checksum()
+        golden.outputs["reduction"] = vector.squeeze(0)
+        golden.checksum = golden.compute_checksum()
+        assert golden.checksum == vector_checksum
+
+        cache.put(golden)
+        retrieved = cache.get("scalar")
+        assert retrieved is not None
+        output = retrieved.outputs["reduction"]
+        assert output.ndim == 0
+        assert output.dtype == dtype
+        assert output.item() == 1.25
+
     def test_cache_has(self, temp_cache_dir):
         """Test checking cache existence."""
         cache = GoldenOutputCache(temp_cache_dir)
@@ -793,6 +819,45 @@ class TestVerifyRunner:
         
         assert result.passed is True
         assert result.signature_hash is not None
+
+    def test_verifies_workload_metadata_registered_during_setup(self, tmp_path):
+        from core.harness.benchmark_harness import WorkloadMetadata
+
+        class SetupWorkload(MockBenchmark):
+            def __init__(self, *, publish_metadata):
+                super().__init__(include_workload=False)
+                self.publish_metadata = publish_metadata
+                self.live_input = None
+                self.executions = 0
+
+            def setup(self):
+                self.live_input = torch.randn(self._signature["shapes"]["input"])
+                if self.publish_metadata:
+                    self._workload_metadata = WorkloadMetadata(samples_per_iteration=32)
+
+            def benchmark_fn(self):
+                self.output = self.live_input * 2
+                self.executions += 1
+
+            def get_verify_inputs(self):
+                if self.live_input is None:
+                    raise RuntimeError("The workload has not started")
+                return {"input": self.live_input}
+
+            def teardown(self):
+                self.live_input = None
+                self._workload_metadata = None
+
+        runner = VerifyRunner(cache_dir=tmp_path)
+        baseline = SetupWorkload(publish_metadata=True)
+        optimized = SetupWorkload(publish_metadata=True)
+        result = runner.verify_pair(baseline, optimized)
+        assert result.passed, result.reason
+
+        missing = SetupWorkload(publish_metadata=False)
+        result = runner.verify_baseline(missing)
+        assert result.reason == QuarantineReason.MISSING_WORKLOAD_METADATA.value
+        assert missing.executions == 1
 
     def test_default_world_size_does_not_reject_extra_visible_capacity(
         self,

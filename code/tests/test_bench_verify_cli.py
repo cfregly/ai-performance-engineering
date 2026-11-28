@@ -22,7 +22,7 @@ def _write(path: Path, content: str) -> None:
     path.write_text(content, encoding="utf-8")
 
 
-def test_bench_verify_cli_skip_workload(tmp_path: Path) -> None:
+def test_bench_verify_cli_skip_workload_with_dataclass_module(tmp_path: Path) -> None:
     bench_root = tmp_path / "bench_root"
     chapter_dir = bench_root / "ch99"
     chapter_dir.mkdir(parents=True)
@@ -87,12 +87,22 @@ def get_benchmark() -> BaseBenchmark:
         """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Optional
 
 import torch
 
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.benchmark_harness import BaseBenchmark, WorkloadMetadata
+
+
+@dataclass
+class ModuleMetadata:
+    # The verifier must register this module before dataclass resolves annotations.
+    label: str
+
+
+MODULE_METADATA = ModuleMetadata(label="optimized")
 
 
 class OptimizedExample(VerificationPayloadMixin, BaseBenchmark):

@@ -122,40 +122,50 @@ def test_quarantine_system() -> Tuple[bool, str]:
 
 def test_golden_output_cache() -> Tuple[bool, str]:
     """Test: GoldenOutputCache stores and retrieves outputs correctly."""
-    from core.benchmark.verify_runner import GoldenOutputCache, GoldenOutput
     from datetime import datetime
-    
+
+    from core.benchmark.verification import InputSignature, PrecisionFlags
+    from core.benchmark.verify_runner import GoldenOutput, GoldenOutputCache
+
+    output = torch.tensor([1.0, 2.0, 3.0])
+    signature = InputSignature(
+        shapes={"input": tuple(output.shape)},
+        dtypes={"input": "float32"},
+        batch_size=3,
+        parameter_count=0,
+        precision_flags=PrecisionFlags(),
+    )
+    signature_hash = signature.hash()
     with tempfile.TemporaryDirectory() as tmpdir:
         cache = GoldenOutputCache(cache_dir=Path(tmpdir))
-        
-        # Create golden output with correct fields
         golden = GoldenOutput(
-            signature_hash="test_hash_123",
-            outputs={"result": torch.tensor([1.0, 2.0, 3.0])},
+            signature_hash=signature_hash,
+            signature=signature.to_dict(),
+            outputs={"result": output},
             workload_metrics={"bytes_per_iteration": 1000},
-            checksum="abc123",
+            checksum="",
             created_at=datetime.now(),
             seed=42,
         )
-        
-        # Store it
+        golden.checksum = golden.compute_checksum()
         cache.put(golden)
-        
-        # Should be able to retrieve it
-        if not cache.has("test_hash_123"):
+
+        if not cache.has(signature_hash):
             return False, "Cache should contain the golden output"
-        
-        retrieved = cache.get("test_hash_123")
+
+        retrieved = cache.get(signature_hash)
         if retrieved is None:
             return False, "Should be able to retrieve golden output"
-        
-        # Outputs should match
-        if not torch.allclose(retrieved.outputs["result"], golden.outputs["result"]):
+
+        if retrieved.signature != golden.signature:
+            return False, "Retrieved signature should match the stored signature"
+        if not torch.equal(retrieved.outputs["result"], output):
             return False, "Retrieved outputs should match stored outputs"
-        
-        # Invalidate
-        cache.invalidate("test_hash_123")
-        if cache.has("test_hash_123"):
+        if retrieved.compute_checksum() != retrieved.checksum:
+            return False, "Retrieved output should match its stored checksum"
+
+        cache.invalidate(signature_hash)
+        if cache.has(signature_hash):
             return False, "Cache should not contain invalidated output"
     
     return True, "GoldenOutputCache works correctly"

@@ -111,6 +111,17 @@ def _detect_git_cache_salt() -> str:
     return "nogit"
 
 
+def _checksum_output_tensors(outputs: Mapping[str, torch.Tensor]) -> str:
+    """Hash the raw bytes of each named output in a stable order."""
+    parts = []
+    for name in sorted(outputs):
+        # Flatten before reinterpreting bytes so rank-zero outputs are supported.
+        cpu_tensor = outputs[name].detach().cpu().contiguous().reshape(-1)
+        raw_bytes = cpu_tensor.view(torch.uint8).numpy().tobytes()
+        parts.append(hashlib.sha256(raw_bytes).hexdigest()[:16])
+    return "-".join(parts)
+
+
 @dataclass
 class GoldenOutput:
     """Cached baseline output for verification comparison.
@@ -130,15 +141,7 @@ class GoldenOutput:
     
     def compute_checksum(self) -> str:
         """Compute checksum of outputs for integrity verification."""
-        parts = []
-        for name in sorted(self.outputs.keys()):
-            tensor = self.outputs[name]
-            # Use raw bytes for dtype-agnostic hashing (numpy can't represent bf16).
-            cpu_tensor = tensor.detach().cpu().contiguous()
-            parts.append(
-                hashlib.sha256(cpu_tensor.view(torch.uint8).numpy().tobytes()).hexdigest()[:16]
-            )
-        return "-".join(parts)
+        return _checksum_output_tensors(self.outputs)
 
 
 class GoldenOutputCache:
@@ -1548,7 +1551,9 @@ class VerifyRunner:
             return VerifyResult.fail(str(exc))
         
         # Check compliance
-        issues = check_benchmark_compliance(baseline)
+        issues = check_benchmark_compliance(
+            baseline, defer_workload_metadata=not config.skip_workload_check,
+        )
         if issues:
             reason_obj = issues[0]  # Report first issue
             reason = reason_obj.value if isinstance(reason_obj, QuarantineReason) else str(reason_obj)
@@ -1675,7 +1680,9 @@ class VerifyRunner:
             return VerifyResult.fail(str(exc))
         
         # Check compliance
-        issues = check_benchmark_compliance(optimized)
+        issues = check_benchmark_compliance(
+            optimized, defer_workload_metadata=not config.skip_workload_check,
+        )
         if issues:
             reason_obj = issues[0]
             reason = reason_obj.value if isinstance(reason_obj, QuarantineReason) else str(reason_obj)
@@ -1924,12 +1931,7 @@ class VerifyRunner:
                     timestamp=datetime.now(),
                 )
             
-            # Compute checksum for optimized
-            parts: List[str] = []
-            for name in sorted(outputs.keys()):
-                cpu_tensor = outputs[name].detach().cpu().contiguous()
-                parts.append(hashlib.sha256(cpu_tensor.view(torch.uint8).numpy().tobytes()).hexdigest()[:16])
-            optimized_checksum = "-".join(parts)
+            optimized_checksum = _checksum_output_tensors(outputs)
 
             advisory_warnings = [msg for msg in (fresh_msg, jitter_msg) if msg]
             details = {"warnings": advisory_warnings} if advisory_warnings else None

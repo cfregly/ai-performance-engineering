@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import torch
 
 import labs.flashattention4.flashattention4_common as flash_common
+from core.benchmark.verification import verification_input_seed
 from labs.flashattention4.baseline_flashattention4_dense import (
     BaselineFlashAttention4DenseBenchmark,
 )
@@ -65,6 +66,28 @@ def test_dense_attention_mask_for_windowed_mode_is_causal_and_bounded() -> None:
     assert bool(mask_2d[3, 1])
     assert not bool(mask_2d[3, 0])
     assert not bool(mask_2d[3, 4])
+
+
+def test_reference_inputs_follow_verification_seed_without_changing_default() -> None:
+    config = FlashAttention4Config(batch=1, heads=2, seq_len=8, head_dim=4, mode="dense")
+    arguments = {"device": torch.device("cpu"), "include_block_mask": False}
+    original = build_reference_inputs(config, **arguments)
+
+    def with_seed(seed: int) -> FlashAttention4Inputs:
+        token = verification_input_seed.set(seed)
+        try:
+            return build_reference_inputs(config, **arguments)
+        finally:
+            verification_input_seed.reset(token)
+
+    first = with_seed(42)
+    repeated = with_seed(42)
+    different = with_seed(1042)
+    restored = build_reference_inputs(config, **arguments)
+    for name in ("q", "k", "v"):
+        torch.testing.assert_close(getattr(first, name), getattr(repeated, name), atol=0, rtol=0)
+        assert not torch.equal(getattr(first, name), getattr(different, name))
+        torch.testing.assert_close(getattr(original, name), getattr(restored, name), atol=0, rtol=0)
 
 
 def test_reference_attention_runs_for_softcap_mode_on_cpu() -> None:

@@ -22,6 +22,7 @@ import torch
 import torch.nn.functional as F
 
 from core.benchmark.utils import scalar_tensor_to_float
+from core.benchmark.verification import verification_input_seed
 from core.utils.compile_utils import compile_callable
 
 try:
@@ -438,7 +439,8 @@ def build_reference_inputs(
     include_block_mask: bool,
 ) -> FlashAttention4Inputs:
     """Construct Q/K/V tensors plus dense and block masks."""
-    generator = torch.Generator(device=device).manual_seed(0)
+    seed = verification_input_seed.get()
+    generator = torch.Generator(device=device).manual_seed(0 if seed is None else seed)
     shape = (config.batch, config.heads, config.seq_len, config.head_dim)
     q = torch.randn(shape, device=device, dtype=config.dtype, generator=generator)
     k = torch.randn(shape, device=device, dtype=config.dtype, generator=generator)

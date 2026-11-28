@@ -275,7 +275,9 @@ def detect_skip_flags(benchmark: Any) -> Optional[QuarantineReason]:
     return None
 
 
-def check_benchmark_compliance(benchmark: Any) -> List[QuarantineReason]:
+def check_benchmark_compliance(
+    benchmark: Any, *, defer_workload_metadata: bool = False,
+) -> List[QuarantineReason]:
     """Check a benchmark for all compliance issues.
     
     Performs comprehensive compliance checking including:
@@ -285,6 +287,7 @@ def check_benchmark_compliance(benchmark: Any) -> List[QuarantineReason]:
     
     Args:
         benchmark: The benchmark instance to check
+        defer_workload_metadata: Require the getter now and validate its result during execution.
         
     Returns:
         List of QuarantineReasons for any compliance issues found (empty if compliant)
@@ -362,14 +365,15 @@ def check_benchmark_compliance(benchmark: Any) -> List[QuarantineReason]:
         issues.append(QuarantineReason.MISSING_VALIDATE_RESULT)
     
     # Check for workload metadata
-    if hasattr(benchmark, "get_workload_metadata"):
+    get_workload_metadata = getattr(benchmark, "get_workload_metadata", None)
+    if not callable(get_workload_metadata):
+        issues.append(QuarantineReason.MISSING_WORKLOAD_METADATA)
+    elif not defer_workload_metadata:
         try:
-            metadata = benchmark.get_workload_metadata()
+            metadata = get_workload_metadata()
             if metadata is None:
                 issues.append(QuarantineReason.MISSING_WORKLOAD_METADATA)
         except Exception:
             issues.append(QuarantineReason.MISSING_WORKLOAD_METADATA)
-    else:
-        issues.append(QuarantineReason.MISSING_WORKLOAD_METADATA)
     
     return issues
