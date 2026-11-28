@@ -591,7 +591,8 @@ class CudaBinaryBenchmark(VerificationPayloadMixin, BaseBenchmark):
             raise RuntimeError("Executable path not set (build step missing)")
 
         capture_dir: Optional[Path] = None
-        env_overrides: Optional[dict[str, str]] = None
+        # Only this invocation can select the destination for captured tensors.
+        env_overrides = {"AISP_CAPTURE_DIR": ""}
         binary_sha256_before: Optional[str] = None
         if capture_provenance is not None:
             if self.capture_spec is None:
@@ -601,7 +602,7 @@ class CudaBinaryBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 prefix=f"aisp-{self.binary_name}-capture-"
             )
             capture_dir = Path(self._capture_tempdir.name)
-            env_overrides = {"AISP_CAPTURE_DIR": str(capture_dir)}
+            env_overrides["AISP_CAPTURE_DIR"] = str(capture_dir)
             binary_sha256_before = self._sha256_file(self.exec_path)
 
         try:
@@ -673,6 +674,9 @@ class CudaBinaryBenchmark(VerificationPayloadMixin, BaseBenchmark):
         """Launch the executable and record its runtime."""
         capture = self._capture_direct_verification_invocation or self._capture_next_invocation
         self._capture_next_invocation = False
+        self._last_result = None
+        if not capture and self._native_capture_receipt is not None:
+            self._clear_native_capture()
         self._last_result = self._run_once(
             capture_provenance="measured_invocation" if capture else None,
         )

@@ -161,6 +161,23 @@ def test_standalone_capture_is_labeled_fresh_replay(tmp_path: Path) -> None:
     assert receipt["measured_invocation"] is False
 
 
+def test_capture_cannot_outlive_the_invocation_that_produced_it(tmp_path: Path, monkeypatch) -> None:
+    inherited = tmp_path / "parent-capture"
+    inherited.mkdir()
+    monkeypatch.setenv("AISP_CAPTURE_DIR", str(inherited))
+    benchmark, counter = _fake_benchmark(tmp_path)
+    benchmark.prepare_final_timed_iteration()
+    benchmark.benchmark_fn()
+    assert benchmark.get_native_capture_receipt()["provenance"] == "measured_invocation"
+
+    benchmark.benchmark_fn()
+    assert benchmark.get_native_capture_receipt() is None
+    assert not list(inherited.iterdir())
+    benchmark.capture_verification_payload()
+    assert benchmark.get_native_capture_receipt()["provenance"] == "fresh_replay"
+    assert counter.read_text() == "3"
+
+
 def test_verify_runner_preserves_provenance_and_requires_exact_input_hashes(
     tmp_path: Path,
     monkeypatch,

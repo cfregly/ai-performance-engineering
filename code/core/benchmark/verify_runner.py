@@ -503,6 +503,7 @@ class VerifyRunner:
         if (
             isinstance(reported_time_ms, bool)
             or not isinstance(reported_time_ms, (int, float))
+            or not math.isfinite(reported_time_ms)
             or reported_time_ms <= 0
         ):
             raise RuntimeError("Native capture receipt has no positive measured invocation time")

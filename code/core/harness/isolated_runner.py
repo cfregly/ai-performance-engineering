@@ -497,9 +497,11 @@ def run_benchmark(input_data: Dict[str, Any]) -> Dict[str, Any]:
                     else None
                 ),
                 "input_signature": signature,
-                "native_capture": capture_state.get("native_capture"),
                 "errors": bench_result.errors or [],
             }
+            native_capture = capture_state.get("native_capture")
+            if native_capture is not None:
+                result_payload["native_capture"] = native_capture
             return result_payload
 
         except Exception as e:
