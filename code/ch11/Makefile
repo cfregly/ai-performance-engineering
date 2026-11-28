@@ -100,4 +100,9 @@ clean:
 	rm -f *_sm100 *_sm103 *_sm120 *_sm121 *_sm122 *_sm123 *.o *.so *.a
 	rm -f nsys_profile_* ncu_profile_* hta_profile_* perf.data_* comprehensive_*
 
+STREAMED_TARGETS = baseline_warp_specialized_multistream optimized_warp_specialized_multistream \
+	baseline_warp_specialized_two_pipelines_driver optimized_warp_specialized_two_pipelines_driver
+$(addsuffix $(SUFFIX),$(STREAMED_TARGETS)) $(addsuffix _verify$(SUFFIX),$(STREAMED_TARGETS)): streamed_workload.cuh ../core/common/headers/cuda_capture.cuh
+baseline_warp_specialized_two_pipelines_multistream$(SUFFIX) optimized_warp_specialized_two_pipelines_multistream$(SUFFIX): streamed_workload.cuh ../core/common/headers/cuda_capture.cuh
+
 .PHONY: all b200 gb10 b300 gb300 compare profile-nsys profile-ncu profile-hta profile-perf profile-all clean

@@ -7,110 +7,85 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cmath>
-#include <vector>
-#include "../core/common/headers/cuda_verify.cuh"
+#include "streamed_workload.cuh"
 #include "../core/common/nvtx_utils.cuh"
-
-namespace {
-
-void check(cudaError_t err) {
-    if (err != cudaSuccess) {
-        std::fprintf(stderr, "CUDA error: %s\n", cudaGetErrorString(err));
-        std::exit(EXIT_FAILURE);
-    }
-}
-
-}  // namespace
 
 int main() {
     NVTX_RANGE("main");
     using namespace ch11;
-
-    const int tiles = 128;
-    const size_t elems = static_cast<size_t>(tiles) * kTileElems;
-    const size_t bytes = elems * sizeof(float);
-
-    std::vector<float> h_a(elems, 1.0f);
-    std::vector<float> h_b(elems, 2.0f);
-    std::vector<float> h_out(elems, 0.0f);
-
-    float *d_a = nullptr, *d_b = nullptr, *d_out = nullptr;
-    check(cudaMalloc(&d_a, bytes));
-    check(cudaMalloc(&d_b, bytes));
-    check(cudaMalloc(&d_out, bytes));
-
-    const auto start = std::chrono::high_resolution_clock::now();
-    check(cudaMemcpy(d_a, h_a.data(), bytes, cudaMemcpyHostToDevice));
-    check(cudaMemcpy(d_b, h_b.data(), bytes, cudaMemcpyHostToDevice));
-
-    cudaStream_t streams[2];
-    check(cudaStreamCreate(&streams[0]));
-    check(cudaStreamCreate(&streams[1]));
-
-    const int tiles_per_stream = tiles / 2;
-    const dim3 block(256);
-    const dim3 grid(std::min(tiles_per_stream, 64));
-    const size_t shared_bytes = 3 * kPipelineStages * kTileElems * sizeof(float);
-
-    for (int s = 0; s < 2; ++s) {
-        NVTX_RANGE("compute_kernel:warp_specialized_kernel_two_pipelines_multistream:smem");
-        size_t tile_offset = static_cast<size_t>(s) * tiles_per_stream * kTileElems;
-        const float* a_ptr = d_a + tile_offset;
-        const float* b_ptr = d_b + tile_offset;
-        float* out_ptr = d_out + tile_offset;
-
-        warp_specialized_kernel_two_pipelines_multistream<<<grid, block, shared_bytes, streams[s]>>>(
-            a_ptr, b_ptr, out_ptr, tiles_per_stream);
+    constexpr int tiles = 128;
+    constexpr int num_streams = 2;
+    constexpr int tiles_per_stream = tiles / num_streams;
+    constexpr size_t elements = static_cast<size_t>(tiles) * kTileElems;
+    constexpr size_t bytes = elements * sizeof(float);
+    constexpr size_t shared_bytes = 3 * kPipelineStages * kTileElems * sizeof(float);
+    PinnedBatches host(elements);
+    float *device_a = nullptr, *device_b = nullptr, *device_c = nullptr;
+    CUDA_CHECK(cudaMalloc(&device_a, bytes));
+    CUDA_CHECK(cudaMalloc(&device_b, bytes));
+    CUDA_CHECK(cudaMalloc(&device_c, bytes));
+    cudaStream_t streams[num_streams];
+    for (auto& stream : streams) {
+        CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     }
 
-    check(cudaGetLastError());
-    check(cudaStreamSynchronize(streams[0]));
-    check(cudaStreamSynchronize(streams[1]));
+    auto process_tiles = [&](int count, int slot) {
+        const size_t offset = static_cast<size_t>(slot * tiles_per_stream) * kTileElems;
+        const size_t transfer_bytes = static_cast<size_t>(count) * kTileElems * sizeof(float);
+        const auto stream = streams[slot];
+        CUDA_CHECK(cudaMemcpyAsync(device_a + offset, host.a + offset, transfer_bytes, cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(device_b + offset, host.b + offset, transfer_bytes, cudaMemcpyHostToDevice, stream));
+        {
+            NVTX_RANGE("compute_kernel:warp_specialized_kernel_two_pipelines_multistream:smem");
+            const dim3 grid(std::min(count, 64));
+            const dim3 block(256);
+            warp_specialized_kernel_two_pipelines_multistream<<<grid, block, shared_bytes, stream>>>(
+                device_a + offset, device_b + offset, device_c + offset, count);
+            CUDA_CHECK(cudaGetLastError());
+        }
+        CUDA_CHECK(cudaMemcpyAsync(host.c + offset, device_c + offset, transfer_bytes, cudaMemcpyDeviceToHost, stream));
+    };
 
-    check(cudaMemcpy(h_out.data(), d_out, bytes, cudaMemcpyDeviceToHost));
-    const auto stop = std::chrono::high_resolution_clock::now();
-    const double total_ms =
-        std::chrono::duration<double, std::milli>(stop - start).count();
-    std::printf("TIME_MS: %.3f\n", total_ms);
-
-    double max_err = 0.0;
-    double checksum = 0.0;
-    for (size_t i = 0; i < elems; ++i) {
-        NVTX_RANGE("cleanup");
-        // Kernel computes a + b
-        double expected = h_a[i] + h_b[i];
-        max_err = std::max(max_err, std::abs(expected - h_out[i]));
-        checksum += std::abs(h_out[i]);
+    for (int slot = 0; slot < num_streams; ++slot) {
+        process_tiles(1, slot);
     }
-    std::printf("warp_specialized_two_pipelines_multistream_driver complete. max_err=%.3e\n", max_err);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaMemset(device_c, 0xff, bytes));
+    CUDA_CHECK(cudaDeviceSynchronize());
 
-#ifdef VERIFY
-    VERIFY_PRINT_CHECKSUM(static_cast<float>(checksum));
-#endif
+    const auto start = std::chrono::steady_clock::now();
+    for (int slot = 0; slot < num_streams; ++slot) {
+        process_tiles(tiles_per_stream, slot);
+    }
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const auto stop = std::chrono::steady_clock::now();
+    const double elapsed_ms = std::chrono::duration<double, std::milli>(stop - start).count();
+    std::printf("TIME_MS: %.9f\n", elapsed_ms);
 
-    check(cudaStreamDestroy(streams[0]));
-    check(cudaStreamDestroy(streams[1]));
-    cudaFree(d_a);
-    cudaFree(d_b);
-    cudaFree(d_out);
+    for (size_t index = 0; index < elements; ++index) {
+        const float expected = host.a[index] + host.b[index];
+        if (host.c[index] != expected) {
+            std::fprintf(stderr, "Mismatch at element %zu: actual %.9g expected %.9g\n",
+                         index, host.c[index], expected);
+            return EXIT_FAILURE;
+        }
+    }
+    host.capture(aisp_capture::shape_2d(tiles, kTileElems));
+
+    for (auto stream : streams) {
+        CUDA_CHECK(cudaStreamDestroy(stream));
+    }
+    CUDA_CHECK(cudaFree(device_a));
+    CUDA_CHECK(cudaFree(device_b));
+    CUDA_CHECK(cudaFree(device_c));
     return 0;
 }
 
-#else  // CUDA < 13
+#else
 
 int main() {
-    cudaDeviceProp prop{};
-    if (cudaGetDeviceProperties(&prop, 0) == cudaSuccess) {
-        std::printf("warp_specialized_two_pipelines_multistream requires CUDA 13+ asynchronous "
-                    "pipeline APIs. Detected compute capability %d.%d; skipping.\n",
-                    prop.major,
-                    prop.minor);
-    } else {
-        std::printf("warp_specialized_two_pipelines_multistream requires CUDA 13+ asynchronous "
-                    "pipeline APIs. Unable to query device properties; skipping.\n");
-    }
-    return 0;
+    std::printf("SKIPPED: The two-pipeline driver requires CUDA 13 or newer.\n");
+    return 3;
 }
 
-#endif  // CUDA toolkit check
+#endif

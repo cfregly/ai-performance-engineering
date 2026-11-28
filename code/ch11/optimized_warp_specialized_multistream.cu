@@ -1,11 +1,8 @@
 // Chapter 11: Book-aligned optimized version overlapping batches across CUDA streams.
 #include <cuda_runtime.h>
 #include <cstdio>
-#include <vector>
-#include <numeric>
 #include <chrono>
-#include <cstdint>
-#include "../core/common/headers/cuda_verify.cuh"
+#include "streamed_workload.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
 namespace {
@@ -64,111 +61,63 @@ __global__ void simple_warp_specialized_kernel(const float* __restrict__ A,
 
 void run_optimized() {
     constexpr int batches = 4096;
-    // Increased from 8 to 16 streams for better overlap on modern GPUs
-    // More streams allow better pipelining of H2D/compute/D2H operations
     constexpr int num_streams = 16;
-    const size_t bytes = TILE_ELEMS * sizeof(float);
-
-    // Use pinned host memory so H2D/D2H can overlap with compute.
-    float* h_A = nullptr;
-    float* h_B = nullptr;
-    float* h_C = nullptr;
-    cudaMallocHost(&h_A, static_cast<size_t>(batches) * TILE_ELEMS * sizeof(float));
-    cudaMallocHost(&h_B, static_cast<size_t>(batches) * TILE_ELEMS * sizeof(float));
-    cudaMallocHost(&h_C, static_cast<size_t>(batches) * TILE_ELEMS * sizeof(float));
-    
-    // Initialize host data.
-    {
-        NVTX_RANGE("setup:host_init");
-        for (int i = 0; i < batches * TILE_ELEMS; ++i) {
-            h_A[i] = static_cast<float>(i);
-            h_B[i] = static_cast<float>(i + 1);
-            h_C[i] = 0.0f;
-        }
-    }
-
+    constexpr size_t bytes = TILE_ELEMS * sizeof(float);
+    ch11::PinnedBatches host(static_cast<size_t>(batches) * TILE_ELEMS);
     cudaStream_t streams[num_streams];
-    for (int i = 0; i < num_streams; ++i) {
-        cudaStreamCreateWithFlags(&streams[i], cudaStreamNonBlocking);
+    float* device_a[num_streams];
+    float* device_b[num_streams];
+    float* device_c[num_streams];
+    for (int slot = 0; slot < num_streams; ++slot) {
+        CUDA_CHECK(cudaStreamCreateWithFlags(&streams[slot], cudaStreamNonBlocking));
+        CUDA_CHECK(cudaMalloc(&device_a[slot], bytes));
+        CUDA_CHECK(cudaMalloc(&device_b[slot], bytes));
+        CUDA_CHECK(cudaMalloc(&device_c[slot], bytes));
     }
 
-    // Pre-allocate device memory pools per stream to avoid allocation overhead.
-    float* dA_pool[num_streams];
-    float* dB_pool[num_streams];
-    float* dC_pool[num_streams];
-    for (int i = 0; i < num_streams; ++i) {
-        cudaMalloc(&dA_pool[i], bytes);
-        cudaMalloc(&dB_pool[i], bytes);
-        cudaMalloc(&dC_pool[i], bytes);
-    }
-
-    cudaDeviceSynchronize();
-    const auto start = std::chrono::high_resolution_clock::now();
-
-    // Launch batches across streams for maximum overlap
-    // Operations on the same stream are serialized automatically by CUDA,
-    // so reusing buffers is safe - each batch waits for previous batch on that stream
-    for (int b = 0; b < batches; ++b) {
-        const int stream_idx = b % num_streams;
-        cudaStream_t st = streams[stream_idx];
-
-        char batch_label[32];
-        std::snprintf(batch_label, sizeof(batch_label), "batch:%d", b);
-        NVTX_RANGE(batch_label);
-
-        // Reuse pre-allocated device memory - CUDA serializes operations on same stream
-        float* dA = dA_pool[stream_idx];
-        float* dB = dB_pool[stream_idx];
-        float* dC = dC_pool[stream_idx];
-
-        // Launch async operations - these overlap across different streams
-        // H2D transfers overlap with compute/kernels on other streams
-        {
-            NVTX_RANGE("transfer_async:h2d");
-            cudaMemcpyAsync(dA, h_A + static_cast<size_t>(b) * TILE_ELEMS, bytes, cudaMemcpyHostToDevice, st);
-            cudaMemcpyAsync(dB, h_B + static_cast<size_t>(b) * TILE_ELEMS, bytes, cudaMemcpyHostToDevice, st);
+    auto process_batches = [&](int count) {
+        for (int batch = 0; batch < count; ++batch) {
+            NVTX_RANGE("batch");
+            const int slot = batch % num_streams;
+            const auto stream = streams[slot];
+            const size_t offset = static_cast<size_t>(batch) * TILE_ELEMS;
+            {
+                NVTX_RANGE("transfer_async:h2d");
+                CUDA_CHECK(cudaMemcpyAsync(device_a[slot], host.a + offset, bytes, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(device_b[slot], host.b + offset, bytes, cudaMemcpyHostToDevice, stream));
+            }
+            {
+                NVTX_RANGE("compute_kernel:warp_specialized");
+                simple_warp_specialized_kernel<<<1, THREADS, 3 * bytes, stream>>>(
+                    device_a[slot], device_b[slot], device_c[slot]);
+                CUDA_CHECK(cudaGetLastError());
+            }
+            {
+                NVTX_RANGE("transfer_async:d2h");
+                CUDA_CHECK(cudaMemcpyAsync(host.c + offset, device_c[slot], bytes, cudaMemcpyDeviceToHost, stream));
+            }
         }
+        CUDA_CHECK(cudaDeviceSynchronize());
+    };
 
-        // Kernel execution overlaps with transfers/kernels on other streams
-        {
-            NVTX_RANGE("compute_kernel:warp_specialized");
-            simple_warp_specialized_kernel<<<1, THREADS, 3 * bytes, st>>>(dA, dB, dC);
-        }
-
-        // D2H transfer overlaps with other streams' operations
-        {
-            NVTX_RANGE("transfer_async:d2h");
-            cudaMemcpyAsync(h_C + static_cast<size_t>(b) * TILE_ELEMS, dC, bytes, cudaMemcpyDeviceToHost, st);
-        }
+    process_batches(num_streams);
+    for (int slot = 0; slot < num_streams; ++slot) {
+        CUDA_CHECK(cudaMemset(device_c[slot], 0xff, bytes));
     }
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const auto start = std::chrono::steady_clock::now();
+    process_batches(batches);
+    const auto stop = std::chrono::steady_clock::now();
+    const double elapsed_ms = std::chrono::duration<double, std::milli>(stop - start).count();
+    std::printf("TIME_MS: %.9f\n", elapsed_ms);
+    host.capture(std::to_string(batches) + "," + aisp_capture::shape_2d(TILE, TILE));
 
-    // Wait for all streams to complete
-    cudaDeviceSynchronize();
-    const auto stop = std::chrono::high_resolution_clock::now();
-    const double ms = std::chrono::duration<double, std::milli>(stop - start).count();
-
-    double checksum = 0.0;
-    {
-        NVTX_RANGE("verify:checksum");
-        for (int i = 0; i < batches * TILE_ELEMS; ++i) {
-            checksum += h_C[i];
-        }
+    for (int slot = 0; slot < num_streams; ++slot) {
+        CUDA_CHECK(cudaFree(device_a[slot]));
+        CUDA_CHECK(cudaFree(device_b[slot]));
+        CUDA_CHECK(cudaFree(device_c[slot]));
+        CUDA_CHECK(cudaStreamDestroy(streams[slot]));
     }
-
-    const float verify_checksum = static_cast<float>(checksum);
-    VERIFY_PRINT_CHECKSUM(verify_checksum);
-    printf("TIME_MS: %.3f\n", ms);
-    
-    // Cleanup
-    for (int i = 0; i < num_streams; ++i) {
-        cudaFree(dA_pool[i]);
-        cudaFree(dB_pool[i]);
-        cudaFree(dC_pool[i]);
-        cudaStreamDestroy(streams[i]);
-    }
-    cudaFreeHost(h_A);
-    cudaFreeHost(h_B);
-    cudaFreeHost(h_C);
 }
 }  // namespace
 

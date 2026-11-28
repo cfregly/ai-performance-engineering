@@ -1,102 +1,64 @@
 #include <cuda_runtime.h>
 
 #include <chrono>
-#include <cmath>
 #include <cstdio>
-#include <cstddef>
 
 #include "baseline_warp_specialized_two_pipelines_common.cuh"
-#include "../core/common/headers/cuda_verify.cuh"
+#include "streamed_workload.cuh"
 #include "../core/common/nvtx_utils.cuh"
-
-namespace {
-
-constexpr int kNumStreams = 2;
-constexpr int kBatches = 128;
-constexpr size_t kBytesPerTile =
-    static_cast<size_t>(ch11::kBaselineTileElems) * sizeof(float);
-
-void check(cudaError_t err) {
-  if (err != cudaSuccess) {
-    std::fprintf(stderr, "CUDA error: %s\n", cudaGetErrorString(err));
-    std::exit(EXIT_FAILURE);
-  }
-}
-
-}  // namespace
 
 int main() {
     NVTX_RANGE("main");
-  cudaStream_t streams[kNumStreams];
-  for (int i = 0; i < kNumStreams; ++i) {
-      NVTX_RANGE("setup");
-    check(cudaStreamCreateWithFlags(&streams[i], cudaStreamNonBlocking));
-  }
+    constexpr int num_streams = 2;
+    constexpr int batches = 128;
+    constexpr int tile_elements = ch11::kBaselineTileElems;
+    constexpr size_t tile_bytes = tile_elements * sizeof(float);
+    ch11::PinnedBatches host(batches * tile_elements);
 
-  float *hA = nullptr, *hB = nullptr, *hC = nullptr;
-  check(cudaMallocHost(&hA, kBatches * kBytesPerTile));
-  check(cudaMallocHost(&hB, kBatches * kBytesPerTile));
-  check(cudaMallocHost(&hC, kBatches * kBytesPerTile));
-
-  for (int b = 0; b < kBatches; ++b) {
-      NVTX_RANGE("setup");
-    for (int i = 0; i < ch11::kBaselineTileElems; ++i) {
-        NVTX_RANGE("setup");
-      hA[static_cast<size_t>(b) * ch11::kBaselineTileElems + i] = 1.0f;
-      hB[static_cast<size_t>(b) * ch11::kBaselineTileElems + i] = 2.0f;
+    cudaStream_t streams[num_streams];
+    float* device_a[num_streams];
+    float* device_b[num_streams];
+    float* device_c[num_streams];
+    for (int slot = 0; slot < num_streams; ++slot) {
+        CUDA_CHECK(cudaStreamCreateWithFlags(&streams[slot], cudaStreamNonBlocking));
+        CUDA_CHECK(cudaMalloc(&device_a[slot], tile_bytes));
+        CUDA_CHECK(cudaMalloc(&device_b[slot], tile_bytes));
+        CUDA_CHECK(cudaMalloc(&device_c[slot], tile_bytes));
     }
-  }
 
-  const auto start = std::chrono::high_resolution_clock::now();
-  for (int b = 0; b < kBatches; ++b) {
-      NVTX_RANGE("iteration");
-    cudaStream_t st = streams[b % kNumStreams];
-    float *dA = nullptr, *dB = nullptr, *dC = nullptr;
-    check(cudaMallocAsync(&dA, kBytesPerTile, st));
-    check(cudaMallocAsync(&dB, kBytesPerTile, st));
-    check(cudaMallocAsync(&dC, kBytesPerTile, st));
+    auto process_tile = [&](int tile, int slot) {
+        const size_t offset = static_cast<size_t>(tile) * tile_elements;
+        const auto stream = streams[slot];
+        CUDA_CHECK(cudaMemcpyAsync(device_a[slot], host.a + offset, tile_bytes, cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(device_b[slot], host.b + offset, tile_bytes, cudaMemcpyHostToDevice, stream));
+        ch11::launch_baseline_warp_specialized_two_pipelines(
+            device_a[slot], device_b[slot], device_c[slot], 1, stream);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaMemcpyAsync(host.c + offset, device_c[slot], tile_bytes, cudaMemcpyDeviceToHost, stream));
+    };
 
-    const float* srcA = hA + static_cast<size_t>(b) * ch11::kBaselineTileElems;
-    const float* srcB = hB + static_cast<size_t>(b) * ch11::kBaselineTileElems;
-    float* dstC = hC + static_cast<size_t>(b) * ch11::kBaselineTileElems;
+    for (int slot = 0; slot < num_streams; ++slot) {
+        process_tile(slot * (batches / num_streams), slot);
+        CUDA_CHECK(cudaMemsetAsync(device_c[slot], 0xff, tile_bytes, streams[slot]));
+    }
+    CUDA_CHECK(cudaDeviceSynchronize());
 
-    check(cudaMemcpyAsync(dA, srcA, kBytesPerTile, cudaMemcpyHostToDevice, st));
-    check(cudaMemcpyAsync(dB, srcB, kBytesPerTile, cudaMemcpyHostToDevice, st));
+    const auto start = std::chrono::steady_clock::now();
+    for (int tile = 0; tile < batches; ++tile) {
+        NVTX_RANGE("tile");
+        process_tile(tile, tile % num_streams);
+    }
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const auto stop = std::chrono::steady_clock::now();
+    const double elapsed_ms = std::chrono::duration<double, std::milli>(stop - start).count();
+    std::printf("TIME_MS: %.9f\n", elapsed_ms);
+    host.capture(aisp_capture::shape_2d(batches, tile_elements));
 
-    ch11::launch_baseline_warp_specialized_two_pipelines(dA, dB, dC, /*num_tiles=*/1, st);
-    check(cudaGetLastError());
-
-    check(cudaMemcpyAsync(dstC, dC, kBytesPerTile, cudaMemcpyDeviceToHost, st));
-    check(cudaFreeAsync(dA, st));
-    check(cudaFreeAsync(dB, st));
-    check(cudaFreeAsync(dC, st));
-  }
-
-  for (int i = 0; i < kNumStreams; ++i) {
-      NVTX_RANGE("cleanup");
-    check(cudaStreamSynchronize(streams[i]));
-  }
-
-  const auto stop = std::chrono::high_resolution_clock::now();
-  const double total_ms =
-      std::chrono::duration<double, std::milli>(stop - start).count();
-  std::printf("TIME_MS: %.3f\n", total_ms);
-
-#ifdef VERIFY
-  double checksum = 0.0;
-  for (size_t i = 0; i < static_cast<size_t>(kBatches) * ch11::kBaselineTileElems; ++i) {
-    checksum += std::abs(hC[i]);
-  }
-  VERIFY_PRINT_CHECKSUM(static_cast<float>(checksum));
-#endif
-
-  for (int i = 0; i < kNumStreams; ++i) {
-      NVTX_RANGE("cleanup");
-    check(cudaStreamDestroy(streams[i]));
-  }
-
-  check(cudaFreeHost(hA));
-  check(cudaFreeHost(hB));
-  check(cudaFreeHost(hC));
-  return 0;
+    for (int slot = 0; slot < num_streams; ++slot) {
+        CUDA_CHECK(cudaFree(device_a[slot]));
+        CUDA_CHECK(cudaFree(device_b[slot]));
+        CUDA_CHECK(cudaFree(device_c[slot]));
+        CUDA_CHECK(cudaStreamDestroy(streams[slot]));
+    }
+    return 0;
 }

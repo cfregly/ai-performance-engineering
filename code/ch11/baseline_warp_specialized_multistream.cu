@@ -1,11 +1,8 @@
 // Chapter 11: Book-aligned baseline that processes warp-specialized batches sequentially on the default stream.
 #include <cuda_runtime.h>
 #include <cstdio>
-#include <vector>
-#include <numeric>
 #include <chrono>
-#include <cstdint>
-#include "../core/common/headers/cuda_verify.cuh"
+#include "streamed_workload.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
 namespace {
@@ -64,64 +61,49 @@ __global__ void simple_warp_specialized_kernel(const float* __restrict__ A,
 
 void run_baseline() {
     constexpr int batches = 4096;
-    const size_t bytes = TILE_ELEMS * sizeof(float);
+    constexpr int warmup_batches = 16;
+    constexpr size_t bytes = TILE_ELEMS * sizeof(float);
+    ch11::PinnedBatches host(static_cast<size_t>(batches) * TILE_ELEMS);
+    float *device_a = nullptr, *device_b = nullptr, *device_c = nullptr;
+    CUDA_CHECK(cudaMalloc(&device_a, bytes));
+    CUDA_CHECK(cudaMalloc(&device_b, bytes));
+    CUDA_CHECK(cudaMalloc(&device_c, bytes));
 
-    std::vector<float> h_A(batches * TILE_ELEMS);
-    std::vector<float> h_B(batches * TILE_ELEMS);
-    std::vector<float> h_C(batches * TILE_ELEMS);
-    {
-        NVTX_RANGE("setup:host_init");
-        std::iota(h_A.begin(), h_A.end(), 0.0f);
-        std::iota(h_B.begin(), h_B.end(), 1.0f);
-    }
-
-    cudaDeviceSynchronize();
-    const auto start = std::chrono::high_resolution_clock::now();
-
-    for (int b = 0; b < batches; ++b) {
-        char batch_label[32];
-        std::snprintf(batch_label, sizeof(batch_label), "batch:%d", b);
-        NVTX_RANGE(batch_label);
-        float *dA = nullptr, *dB = nullptr, *dC = nullptr;
-        cudaMalloc(&dA, bytes);
-        cudaMalloc(&dB, bytes);
-        cudaMalloc(&dC, bytes);
-
-        {
-            NVTX_RANGE("transfer_sync:h2d");
-            cudaMemcpy(dA, h_A.data() + b * TILE_ELEMS, bytes, cudaMemcpyHostToDevice);
-            cudaMemcpy(dB, h_B.data() + b * TILE_ELEMS, bytes, cudaMemcpyHostToDevice);
+    auto process_batches = [&](int count) {
+        for (int batch = 0; batch < count; ++batch) {
+            NVTX_RANGE("batch");
+            const size_t offset = static_cast<size_t>(batch) * TILE_ELEMS;
+            {
+                NVTX_RANGE("transfer_sync:h2d");
+                CUDA_CHECK(cudaMemcpy(device_a, host.a + offset, bytes, cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(device_b, host.b + offset, bytes, cudaMemcpyHostToDevice));
+            }
+            {
+                NVTX_RANGE("compute_kernel:warp_specialized");
+                simple_warp_specialized_kernel<<<1, THREADS, 3 * bytes>>>(device_a, device_b, device_c);
+                CUDA_CHECK(cudaGetLastError());
+            }
+            {
+                NVTX_RANGE("transfer_sync:d2h");
+                CUDA_CHECK(cudaMemcpy(host.c + offset, device_c, bytes, cudaMemcpyDeviceToHost));
+            }
         }
+        CUDA_CHECK(cudaDeviceSynchronize());
+    };
 
-        {
-            NVTX_RANGE("compute_kernel:warp_specialized");
-            simple_warp_specialized_kernel<<<1, THREADS, 3 * bytes>>>(dA, dB, dC);
-        }
-        {
-            NVTX_RANGE("transfer_sync:d2h");
-            cudaMemcpy(h_C.data() + b * TILE_ELEMS, dC, bytes, cudaMemcpyDeviceToHost);
-        }
+    process_batches(warmup_batches);
+    CUDA_CHECK(cudaMemset(device_c, 0xff, bytes));
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const auto start = std::chrono::steady_clock::now();
+    process_batches(batches);
+    const auto stop = std::chrono::steady_clock::now();
+    const double elapsed_ms = std::chrono::duration<double, std::milli>(stop - start).count();
+    std::printf("TIME_MS: %.9f\n", elapsed_ms);
+    host.capture(std::to_string(batches) + "," + aisp_capture::shape_2d(TILE, TILE));
 
-        cudaFree(dA);
-        cudaFree(dB);
-        cudaFree(dC);
-    }
-
-    cudaDeviceSynchronize();
-    const auto stop = std::chrono::high_resolution_clock::now();
-    const double ms = std::chrono::duration<double, std::milli>(stop - start).count();
-
-    double checksum = 0.0;
-    {
-        NVTX_RANGE("verify:checksum");
-        for (float v : h_C) {
-            checksum += v;
-        }
-    }
-
-    const float verify_checksum = static_cast<float>(checksum);
-    VERIFY_PRINT_CHECKSUM(verify_checksum);
-    printf("TIME_MS: %.3f\n", ms);
+    CUDA_CHECK(cudaFree(device_a));
+    CUDA_CHECK(cudaFree(device_b));
+    CUDA_CHECK(cudaFree(device_c));
 }
 }  // namespace
 

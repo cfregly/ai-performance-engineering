@@ -16,6 +16,12 @@ Chapter 11 is where concurrency ideas have to prove they are reducing real idle 
 - stream-ordered cache and KV update paths that preserve correctness without full serialization
 - warp-specialized multistream execution where the hardware can support it
 
+The native stream comparisons use pinned host buffers in both arms. Their
+timers cover the same input transfers, compute, and output transfers. Stream
+creation, allocation, warmup, and output verification run outside timing.
+The multistream pair changes transfer scheduling with the same tile kernel.
+The two-pipeline drivers also change how many tiles each launch processes.
+
 ## Measured Delta
 Representative validated results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`:
 
