@@ -23,6 +23,7 @@
 
 #include "../core/common/headers/cuda_verify.cuh"
 #include "../core/common/headers/nvfp4_scale_layout.cuh"
+#include "fp4_hardware_capture.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
 #define CUDA_CHECK(call) \
@@ -241,7 +242,7 @@ int main(int argc, char** argv) {
     std::cout << "cuBLASLt NVFP4 GEMM: using heuristic rank #0" << std::endl;
 
     // Warmup
-    for (int i = 0; i < 5; ++i) {
+    {
         NVTX_RANGE("warmup");
         CUBLASLT_CHECK(cublasLtMatmul(ltHandle, matmulDesc, &alpha,
                                        d_A, layoutA, d_B, layoutB, &beta,
@@ -250,7 +251,7 @@ int main(int argc, char** argv) {
     }
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
-    if (!dump_path.empty()) {
+    if (!dump_path.empty() || aisp_capture::enabled()) {
         CUDA_CHECK(cudaMemsetAsync(d_C, 0xff, elements_C * sizeof(__half), stream));
     }
 
@@ -259,7 +260,7 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaEventCreate(&start));
     CUDA_CHECK(cudaEventCreate(&stop));
 
-    const int iterations = 100;
+    const int iterations = 10;
     CUDA_CHECK(cudaEventRecord(start, stream));
     for (int i = 0; i < iterations; ++i) {
         NVTX_RANGE("compute_math:ltmatmul");
@@ -279,6 +280,8 @@ int main(int argc, char** argv) {
     double tflops = flops / (avg_ms * 1e9);
 
     std::cout << "TIME_MS: " << avg_ms << std::endl;
+    std::cout << "AISP_TIMED_REPEATS: " << iterations << std::endl;
+    ch19_fp4::capture_workload(M, N, K, d_A, d_B, d_A_scales, d_B_scales, d_C, true);
 
     // Optional dump for harness verification: --dump-output <path>
     if (!dump_path.empty()) {

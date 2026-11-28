@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "../core/common/headers/cuda_verify.cuh"
+#include "fp4_hardware_capture.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
 #define CUDA_CHECK(call) \
@@ -231,7 +232,7 @@ int main(int argc, char** argv) {
         nvfp4_gemm_manual<<<grid, block>>>(d_A, d_B, d_A_scales, d_B_scales, d_C, M, N, K);
         CUDA_CHECK(cudaDeviceSynchronize());
 
-        if (!dump_path.empty()) {
+        if (!dump_path.empty() || aisp_capture::enabled()) {
             CUDA_CHECK(cudaMemset(d_C, 0xff, elements_C * sizeof(__half)));
         }
 
@@ -253,6 +254,8 @@ int main(int argc, char** argv) {
         float avg_ms = total_ms / iterations;
 
         std::cout << "TIME_MS: " << avg_ms << std::endl;
+        std::cout << "AISP_TIMED_REPEATS: " << iterations << std::endl;
+        ch19_fp4::capture_workload(M, N, K, d_A, d_B, d_A_scales, d_B_scales, d_C, false);
 
         if (!dump_path.empty()) {
             std::vector<__half> h_C(elements_C);

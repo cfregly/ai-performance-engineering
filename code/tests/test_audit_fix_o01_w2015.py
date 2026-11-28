@@ -511,29 +511,45 @@ def test_ch19_manual_baseline_builds_b_as_kmajor_b_transpose() -> None:
         assert stale not in source
 
 
-# Stand-in for the compiled ch19 binaries. It honors the same --dump-output
-# contract: it prints TIME_MS and writes C as column-major FP16 after timing.
-# C[row, col] = row % 16 + 16 * (col % 16), so a transposed read is visible.
+# Stand-in for the native capture interface after the reported device timing.
 _FAKE_FP4_BINARY = """#!{python}
 import os
-import sys
+from pathlib import Path
 
 import numpy as np
 
-args = sys.argv[1:]
-dump_path = args[args.index("--dump-output") + 1]
+capture = Path(os.environ["AISP_CAPTURE_DIR"])
 mode = os.environ["AISP_TEST_FAKE_FP4_DUMP"]
 rows = np.arange({m}, dtype=np.float32) % 16
 cols = (np.arange({n}, dtype=np.float32) % 16) * 16
 c = (rows[:, None] + cols[None, :]).astype(np.float16)
 if mode == "swap_columns":
     c[:, [0, 1]] = c[:, [1, 0]]
-column_major = np.ascontiguousarray(c.T).ravel()
-if mode == "short":
-    column_major = column_major[:-1]
-if mode != "skip":
-    column_major.tofile(dump_path)
 print("TIME_MS: 1.5")
+print("AISP_TIMED_REPEATS: 10")
+
+
+def emit(role, name, values):
+    shape = ",".join(map(str, values.shape))
+    filename = role + "_" + name + ".bin"
+    path = capture / filename
+    values.tofile(path)
+    if mode == "short" and role == "output":
+        payload = path.read_bytes()
+        path.write_bytes(payload[:-2])
+    print("AISP_CAPTURE_V1 role=%s name=%s dtype=%s shape=%s bytes=%d file=%s phase=post_timing build=perf" %
+          (role, name, values.dtype, shape, values.nbytes, filename))
+
+
+emit("input", "a_packed", np.full(({m}, {k} // 2), 3, dtype=np.uint8))
+emit("input", "b_packed", np.full(({n}, {k} // 2), 7, dtype=np.uint8))
+emit("input", "a_block_scales", np.full(({m}, {k} // 16), 5, dtype=np.uint8))
+b_scales = np.full(({n}, {k} // 16), 11, dtype=np.uint8)
+if mode == "wrong_scale":
+    b_scales[-1, -1] = 7
+emit("input", "b_block_scales", b_scales)
+if mode != "skip":
+    emit("output", "c_column_major", np.ascontiguousarray(c.T))
 """
 
 
@@ -546,11 +562,11 @@ def _ch19_benchmark_types() -> tuple[type, type]:
 
 def _setup_with_fake_binary(benchmark_type: type, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     benchmark = benchmark_type()
-    m, n, _ = _harness_shape(benchmark_type)
+    m, n, k = _harness_shape(benchmark_type)
     tmp_path.mkdir(parents=True, exist_ok=True)
     fake_binary = tmp_path / f"fake_{benchmark.binary_name}"
     fake_binary.write_text(
-        _FAKE_FP4_BINARY.format(python=sys.executable, m=m, n=n), encoding="utf-8"
+        _FAKE_FP4_BINARY.format(python=sys.executable, m=m, n=n, k=k), encoding="utf-8"
     )
     fake_binary.chmod(0o755)
 
@@ -576,46 +592,71 @@ def test_ch19_wrappers_verify_the_full_timed_output_matrix(
     benchmark = _setup_with_fake_binary(benchmark_type, tmp_path, monkeypatch)
     m, n, _ = _harness_shape(benchmark_type)
 
-    assert benchmark.run_args[0] == "--dump-output"
-    dump_dir = Path(benchmark.run_args[1]).parent
+    benchmark.prepare_timed_iteration()
     benchmark.benchmark_fn()
+    benchmark.capture_verification_payload()
+    capture_dir = Path(benchmark._capture_tempdir.name)
     assert benchmark.validate_result() is None
     assert benchmark.last_time_ms == 1.5
 
     verified = benchmark.get_verify_output()
-    assert verified.shape == (m, n)
+    assert verified.shape == (n, m)
     assert verified.dtype == torch.float16
-    assert verified.data_ptr() != benchmark.output.data_ptr()
     for row, col in ((0, 0), (1, 0), (0, 1), (17, 3), (m - 1, n - 1)):
-        assert verified[row, col].item() == row % 16 + 16 * (col % 16)
+        assert verified[col, row].item() == row % 16 + 16 * (col % 16)
+    assert set(benchmark.get_verify_inputs()) == {
+        "a_packed", "b_packed", "a_block_scales", "b_block_scales",
+    }
+    assert benchmark.get_native_capture_receipt()["timed_repeats"] == 10
     assert benchmark.get_custom_metrics()["variant"] == metrics_label
 
     benchmark.teardown()
-    assert benchmark.run_args == []
-    assert not dump_dir.exists()
+    assert not capture_dir.exists()
 
 
-def test_ch19_wrapper_rejects_a_missing_or_short_dump(
+def test_ch19_wrapper_rejects_a_missing_or_short_capture(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     baseline_type, _ = _ch19_benchmark_types()
     monkeypatch.setenv("AISP_TEST_FAKE_FP4_DUMP", "full")
     benchmark = _setup_with_fake_binary(baseline_type, tmp_path, monkeypatch)
+    benchmark.prepare_timed_iteration()
     benchmark.benchmark_fn()
-    assert benchmark.output is not None
+    assert benchmark.get_verify_output().numel() > 0
 
-    # A run that writes nothing must not reuse the previous run's dump.
     monkeypatch.setenv("AISP_TEST_FAKE_FP4_DUMP", "skip")
-    with pytest.raises(RuntimeError, match="did not write --dump-output"):
+    benchmark.prepare_timed_iteration()
+    with pytest.raises(RuntimeError, match="capture tensor set mismatch"):
         benchmark.benchmark_fn()
-    assert benchmark.output is None
-    with pytest.raises(RuntimeError, match="completed timed execution"):
+    with pytest.raises(RuntimeError, match="requires the CUDA binary to run"):
         benchmark.get_verify_output()
 
     monkeypatch.setenv("AISP_TEST_FAKE_FP4_DUMP", "short")
+    benchmark.prepare_timed_iteration()
     with pytest.raises(RuntimeError, match="bytes, expected 2097152"):
         benchmark.benchmark_fn()
     benchmark.teardown()
+
+
+def test_ch19_rejects_changed_operand_scales_with_equal_output(tmp_path, monkeypatch) -> None:
+    from core.benchmark.verify_runner import VerifyRunner
+
+    baseline_type, optimized_type = _ch19_benchmark_types()
+    monkeypatch.setenv("AISP_TEST_FAKE_FP4_DUMP", "full")
+    baseline = _setup_with_fake_binary(baseline_type, tmp_path / "baseline", monkeypatch)
+    baseline.prepare_timed_iteration()
+    baseline.benchmark_fn()
+    monkeypatch.setenv("AISP_TEST_FAKE_FP4_DUMP", "wrong_scale")
+    optimized = _setup_with_fake_binary(optimized_type, tmp_path / "optimized", monkeypatch)
+    optimized.prepare_timed_iteration()
+    optimized.benchmark_fn()
+    torch.testing.assert_close(baseline.get_verify_output(), optimized.get_verify_output())
+    with pytest.raises(RuntimeError, match="native input bytes do not match"):
+        VerifyRunner.require_matching_native_inputs(
+            baseline.get_native_capture_receipt(), optimized.get_native_capture_receipt(),
+        )
+    baseline.teardown()
+    optimized.teardown()
 
 
 def test_ch19_pair_verification_catches_errors_the_mean_checksum_missed(
@@ -627,11 +668,13 @@ def test_ch19_pair_verification_catches_errors_the_mean_checksum_missed(
     baseline_type, optimized_type = _ch19_benchmark_types()
     monkeypatch.setenv("AISP_TEST_FAKE_FP4_DUMP", "full")
     baseline = _setup_with_fake_binary(baseline_type, tmp_path / "baseline", monkeypatch)
+    baseline.prepare_timed_iteration()
     baseline.benchmark_fn()
     # Swapping two columns of C keeps its mean exactly, like scrambled block scales
     # that move the mean by less than the old checksum tolerance.
     monkeypatch.setenv("AISP_TEST_FAKE_FP4_DUMP", "swap_columns")
     optimized = _setup_with_fake_binary(optimized_type, tmp_path / "optimized", monkeypatch)
+    optimized.prepare_timed_iteration()
     optimized.benchmark_fn()
 
     expected = baseline.get_verify_output()
@@ -648,7 +691,7 @@ def test_ch19_pair_verification_catches_errors_the_mean_checksum_missed(
     )
     swapped = runner.compare_perf_outputs(expected, actual, (rtol, atol))
     assert not swapped.passed
-    assert swapped.location is not None and swapped.location[1] in (0, 1)
+    assert swapped.location is not None and swapped.location[0] in (0, 1)
     matched = runner.compare_perf_outputs(expected, expected.clone(), (rtol, atol))
     assert matched.passed
 
