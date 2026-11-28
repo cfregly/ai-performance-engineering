@@ -23,6 +23,7 @@ from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from ch01.performance_common import (
     build_training_mlp,
+    PERFORMANCE_COMPARISON_UNAVAILABLE_REASON,
     TF32State,
     get_environment_custom_metrics,
     preallocate_fused_microbatches,
@@ -43,11 +44,7 @@ class OptimizedPerformanceBatchBenchmark(TrainingVerificationMixin, Verification
     """Combine FP16 tensor-core math with fused microbatch execution."""
 
     allow_cpu = True
-    comparison_unavailable_reason = (
-        "On CUDA, optimized_performance trains in FP16 while baseline_performance trains in FP32. "
-        "That changes precision in addition to batch fusion, so the pair has no matched-precision "
-        "full-training result. Use performance_fusion for the FP32 fusion comparison."
-    )
+    comparison_unavailable_reason = PERFORMANCE_COMPARISON_UNAVAILABLE_REASON
     signature_equivalence_group = "ch01_performance_precision"
     signature_equivalence_ignore_fields = ("precision_flags",)
     

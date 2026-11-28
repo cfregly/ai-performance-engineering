@@ -215,3 +215,46 @@ def test_tma_2d_capture_preserves_the_selected_timed_output() -> None:
     selected_copy = source.index("capture timed TMA output")
     baseline_timing = source.index("// Benchmark baseline path")
     assert tma_elapsed < selected_copy < baseline_timing
+
+
+@pytest.mark.parametrize(
+    "source_name",
+    (
+        "optimized_cluster_group.cu",
+        "baseline_warp_specialized_cluster_pipeline.cu",
+        "optimized_warp_specialized_cluster_pipeline.cu",
+    ),
+)
+def test_native_dsmem_gate_distinguishes_capability_from_probe_failure(source_name: str) -> None:
+    source = (CH10_ROOT / source_name).read_text(encoding="utf-8")
+    assert "#ifdef cudaDevAttrClusterLaunch" not in source
+    gate = source.split("cudaDeviceGetAttribute(&cluster_launch, cudaDevAttrClusterLaunch", maxsplit=1)[1]
+    query_error, gate = gate.split("if (cluster_launch == 0)", maxsplit=1)
+    unsupported, probe = gate.split("ProbeResult probe = probe_dsmem_support()", maxsplit=1)
+    probe_failure = probe.split("if (!probe.ok) {", maxsplit=1)[1].split("\n    }", maxsplit=1)[0]
+    assert "ERROR:" in query_error and "return 1;" in query_error
+    assert "SKIPPED:" in unsupported and "return 3;" in unsupported
+    assert "ERROR: DSMEM probe failed" in probe_failure and "return 1;" in probe_failure
+    assert "SKIPPED:" not in probe_failure
+
+
+@pytest.mark.parametrize(
+    ("status", "diagnostic", "expected"),
+    (
+        (3, "SKIPPED: Thread block clusters unsupported", "^SKIPPED: Thread block clusters unsupported"),
+        (1, "ERROR: DSMEM probe failed: cluster target block not present", "^Native subprocess exited with code 1:"),
+    ),
+)
+def test_cluster_group_wrapper_preserves_native_skip_and_failure(
+    tmp_path: Path, status: int, diagnostic: str, expected: str
+) -> None:
+    executable = tmp_path / "optimized_cluster_group"
+    executable.write_text(f"#!/bin/sh\nprintf '%s\\n' '{diagnostic}' >&2\nexit {status}\n", encoding="utf-8")
+    executable.chmod(0o755)
+    benchmark = OptimizedClusterGroupBenchmark()
+    benchmark.exec_path = executable
+
+    with pytest.raises(RuntimeError, match=expected) as exc:
+        benchmark.benchmark_fn()
+
+    assert diagnostic in str(exc.value)

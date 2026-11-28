@@ -6,6 +6,7 @@ from typing import Optional
 
 import torch
 
+from ch05.host_staged_reduction_common import verify_reduction_sum
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig, WorkloadMetadata
 
@@ -52,8 +53,8 @@ class OptimizedHostStagedReductionBenchmark(VerificationPayloadMixin, BaseBenchm
         self.output = output_buffer
 
     def capture_verification_payload(self) -> None:
-        if self.data is None:
-            raise RuntimeError("setup() must be called before capture_verification_payload()")
+        if self.data is None or self.output is None:
+            raise RuntimeError("The measured reduction and its input are required for verification")
         self._set_verification_payload(
             inputs={
                 "data": self.data,
@@ -67,7 +68,7 @@ class OptimizedHostStagedReductionBenchmark(VerificationPayloadMixin, BaseBenchm
                 "fp8": False,
                 "tf32": torch.backends.cuda.matmul.allow_tf32 if torch.cuda.is_available() else False,
             },
-            output_tolerance=(0.1, 1.0),
+            output_tolerance=verify_reduction_sum(self.data, self.output),
         )
     
     def teardown(self) -> None:

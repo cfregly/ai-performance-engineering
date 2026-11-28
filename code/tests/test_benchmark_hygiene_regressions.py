@@ -4142,7 +4142,10 @@ def test_ch04_eval_reduction_and_disagg_paths_use_inference_mode() -> None:
 
         assert "with torch.inference_mode():" in benchmark_section
         assert "with torch.no_grad():" not in benchmark_section
-        if "disaggregated" in relative:
+        if relative == "ch04/optimized_disaggregated.py":
+            assert "self._phase_graph.replay()" in benchmark_section
+            assert "self.prefill_output, self.output = self._phase_output_buffers" in benchmark_section
+        elif "disaggregated" in relative:
             assert "self.output = decode_output" in benchmark_section
             assert "decode_output.detach()" not in benchmark_section
 
@@ -4177,6 +4180,14 @@ def test_ch04_optimized_disaggregated_normalizes_allreduce_in_place() -> None:
 
         assert "base_model = ReusableReductionMlp(self.hidden_dim, self.hidden_dim * 2)" in setup_section
         assert "nn.Sequential(" not in setup_section
+        if relative == "ch04/optimized_disaggregated.py":
+            run_phase = source.split("def _run_phase(", maxsplit=1)[1].split(
+                "def _run_phases", maxsplit=1,
+            )[0]
+            assert "dist.all_reduce(output, op=dist.ReduceOp.SUM)" in run_phase
+            assert "output.div_(self.world_size)" in run_phase
+            assert "output = output / self.world_size" not in run_phase
+            continue
         assert "dist.all_reduce(prefill_output, op=dist.ReduceOp.SUM)" in benchmark_section
         assert "prefill_output.div_(self.world_size)" in benchmark_section
         assert "prefill_output = prefill_output / self.world_size" not in benchmark_section
@@ -8225,6 +8236,9 @@ def test_moe_cuda_kv_transfer_defers_verification_tensors_outside_hot_loop() -> 
             maxsplit=1,
         )[0]
         benchmark_section = source.split("def benchmark_fn", maxsplit=1)[1].split(
+            "def finalize_iteration_metrics", maxsplit=1
+        )[0]
+        finalize_section = source.split("def finalize_iteration_metrics", maxsplit=1)[1].split(
             "def capture_verification_payload", maxsplit=1
         )[0]
         capture_section = source.split("def capture_verification_payload", maxsplit=1)[1]
@@ -8242,6 +8256,9 @@ def test_moe_cuda_kv_transfer_defers_verification_tensors_outside_hot_loop() -> 
         assert "_output_view" not in source
         assert "_payload_meta" not in source
         assert "self.output = self.kv_dest" in benchmark_section
+        assert "validate_kv_copy(" not in benchmark_section
+        assert "validate_kv_copy(self.workspace, self.kv_dest)" in finalize_section
+        assert "self.finalize_iteration_metrics()" in capture_section
         assert 'inputs={"input_chunks": self.input_chunks, "weight": self.weight}' in capture_section
         assert "output=self.output" in capture_section
         assert "batch_size=self.num_chunks" in capture_section
@@ -20543,88 +20560,53 @@ def test_ch04_single_gpu_transfer_reuses_inner_iteration_range() -> None:
 
 
 def test_ch04_multigpu_symmetric_memory_reuses_timing_events_outside_hot_loop() -> None:
-    targets = (
-        ("baseline_symmetric_memory_perf_multigpu.py", "self._timing_pair"),
-        ("optimized_symmetric_memory_perf_multigpu.py", "self._timing_pairs"),
-    )
-    for filename, expected_field in targets:
+    for filename in (
+        "baseline_symmetric_memory_perf_multigpu.py",
+        "optimized_symmetric_memory_perf_multigpu.py",
+    ):
         source = (REPO_ROOT / "ch04" / filename).read_text(encoding="utf-8")
-        setup_section = source.split("def benchmark_fn", maxsplit=1)[0]
-        benchmark_section = source.split("def benchmark_fn", maxsplit=1)[1].split(
-            "def finalize_iteration_metrics", maxsplit=1
-        )[0]
-        finalize_section = source.split("def finalize_iteration_metrics", maxsplit=1)[1].split(
-            "def capture_verification_payload",
-            maxsplit=1,
-        )[0]
+        setup_section, after_setup = source.split("def prepare_timed_iteration", maxsplit=1)
+        prepare_section, after_prepare = after_setup.split("def benchmark_fn", maxsplit=1)
+        benchmark_section = after_prepare.split("def finalize_iteration_metrics", maxsplit=1)[0]
 
         assert "torch.cuda.Event(enable_timing=True)" in setup_section
         assert "self._inner_iteration_range = range(self._inner_iterations)" in setup_section
         assert "for _ in self._inner_iteration_range:" in benchmark_section
         assert "for _ in range(self._inner_iterations):" not in benchmark_section
         assert "torch.cuda.Event(" not in benchmark_section
-        assert expected_field in benchmark_section
+        assert "self._timing_pair" in benchmark_section
         assert "Timing events not initialized" in benchmark_section
+        assert 'fill_(float("nan"))' in prepare_section
         if filename == "optimized_symmetric_memory_perf_multigpu.py":
-            assert "self._stream_timing_pairs: List[tuple[torch.cuda.Stream, tuple[torch.cuda.Event, torch.cuda.Event]]] = []" in setup_section
-            assert "self._empty_timing_pairs: List[tuple[torch.cuda.Event, torch.cuda.Event]] = []" in setup_section
-            assert "self._pending_timing_pairs: List[tuple[torch.cuda.Event, torch.cuda.Event]] = self._empty_timing_pairs" in setup_section
-            assert "self._stream_timing_pairs = list(zip(self._copy_streams, self._timing_pairs, strict=True))" in setup_section
-            assert "self._timing_pair_count = 0" in setup_section
-            assert "self._stream_timing_pair_count = 0" in setup_section
-            assert "self._timing_pair_count = len(self._timing_pairs)" in setup_section
-            assert "self._stream_timing_pair_count = len(self._stream_timing_pairs)" in setup_section
-            assert "self._timing_pair_count < 2" in benchmark_section
-            assert "self._stream_timing_pair_count < 2" in benchmark_section
-            assert "len(timing_pairs)" not in benchmark_section
-            assert "len(self._stream_timing_pairs)" not in benchmark_section
-            assert "current_stream = torch.cuda.current_stream()" in benchmark_section
-            assert "send_stream.wait_stream(current_stream)" in benchmark_section
-            assert "recv_stream.wait_stream(current_stream)" in benchmark_section
-            assert "current_stream.wait_stream(send_stream)" in benchmark_section
-            assert "current_stream.wait_stream(recv_stream)" in benchmark_section
-            assert "send_stream.wait_stream(torch.cuda.current_stream())" not in benchmark_section
-            assert "recv_stream.wait_stream(torch.cuda.current_stream())" not in benchmark_section
-            assert "torch.cuda.current_stream().wait_stream(send_stream)" not in benchmark_section
-            assert "torch.cuda.current_stream().wait_stream(recv_stream)" not in benchmark_section
-            assert "for stream, (start_event, _) in self._stream_timing_pairs:" in benchmark_section
-            assert "zip((send_stream, recv_stream), timing_pairs)" not in benchmark_section
-            assert "self._pending_timing_pairs = self._empty_timing_pairs" in finalize_section
-            assert "self._pending_timing_pairs = []" not in finalize_section
+            assert "SymmetricMemoryHandle(torch.zeros_like(self.local_tensor))" in setup_section
+            assert "self.handle.barrier(channel=0)" in prepare_section
+            put = "self._peer_inbox.copy_(self.local_tensor, non_blocking=True)"
+            assert benchmark_section.count(".copy_(") == 1
+            assert benchmark_section.index("start.record()") < benchmark_section.index(put)
+            assert benchmark_section.index(put) < benchmark_section.index("self.handle.barrier(channel=1)")
+            assert benchmark_section.index("self.handle.barrier(channel=1)") < benchmark_section.index("end.record()")
+            assert "self._verify_output = self._inbox" in benchmark_section
 
 
-def test_ch04_multigpu_symmetric_memory_reuses_verification_buffer() -> None:
-    for filename in (
-        "baseline_symmetric_memory_perf_multigpu.py",
-        "optimized_symmetric_memory_perf_multigpu.py",
+def test_ch04_multigpu_symmetric_memory_reuses_complete_verification_buffer() -> None:
+    for filename, source_tensor in (
+        ("baseline_symmetric_memory_perf_multigpu.py", "self.tensor"),
+        ("optimized_symmetric_memory_perf_multigpu.py", "self.local_tensor"),
     ):
         source = (REPO_ROOT / "ch04" / filename).read_text(encoding="utf-8")
         setup_section = source.split("def benchmark_fn", maxsplit=1)[0]
-        capture_section = source.split("def capture_verification_payload", maxsplit=1)[
-            1
-        ].split(
-            "def _prepare_verification_payload",
-            maxsplit=1,
+        capture_section = source.split("def capture_verification_payload", maxsplit=1)[1].split(
+            "def _prepare_verification_payload", maxsplit=1,
         )[0]
-        teardown_section = source.split("def teardown", maxsplit=1)[1].split(
-            "def get_config",
-            maxsplit=1,
-        )[0]
+        teardown_section = source.split("def teardown", maxsplit=1)[1].split("def get_config", maxsplit=1)[0]
 
-        assert "from ch04.symmetric_memory_perf_common import build_square_verification_probe" in source
-        assert "self._verify_output_buffer: Optional[torch.Tensor] = None" in source
-        assert "self._verify_numel = 0" in source
-        assert "self._verify_input, self._verify_numel = build_square_verification_probe(" in setup_section
-        assert "self._verify_output_buffer = torch.empty_like(self._verify_input, dtype=torch.float32)" in setup_section
-        assert "probe = self._verify_input" in capture_section
-        assert "view_as(probe).detach()" in capture_section
-        assert "self._verify_output_buffer.copy_(output_source)" in capture_section
+        assert f"self._verify_input = {source_tensor}.detach().clone()" in setup_section
+        assert "self._verify_output_buffer = torch.empty_like(" in setup_section
+        assert "self._verify_output_buffer.copy_(self._verify_output)" in capture_section
+        assert 'inputs={"tensor": self._verify_input}' in capture_section
         assert "output=self._verify_output_buffer" in capture_section
-        assert "Verification buffers not initialized" in capture_section
+        assert "output_tolerance=(0.0, 0.0)" in capture_section
         assert "torch.empty_like(" not in capture_section
-        assert "torch.randn(128, 128" not in capture_section
-        assert ".detach().clone()" not in capture_section
-        assert "view(256, 256)" not in capture_section
         assert "self._verify_output_buffer = None" in teardown_section
 
 

@@ -7,6 +7,16 @@ import math
 import torch
 
 
+def require_complete_measured_invocation(
+    output: torch.Tensor,
+    expected_iterations: int,
+) -> None:
+    """Require one timed graph invocation to write its full valid result."""
+    if not bool(torch.isfinite(output).all()):
+        raise RuntimeError("Timed CUDA-graph workload left unwritten output values")
+    require_measured_iteration_count(output, expected_iterations)
+
+
 def require_measured_iteration_count(output: torch.Tensor, expected: int) -> None:
     """Require the counter written by each measured iteration launch."""
     if output.numel() == 0:

@@ -37,11 +37,13 @@ def _require_complete_measured_delivery(
     workload: str,
 ) -> None:
     """Reject a measured iteration that left any destination poisoned."""
-    for destination in destinations:
-        if not bool(torch.isfinite(destination).all()):
-            raise RuntimeError(
-                f"Timed {workload} left unwritten destination values"
-            )
+    finite_checks = [
+        torch.isfinite(destination).all() for destination in destinations
+    ]
+    if finite_checks and not bool(torch.stack(finite_checks).all()):
+        raise RuntimeError(
+            f"Timed {workload} left unwritten destination values"
+        )
 
 
 class StridedStreamBaseline(VerificationPayloadMixin, BaseBenchmark):
@@ -121,6 +123,14 @@ class StridedStreamBaseline(VerificationPayloadMixin, BaseBenchmark):
             or self.host_out_chunks is None
         ):
             raise RuntimeError("benchmark_fn() must run after setup() initializes buffers")
+
+    def finalize_iteration_metrics(self) -> None:
+        if not self.host_out_chunks:
+            raise RuntimeError("setup() must initialize host output chunks")
+        _require_complete_measured_delivery(
+            self.host_out_chunks,
+            workload="Chapter 11 stream workload",
+        )
 
     def capture_verification_payload(self) -> None:
         assert self.host_input is not None
@@ -307,6 +317,14 @@ class ConcurrentStreamOptimized(VerificationPayloadMixin, BaseBenchmark):
             or self.host_out_chunks is None
         ):
             raise RuntimeError("benchmark_fn() must run after setup() initializes buffers")
+
+    def finalize_iteration_metrics(self) -> None:
+        if not self.host_out_chunks:
+            raise RuntimeError("setup() must initialize host output chunks")
+        _require_complete_measured_delivery(
+            self.host_out_chunks,
+            workload="Chapter 11 stream workload",
+        )
 
     def capture_verification_payload(self) -> None:
         assert self.host_input is not None

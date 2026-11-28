@@ -99,10 +99,11 @@ python -m labs.top_k_kernel.compare_top_k_matrix
 
 ## Verification Contract
 
-The public CUDA pair verifies the complete logical output, not a sample or an
-unordered selected set. Ordered int64 indices must match exactly. Probabilities,
-and query and key gradients in `fwd_bwd` mode, retain the existing
-`rtol=1e-2, atol=1e-2` policy. The rank-weighted backward objective is unchanged.
+The public CUDA pair verifies the complete logical output. Ordered int64 indices
+must match exactly. Positive probabilities must agree within a factor of
+`1.01` on every selected position. Zero and positive probabilities have
+distinct verification values. Query and key gradients in `fwd_bwd` mode use
+`rtol=1e-2, atol=1e-2` against the rank-weighted backward objective.
 
 ## Performance Status
 
@@ -124,23 +125,20 @@ repaired path measured `299.851 ms`, the shared `K+1` path measured
 saved `3.168 ms` while preserving exact ordered indices. It remained at
 practical parity with the baseline.
 
-The normal public CUDA target measured `311.729 ms` for the baseline and
-`300.282 ms` for the repaired path on one B200, a `1.038x` speedup. Verification
-passed for the complete output, including exact ordered indices. The target
-correctly reported `failed_no_speedup` because `1.038x` is below its unchanged
-`1.05x` speed requirement. These are repaired-path results. Do not reuse the
-older FP16 timing as a result for this implementation.
+The earlier public CUDA run measured `311.729 ms` for the baseline and
+`300.282 ms` for the repaired path on one B200, a `1.038x` speedup. The complete
+output passed the policy used by that run. The target reported
+`failed_no_speedup` because `1.038x` falls below the `1.05x` requirement.
 
-The documented `fwd_bwd` override measured `1.747 ms` for the baseline and
-`1.674 ms` for the repaired path, a `1.044x` speedup. Verification passed for
-exact ordered indices and the complete probability, query-gradient, and
-key-gradient outputs. The largest numerical difference was `0.001953125` under
-the unchanged `rtol=1e-2, atol=1e-2` policy. This target also reported
-`failed_no_speedup` against the same `1.05x` requirement.
+The earlier `fwd_bwd` run measured `1.747 ms` for the baseline and `1.674 ms`
+for the repaired path, a `1.044x` speedup. Ordered indices and all numerical
+outputs passed the policy used by that run. The largest numerical difference
+was `0.001953125`. The target reported `failed_no_speedup` against the same
+`1.05x` requirement.
 
-The proof host reported virtualized execution. These receipts establish the
-repaired path's current acceptance behavior, but they are not publish-grade
-benchmark results.
+The proof host reported virtualized execution. These historical results predate
+the per-probability ratio check. Remeasure both variants under locked clocks
+before publishing a result for the current contract.
 
 ## Notes
 - The optimized paths keep the reduced block-score interface explicit. This lab does **not** implement the full selected-attention `P @ V` stage yet; it isolates the grouped Top-K routing stage.

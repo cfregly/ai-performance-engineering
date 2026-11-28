@@ -131,6 +131,14 @@ class BaselineTensorCoresStreamsBenchmark(VerificationPayloadMixin, BaseBenchmar
         if self.host_A is None or self.host_B is None or self.host_output is None:
             raise RuntimeError("benchmark_fn() must run after setup() initializes buffers")
 
+    def finalize_iteration_metrics(self) -> None:
+        if self.host_output is None:
+            raise RuntimeError("setup() must initialize tensor-core host output")
+        _require_complete_measured_delivery(
+            (self.host_output,),
+            workload="Chapter 11 tensor-core stream workload",
+        )
+
     def capture_verification_payload(self) -> None:
         assert self.host_A is not None
         assert self.host_B is not None

@@ -36,10 +36,10 @@ def run_stream_ordered_allocator(elements: int, iterations: int = 5) -> None:
 
 
 def run_standard_allocator_capture(elements: int, iterations: int = 5):
-    """Execute the cudaMalloc baseline workload and return a small output slice."""
+    """Execute the cudaMalloc baseline workload and return all eight output buffers."""
     return _load_module().run_standard_allocator_capture(int(elements), int(iterations))
 
 
 def run_stream_ordered_allocator_capture(elements: int, iterations: int = 5):
-    """Execute the cudaMallocAsync workload and return a small output slice."""
+    """Execute the cudaMallocAsync workload and return all eight output buffers."""
     return _load_module().run_stream_ordered_allocator_capture(int(elements), int(iterations))

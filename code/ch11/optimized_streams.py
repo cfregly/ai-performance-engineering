@@ -197,6 +197,14 @@ class OptimizedStreamsBenchmark(VerificationPayloadMixin, BaseBenchmark):
             current = torch.cuda.current_stream(device=self.device)
             current.wait_stream(self.stream_compute)
             current.wait_stream(self.stream_h2d)
+
+    def finalize_iteration_metrics(self) -> None:
+        if self.results is None:
+            raise RuntimeError("setup() must initialize stream result buffers")
+        _require_complete_measured_delivery(
+            self.results,
+            workload="Chapter 11 streams workload",
+        )
     
     def teardown(self) -> None:
         """Teardown: Clean up resources."""

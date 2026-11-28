@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import replace
 from pathlib import Path
 
@@ -84,7 +85,15 @@ def test_top_k_verification_preserves_full_outputs_order_and_dtype() -> None:
     source = (REPO_ROOT / "labs" / "top_k_kernel" / "top_k_kernel_common.py").read_text(
         encoding="utf-8"
     )
-    probs = torch.arange(16, dtype=torch.float32).view(1, 1, 4, 4)
+    probs = torch.tensor(
+        [
+            0.7, 0.2, 0.1, 0.0,
+            0.4, 0.3, 0.2, 0.1,
+            0.9, 0.05, 0.04, 0.01,
+            0.25, 0.25, 0.25, 0.25,
+        ],
+        dtype=torch.float32,
+    ).view(1, 1, 4, 4)
     indices = torch.tensor(
         [3, 1, 2, 0, 7, 5, 4, 6, 8, 11, 10, 9, 13, 12, 15, 14],
         dtype=torch.long,
@@ -104,17 +113,29 @@ def test_top_k_verification_preserves_full_outputs_order_and_dtype() -> None:
         k_grad=k_grad,
     )
     forward_verify = topk_common.build_verification_outputs(forward_outputs)
-    assert set(forward_verify) == {"probs", "indices"}
-    assert forward_verify["probs"].data_ptr() == probs.data_ptr()
+    assert set(forward_verify) == {"probability_log_receipt", "indices"}
     assert forward_verify["indices"].data_ptr() == indices.data_ptr()
-    assert forward_verify["probs"].shape == probs.shape
+    assert forward_verify["probability_log_receipt"].shape == probs.shape
     assert forward_verify["indices"].shape == indices.shape
-    assert forward_verify["probs"].dtype == torch.float32
+    assert forward_verify["probability_log_receipt"].dtype == torch.float32
     assert forward_verify["indices"].dtype == torch.int64
     assert torch.equal(forward_verify["indices"], indices)
+    positive = probs > 0
+    decoded_positive = (forward_verify["probability_log_receipt"][positive] - 1.0).exp()
+    torch.testing.assert_close(decoded_positive, probs[positive])
+    smallest_positive = torch.nextafter(torch.tensor(0.0), torch.tensor(1.0))
+    assert torch.equal(
+        forward_verify["probability_log_receipt"][~positive],
+        smallest_positive.log().expand_as(forward_verify["probability_log_receipt"][~positive]),
+    )
 
     backward_verify = topk_common.build_verification_outputs(backward_outputs)
-    assert set(backward_verify) == {"probs", "indices", "q_grad", "k_grad"}
+    assert set(backward_verify) == {
+        "probability_log_receipt",
+        "indices",
+        "q_grad",
+        "k_grad",
+    }
     assert backward_verify["q_grad"].shape == q_grad.shape
     assert backward_verify["k_grad"].shape == k_grad.shape
     assert backward_verify["q_grad"].dtype == torch.float16
@@ -156,21 +177,83 @@ def test_top_k_benchmark_publishes_exact_indices_and_numeric_tolerances(
     benchmark.capture_verification_payload()
 
     payload = benchmark.get_verify_output()
-    assert torch.equal(payload["probs"], probs)
+    torch.testing.assert_close(
+        (payload["probability_log_receipt"] - 1.0).exp(),
+        probs,
+    )
     assert torch.equal(payload["indices"], indices)
     assert payload["indices"].dtype == torch.int64
     assert benchmark.get_output_tolerances() == {
-        "probs": (1e-2, 1e-2),
+        "probability_log_receipt": (0.0, math.log1p(1e-2)),
         "indices": (0.0, 0.0),
     }
 
     benchmark.apply_target_overrides(["--mode", "fwd_bwd"])
     assert benchmark.get_output_tolerances() == {
-        "probs": (1e-2, 1e-2),
+        "probability_log_receipt": (0.0, math.log1p(1e-2)),
         "indices": (0.0, 0.0),
         "q_grad": (1e-2, 1e-2),
         "k_grad": (1e-2, 1e-2),
     }
+
+
+def test_top_k_probability_receipt_passes_the_gate_at_full_k_geometry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(topk_common, "resolve_device", lambda: torch.device("cpu"))
+    workload = replace(
+        TopKKernelWorkload(),
+        batch_size=1,
+        q_len=1024,
+    )
+    inputs = topk_common.build_inputs(workload, torch.device("cpu"))
+    with torch.inference_mode():
+        block_scores, _, _ = topk_common._run_cuda_reduced_group_block_scores(
+            inputs.q,
+            inputs.k,
+            workload,
+        )
+        probs, indices = topk_common._finalize_topk_from_block_scores(
+            block_scores,
+            workload,
+        )
+
+    runner = VerifyRunner(persist_golden=False)
+    legacy = runner.compare_perf_outputs(
+        {"probs": probs, "indices": indices},
+        {"probs": probs.clone(), "indices": indices.clone()},
+        {"probs": (1e-2, 1e-2), "indices": (0.0, 0.0)},
+        require_discriminating_tolerance=True,
+    )
+    assert not legacy.passed
+    assert legacy.rejection_reason == (
+        "Tolerance for 'probs' admits zero for most nonzero values"
+    )
+
+    outputs = topk_common.TopKKernelOutputs(probs=probs, indices=indices)
+    receipt = topk_common.build_verification_outputs(outputs)
+    benchmark = TopKKernelBenchmark(backend="baseline", label="topk_probability_receipt")
+    benchmark.workload = workload
+    admitted = runner.compare_perf_outputs(
+        receipt,
+        {name: tensor.clone() for name, tensor in receipt.items()},
+        benchmark.get_output_tolerances(),
+        require_discriminating_tolerance=True,
+    )
+    assert admitted.passed, admitted
+
+    erased_probs = probs.clone()
+    erased_probs[..., 1:] = 0
+    erased_receipt = topk_common.build_verification_outputs(
+        topk_common.TopKKernelOutputs(probs=erased_probs, indices=indices)
+    )
+    erased = runner.compare_perf_outputs(
+        receipt,
+        erased_receipt,
+        benchmark.get_output_tolerances(),
+        require_discriminating_tolerance=True,
+    )
+    assert not erased.passed
 
 
 def test_top_k_benchmark_requires_strict_fp32_backend_policy(

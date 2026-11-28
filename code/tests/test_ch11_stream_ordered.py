@@ -1,6 +1,11 @@
+from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 
+import pytest
 import torch
+
+from ch11 import baseline_stream_ordered, optimized_stream_ordered
 
 from ch11.baseline_stream_ordered import BaselineStreamOrderedBenchmark
 from ch11.optimized_stream_ordered import OptimizedStreamOrderedBenchmark
@@ -9,14 +14,21 @@ from core.harness.benchmark_harness import BenchmarkConfig, ReadOnlyBenchmarkCon
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-class _FakeStreamOrderedModule:
-    def __init__(self) -> None:
-        self.output = torch.ones(1, dtype=torch.float32)
+class _RecordingWorkspace:
+    def __init__(self, elements: int, stream_ordered: bool) -> None:
+        self.stream_ordered = stream_ordered
+        self.calls: list[int | str] = []
+        self.input = torch.zeros((8, elements), dtype=torch.float32)
+        self.output = torch.ones_like(self.input)
 
-    def run_standard_allocator_capture(self, elements: int, inner_iterations: int) -> torch.Tensor:
-        return self.output
+    def initial_input(self) -> torch.Tensor:
+        return self.input
 
-    def run_stream_ordered_allocator_capture(self, elements: int, inner_iterations: int) -> torch.Tensor:
+    def poison_output(self) -> None:
+        self.calls.append("poison")
+
+    def run(self, iterations: int) -> torch.Tensor:
+        self.calls.append(iterations)
         return self.output
 
 
@@ -55,27 +67,48 @@ def test_stream_ordered_reduces_inner_iterations_only_during_profiling() -> None
     assert optimized._active_inner_iterations() == 8
 
 
-def test_stream_ordered_benchmark_fn_and_capture_reuse_payload_tensors(monkeypatch) -> None:
-    baseline = BaselineStreamOrderedBenchmark()
-    optimized = OptimizedStreamOrderedBenchmark()
-    baseline._module = _FakeStreamOrderedModule()
-    optimized._module = _FakeStreamOrderedModule()
+@pytest.mark.parametrize(
+    ("module", "benchmark_cls", "stream_ordered", "profile"),
+    (
+        (baseline_stream_ordered, BaselineStreamOrderedBenchmark, False, False),
+        (optimized_stream_ordered, OptimizedStreamOrderedBenchmark, True, True),
+    ),
+)
+def test_stream_ordered_prepares_real_shape_before_timed_entry(
+    monkeypatch, module, benchmark_cls, stream_ordered, profile
+) -> None:
+    benchmark = benchmark_cls()
+    benchmark.device = torch.device("cuda:0")
+    benchmark._config = ReadOnlyBenchmarkConfigView.from_config(
+        BenchmarkConfig(enable_profiling=profile, enable_ncu=profile, enable_nvtx=profile)
+    )
+    monkeypatch.setattr(torch.cuda, "device", lambda _device: nullcontext())
+    fake_module = SimpleNamespace(AllocationWorkspace=_RecordingWorkspace)
+    monkeypatch.setattr(module, "load_stream_ordered_module", lambda: fake_module)
+
+    benchmark.setup()
+    workspace = benchmark._workspace
+    assert workspace.stream_ordered is stream_ordered
+    assert workspace.input.shape == (benchmark.num_streams, benchmark.elements)
+    assert workspace.calls == [1, "poison"]
+    assert benchmark.output is None
 
     def fail_tensor(*args, **kwargs):
         raise AssertionError("benchmark_fn() and capture should reuse verification tensors")
 
     monkeypatch.setattr(torch, "tensor", fail_tensor)
-    baseline.benchmark_fn()
-    optimized.benchmark_fn()
-    baseline.capture_verification_payload()
-    optimized.capture_verification_payload()
+    benchmark.prepare_timed_iteration()
+    benchmark.benchmark_fn()
+    benchmark.capture_verification_payload()
 
-    baseline_inputs = baseline.get_verify_inputs()
-    optimized_inputs = optimized.get_verify_inputs()
-    assert baseline_inputs["elements"].item() == baseline.elements
-    assert optimized_inputs["elements"].item() == optimized.elements
-    assert baseline_inputs["inner_iterations"].item() == baseline.inner_iterations
-    assert optimized_inputs["inner_iterations"].item() == optimized.inner_iterations
+    expected_iterations = benchmark.profile_inner_iterations if profile else benchmark.inner_iterations
+    assert workspace.calls == [1, "poison", "poison", expected_iterations]
+    inputs = benchmark.get_verify_inputs()
+    assert inputs["input"] is workspace.input
+    assert inputs["elements"].item() == benchmark.elements
+    assert inputs["inner_iterations"].item() == expected_iterations
+    assert benchmark.get_verify_output().shape == (benchmark.num_streams, benchmark.elements)
+    benchmark.teardown()
 
 
 def test_stream_ordered_benchmark_fn_uses_setup_cached_iteration_count() -> None:
@@ -107,3 +140,44 @@ def test_stream_ordered_benchmark_fn_uses_setup_cached_iteration_count() -> None
         assert "with self._nvtx_range(" not in benchmark_section
         assert "_active_inner_iterations()" not in benchmark_section
         assert "getattr(self, \"_config\"" not in benchmark_section
+
+
+def test_stream_ordered_native_allocates_workspace_before_run() -> None:
+    path = REPO_ROOT / "core/profiling/cuda/stream_ordered_extension.cu"
+    source = path.read_text(encoding="utf-8")
+    constructor, run = source.split("torch::Tensor run(int iterations)", maxsplit=1)
+    assert "cudaStreamCreateWithFlags" in constructor
+    assert "pinned_memory(true)" in constructor
+    assert "cudaStreamCreate" not in run
+    assert "cudaMallocHost" not in run
+    assert "torch::empty" not in run
+    assert "cudaMallocAsync" in run
+    assert "cudaMemcpyAsync(output + offset, d_out[s], bytes" in run
+    assert "return output_;" in run
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA and the extension toolchain")
+def test_stream_ordered_native_captures_all_live_outputs() -> None:
+    outputs = []
+    for benchmark in (BaselineStreamOrderedBenchmark(), OptimizedStreamOrderedBenchmark()):
+        benchmark.inner_iterations = 2
+        try:
+            benchmark.setup()
+            # Change a value outside the old element-zero slice and ensure the
+            # timed result reflects the actual native input after both rounds.
+            input_tensor = benchmark._workspace.initial_input()
+            input_tensor[-1, -1] = -10.0
+            benchmark.prepare_timed_iteration()
+            benchmark.benchmark_fn()
+            benchmark.capture_verification_payload()
+            output = benchmark.get_verify_output()
+            assert output.shape == (benchmark.num_streams, benchmark.elements)
+            assert benchmark.get_verify_inputs()["input"].data_ptr() == input_tensor.data_ptr()
+            expected = input_tensor.double()
+            for _ in range(8 * benchmark.inner_iterations):
+                expected.mul_(1.0001).add_(0.1)
+            torch.testing.assert_close(output, expected.float(), rtol=3e-6, atol=2e-3)
+            outputs.append(output)
+        finally:
+            benchmark.teardown()
+    torch.testing.assert_close(outputs[0], outputs[1], rtol=0, atol=0)

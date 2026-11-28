@@ -13,6 +13,7 @@ from ch11.baseline_tensor_cores_streams import BaselineTensorCoresStreamsBenchma
 from ch11.optimized_streams import OptimizedStreamsBenchmark
 from ch11.optimized_tensor_cores_streams import OptimizedTensorCoresStreamsBenchmark
 from ch11.stream_overlap_base import ConcurrentStreamOptimized, StridedStreamBaseline
+from core.harness.benchmark_harness import BaseBenchmark
 
 
 CODE_ROOT = Path(__file__).resolve().parents[1]
@@ -58,6 +59,10 @@ def test_all_affected_ch11_python_targets_expose_measured_preparation(
 
     assert len(benchmark_types) == 1
     assert callable(getattr(benchmark_types[0], "prepare_timed_iteration", None))
+    assert (
+        benchmark_types[0].finalize_iteration_metrics
+        is not BaseBenchmark.finalize_iteration_metrics
+    )
 
 
 @pytest.mark.parametrize(
@@ -74,6 +79,7 @@ def test_shared_stream_pair_rejects_a_missing_later_host_delivery(
     benchmark.host_output = torch.full((8,), 17.0)
     benchmark._verify_output_buffer = torch.full((8,), 17.0)
     benchmark.device_chunks = [torch.full((4,), 17.0), torch.full((4,), 17.0)]
+    benchmark.host_out_chunks = list(torch.chunk(benchmark.host_output, 2))
     benchmark._verification_payload = None
 
     benchmark.prepare_timed_iteration()
@@ -92,9 +98,18 @@ def test_shared_stream_pair_rejects_a_missing_later_host_delivery(
         RuntimeError,
         match="Timed Chapter 11 stream workload left unwritten destination values",
     ):
+        benchmark.finalize_iteration_metrics()
+    with pytest.raises(
+        RuntimeError,
+        match="Timed Chapter 11 stream workload left unwritten destination values",
+    ):
         benchmark.capture_verification_payload()
 
+    benchmark.prepare_timed_iteration()
+    for chunk in benchmark.device_chunks:
+        chunk.fill_(3.0)
     benchmark.host_output.fill_(3.0)
+    assert benchmark.finalize_iteration_metrics() is None
     benchmark.capture_verification_payload()
     torch.testing.assert_close(
         benchmark.get_verify_output(),
@@ -145,9 +160,19 @@ def test_streams_pair_rejects_a_missing_later_device_result(
         RuntimeError,
         match="Timed Chapter 11 streams workload left unwritten destination values",
     ):
+        benchmark.finalize_iteration_metrics()
+    with pytest.raises(
+        RuntimeError,
+        match="Timed Chapter 11 streams workload left unwritten destination values",
+    ):
         benchmark.capture_verification_payload()
 
-    benchmark.results[1].fill_(5.0)
+    benchmark.prepare_timed_iteration()
+    for tensor in (*benchmark.device_data, *benchmark.results):
+        tensor.fill_(5.0)
+    benchmark._scratch0.fill_(5.0)
+    benchmark._scratch1.fill_(5.0)
+    assert benchmark.finalize_iteration_metrics() is None
     benchmark.capture_verification_payload()
     torch.testing.assert_close(
         benchmark.get_verify_output(),
@@ -211,9 +236,21 @@ def test_tensor_core_pair_rejects_a_missing_later_host_delivery(
             "destination values"
         ),
     ):
+        benchmark.finalize_iteration_metrics()
+    with pytest.raises(
+        RuntimeError,
+        match=(
+            "Timed Chapter 11 tensor-core stream workload left unwritten "
+            "destination values"
+        ),
+    ):
         benchmark.capture_verification_payload()
 
+    benchmark.prepare_timed_iteration()
+    for tensor in device_tensors:
+        tensor.fill_(7.0)
     benchmark.host_output.fill_(7.0)
+    assert benchmark.finalize_iteration_metrics() is None
     benchmark.capture_verification_payload()
     torch.testing.assert_close(
         benchmark.get_verify_output(),
@@ -244,3 +281,5 @@ def test_ch11_python_poisoning_stays_outside_the_measured_function(
     for section in benchmark_sections:
         measured_body = section.split("def capture_verification_payload", maxsplit=1)[0]
         assert "_poison_measured_destinations(" not in measured_body
+        measured_body = measured_body.split("def finalize_iteration_metrics", maxsplit=1)[0]
+        assert "_require_complete_measured_delivery(" not in measured_body

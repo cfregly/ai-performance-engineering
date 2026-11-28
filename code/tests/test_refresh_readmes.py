@@ -308,7 +308,10 @@ def test_changed_workload_expectations_are_retired_across_hardware_profiles() ->
         "ch01": {"performance", "performance_fp16", "performance_fusion"},
         "ch02": {"memory_transfer_multigpu_cuda"},
         "ch03": {"rack_prep"},
-        "ch04": {"bandwidth_benchmark_suite_multigpu", "disaggregated", "nvlink_multigpu"},
+        "ch04": {
+            "bandwidth_benchmark_suite_multigpu", "disaggregated", "nvlink_multigpu",
+            "symmetric_memory_perf_multigpu",
+        },
         "ch09": {
             "cublaslt_gemm_cuda", "cublaslt_gemm_fp4_cuda",
             "cublaslt_gemm_fp8_cuda", "cublaslt_gemm_fp16_cuda", "cublas_gemm_fp4_perchannel_cuda",

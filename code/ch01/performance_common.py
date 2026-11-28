@@ -11,6 +11,12 @@ from core.utils.compile_utils import configure_tf32, restore_tf32
 
 TF32State = tuple[tuple[str | None, str | None], str]
 
+PERFORMANCE_COMPARISON_UNAVAILABLE_REASON = (
+    "On CUDA, optimized_performance trains in FP16 while baseline_performance trains in FP32. "
+    "That changes precision in addition to batch fusion, so the pair has no matched-precision "
+    "full-training result. Use performance_fusion for the FP32 fusion comparison."
+)
+
 
 def build_training_mlp(hidden_dim: int) -> torch.nn.Sequential:
     """Return the small MLP used by the Chapter 1 goodput benchmarks."""
@@ -138,6 +144,8 @@ def validate_preallocated_fused_microbatches(
 class TrainingVerificationMixin:
     """Bind a timed training loop to its full input stream and final state."""
 
+    _capture_learning_rate_normalized_parameter_deltas = False
+
     def _initialize_training_verification(
         self,
         *,
@@ -239,6 +247,33 @@ class TrainingVerificationMixin:
         )
         self._synchronize()
 
+    def _training_parameter_delta_scale(self) -> float | None:
+        """Return the plain-SGD learning rate for a normalized update receipt."""
+        if not self._capture_learning_rate_normalized_parameter_deltas:
+            return None
+        if not isinstance(self.optimizer, torch.optim.SGD):
+            raise RuntimeError("Normalized training deltas require plain SGD")
+
+        learning_rates = {float(group["lr"]) for group in self.optimizer.param_groups}
+        if len(learning_rates) != 1:
+            raise RuntimeError("Normalized training deltas require one shared learning rate")
+        learning_rate = learning_rates.pop()
+        if learning_rate <= 0:
+            raise RuntimeError("Normalized training deltas require a positive learning rate")
+
+        for group in self.optimizer.param_groups:
+            if (
+                float(group.get("momentum", 0.0)) != 0.0
+                or float(group.get("dampening", 0.0)) != 0.0
+                or float(group.get("weight_decay", 0.0)) != 0.0
+                or bool(group.get("nesterov", False))
+                or bool(group.get("maximize", False))
+            ):
+                raise RuntimeError(
+                    "Normalized training deltas require SGD without momentum, weight decay, or maximization"
+                )
+        return learning_rate
+
     def _capture_training_verification_result(self) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
         if self._prepared_training_iterations <= 0 or self._training_parameter_versions_at_start is None:
             raise RuntimeError("A complete timed training iteration is required before verification capture")
@@ -264,6 +299,7 @@ class TrainingVerificationMixin:
         )
         completed_samples = self._prepared_training_iterations * self._expected_training_samples
         self._validate_training_input_materialization()
+        parameter_delta_scale = self._training_parameter_delta_scale()
 
         inputs = {
             f"microbatch_{index:03d}": tensor
@@ -295,9 +331,19 @@ class TrainingVerificationMixin:
         )
         offset = 0
         with torch.no_grad():
-            for parameter in self._training_parameters:
+            for parameter, (_initial_name, initial_parameter) in zip(
+                self._training_parameters,
+                self._training_initial_parameters,
+                strict=True,
+            ):
                 next_offset = offset + parameter.numel()
                 output[offset:next_offset].copy_(parameter.detach().reshape(-1))
+                if parameter_delta_scale is not None:
+                    # For plain SGD this is the cumulative measured update in
+                    # gradient units. It exposes one omitted backward without
+                    # adding work to the timed training loop.
+                    output[offset:next_offset].sub_(initial_parameter.reshape(-1))
+                    output[offset:next_offset].div_(parameter_delta_scale)
                 offset = next_offset
             output[offset:].copy_(
                 torch.tensor(metadata_values, device=self.device, dtype=output.dtype)

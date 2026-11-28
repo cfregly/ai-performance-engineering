@@ -143,6 +143,14 @@ class BaselineStreamsBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 
                 # Compute on device
                 self._compute(device_chunk, result_chunk)
+
+    def finalize_iteration_metrics(self) -> None:
+        if self.results is None:
+            raise RuntimeError("setup() must initialize stream result buffers")
+        _require_complete_measured_delivery(
+            self.results,
+            workload="Chapter 11 streams workload",
+        )
     
     def teardown(self) -> None:
         """Teardown: Clean up resources."""

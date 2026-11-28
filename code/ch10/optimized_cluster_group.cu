@@ -156,11 +156,13 @@ int main() {
     CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
 
     int cluster_launch = 0;
-#ifdef cudaDevAttrClusterLaunch
-    CUDA_CHECK(cudaDeviceGetAttribute(&cluster_launch, cudaDevAttrClusterLaunch, 0));
-#endif
-    const bool supports_clusters = (cluster_launch > 0) || (prop.major >= 9);
-    if (!supports_clusters) {
+    cudaError_t capability_error = cudaDeviceGetAttribute(&cluster_launch, cudaDevAttrClusterLaunch, 0);
+    if (capability_error != cudaSuccess) {
+        std::fprintf(stderr, "ERROR: Cannot query thread block cluster capability on %s: %s\n",
+                     prop.name, cudaGetErrorString(capability_error));
+        return 1;
+    }
+    if (cluster_launch == 0) {
         fprintf(stderr,
                 "SKIPPED: Thread block clusters unsupported on %s (SM %d.%d).\n",
                 prop.name,
@@ -172,16 +174,13 @@ int main() {
     ProbeResult probe = probe_dsmem_support();
     if (!probe.ok) {
         fprintf(stderr,
-                "SKIPPED: Distributed shared memory unavailable on %s (SM %d.%d). Stage=%s error=%s\n",
+                "ERROR: DSMEM probe failed on %s (SM %d.%d) at %s: %s\n",
                 prop.name,
                 prop.major,
                 prop.minor,
                 probe.stage,
                 cudaGetErrorString(probe.error));
-        fprintf(stderr,
-                "Use optimized_cluster_group_dram_partial_cluster_sync_no_dsmem_sm%03d for a DSMEM-free demonstration on this system.\n",
-                prop.major * 10 + prop.minor);
-        return 3;
+        return 1;
     }
 
     std::vector<float> h_input(kTotalElements);

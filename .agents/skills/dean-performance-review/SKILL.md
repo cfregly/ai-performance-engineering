@@ -142,8 +142,9 @@ real repo invocation when feasible. Verify output from the measured invocation
 in full. Use a completed-work counter when fewer iterations could produce the
 same final values. When outputs occupy distinct slots, retain and check each
 slot and test an omitted write after the first slot. Clear reused destinations
-before timing so that warmup output cannot qualify the measured call. For peer
-transfers, test a later chunk copied from the wrong device. Check the CLI and
+before timing and check each measured sample before the next can overwrite it.
+For peer transfers, use distinct source and receive storage and test a later
+chunk copied from the wrong device. Check the CLI and
 launcher paths that consume the evidence. Capture all measured outputs before
 teardown or a later run can replace them.
 

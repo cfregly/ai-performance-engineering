@@ -1520,7 +1520,9 @@ ENTRIES["ch04"] = chapter_entry(
 
                 Result status: the earlier multi-GPU `nvlink_multigpu` and `bandwidth_benchmark_suite_multigpu` expectations are retired because this revision changes their multi-device timing boundary. Remeasure the repaired pairs before publishing another result.
 
-                The earlier single-GPU `disaggregated` expectations are retired. The current comparison uses reusable phase replicas and fixed-shape CUDA graph replay in the optimized arm. It verifies the live weights of both phases and their complete outputs. Run it again on B200 before publishing a timing.
+                The earlier single-GPU `disaggregated` expectations are retired. The optimized arm captures both phase replicas after eager warmup. It poisons both reusable outputs before each timed replay and checks them after timing. Verification retains the live inputs and weights of each phase. Run it again on B200 before publishing a timing.
+
+                The earlier `symmetric_memory_perf_multigpu` expectations are retired. The peer-put arm now keeps each sender's input in separate storage and uses a symmetric receive buffer. Remeasure both arms after verifying delivery on two B200s.
 
                 The chapter has both huge "remove obvious framework overhead" wins and smaller communication-optimization wins. Those should not be read as one uniform scaling story."""
             ),
@@ -1724,7 +1726,7 @@ ENTRIES["ch05"] = chapter_entry(
         ("`baseline_storage_cpu.py`, `optimized_storage_cpu.py`", "Page-cache reads of the same NumPy tensor, with pageable staging in one arm and memory mapping plus reusable pinned staging in the other."),
         ("`baseline_vectorization.py`, `optimized_vectorization.py`", "Vectorized parsing and memory-map examples that remove Python loops from preprocessing."),
         ("`baseline_ai.py`, `optimized_ai.py`, `storage_io_optimization.py`", "LLM-style token pipelines showcasing overlapping compute with streaming reads and prefetch. `ai` is kept as an informational overlap/control demo."),
-        ("`baseline_host_staged_reduction.py`, `optimized_host_staged_reduction.py`", "Single-GPU host-staged reduction vs on-device reduction."),
+        ("`baseline_host_staged_reduction.py`, `optimized_host_staged_reduction.py`", "Host-staged and on-device sums with a shared FP64 reference checked after timing."),
         ("`baseline_distributed_multigpu.py`, `optimized_distributed_multigpu.py`", "Actual multi-GPU reduction baseline (CPU staging) vs GPU-side reduce_add."),
         ("`gds_cufile_minimal.py`", "GPUDirect Storage capability probe for the selected mount."),
         ("`gpudirect_storage_example.py`", "In-memory data loader with warm workers, verified access order, and optional CUDA transfers."),
@@ -2426,17 +2428,17 @@ ENTRIES["ch11"] = chapter_entry(
                 guaranteeing preemption or enforcing correctness. See the
                 [CUDA stream documentation](https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/asynchronous-execution.html).
 
-                The chapter's `distributed_streams` target is a local pinned-memory transfer and
-                elementwise workload under a legacy name. It teaches stream scheduling without
-                implementing a distributed NCCL exchange."""
+                The legacy `distributed_streams` and `gemm_streams` selectors use local
+                pinned-memory transfers and elementwise work. The tensor-core stream pair
+                covers matrix multiplication."""
             ),
         ),
     ],
     contents=[
         ("`baseline_streams.py`, `optimized_streams.py`, `streams_overlap_demo.cu`, `streams_ordered_demo.cu`, `streams_warp_specialized_demo.cu`, `stream_overlap_base.py`", "Core stream overlap demos that contrast serialized launches with overlapped workloads."),
-        ("`baseline_stream_ordered.py`, `baseline_stream_ordered_kv_cache.py`, `optimized_stream_ordered.py`, `optimized_stream_ordered_kv_cache.py`", "Stream-ordered allocator and KV-cache examples ensuring deterministic updates while enabling overlap."),
-        ("`baseline_gemm_streams.py`, `optimized_gemm_streams.py`, `baseline_tensor_cores_streams.py`, `optimized_tensor_cores_streams.py`", "GEMM pipelines that schedule tensor-core kernels across multiple streams to decouple math vs IO phases."),
-        ("`baseline_distributed_streams.py`, `optimized_distributed_streams.py`, `baseline_adaptive_streams.py`, `optimized_adaptive_streams.py`", "Local transfer/compute stream comparisons and adaptive scheduling. The `distributed_streams` names do not denote a multi-rank NCCL workload."),
+        ("`baseline_stream_ordered.py`, `baseline_stream_ordered_kv_cache.py`, `optimized_stream_ordered.py`, `optimized_stream_ordered_kv_cache.py`", "Stream-ordered allocation and KV-cache examples. The allocator pair validates all eight output buffers and prepares its workspace before timing."),
+        ("`baseline_tensor_cores_streams.py`, `optimized_tensor_cores_streams.py`", "Tensor-core GEMM with overlapped data movement and computation."),
+        ("`baseline_gemm_streams.py`, `optimized_gemm_streams.py`, `baseline_distributed_streams.py`, `optimized_distributed_streams.py`, `baseline_adaptive_streams.py`, `optimized_adaptive_streams.py`", "Local pinned-memory transfers and elementwise computation with serialized or concurrent stream scheduling."),
         ("`baseline_warp_specialization_multistream.*`, `optimized_warp_specialized_multistream.*`, `warp_specialized_cluster_pipeline_multistream.cu`", "Warp-specialized multistream kernels demonstrating DSMEM usage and per-stream specialization."),
         ("`compare.py`, `Makefile`, `expectations_{hardware_key}.json`", "Harness driver plus expectation data for concurrency regressions."),
     ],

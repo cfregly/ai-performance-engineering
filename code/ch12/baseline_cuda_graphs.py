@@ -14,7 +14,7 @@ from core.harness.benchmark_harness import (  # noqa: E402
 )
 
 from ch12.cuda_extensions import load_cuda_graphs_extension
-from ch12.cuda_graphs_verification import require_measured_iteration_count
+from ch12.cuda_graphs_verification import require_complete_measured_invocation
 
 
 class BaselineCudaGraphsBenchmark(VerificationPayloadMixin, BaseBenchmark):
@@ -56,12 +56,15 @@ class BaselineCudaGraphsBenchmark(VerificationPayloadMixin, BaseBenchmark):
         if self.data is None or self._verify_input is None:
             raise RuntimeError("Data or verification input not initialized")
 
+    def finalize_iteration_metrics(self) -> None:
+        if self.data is None:
+            raise RuntimeError("setup() must initialize the output buffer")
+        require_complete_measured_invocation(self.data, self.iterations)
+
     def capture_verification_payload(self) -> None:
         if self.data is None or self._verify_output_buffer is None:
             raise RuntimeError("benchmark_fn() must produce output for verification")
-        if torch.isnan(self.data).any().item():
-            raise RuntimeError("Timed CUDA-graph workload left unwritten output values")
-        require_measured_iteration_count(self.data, self.iterations)
+        require_complete_measured_invocation(self.data, self.iterations)
         self._verify_output_buffer.copy_(self.data)
         self._set_verification_payload(
             inputs={"input": self._verify_input},

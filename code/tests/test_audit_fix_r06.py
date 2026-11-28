@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import importlib
 import json
+import math
 import sys
 import types
 from collections.abc import Iterator
@@ -15,6 +16,7 @@ import torch
 
 import labs.top_k_kernel.top_k_kernel_common as topk_common
 import labs.top_k_kernel.top_k_kernel_extension as topk_extension
+from core.benchmark.verify_runner import VerifyRunner
 from labs.kv_optimization.optimized_kv_standard import OptimizedKVFP8Compressed
 from labs.kv_optimization.verification import FP8_KV_OUTPUT_TOLERANCE
 from labs.top_k_kernel.top_k_kernel_common import TopKKernelBenchmark
@@ -328,6 +330,27 @@ def _assert_topk_outputs_match(
         torch.testing.assert_close(actual.k_grad, expected.k_grad, rtol=rtol, atol=atol)
 
 
+def _assert_topk_verification_receipts_match(
+    actual: topk_common.TopKKernelOutputs,
+    expected: topk_common.TopKKernelOutputs,
+    *,
+    mode: str,
+) -> None:
+    tolerances = {
+        "probability_log_receipt": (0.0, math.log1p(1e-2)),
+        "indices": (0.0, 0.0),
+    }
+    if mode == "fwd_bwd":
+        tolerances.update({"q_grad": (1e-2, 1e-2), "k_grad": (1e-2, 1e-2)})
+    details = VerifyRunner(persist_golden=False).compare_perf_outputs(
+        topk_common.build_verification_outputs(expected),
+        topk_common.build_verification_outputs(actual),
+        tolerances,
+        require_discriminating_tolerance=True,
+    )
+    assert details.passed, details
+
+
 @pytest.mark.parametrize("mode", ["forward", "fwd_bwd"])
 def test_w2_137_cuda_topk_preloads_extension_and_matches_baseline(
     monkeypatch: pytest.MonkeyPatch,
@@ -372,6 +395,11 @@ def test_w2_137_cuda_topk_preloads_extension_and_matches_baseline(
         baseline_outputs,
         rtol=rtol,
         atol=atol,
+    )
+    _assert_topk_verification_receipts_match(
+        cuda_outputs,
+        baseline_outputs,
+        mode=mode,
     )
 
 
@@ -432,6 +460,11 @@ def test_w2_137_cutlass_topk_matches_baseline_on_gpu(mode: str) -> None:
         outputs["baseline"],
         rtol=rtol,
         atol=atol,
+    )
+    _assert_topk_verification_receipts_match(
+        outputs["cuda"],
+        outputs["baseline"],
+        mode=mode,
     )
 
 

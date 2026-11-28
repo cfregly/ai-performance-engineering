@@ -14,8 +14,6 @@ from core.benchmark.cuda_binary_benchmark import (
 from core.benchmark.verification import simple_signature
 from core.harness.hardware_capabilities import ensure_dsmem_supported
 
-from ch10.cluster_group_utils import should_skip_cluster_error, raise_cluster_skip
-
 
 class OptimizedClusterGroupBenchmark(CudaBinaryBenchmark):
     """Runs the DSMEM-enabled optimized kernel and fails fast when unsupported."""
@@ -60,28 +58,9 @@ class OptimizedClusterGroupBenchmark(CudaBinaryBenchmark):
         metrics["reduction.uses_dsmem"] = 1.0
         return metrics
 
-    def _ensure_cluster_support(self) -> None:
-        try:
-            ensure_dsmem_supported(description="Thread block cluster DSMEM benchmark")
-        except RuntimeError as exc:
-            raise_cluster_skip(str(exc))
-
     def setup(self) -> None:
-        try:
-            self._ensure_cluster_support()
-            super().setup()
-        except RuntimeError as exc:
-            if should_skip_cluster_error(str(exc)):
-                raise_cluster_skip(str(exc))
-            raise
-
-    def benchmark_fn(self) -> None:
-        try:
-            super().benchmark_fn()
-        except RuntimeError as exc:
-            if should_skip_cluster_error(str(exc)):
-                raise_cluster_skip(str(exc))
-            raise
+        ensure_dsmem_supported(description="Thread block cluster DSMEM benchmark")
+        super().setup()
 
     def get_input_signature(self) -> dict:
         """Explicit workload signature for DSMEM-enabled cluster reduction."""

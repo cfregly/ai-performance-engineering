@@ -14,6 +14,7 @@ import torch
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig, WorkloadMetadata
 from core.profiling.nvtx_helper import get_nvtx_enabled, nvtx_range
+from labs.moe_cuda.kv_transfer_verification import validate_kv_destination
 
 
 class DirectKVTransferBenchmark(VerificationPayloadMixin, BaseBenchmark):
@@ -79,11 +80,13 @@ class DirectKVTransferBenchmark(VerificationPayloadMixin, BaseBenchmark):
         if self.output is None:
             raise RuntimeError("benchmark_fn() did not produce output")
 
+    def finalize_iteration_metrics(self) -> None:
+        validate_kv_destination(self.kv_dest)
+
     def capture_verification_payload(self) -> None:
         if self.input_chunks is None or self.weight is None or self.output is None:
             raise RuntimeError("benchmark_fn() must run before capture_verification_payload()")
-        if self.kv_dest is None or torch.isnan(self.kv_dest).any().item():
-            raise RuntimeError("Timed KV transfer left unwritten destination values")
+        self.finalize_iteration_metrics()
         self._set_verification_payload(
             inputs={"input_chunks": self.input_chunks, "weight": self.weight},
             output=self.output,

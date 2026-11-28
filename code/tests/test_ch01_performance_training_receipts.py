@@ -5,9 +5,15 @@ from __future__ import annotations
 import pytest
 import torch
 
+from ch01.baseline_performance import get_benchmark as get_performance_baseline
 from ch01.baseline_performance_fusion import BaselinePerformanceFusionBenchmark
+from ch01.baseline_performance_fusion import get_benchmark as get_performance_fusion_baseline
+from ch01.baseline_performance_fp16 import get_benchmark as get_performance_fp16_baseline
 from ch01.optimized_performance import OptimizedPerformanceBatchBenchmark
+from ch01.optimized_performance import get_benchmark as get_performance_optimized
 from ch01.optimized_performance_fusion import OptimizedPerformanceFusionBenchmark
+from ch01.optimized_performance_fusion import get_benchmark as get_performance_fusion_optimized
+from ch01.optimized_performance_fp16 import get_benchmark as get_performance_fp16_optimized
 from core.benchmark.verification import get_signature_equivalence_spec, hash_verification_inputs
 from core.benchmark.verify_runner import VerifyRunner
 
@@ -28,6 +34,39 @@ def _run_two_timed_iterations(benchmark) -> None:
         benchmark.prepare_timed_iteration()
         benchmark.benchmark_fn()
     benchmark.capture_verification_payload()
+
+
+class _LateBackwardOmissionBenchmark(BaselinePerformanceFusionBenchmark):
+    """Keep every optimizer step while omitting one final microbatch backward."""
+
+    def benchmark_fn(self) -> None:
+        assert self._training_groups is not None
+        assert self.optimizer is not None and self.model is not None
+        final_iteration = self._prepared_training_iterations == self.get_config().iterations
+        final_group_index = len(self._training_groups) - 1
+        for group_index, (paired_group, group_size) in enumerate(self._training_groups):
+            self.optimizer.zero_grad(set_to_none=True)
+            for microbatch_index, (data, target) in enumerate(paired_group):
+                logits = self.model(data)
+                loss = torch.nn.functional.cross_entropy(logits, target)
+                omit_backward = (
+                    final_iteration
+                    and group_index == final_group_index
+                    and microbatch_index == len(paired_group) - 1
+                )
+                if not omit_backward:
+                    (loss / group_size).backward()
+            self.optimizer.step()
+
+
+def _numeric_probe_benchmark(benchmark_type):
+    benchmark = benchmark_type()
+    benchmark._device = torch.device("cpu")
+    benchmark.batch_size = 32
+    benchmark.num_microbatches = 128
+    benchmark.fusion = 8
+    benchmark.hidden_dim = 128
+    return benchmark
 
 
 def test_ch01_fp32_fusion_receipt_matches_all_training_inputs_and_completed_work() -> None:
@@ -116,12 +155,89 @@ def test_ch01_fusion_receipt_rejects_a_missing_training_update() -> None:
             benchmark.teardown()
 
 
+def test_ch01_fp32_fusion_delta_receipt_rejects_one_late_missing_backward() -> None:
+    baseline = _numeric_probe_benchmark(BaselinePerformanceFusionBenchmark)
+    optimized = _numeric_probe_benchmark(OptimizedPerformanceFusionBenchmark)
+    faulty = _numeric_probe_benchmark(_LateBackwardOmissionBenchmark)
+    benchmarks = (baseline, optimized, faulty)
+    legacy_final_parameters = {}
+    try:
+        for benchmark in benchmarks:
+            torch.manual_seed(42)
+            benchmark.setup()
+            for _ in range(benchmark.get_config().iterations):
+                benchmark.prepare_timed_iteration()
+                benchmark.benchmark_fn()
+            legacy_final_parameters[type(benchmark)] = torch.cat(
+                [parameter.detach().reshape(-1) for parameter in benchmark.model.parameters()]
+            )
+            benchmark.capture_verification_payload()
+
+        # The old final-weight comparison admits this one omitted backward.
+        assert torch.allclose(
+            legacy_final_parameters[_LateBackwardOmissionBenchmark],
+            legacy_final_parameters[OptimizedPerformanceFusionBenchmark],
+            rtol=1e-4,
+            atol=1e-5,
+        )
+
+        runner = VerifyRunner(persist_golden=False)
+        good = runner.compare_perf_outputs(
+            baseline.get_verify_output(),
+            optimized.get_verify_output(),
+            (1e-4, 1e-5),
+            require_discriminating_tolerance=True,
+        )
+        missing_backward = runner.compare_perf_outputs(
+            faulty.get_verify_output(),
+            optimized.get_verify_output(),
+            (1e-4, 1e-5),
+            require_discriminating_tolerance=True,
+        )
+
+        assert good.passed, good
+        assert not missing_backward.passed
+        assert missing_backward.max_diff is not None
+        assert missing_backward.max_diff > 1e-3
+    finally:
+        for benchmark in benchmarks:
+            if benchmark.model is not None:
+                benchmark.teardown()
+
+
 def test_ch01_fp16_combined_candidate_is_not_a_matched_precision_comparison() -> None:
     reason = OptimizedPerformanceBatchBenchmark.comparison_unavailable_reason
 
     assert "FP16" in reason
     assert "FP32" in reason
     assert "performance_fusion" in reason
+
+
+def test_ch01_registered_performance_selectors_keep_distinct_pre_setup_dispositions() -> None:
+    performance_pair = (get_performance_baseline(), get_performance_optimized())
+    fusion_pair = (get_performance_fusion_baseline(), get_performance_fusion_optimized())
+    precision_pair = (get_performance_fp16_baseline(), get_performance_fp16_optimized())
+
+    performance_reasons = {
+        benchmark.comparison_unavailable_reason for benchmark in performance_pair
+    }
+    assert performance_reasons == {
+        OptimizedPerformanceBatchBenchmark.comparison_unavailable_reason
+    }
+    assert all(benchmark.model is None for benchmark in performance_pair)
+
+    assert all(
+        getattr(benchmark, "comparison_unavailable_reason", None) is None
+        for benchmark in fusion_pair
+    )
+    assert all(benchmark.model is None for benchmark in fusion_pair)
+
+    precision_reasons = {
+        benchmark.comparison_unavailable_reason for benchmark in precision_pair
+    }
+    assert len(precision_reasons) == 1
+    assert precision_reasons.isdisjoint(performance_reasons)
+    assert all(benchmark.model is None for benchmark in precision_pair)
 
 
 def test_ch01_fp32_fusion_pair_passes_full_cpu_verification() -> None:

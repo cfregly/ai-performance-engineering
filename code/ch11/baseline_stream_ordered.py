@@ -6,7 +6,6 @@ multi-stream workload using the default (synchronizing) allocator path.
 
 from __future__ import annotations
 
-from types import ModuleType
 from typing import Optional
 
 import torch
@@ -40,7 +39,7 @@ class BaselineStreamOrderedBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._elements_tensor = torch.tensor([self.elements], dtype=torch.int64)
         self._inner_iterations_tensor = torch.empty((1,), dtype=torch.int64)
         self._inner_iterations_tensor[0] = self.inner_iterations
-        self._module: Optional[ModuleType] = None
+        self._workspace = None
         # Application replay is not stable for this allocator-heavy profile on NCU.
         self.preferred_ncu_replay_mode = "kernel"
         self.preferred_ncu_metric_set = "minimal"
@@ -60,27 +59,35 @@ class BaselineStreamOrderedBenchmark(VerificationPayloadMixin, BaseBenchmark):
 
     def setup(self) -> None:
         self._active_inner_iterations_count = self._active_inner_iterations()
-        # Compile + warm the extension outside the timed region.
-        self._module = load_stream_ordered_module()
-        _ = self._module.run_standard_allocator_capture(1024, 1)
-        self._synchronize()
+        module = load_stream_ordered_module()
+        with torch.cuda.device(self.device):
+            self._workspace = module.AllocationWorkspace(self.elements, stream_ordered=False)
+            self._workspace.run(1)
+        self._elements_tensor[0] = self.elements
+        self.prepare_timed_iteration()
+
+    def prepare_timed_iteration(self) -> None:
+        if self._workspace is None:
+            raise RuntimeError("Stream-ordered allocator workspace not initialized")
+        self._workspace.poison_output()
 
     def benchmark_fn(self) -> None:
-        if self._module is None:
-            raise RuntimeError("Stream-ordered allocator module not initialized")
+        if self._workspace is None:
+            raise RuntimeError("Stream-ordered allocator workspace not initialized")
         inner_iterations = self._active_inner_iterations_count
         with torch.inference_mode(), self._nvtx_range("stream_ordered_baseline"):
-            self.output = self._module.run_standard_allocator_capture(self.elements, inner_iterations)
+            self.output = self._workspace.run(inner_iterations)
         if self.output is None:
             raise RuntimeError("benchmark_fn() must produce output for verification")
         self._last_inner_iterations = inner_iterations
         self._inner_iterations_tensor[0] = inner_iterations
 
     def capture_verification_payload(self) -> None:
-        if self.output is None:
+        if self.output is None or self._workspace is None:
             raise RuntimeError("benchmark_fn() must run before capture_verification_payload()")
         self._set_verification_payload(
             inputs={
+                "input": self._workspace.initial_input(),
                 "elements": self._elements_tensor,
                 "inner_iterations": self._inner_iterations_tensor,
             },
@@ -107,7 +114,8 @@ class BaselineStreamOrderedBenchmark(VerificationPayloadMixin, BaseBenchmark):
         return None
 
     def teardown(self) -> None:
-        self._module = None
+        self.output = None
+        self._workspace = None
         super().teardown()
 
 

@@ -27,6 +27,7 @@ from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.profiling.nvtx_helper import get_nvtx_enabled, nvtx_range
 from ch01.performance_common import (
     build_training_mlp,
+    PERFORMANCE_COMPARISON_UNAVAILABLE_REASON,
     TF32State,
     get_environment_custom_metrics,
     restore_tf32_state,
@@ -44,6 +45,7 @@ class BaselinePerformanceBenchmark(TrainingVerificationMixin, VerificationPayloa
     """Benchmark implementation following BaseBenchmark."""
 
     allow_cpu = True
+    comparison_unavailable_reason = PERFORMANCE_COMPARISON_UNAVAILABLE_REASON
     signature_equivalence_group = "ch01_performance_precision"
     signature_equivalence_ignore_fields = ("precision_flags",)
     _manage_tf32_state = True

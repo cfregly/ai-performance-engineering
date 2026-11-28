@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 from pathlib import Path
 
+import pytest
 import torch
 
 from ch01.baseline_performance import BaselinePerformanceBenchmark
@@ -202,6 +203,23 @@ def test_ch05_host_staged_reduction_keeps_scalar_output_without_hot_path_clone()
         benchmark.benchmark_fn()
         assert benchmark.output.data_ptr() == output_ptr
         torch.testing.assert_close(benchmark.output, data.sum())
+
+
+@pytest.mark.parametrize("benchmark_type", [
+    BaselineHostStagedReductionBenchmark, OptimizedHostStagedReductionBenchmark,
+])
+def test_ch05_reduction_rejects_missing_late_input_values(benchmark_type) -> None:
+    data = torch.linspace(-1.0, 3.0, 1000)
+    benchmark = benchmark_type()
+    benchmark.data = data
+    benchmark.output = data.sum()
+    benchmark.capture_verification_payload()
+    expected = benchmark.output
+    benchmark.output = data[:-16].sum()
+    assert torch.allclose(benchmark.output, expected, rtol=0.1, atol=1.0)
+
+    with pytest.raises(RuntimeError, match="differs from the FP64 reference"):
+        benchmark.capture_verification_payload()
 
 
 def test_ch10_remaining_metrics_no_longer_emit_fake_pipeline_timing() -> None:

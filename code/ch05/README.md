@@ -61,7 +61,7 @@ python -m ch05.gds_cufile_minimal /tmp/gds_test_file.bin 1048576 --generate
 | `baseline_storage_cpu.py`, `optimized_storage_cpu.py` | Page-cache reads of the same NumPy tensor, with pageable staging in one arm and memory mapping plus reusable pinned staging in the other. |
 | `baseline_vectorization.py`, `optimized_vectorization.py` | Vectorized parsing and memory-map examples that remove Python loops from preprocessing. |
 | `baseline_ai.py`, `optimized_ai.py`, `storage_io_optimization.py` | LLM-style token pipelines showcasing overlapping compute with streaming reads and prefetch. `ai` is kept as an informational overlap/control demo. |
-| `baseline_host_staged_reduction.py`, `optimized_host_staged_reduction.py` | Single-GPU host-staged reduction vs on-device reduction. |
+| `baseline_host_staged_reduction.py`, `optimized_host_staged_reduction.py` | Host-staged and on-device sums with a shared FP64 reference checked after timing. |
 | `baseline_distributed_multigpu.py`, `optimized_distributed_multigpu.py` | Actual multi-GPU reduction baseline (CPU staging) vs GPU-side reduce_add. |
 | `gds_cufile_minimal.py` | GPUDirect Storage capability probe for the selected mount. |
 | `gpudirect_storage_example.py` | In-memory data loader with warm workers, verified access order, and optional CUDA transfers. |

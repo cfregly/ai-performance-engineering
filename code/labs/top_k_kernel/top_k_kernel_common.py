@@ -875,9 +875,22 @@ def run_optimized_top_k_select(
 def build_verification_outputs(
     outputs: TopKKernelOutputs,
 ) -> dict[str, torch.Tensor]:
-    """Return every logical result while preserving rank order and dtype."""
+    """Keep zero probabilities distinct and compare positive values by ratio."""
+    probs = outputs.probs
+    probabilities = probs.to(torch.float64)
+    if not bool(((probabilities >= 0) & (probabilities <= 1)).all()):
+        raise RuntimeError("Top-K verification requires finite probabilities between zero and one")
+    precision = torch.finfo(probs.dtype)
+    log_floor = math.log(precision.tiny * precision.eps)
+    # Compute in FP64 so the logarithm can represent subnormal FP32 inputs.
+    # Zero is one log unit below the smallest positive probability's receipt.
+    probability_log_receipt = torch.where(
+        probabilities == 0,
+        log_floor,
+        probabilities.log().add_(1.0),
+    ).to(probs.dtype)
     verification_outputs = {
-        "probs": outputs.probs,
+        "probability_log_receipt": probability_log_receipt,
         "indices": outputs.indices,
     }
     if outputs.q_grad is not None:
@@ -1064,7 +1077,10 @@ class TopKKernelBenchmark(VerificationPayloadMixin, BaseBenchmark):
 
     def get_output_tolerances(self) -> dict[str, tuple[float, float]]:
         tolerances = {
-            "probs": (1e-2, 1e-2),
+            # log(1.01) is a 1% multiplicative probability bound. Unlike the
+            # old absolute probability tolerance, it cannot erase the small
+            # selected probabilities present at the default geometry.
+            "probability_log_receipt": (0.0, math.log1p(1e-2)),
             "indices": (0.0, 0.0),
         }
         # The coordinator can inspect this policy before the subprocess has

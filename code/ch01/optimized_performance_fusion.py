@@ -37,6 +37,7 @@ from ch01.workload_config import WORKLOAD
 class OptimizedPerformanceFusionBenchmark(TrainingVerificationMixin, VerificationPayloadMixin, BaseBenchmark):
     """Batch fusion-only optimization: fuse microbatches while keeping FP32 math."""
 
+    _capture_learning_rate_normalized_parameter_deltas = True
 
     def __init__(self):
         super().__init__()
