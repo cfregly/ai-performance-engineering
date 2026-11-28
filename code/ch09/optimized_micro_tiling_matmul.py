@@ -1,13 +1,15 @@
 """Python harness wrapper for optimized_micro_tiling_matmul.cu."""
 
 from __future__ import annotations
-from typing import Optional
 
 from pathlib import Path
+from typing import Optional
 
-from core.harness.benchmark_harness import BaseBenchmark
-from core.benchmark.cuda_binary_benchmark import CudaBinaryBenchmark
-from core.benchmark.verification import simple_signature
+from core.benchmark.cuda_binary_benchmark import (
+    CudaBinaryBenchmark,
+    NativeCaptureSpec,
+    NativeTensorCaptureSpec,
+)
 
 
 class OptimizedMicroTilingMatmulBenchmark(CudaBinaryBenchmark):
@@ -15,6 +17,11 @@ class OptimizedMicroTilingMatmulBenchmark(CudaBinaryBenchmark):
 
     def __init__(self) -> None:
         chapter_dir = Path(__file__).parent
+        n = 2048
+        timed_iterations = 10
+        output_bytes = n * n * 4
+        self._total_flops = float(2 * n * n * n)
+        self._total_bytes = float(3 * output_bytes)
         super().__init__(
             chapter_dir=chapter_dir,
             binary_name="optimized_micro_tiling_matmul",
@@ -22,6 +29,24 @@ class OptimizedMicroTilingMatmulBenchmark(CudaBinaryBenchmark):
             iterations=1,
             warmup=5,
             timeout_seconds=120,
+            workload_params={
+                "N": n,
+                "timed_iterations": timed_iterations,
+                "dtype": "float32",
+            },
+            capture_spec=NativeCaptureSpec(
+                inputs=(
+                    NativeTensorCaptureSpec("A", "float32", (n, n)),
+                    NativeTensorCaptureSpec("B", "float32", (n, n)),
+                ),
+                outputs=(NativeTensorCaptureSpec("C", "float32", (n, n)),),
+            ),
+        )
+        # The binary reports average time per GEMM, not the ten-launch total.
+        self.register_workload_metadata(
+            bytes_per_iteration=self._total_bytes,
+            custom_units_per_iteration=self._total_flops,
+            custom_unit_name="FLOPs",
         )
 
 
@@ -34,13 +59,6 @@ class OptimizedMicroTilingMatmulBenchmark(CudaBinaryBenchmark):
             elapsed_ms=getattr(self, '_last_elapsed_ms', None),
             precision="fp32",
         )
-    # get_verify_output inherited from CudaBinaryBenchmark - uses checksum from -DVERIFY=1 build
-
-    def get_input_signature(self) -> dict:
-        """Return input signature for verification."""
-        return simple_signature(batch_size=1, dtype="float32", workload=1).to_dict()
-
-
 def get_benchmark() -> OptimizedMicroTilingMatmulBenchmark:
     """Factory for discover_benchmarks()."""
     return OptimizedMicroTilingMatmulBenchmark()

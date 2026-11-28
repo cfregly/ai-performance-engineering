@@ -5,6 +5,10 @@ from typing import Optional
 
 from pathlib import Path
 
+from ch09.native_gemm_workload import (
+    packed_nvfp4_capture_spec,
+    register_reported_gemm_workload,
+)
 from core.harness.benchmark_harness import BaseBenchmark
 from core.benchmark.cuda_binary_benchmark import CudaBinaryBenchmark
 
@@ -33,6 +37,16 @@ class OptimizedCutlassGemmFp4PerchannelBenchmark(CudaBinaryBenchmark):
                 "dtype": 'fp4',
                 "batch_size": 1,
             },
+            capture_spec=packed_nvfp4_capture_spec(
+                ((4096, 4096, 4096),),
+                output_dtype="bfloat16",
+                channel_scale=True,
+            ),
+        )
+        register_reported_gemm_workload(
+            self,
+            shapes=((4096, 4096, 4096),),
+            post_ops_per_output=1,
         )
 
     def get_custom_metrics(self) -> Optional[dict]:

@@ -15,6 +15,7 @@
 #include <random>
 #include <vector>
 
+#include "../core/common/headers/cuda_capture.cuh"
 #include "../core/common/headers/cuda_verify.cuh"
 #include "../core/common/headers/nvfp4_scale_layout.cuh"
 #include "../core/common/nvtx_utils.cuh"
@@ -327,6 +328,57 @@ int main() {
         apply_per_channel_scale<<<grid, block, 0, stream>>>(d_C + offset_C, d_scales, kM, kN);
     }
     CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    if (aisp_capture::enabled()) {
+        aisp_capture::write_host_tensor(
+            "input", "A", "float32", "4096,4096",
+            h_A_fp32.data(), h_A_fp32.size() * sizeof(float));
+        aisp_capture::write_host_tensor(
+            "input", "B", "float32", "4096,4096",
+            h_B_fp32.data(), h_B_fp32.size() * sizeof(float));
+        static_assert(sizeof(__nv_fp8_e4m3) == sizeof(uint8_t));
+        const auto* h_A_scale_bytes =
+            reinterpret_cast<const uint8_t*>(h_A_scales.data());
+        const auto* h_B_scale_bytes =
+            reinterpret_cast<const uint8_t*>(h_B_scales.data());
+        const int scale_columns = kK / FP4_BLOCK_SIZE;
+        std::vector<uint8_t> h_A_scales_canonical(num_scales_A * kBatchCount);
+        std::vector<uint8_t> h_B_scales_canonical(num_scales_B * kBatchCount);
+        for (int batch = 0; batch < kBatchCount; ++batch) {
+            const size_t a_batch_offset = static_cast<size_t>(batch) * num_scales_A;
+            const size_t b_batch_offset = static_cast<size_t>(batch) * num_scales_B;
+            for (int row = 0; row < kM; ++row) {
+                for (int block = 0; block < scale_columns; ++block) {
+                    h_A_scales_canonical[
+                        a_batch_offset + static_cast<size_t>(row) * scale_columns + block] =
+                        h_A_scale_bytes[
+                            a_batch_offset
+                            + aisp::nvfp4_vec16_scale_offset(row, block, kK)];
+                }
+            }
+            for (int row = 0; row < kN; ++row) {
+                for (int block = 0; block < scale_columns; ++block) {
+                    h_B_scales_canonical[
+                        b_batch_offset + static_cast<size_t>(row) * scale_columns + block] =
+                        h_B_scale_bytes[
+                            b_batch_offset
+                            + aisp::nvfp4_vec16_scale_offset(row, block, kK)];
+                }
+            }
+        }
+        aisp_capture::write_host_tensor(
+            "input", "A_scale", "uint8", "4096,256",
+            h_A_scales_canonical.data(), h_A_scales_canonical.size());
+        aisp_capture::write_host_tensor(
+            "input", "B_scale", "uint8", "4096,256",
+            h_B_scales_canonical.data(), h_B_scales_canonical.size());
+        aisp_capture::write_host_tensor(
+            "input", "channel_scale", "float32", "4096",
+            h_scales.data(), h_scales.size() * sizeof(float));
+        aisp_capture::copy_device_tensor_to_host_and_write(
+            "output", "C", "float16", "4096,4096",
+            h_C.data(), d_C, h_C.size() * sizeof(__half));
+    }
     CUDA_CHECK(cudaFree(d_scales));
 
 #ifdef VERIFY

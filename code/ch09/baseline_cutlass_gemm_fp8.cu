@@ -24,6 +24,7 @@
 
 #include "cute/tensor.hpp"
 
+#include "../core/common/headers/cuda_capture.cuh"
 #include "../core/common/headers/cuda_verify.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
@@ -258,6 +259,22 @@ static int run_cutlass(const Options& options) {
 
   std::cout << "CUTLASS FP8 GEMM (baseline): " << avg_ms << " ms" << std::endl;
   std::cout << "Throughput: " << tflops << " TFLOPS" << std::endl;
+
+  if (aisp_capture::enabled()) {
+    tensor_D.sync_host();
+    const size_t a_elements = static_cast<size_t>(options.m) * options.k;
+    const size_t b_elements = static_cast<size_t>(options.k) * options.n;
+    const size_t c_elements = static_cast<size_t>(options.m) * options.n;
+    aisp_capture::write_host_tensor(
+        "input", "A", "uint8", "4096,4096",
+        tensor_A.host_data(), a_elements * sizeof(ElementA));
+    aisp_capture::write_host_tensor(
+        "input", "B", "uint8", "4096,4096",
+        tensor_B.host_data(), b_elements * sizeof(ElementB));
+    aisp_capture::write_host_tensor(
+        "output", "C", "float16", "4096,4096",
+        tensor_D.host_data(), c_elements * sizeof(ElementD));
+  }
 
 #ifdef VERIFY
   tensor_D.sync_host();

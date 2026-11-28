@@ -30,6 +30,7 @@
 #include <random>
 #include <cmath>
 #include <vector>
+#include "../core/common/headers/cuda_capture.cuh"
 #include "../core/common/headers/cuda_verify.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
@@ -326,6 +327,56 @@ int main() {
 
     std::cout << "cuBLASLt NVFP4 GEMM (tensor cores): " << avg_ms << " ms" << std::endl;
     std::cout << "Throughput: " << tflops << " TFLOPS" << std::endl;
+
+    if (aisp_capture::enabled()) {
+        aisp_capture::write_host_tensor(
+            "input", "A", "float32", "8,4096,4096", h_A_fp32.data(),
+            h_A_fp32.size() * sizeof(float));
+        aisp_capture::write_host_tensor(
+            "input", "B", "float32", "8,4096,4096", h_B_fp32.data(),
+            h_B_fp32.size() * sizeof(float));
+        std::vector<uint8_t> h_A_scales_canonical(scaleA * kBatchCount);
+        std::vector<uint8_t> h_B_scales_canonical(scaleB * kBatchCount);
+        for (int batch = 0; batch < kBatchCount; ++batch) {
+            const size_t a_batch_offset = static_cast<size_t>(batch) * scaleA;
+            const size_t b_batch_offset = static_cast<size_t>(batch) * scaleB;
+            for (int row = 0; row < M; ++row) {
+                for (int block = 0; block < SFK; ++block) {
+                    h_A_scales_canonical[
+                        a_batch_offset + static_cast<size_t>(row) * SFK + block] =
+                        h_A_scales[a_batch_offset + sfoff(row, block, K)];
+                }
+            }
+            for (int row = 0; row < N; ++row) {
+                for (int block = 0; block < SFK; ++block) {
+                    h_B_scales_canonical[
+                        b_batch_offset + static_cast<size_t>(row) * SFK + block] =
+                        h_B_scales[b_batch_offset + sfoff(row, block, K)];
+                }
+            }
+        }
+        aisp_capture::write_host_tensor(
+            "input", "A_scale", "uint8", "8,4096,256",
+            h_A_scales_canonical.data(), h_A_scales_canonical.size());
+        aisp_capture::write_host_tensor(
+            "input", "B_scale", "uint8", "8,4096,256",
+            h_B_scales_canonical.data(), h_B_scales_canonical.size());
+        CUDA_CHECK(cudaMemcpy(
+            h_C.data(), d_C, h_C.size() * sizeof(__half), cudaMemcpyDeviceToHost));
+        std::vector<__half> h_C_row_major(h_C.size());
+        for (int batch = 0; batch < kBatchCount; ++batch) {
+            const size_t batch_offset = static_cast<size_t>(batch) * elements_C;
+            for (int row = 0; row < M; ++row) {
+                for (int col = 0; col < N; ++col) {
+                    h_C_row_major[batch_offset + static_cast<size_t>(row) * N + col] =
+                        h_C[batch_offset + row + static_cast<size_t>(col) * M];
+                }
+            }
+        }
+        aisp_capture::write_host_tensor(
+            "output", "C", "float16", "8,4096,4096",
+            h_C_row_major.data(), h_C_row_major.size() * sizeof(__half));
+    }
 
 #ifdef VERIFY
     CUDA_CHECK(cudaMemcpy(h_C.data(), d_C, elements_C * kBatchCount * sizeof(__half), cudaMemcpyDeviceToHost));

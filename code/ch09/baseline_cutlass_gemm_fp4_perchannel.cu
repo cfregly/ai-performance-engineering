@@ -27,6 +27,7 @@
 
 #include "cute/tensor.hpp"
 
+#include "../core/common/headers/cuda_capture.cuh"
 #include "../core/common/headers/cuda_verify.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
@@ -332,6 +333,34 @@ int run_cutlass(const Options& options) {
     const float elapsed_ms = timer.elapsed_millis();
     const float avg_ms = elapsed_ms / static_cast<float>(options.iterations);
     std::cout << "CUTLASS NVFP4 GEMM (baseline, per-channel): " << avg_ms << " ms" << std::endl;
+
+    if (aisp_capture::enabled()) {
+        block_D.sync_host();
+        const size_t a_bytes = static_cast<size_t>(options.m) * options.k / 2;
+        const size_t b_bytes = static_cast<size_t>(options.n) * options.k / 2;
+        const size_t sfa_elements = static_cast<size_t>(options.m) * options.k / 16;
+        const size_t sfb_elements = static_cast<size_t>(options.n) * options.k / 16;
+        const size_t c_bytes =
+            static_cast<size_t>(options.m) * options.n * sizeof(ElementD);
+        aisp_capture::write_host_tensor(
+            "input", "A0", "uint8", "4096,2048",
+            block_A.host_data(), a_bytes);
+        aisp_capture::write_host_tensor(
+            "input", "B0", "uint8", "4096,2048",
+            block_B.host_data(), b_bytes);
+        aisp_capture::write_host_tensor(
+            "input", "SFA0", "uint8", "1048576",
+            block_SFA.host_data(), sfa_elements * sizeof(ElementA::ScaleFactorType));
+        aisp_capture::write_host_tensor(
+            "input", "SFB0", "uint8", "1048576",
+            block_SFB.host_data(), sfb_elements * sizeof(ElementB::ScaleFactorType));
+        aisp_capture::write_host_tensor(
+            "input", "channel_scale", "float32", "4096",
+            h_scales.data(), h_scales.size() * sizeof(float));
+        aisp_capture::write_host_tensor(
+            "output", "C0", "bfloat16", "4096,4096",
+            block_D.host_data(), c_bytes);
+    }
 
 #ifdef VERIFY
     block_D.sync_host();

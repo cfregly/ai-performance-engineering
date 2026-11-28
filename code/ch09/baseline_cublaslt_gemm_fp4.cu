@@ -18,6 +18,7 @@
 #include <iostream>
 #include <random>
 #include <cmath>
+#include "../core/common/headers/cuda_capture.cuh"
 #include "../core/common/headers/cuda_verify.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
@@ -93,15 +94,17 @@ __global__ void tiled_fp4_gemm_kernel(const PackedFP4* __restrict__ A,
             As[threadIdx.y][threadIdx.x] = 0.0f;
         }
         
-        // Load tile of B into shared memory (unpack FP4 to FP32)
+        // Load B from K-major storage. Each output column owns K contiguous
+        // values and one scale per 16-value K block, matching cuBLASLt NVFP4.
         if (k_row < K && col < N) {
-            const int b_idx = k_row * (N / 2) + col / 2;
-            const int scale_idx = k_row * (N / BLOCK_SIZE_SCALE) + col / BLOCK_SIZE_SCALE;
+            const int b_idx = col * (K / 2) + k_row / 2;
+            const int scale_idx = col * (K / BLOCK_SIZE_SCALE) +
+                                  k_row / BLOCK_SIZE_SCALE;
             const float scale_b = static_cast<float>(B_scales[scale_idx]);
             
             float v0, v1;
             B[b_idx].unpack(v0, v1, scale_b);
-            Bs[threadIdx.y][threadIdx.x] = (col % 2 == 0) ? v0 : v1;
+            Bs[threadIdx.y][threadIdx.x] = (k_row % 2 == 0) ? v0 : v1;
         } else {
             Bs[threadIdx.y][threadIdx.x] = 0.0f;
         }
@@ -182,6 +185,7 @@ int main() {
     __nv_fp8_e4m3* h_A_scales = new __nv_fp8_e4m3[scales_A_size];
     __nv_fp8_e4m3* h_B_scales = new __nv_fp8_e4m3[scales_B_size];
     __half* h_C = new __half[elements_C * kBatchCount];
+    float* h_B_kmajor = new float[static_cast<size_t>(N) * K];
 
     // Initialize with random values
     std::mt19937 gen(42);
@@ -202,10 +206,17 @@ int main() {
                         h_A + batch * (M * K / 2),
                         h_A_scales + batch * (M * K / BLOCK_SIZE_SCALE),
                         M, K);
-        quantize_to_fp4(h_B_fp32 + batch * K * N,
+        const float* h_B_batch = h_B_fp32 + batch * K * N;
+        for (int k = 0; k < K; ++k) {
+            for (int n = 0; n < N; ++n) {
+                h_B_kmajor[static_cast<size_t>(n) * K + k] =
+                    h_B_batch[static_cast<size_t>(k) * N + n];
+            }
+        }
+        quantize_to_fp4(h_B_kmajor,
                         h_B + batch * (K * N / 2),
                         h_B_scales + batch * (K * N / BLOCK_SIZE_SCALE),
-                        K, N);
+                        N, K);
     }
     
     for (size_t i = 0; i < elements_C * kBatchCount; ++i) {
@@ -294,6 +305,24 @@ int main() {
     std::cout << "Naive Tiled FP4 GEMM (baseline): " << avg_ms << " ms" << std::endl;
     std::cout << "Throughput: " << tflops << " TFLOPS" << std::endl;
 
+    if (aisp_capture::enabled()) {
+        aisp_capture::write_host_tensor(
+            "input", "A", "float32", "8,4096,4096", h_A_fp32,
+            static_cast<size_t>(M) * K * kBatchCount * sizeof(float));
+        aisp_capture::write_host_tensor(
+            "input", "B", "float32", "8,4096,4096", h_B_fp32,
+            static_cast<size_t>(K) * N * kBatchCount * sizeof(float));
+        aisp_capture::write_host_tensor(
+            "input", "A_scale", "uint8", "8,4096,256", h_A_scales,
+            scales_A_size * sizeof(__nv_fp8_e4m3));
+        aisp_capture::write_host_tensor(
+            "input", "B_scale", "uint8", "8,4096,256", h_B_scales,
+            scales_B_size * sizeof(__nv_fp8_e4m3));
+        aisp_capture::copy_device_tensor_to_host_and_write(
+            "output", "C", "float16", "8,4096,4096",
+            h_C, d_C, elements_C * kBatchCount * sizeof(__half));
+    }
+
 #ifdef VERIFY
     CUDA_CHECK(cudaMemcpy(h_C, d_C, elements_C * kBatchCount * sizeof(__half), cudaMemcpyDeviceToHost));
     const size_t elements = elements_C * kBatchCount;
@@ -320,6 +349,7 @@ int main() {
     delete[] h_A_scales;
     delete[] h_B_scales;
     delete[] h_C;
+    delete[] h_B_kmajor;
 
     return 0;
 }

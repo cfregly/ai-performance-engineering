@@ -34,6 +34,7 @@
 
 #include "cute/tensor.hpp"
 
+#include "../core/common/headers/cuda_capture.cuh"
 #include "../core/common/headers/cuda_verify.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
@@ -227,6 +228,15 @@ static int run_fp16() {
 
     CUDA_CHECK(cudaMemcpy(h_C, d_C, size_C, cudaMemcpyDeviceToHost));
     std::cout << "Checksum sample: " << static_cast<float>(h_C[0]) << std::endl;
+
+    if (aisp_capture::enabled()) {
+        aisp_capture::write_host_tensor(
+            "input", "A", "float16", "2048,2048", h_A, size_A);
+        aisp_capture::write_host_tensor(
+            "input", "B", "float16", "2048,2048", h_B, size_B);
+        aisp_capture::write_host_tensor(
+            "output", "C", "float16", "2048,2048", h_C, size_C);
+    }
 
 #ifdef VERIFY
     double checksum = 0.0;

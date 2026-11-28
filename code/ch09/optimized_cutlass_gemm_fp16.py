@@ -5,6 +5,10 @@ from typing import Optional
 
 from pathlib import Path
 
+from ch09.native_gemm_workload import (
+    dense_gemm_capture_spec,
+    register_reported_gemm_workload,
+)
 from core.harness.benchmark_harness import BaseBenchmark
 from core.benchmark.cuda_binary_benchmark import CudaBinaryBenchmark
 
@@ -29,7 +33,13 @@ class OptimizedCutlassGemmFp16Benchmark(CudaBinaryBenchmark):
                 "kRepeats": 64,
                 "dtype": "float16",
             },
+            capture_spec=dense_gemm_capture_spec(
+                (2048, 2048, 2048),
+                input_dtype="float16",
+                output_dtype="float16",
+            ),
         )
+        register_reported_gemm_workload(self, shapes=((2048, 2048, 2048),))
 
     def get_custom_metrics(self) -> Optional[dict]:
         return None

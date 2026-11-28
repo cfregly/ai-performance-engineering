@@ -14,6 +14,7 @@
 #include <cmath>
 #include <iostream>
 #include <random>
+#include "../core/common/headers/cuda_capture.cuh"
 #include "../core/common/headers/cuda_verify.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
@@ -32,7 +33,7 @@
 template<int TILE_SIZE = 32>
 __global__ void tiled_fp8_gemm_kernel(const __nv_fp8_e4m3* __restrict__ A,
                                        const __nv_fp8_e4m3* __restrict__ B,
-                                       __nv_fp8_e4m3* __restrict__ C,
+                                       __half* __restrict__ C,
                                        int M, int N, int K,
                                        float alpha, float beta) {
     __shared__ float As[TILE_SIZE][TILE_SIZE];
@@ -70,11 +71,11 @@ __global__ void tiled_fp8_gemm_kernel(const __nv_fp8_e4m3* __restrict__ A,
         __syncthreads();
     }
     
-    // Write result (convert FP32 back to FP8)
+    // Match the optimized cuBLASLt arm's FP16 output contract.
     if (row < M && col < N) {
-        float c_val = (beta != 0.0f) ? float(C[row * N + col]) : 0.0f;
+        float c_val = (beta != 0.0f) ? __half2float(C[row * N + col]) : 0.0f;
         float result = alpha * sum + beta * c_val;
-        C[row * N + col] = __nv_fp8_e4m3(result);
+        C[row * N + col] = __float2half(result);
     }
 }
 
@@ -92,12 +93,12 @@ int main() {
     const size_t elements_C = static_cast<size_t>(M) * N;
     const size_t size_A = elements_A * sizeof(__nv_fp8_e4m3) * kBatchCount;
     const size_t size_B = elements_B * sizeof(__nv_fp8_e4m3) * kBatchCount;
-    const size_t size_C = elements_C * sizeof(__nv_fp8_e4m3) * kBatchCount;
+    const size_t size_C = elements_C * sizeof(__half) * kBatchCount;
 
     // Host allocation with pinned memory
     __nv_fp8_e4m3* h_A = nullptr;
     __nv_fp8_e4m3* h_B = nullptr;
-    __nv_fp8_e4m3* h_C = nullptr;
+    __half* h_C = nullptr;
     CUDA_CHECK(cudaMallocHost(&h_A, size_A));
     CUDA_CHECK(cudaMallocHost(&h_B, size_B));
     CUDA_CHECK(cudaMallocHost(&h_C, size_C));
@@ -115,11 +116,12 @@ int main() {
     }
     for (size_t i = 0; i < elements_C * kBatchCount; ++i) {
         NVTX_RANGE("setup");
-        h_C[i] = __nv_fp8_e4m3(0.0f);
+        h_C[i] = __float2half(0.0f);
     }
 
     // Device allocation
-    __nv_fp8_e4m3 *d_A = nullptr, *d_B = nullptr, *d_C = nullptr;
+    __nv_fp8_e4m3 *d_A = nullptr, *d_B = nullptr;
+    __half* d_C = nullptr;
     CUDA_CHECK(cudaMalloc(&d_A, size_A));
     CUDA_CHECK(cudaMalloc(&d_B, size_B));
     CUDA_CHECK(cudaMalloc(&d_C, size_C));
@@ -177,12 +179,22 @@ int main() {
     const float avg_ms = total_ms / (kIterations * kBatchCount);
     std::cout << "Naive FP8 GEMM (baseline): " << avg_ms << " ms" << std::endl;
 
+    if (aisp_capture::enabled()) {
+        aisp_capture::write_host_tensor("input", "A", "uint8", "8,4096,4096",
+                                        h_A, size_A);
+        aisp_capture::write_host_tensor("input", "B", "uint8", "8,4096,4096",
+                                        h_B, size_B);
+        aisp_capture::copy_device_tensor_to_host_and_write(
+            "output", "C", "float16", "8,4096,4096",
+            h_C, d_C, size_C);
+    }
+
 #ifdef VERIFY
     CUDA_CHECK(cudaMemcpy(h_C, d_C, size_C, cudaMemcpyDeviceToHost));
     const size_t elements = elements_C * kBatchCount;
     double checksum = 0.0;
     for (size_t i = 0; i < elements; ++i) {
-        checksum += std::abs(static_cast<float>(h_C[i]));
+        checksum += std::abs(__half2float(h_C[i]));
     }
     VERIFY_PRINT_CHECKSUM(static_cast<float>(checksum));
 #endif

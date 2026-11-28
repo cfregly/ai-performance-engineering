@@ -5,6 +5,11 @@ from typing import Optional
 
 from pathlib import Path
 
+from ch09.native_gemm_workload import (
+    leaderboard_shape_params,
+    packed_nvfp4_capture_spec,
+    register_reported_gemm_workload,
+)
 from core.harness.benchmark_harness import BaseBenchmark, ExecutionMode
 from core.benchmark.cuda_binary_benchmark import CudaBinaryBenchmark
 
@@ -14,6 +19,7 @@ class BaselineCutlassGemmFp4AllConceptsBenchmark(CudaBinaryBenchmark):
 
     def __init__(self) -> None:
         chapter_dir = Path(__file__).parent
+        shapes = ((128, 7168, 16384), (128, 4096, 7168), (128, 7168, 2048))
         super().__init__(
             chapter_dir=chapter_dir,
             binary_name="baseline_cutlass_gemm_fp4_all_concepts",
@@ -22,13 +28,13 @@ class BaselineCutlassGemmFp4AllConceptsBenchmark(CudaBinaryBenchmark):
             warmup=5,
             timeout_seconds=180,
             workload_params={
-                "M": 128,
-                "N": 7168,
-                "K": 16384,
+                **leaderboard_shape_params(shapes),
                 "kIterations": 50,
                 "dtype": "nvfp4",
             },
+            capture_spec=packed_nvfp4_capture_spec(shapes),
         )
+        register_reported_gemm_workload(self, shapes=shapes)
 
     def get_custom_metrics(self) -> Optional[dict]:
         return None

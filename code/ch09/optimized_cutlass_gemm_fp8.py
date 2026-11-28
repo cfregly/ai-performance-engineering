@@ -5,6 +5,10 @@ from typing import Optional
 
 from pathlib import Path
 
+from ch09.native_gemm_workload import (
+    dense_gemm_capture_spec,
+    register_reported_gemm_workload,
+)
 from core.harness.benchmark_harness import BaseBenchmark
 from core.benchmark.cuda_binary_benchmark import CudaBinaryBenchmark
 
@@ -29,8 +33,14 @@ class OptimizedCutlassGemmFp8Benchmark(CudaBinaryBenchmark):
                 "kRepeats": 16,
                 "dtype": "fp8_e4m3",
             },
+            capture_spec=dense_gemm_capture_spec(
+                (4096, 4096, 4096),
+                input_dtype="uint8",
+                output_dtype="float16",
+            ),
         )
         self._selected_backend = "cutlass_sm100_2sm"
+        register_reported_gemm_workload(self, shapes=((4096, 4096, 4096),))
 
     def setup(self) -> None:
         import torch

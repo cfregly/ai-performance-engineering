@@ -5,6 +5,10 @@ from typing import Optional
 
 from pathlib import Path
 
+from ch09.native_gemm_workload import (
+    dense_gemm_capture_spec,
+    register_reported_gemm_workload,
+)
 from core.harness.benchmark_harness import BaseBenchmark
 from core.benchmark.cuda_binary_benchmark import CudaBinaryBenchmark
 
@@ -29,7 +33,14 @@ class OptimizedCublasltGemmFp8Benchmark(CudaBinaryBenchmark):
                 "kBatchCount": 8,
                 "dtype": 'fp8',
             },
+            capture_spec=dense_gemm_capture_spec(
+                (4096, 4096, 4096),
+                input_dtype="uint8",
+                output_dtype="float16",
+                batch_count=8,
+            ),
         )
+        register_reported_gemm_workload(self, shapes=((4096, 4096, 4096),))
 
     def get_custom_metrics(self) -> Optional[dict]:
         return None

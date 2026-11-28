@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <math.h>
 
+#include "../core/common/headers/cuda_capture.cuh"
 #include "../core/common/headers/cuda_verify.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
@@ -198,8 +199,21 @@ int main() {
     printf("Register micro-tiled matmul (%dx%d outputs per thread): %.4f ms\n", TM, TN, avg_ms);
 
 #ifdef VERIFY
-    CUDA_CHECK(cudaMemcpy(h_C, d_C, bytes, cudaMemcpyDeviceToHost));
+    constexpr bool verify_requested = true;
+#else
+    constexpr bool verify_requested = false;
+#endif
+    const bool capture_requested = aisp_capture::enabled();
+    if (capture_requested || verify_requested) {
+        CUDA_CHECK(cudaMemcpy(h_C, d_C, bytes, cudaMemcpyDeviceToHost));
+    }
+    if (capture_requested) {
+        aisp_capture::write_host_tensor("input", "A", "float32", "2048,2048", h_A, bytes);
+        aisp_capture::write_host_tensor("input", "B", "float32", "2048,2048", h_B, bytes);
+        aisp_capture::write_host_tensor("output", "C", "float32", "2048,2048", h_C, bytes);
+    }
 
+#ifdef VERIFY
     // A checksum cannot see outputs that land in the wrong place, so compare
     // every element against a one-output-per-thread reference.
     float *d_ref = nullptr;

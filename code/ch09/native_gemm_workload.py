@@ -29,6 +29,7 @@ def dense_gemm_capture_spec(
     input_dtype: str,
     output_dtype: str,
     batch_count: int = 1,
+    block_scale_vector_size: int | None = None,
     channel_scale: bool = False,
 ) -> NativeCaptureSpec:
     """Declare complete logical inputs and output for a dense native GEMM.
@@ -36,12 +37,35 @@ def dense_gemm_capture_spec(
     Quantized implementations may store or swizzle their operands differently.
     Their wrappers capture the common logical operand bytes before those derived
     transformations so baseline and optimized arms prove identical workloads.
+    When block scales are part of the kernel input, A_scale and B_scale follow A
+    and B in canonical logical row-by-reduction-block order. Any physical scale
+    swizzle is reversed after timing before those bytes are written.
     """
     m, n, k = shape
     inputs = [
         NativeTensorCaptureSpec("A", input_dtype, _batched_shape(batch_count, m, k)),
         NativeTensorCaptureSpec("B", input_dtype, _batched_shape(batch_count, k, n)),
     ]
+    if block_scale_vector_size is not None:
+        if block_scale_vector_size <= 0 or k % block_scale_vector_size != 0:
+            raise ValueError(
+                "block_scale_vector_size must be positive and divide K exactly"
+            )
+        reduction_blocks = k // block_scale_vector_size
+        inputs.extend(
+            (
+                NativeTensorCaptureSpec(
+                    "A_scale",
+                    "uint8",
+                    _batched_shape(batch_count, m, reduction_blocks),
+                ),
+                NativeTensorCaptureSpec(
+                    "B_scale",
+                    "uint8",
+                    _batched_shape(batch_count, n, reduction_blocks),
+                ),
+            )
+        )
     if channel_scale:
         inputs.append(NativeTensorCaptureSpec("channel_scale", "float32", (n,)))
     return NativeCaptureSpec(

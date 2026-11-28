@@ -34,6 +34,7 @@
 
 #include "cute/tensor.hpp"
 
+#include "../core/common/headers/cuda_capture.cuh"
 #include "../core/common/headers/cuda_verify.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
@@ -263,7 +264,8 @@ void initialize_scale(cutlass::TensorView<Element, Layout> view, float value) {
 }
 
 template <typename GemmT>
-float run_cutlass_with_gemm(const Options& options, double* checksum_accum = nullptr) {
+float run_cutlass_with_gemm(
+    const Options& options, int capture_index, double* checksum_accum = nullptr) {
     using StrideA = typename GemmT::GemmKernel::StrideA;
     using LayoutA = decltype(cute::make_layout(make_shape(0, 0, 0), StrideA{}));
     using LayoutSFA = typename GemmT::GemmKernel::CollectiveMainloop::LayoutSFA;
@@ -381,6 +383,39 @@ float run_cutlass_with_gemm(const Options& options, double* checksum_accum = nul
     const float elapsed_ms = timer.elapsed_millis();
     const float avg_ms = elapsed_ms / static_cast<float>(options.iterations);
 
+    if (aisp_capture::enabled()) {
+        block_D.sync_host();
+        const size_t a_bytes = static_cast<size_t>(options.m) * options.k / 2;
+        const size_t b_bytes = static_cast<size_t>(options.n) * options.k / 2;
+        const size_t sfa_elements = static_cast<size_t>(options.m) * options.k / 16;
+        const size_t sfb_elements = static_cast<size_t>(options.n) * options.k / 16;
+        const size_t c_bytes =
+            static_cast<size_t>(options.m) * options.n * sizeof(ElementD);
+        const std::string a_name = aisp_capture::indexed_name("A", capture_index);
+        const std::string b_name = aisp_capture::indexed_name("B", capture_index);
+        const std::string sfa_name = aisp_capture::indexed_name("SFA", capture_index);
+        const std::string sfb_name = aisp_capture::indexed_name("SFB", capture_index);
+        const std::string c_name = aisp_capture::indexed_name("C", capture_index);
+        const std::string a_shape = aisp_capture::shape_2d(options.m, options.k / 2);
+        const std::string b_shape = aisp_capture::shape_2d(options.n, options.k / 2);
+        const std::string c_shape = aisp_capture::shape_2d(options.m, options.n);
+        aisp_capture::write_host_tensor(
+            "input", a_name.c_str(), "uint8", a_shape.c_str(),
+            block_A.host_data(), a_bytes);
+        aisp_capture::write_host_tensor(
+            "input", b_name.c_str(), "uint8", b_shape.c_str(),
+            block_B.host_data(), b_bytes);
+        aisp_capture::write_host_tensor(
+            "input", sfa_name.c_str(), "uint8", std::to_string(sfa_elements).c_str(),
+            block_SFA.host_data(), sfa_elements * sizeof(ElementA::ScaleFactorType));
+        aisp_capture::write_host_tensor(
+            "input", sfb_name.c_str(), "uint8", std::to_string(sfb_elements).c_str(),
+            block_SFB.host_data(), sfb_elements * sizeof(ElementB::ScaleFactorType));
+        aisp_capture::write_host_tensor(
+            "output", c_name.c_str(), "float16", c_shape.c_str(),
+            block_D.host_data(), c_bytes);
+    }
+
 #ifdef VERIFY
     if (checksum_accum) {
         NVTX_RANGE("verify");
@@ -398,14 +433,18 @@ float run_cutlass_with_gemm(const Options& options, double* checksum_accum = nul
     return avg_ms;
 }
 
-float run_cutlass(const Options& options, KernelVariant variant, double* checksum_accum = nullptr) {
+float run_cutlass(
+    const Options& options,
+    KernelVariant variant,
+    int capture_index,
+    double* checksum_accum = nullptr) {
     switch (variant) {
         case KernelVariant::AutoStage:
-            return run_cutlass_with_gemm<GemmAuto>(options, checksum_accum);
+            return run_cutlass_with_gemm<GemmAuto>(options, capture_index, checksum_accum);
         case KernelVariant::Stage7:
-            return run_cutlass_with_gemm<GemmStage7>(options, checksum_accum);
+            return run_cutlass_with_gemm<GemmStage7>(options, capture_index, checksum_accum);
     }
-    return run_cutlass_with_gemm<GemmAuto>(options, checksum_accum);
+    return run_cutlass_with_gemm<GemmAuto>(options, capture_index, checksum_accum);
 }
 
 #endif  // CUTLASS_ARCH_MMA_SM100_SUPPORTED
@@ -452,13 +491,17 @@ int main() {
     double* checksum_ptr = nullptr;
 #endif
 
-    for (const auto& s : kBenchShapes) {
+    for (size_t shape_index = 0;
+         shape_index < sizeof(kBenchShapes) / sizeof(kBenchShapes[0]);
+         ++shape_index) {
+        const auto& s = kBenchShapes[shape_index];
         options.m = s.m;
         options.n = s.n;
         options.k = s.k;
         const KernelVariant variant = pick_kernel_variant(options.m, options.n, options.k);
         options.swizzle = swizzle_for_variant(variant);
-        const float t_ms = run_cutlass(options, variant, checksum_ptr);
+        const float t_ms = run_cutlass(
+            options, variant, static_cast<int>(shape_index), checksum_ptr);
         times_ms.push_back(static_cast<double>(t_ms));
         std::cout << "CUTLASS NVFP4 GEMM (all-concepts optimized) shape=("
                   << s.m << "," << s.n << "," << s.k << ") variant="

@@ -20,6 +20,7 @@
 #include <cmath>
 #include <iostream>
 #include <random>
+#include "../core/common/headers/cuda_capture.cuh"
 #include "../core/common/headers/cuda_verify.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
@@ -267,6 +268,16 @@ int main() {
     CUDA_CHECK(cudaEventElapsedTime(&total_ms, start, stop));
     const float avg_ms = total_ms / (iterations * batch_count);
     std::cout << "cuBLASLt FP16 GEMM (optimized): " << avg_ms << " ms" << std::endl;
+
+    if (aisp_capture::enabled()) {
+        aisp_capture::write_host_tensor("input", "A", "float16", "64,2048,2048",
+                                        h_A, size_A);
+        aisp_capture::write_host_tensor("input", "B", "float16", "64,2048,2048",
+                                        h_B, size_B);
+        aisp_capture::copy_device_tensor_to_host_and_write(
+            "output", "C", "float16", "64,2048,2048",
+            h_C, d_C, size_C);
+    }
 
 #ifdef VERIFY
     CUDA_CHECK(cudaMemcpy(h_C, d_C, size_C, cudaMemcpyDeviceToHost));

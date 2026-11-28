@@ -17,6 +17,7 @@
 #include <cmath>
 #include <iostream>
 #include <random>
+#include "../core/common/headers/cuda_capture.cuh"
 #include "../core/common/headers/cuda_verify.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
@@ -220,6 +221,16 @@ int main() {
     
     std::cout << "cuBLASLt FP8 GEMM (tensor cores): " << avg_ms << " ms" << std::endl;
     std::cout << "Throughput: " << tflops << " TFLOPS" << std::endl;
+
+    if (aisp_capture::enabled()) {
+        aisp_capture::write_host_tensor("input", "A", "uint8", "8,4096,4096",
+                                        h_A, size_A_fp8);
+        aisp_capture::write_host_tensor("input", "B", "uint8", "8,4096,4096",
+                                        h_B, size_B_fp8);
+        aisp_capture::copy_device_tensor_to_host_and_write(
+            "output", "C", "float16", "8,4096,4096",
+            h_C, d_C, size_C_fp16);
+    }
 
 #ifdef VERIFY
     CUDA_CHECK(cudaMemcpy(h_C, d_C, size_C_fp16, cudaMemcpyDeviceToHost));

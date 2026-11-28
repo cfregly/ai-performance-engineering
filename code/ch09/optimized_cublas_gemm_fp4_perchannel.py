@@ -5,6 +5,10 @@ from typing import Optional
 
 from pathlib import Path
 
+from ch09.native_gemm_workload import (
+    dense_gemm_capture_spec,
+    register_reported_gemm_workload,
+)
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig
 from core.benchmark.cuda_binary_benchmark import CudaBinaryBenchmark
 
@@ -30,7 +34,16 @@ class OptimizedCublasGemmFp4PerchannelBenchmark(CudaBinaryBenchmark):
                 "kBatchCount": 1,
                 "dtype": 'fp4',
             },
+            capture_spec=dense_gemm_capture_spec(
+                (4096, 4096, 4096),
+                input_dtype="float32",
+                output_dtype="float16",
+                block_scale_vector_size=16,
+                channel_scale=True,
+            ),
         )
+        # The per-channel scale kernel runs after the reported event timing.
+        register_reported_gemm_workload(self, shapes=((4096, 4096, 4096),))
 
     def get_custom_metrics(self) -> Optional[dict]:
         return None
