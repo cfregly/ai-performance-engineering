@@ -7472,97 +7472,16 @@ def _test_chapter_impl(
                         duration_s=time.perf_counter() - opt_phase_start,
                     )
 
-                    # Track scenario speedup separately in custom_metrics (not replacing timing speedup)
-                    scenario_speedup = None
-                    b_phase = (result_entry.get('baseline_custom_metrics') or {}).get("scenario_total_phase_ms")
-                    o_phase = optimized_custom_metrics.get("scenario_total_phase_ms")
-                    if b_phase and o_phase and o_phase > 0:
-                        scenario_speedup = b_phase / o_phase
-                        # Store as custom metric, don't override timing-based speedup
-                        optimized_custom_metrics["custom_speedup"] = scenario_speedup
-                    
-                    # Enhanced metrics display with emojis and formatting
-                    emoji = "🚀" if speedup > 1.0 else "⚠️" if speedup < 1.0 else "="
-                    logger.info(f"    Testing: {opt_name}... {format_time_ms(optimized_time)} ms ({speedup:.2f}x) {emoji}")
-                    
-                    if optimized_timing:
-                        logger.info(f"        📊 Timing: median={format_time_ms(optimized_timing.median_ms)}ms, "
-                              f"min={format_time_ms(optimized_timing.min_ms)}ms, max={format_time_ms(optimized_timing.max_ms)}ms, "
-                              f"std={format_time_ms(optimized_timing.std_ms)}ms")
-                    
-                    if optimized_memory and optimized_memory.peak_mb:
-                        mem_change = ""
-                        if baseline_memory and baseline_memory.peak_mb:
-                            diff_mb = optimized_memory.peak_mb - baseline_memory.peak_mb
-                            pct_change = (diff_mb / baseline_memory.peak_mb) * 100 if baseline_memory.peak_mb > 0 else 0
-                            sign = "+" if diff_mb >= 0 else ""
-                            mem_change = f" ({sign}{diff_mb:.2f}MB, {sign}{pct_change:.1f}%)"
-                        
-                        mem_str = f"        💾 Memory: peak={optimized_memory.peak_mb:.2f}MB{mem_change}"
-                        logger.info(mem_str)
-                        if optimized_memory.allocated_mb:
-                            logger.info(f"                 allocated={optimized_memory.allocated_mb:.2f}MB")
-                    
                     optimized_throughput = optimized_result.throughput
-                    throughput_summary = format_throughput_summary(optimized_throughput)
                     throughput_payload = serialize_throughput(optimized_throughput)
-                    if throughput_summary:
-                        logger.info(f"        ⚡ Throughput: {throughput_summary}")
-                    
-                    if "scenario_total_phase_ms" in optimized_custom_metrics:
-                        logger.info(
-                            f"        📐 Scenario phase sum: "
-                            f"{optimized_custom_metrics['scenario_total_phase_ms']:.3f} ms"
-                        )
-                    if scenario_speedup is not None:
-                        logger.info(f"        📊 Scenario phase-sum speedup: {scenario_speedup:.2f}x")
-                    opt_compile_error = optimized_custom_metrics.get("torch_compile_error")
-                    opt_used_compile = optimized_custom_metrics.get("used_torch_compile")
-                    if opt_compile_error:
-                        logger.warning(f"        ⚠️ torch.compile fallback: {opt_compile_error}")
-                    elif opt_used_compile:
-                        logger.info("        🚀 torch.compile enabled (reduce-overhead)")
-                    
-                    if optimized_timing and optimized_timing.percentiles:
-                        p99 = optimized_timing.percentiles.get(99.0, 0)
-                        p75 = optimized_timing.percentiles.get(75.0)
-                        p50 = optimized_timing.percentiles.get(50.0, optimized_timing.median_ms if optimized_timing else 0)
-                        p99_speedup = ""
-                        if baseline_timing and baseline_timing.percentiles and 99.0 in baseline_timing.percentiles:
-                            p99_baseline = baseline_timing.percentiles[99.0]
-                            if p99_baseline > 0:
-                                p99_speedup = f" ({p99_baseline/p99:.2f}x)" if p99 > 0 else ""
-                        logger.info(f"        📈 Percentiles: p99={format_time_ms(p99)}ms{p99_speedup}, p75={_format_optional_time_ms(p75)}, p50={format_time_ms(p50)}ms")
-                    
                     opt_gpu_metrics = getattr(optimized_result, "gpu_metrics", None)
-                    if opt_gpu_metrics:
-                        logger.info(f"        🌡️ GPU Telemetry: {format_gpu_telemetry(opt_gpu_metrics)}")
-                    
-                    # Visual speedup bar (always show for consistency)
-                    bar_length = 40
-                    if speedup > 1.0:
-                        # Improvement: fill bar proportionally to speedup
-                        filled = min(int((speedup - 1.0) / max(speedup, 10.0) * bar_length), bar_length)
-                        bar = "█" * filled + "░" * (bar_length - filled)
-                        logger.info(f"        [{bar}] {speedup:.2f}x speedup")
-                    elif speedup < 1.0:
-                        # Regression: show how much slower (distance from 1.0)
-                        regress_ratio = (1.0 - speedup)  # e.g., 0.93x = 0.07 (7% slower)
-                        # Normalize: 0.5x (50% slower) = full bar, scale linearly
-                        filled = min(int(regress_ratio / 0.5 * bar_length), bar_length)
-                        bar = "█" * filled + "░" * (bar_length - filled)
-                        logger.info(f"        [{bar}] {speedup:.2f}x slowdown")
-                    else:
-                        # No change
-                        bar = "░" * bar_length
-                        logger.info(f"        [{bar}] {speedup:.2f}x (no change)")
-                    
+                    scenario_speedup = None
+
                     opt_result = {
                         'file': opt_name,
                         'technique': technique,
                         'status': 'succeeded',
                         'time_ms': optimized_time,
-                        'speedup': speedup,
                         'optimization_goal': str(opt_goal or "speed").strip().lower(),
                     }
                     opt_result["timing_configuration"] = _timing_configuration_receipt(
@@ -7688,11 +7607,100 @@ def _test_chapter_impl(
                             opt_result["status"] = "failed_verification"
                             opt_result["error"] = f"Output verification failed: {exc}"
                     
+                    comparison_passed = verify_input and verify_output and opt_result["status"] == "succeeded"
+                    if comparison_passed:
+                        opt_result["speedup"] = speedup
+                        # Track scenario speedup separately in custom_metrics (not replacing timing speedup)
+                        b_phase = (result_entry.get('baseline_custom_metrics') or {}).get("scenario_total_phase_ms")
+                        o_phase = optimized_custom_metrics.get("scenario_total_phase_ms")
+                        if b_phase and o_phase and o_phase > 0:
+                            scenario_speedup = b_phase / o_phase
+                            # Store as custom metric, don't override timing-based speedup
+                            optimized_custom_metrics["custom_speedup"] = scenario_speedup
+
+                        # Enhanced metrics display with emojis and formatting
+                        emoji = "🚀" if speedup > 1.0 else "⚠️" if speedup < 1.0 else "="
+                        logger.info(f"    Testing: {opt_name}... {format_time_ms(optimized_time)} ms ({speedup:.2f}x) {emoji}")
+
+                        if optimized_timing:
+                            logger.info(f"        📊 Timing: median={format_time_ms(optimized_timing.median_ms)}ms, "
+                                  f"min={format_time_ms(optimized_timing.min_ms)}ms, max={format_time_ms(optimized_timing.max_ms)}ms, "
+                                  f"std={format_time_ms(optimized_timing.std_ms)}ms")
+
+                        if optimized_memory and optimized_memory.peak_mb:
+                            mem_change = ""
+                            if baseline_memory and baseline_memory.peak_mb:
+                                diff_mb = optimized_memory.peak_mb - baseline_memory.peak_mb
+                                pct_change = (diff_mb / baseline_memory.peak_mb) * 100 if baseline_memory.peak_mb > 0 else 0
+                                sign = "+" if diff_mb >= 0 else ""
+                                mem_change = f" ({sign}{diff_mb:.2f}MB, {sign}{pct_change:.1f}%)"
+
+                            mem_str = f"        💾 Memory: peak={optimized_memory.peak_mb:.2f}MB{mem_change}"
+                            logger.info(mem_str)
+                            if optimized_memory.allocated_mb:
+                                logger.info(f"                 allocated={optimized_memory.allocated_mb:.2f}MB")
+
+                        throughput_summary = format_throughput_summary(optimized_throughput)
+                        if throughput_summary:
+                            logger.info(f"        ⚡ Throughput: {throughput_summary}")
+
+                        if "scenario_total_phase_ms" in optimized_custom_metrics:
+                            logger.info(
+                                f"        📐 Scenario phase sum: "
+                                f"{optimized_custom_metrics['scenario_total_phase_ms']:.3f} ms"
+                            )
+                        if scenario_speedup is not None:
+                            logger.info(f"        📊 Scenario phase-sum speedup: {scenario_speedup:.2f}x")
+                        opt_compile_error = optimized_custom_metrics.get("torch_compile_error")
+                        opt_used_compile = optimized_custom_metrics.get("used_torch_compile")
+                        if opt_compile_error:
+                            logger.warning(f"        ⚠️ torch.compile fallback: {opt_compile_error}")
+                        elif opt_used_compile:
+                            logger.info("        🚀 torch.compile enabled (reduce-overhead)")
+
+                        if optimized_timing and optimized_timing.percentiles:
+                            p99 = optimized_timing.percentiles.get(99.0, 0)
+                            p75 = optimized_timing.percentiles.get(75.0)
+                            p50 = optimized_timing.percentiles.get(50.0, optimized_timing.median_ms if optimized_timing else 0)
+                            p99_speedup = ""
+                            if baseline_timing and baseline_timing.percentiles and 99.0 in baseline_timing.percentiles:
+                                p99_baseline = baseline_timing.percentiles[99.0]
+                                if p99_baseline > 0:
+                                    p99_speedup = f" ({p99_baseline/p99:.2f}x)" if p99 > 0 else ""
+                            logger.info(f"        📈 Percentiles: p99={format_time_ms(p99)}ms{p99_speedup}, p75={_format_optional_time_ms(p75)}, p50={format_time_ms(p50)}ms")
+
+                        if opt_gpu_metrics:
+                            logger.info(f"        🌡️ GPU Telemetry: {format_gpu_telemetry(opt_gpu_metrics)}")
+
+                        # Visual speedup bar (always show for consistency)
+                        bar_length = 40
+                        if speedup > 1.0:
+                            # Improvement: fill bar proportionally to speedup
+                            filled = min(int((speedup - 1.0) / max(speedup, 10.0) * bar_length), bar_length)
+                            bar = "█" * filled + "░" * (bar_length - filled)
+                            logger.info(f"        [{bar}] {speedup:.2f}x speedup")
+                        elif speedup < 1.0:
+                            # Regression: show how much slower (distance from 1.0)
+                            regress_ratio = (1.0 - speedup)  # e.g., 0.93x = 0.07 (7% slower)
+                            # Normalize: 0.5x (50% slower) = full bar, scale linearly
+                            filled = min(int(regress_ratio / 0.5 * bar_length), bar_length)
+                            bar = "█" * filled + "░" * (bar_length - filled)
+                            logger.info(f"        [{bar}] {speedup:.2f}x slowdown")
+                        else:
+                            # No change
+                            bar = "░" * bar_length
+                            logger.info(f"        [{bar}] {speedup:.2f}x (no change)")
+
+                    elif opt_result["status"] == "failed_verification":
+                        logger.warning("    Testing: %s failed verification. %s", opt_name, opt_result["error"])
+                    else:
+                        logger.info("    Testing: %s recorded %s ms with verification disabled.", opt_name, format_time_ms(optimized_time))
+
                     # Add memory metrics
                     if optimized_memory and optimized_memory.peak_mb:
                         opt_result['memory_mb'] = optimized_memory.peak_mb
                         # Calculate memory savings percentage
-                        if baseline_memory and baseline_memory.peak_mb and baseline_memory.peak_mb > 0:
+                        if comparison_passed and baseline_memory and baseline_memory.peak_mb and baseline_memory.peak_mb > 0:
                             memory_savings_pct = ((baseline_memory.peak_mb - optimized_memory.peak_mb) 
                                                    / baseline_memory.peak_mb) * 100
                             opt_result['memory_savings_pct'] = memory_savings_pct
@@ -8132,7 +8140,7 @@ def _test_chapter_impl(
                     
                     _update_best_measured_speedup(result_entry)
                     _update_best_measured_memory_savings(result_entry)
-                    if opt_result.get("status") == "succeeded" and _coerce_positive_float(speedup) is not None:
+                    if comparison_passed and _coerce_positive_float(speedup) is not None:
                         speedups.append(speedup)
                     
                 except Exception as e:
@@ -10905,11 +10913,14 @@ def _run_llm_analysis_for_benchmark(
     best_opt = None
     best_speedup = 0.0
     for opt in benchmark_result.get('optimizations', []):
-        if opt.get('speedup', 0) > best_speedup:
-            best_speedup = opt.get('speedup', 0)
+        ratio = _coerce_positive_float(opt.get("speedup"))
+        if opt.get("status") == "succeeded" and ratio is not None and ratio > best_speedup:
+            best_speedup = ratio
             best_opt = opt
     
-    optimized_time = best_opt.get('time_ms', baseline_time) if best_opt else baseline_time
+    if best_opt is None:
+        return None
+    optimized_time = best_opt['time_ms']
     
     # Load source code
     baseline_code = None
