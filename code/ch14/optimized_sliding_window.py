@@ -191,9 +191,23 @@ class OptimizedSlidingWindowBenchmark(VerificationPayloadMixin, BaseBenchmark):
         if self.output is None or self.x is None:
             raise RuntimeError("benchmark_fn() must produce output")
 
+    def prepare_timed_iteration(self) -> None:
+        self.output = None
+        if self.model is None or self.model._output_buffer is None:
+            raise RuntimeError("Warmup did not allocate the attention output buffer")
+        with torch.inference_mode():
+            self.model._output_buffer.fill_(float("nan"))
+        self._synchronize()
+
     def capture_verification_payload(self) -> None:
+        if self.output is None or not bool(torch.isfinite(self.output).all()):
+            raise RuntimeError("Timed attention did not write a finite output")
         self._set_verification_payload(
-            inputs={"input": self.x},
+            inputs={
+                "input": self.x,
+                "qkv_weight": self.model.qkv_proj.weight,
+                "output_weight": self.model.out_proj.weight,
+            },
             output=self.output,
             batch_size=self.batch_size,
             parameter_count=self.parameter_count,
@@ -203,7 +217,7 @@ class OptimizedSlidingWindowBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 "fp8": False,
                 "tf32": torch.backends.cuda.matmul.allow_tf32,
             },
-            output_tolerance=(0.5, 5.0),
+            output_tolerance=(0.02, 0.001),
         )
 
     def teardown(self) -> None:

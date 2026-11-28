@@ -9,8 +9,10 @@ from ch14 import baseline_graph_break_control_flow as baseline_graph_break
 from ch14 import optimized_graph_break_control_flow as optimized_graph_break
 from ch14.baseline_graph_break_control_flow import BaselineGraphBreakControlFlowBenchmark
 from ch14.baseline_regional_triton import BaselineRegionalTritonBenchmark
+from ch14.baseline_sliding_window import BaselineSlidingWindowBenchmark, NaiveAttentionModule
 from ch14.optimized_graph_break_control_flow import OptimizedGraphBreakControlFlowBenchmark
 from ch14.optimized_regional_triton import OptimizedRegionalTritonBenchmark
+from ch14.optimized_sliding_window import OptimizedAttentionModule, OptimizedSlidingWindowBenchmark
 from core.benchmark.verify_runner import VerifyRunner
 
 
@@ -23,6 +25,38 @@ GRAPH_BREAK_BENCHMARKS = (
     (baseline_graph_break, BaselineGraphBreakControlFlowBenchmark),
     (optimized_graph_break, OptimizedGraphBreakControlFlowBenchmark),
 )
+
+
+def test_causal_attention_verifies_fp16_results_from_the_current_iteration(monkeypatch) -> None:
+    baseline = BaselineSlidingWindowBenchmark()
+    optimized = OptimizedSlidingWindowBenchmark()
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(42)
+        baseline.model = NaiveAttentionModule(128, 2).half().eval()
+        optimized.model = OptimizedAttentionModule(128, 2).half().eval()
+        optimized.model.load_state_dict(baseline.model.state_dict())
+        baseline.x = optimized.x = torch.randn(2, 17, 128, dtype=torch.float16)
+
+    baseline.benchmark_fn()
+    baseline.capture_verification_payload()
+    optimized.benchmark_fn()  # Allocate the reused buffers as setup does on CUDA.
+    optimized.prepare_timed_iteration()
+    optimized.benchmark_fn()
+    optimized.capture_verification_payload()
+    reference = baseline.get_verify_output()
+    result = optimized.get_verify_output()
+    tolerance = baseline.get_output_tolerance()
+    runner = VerifyRunner()
+    assert tolerance == optimized.get_output_tolerance()
+    assert runner.compare_perf_outputs(reference, result, tolerance).passed
+    assert not runner.compare_perf_outputs(reference, -result, tolerance).passed
+
+    output_buffer = optimized.model._output_buffer
+    monkeypatch.setattr(optimized.model, "forward", lambda x: output_buffer.view_as(x))
+    optimized.prepare_timed_iteration()
+    optimized.benchmark_fn()
+    with pytest.raises(RuntimeError, match="did not write a finite output"):
+        optimized.capture_verification_payload()
 
 
 @pytest.mark.parametrize("benchmark_module,benchmark_type", GRAPH_BREAK_BENCHMARKS)

@@ -137,7 +137,11 @@ class BaselineSlidingWindowBenchmark(VerificationPayloadMixin, BaseBenchmark):
 
     def capture_verification_payload(self) -> None:
         self._set_verification_payload(
-            inputs={"input": self.x},
+            inputs={
+                "input": self.x,
+                "qkv_weight": self.model.qkv_proj.weight,
+                "output_weight": self.model.out_proj.weight,
+            },
             output=self.output,
             batch_size=self.batch_size,
             parameter_count=self.parameter_count,
@@ -147,7 +151,7 @@ class BaselineSlidingWindowBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 "fp8": False,
                 "tf32": torch.backends.cuda.matmul.allow_tf32,
             },
-            output_tolerance=(0.5, 5.0),
+            output_tolerance=(0.02, 0.001),
         )
 
     def teardown(self) -> None:

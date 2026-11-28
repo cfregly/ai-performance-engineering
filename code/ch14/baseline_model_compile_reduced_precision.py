@@ -31,8 +31,10 @@ class BaselineModelCompileReducedPrecisionBenchmark(VerificationPayloadMixin, Ba
     optimized sample, but executes it eagerly without compilation.
     """
 
-    signature_equivalence_group = "ch14_model_compile_reduced_precision"
-    signature_equivalence_ignore_fields = ("precision_flags",)
+    comparison_unavailable_reason = (
+        "The eager and compiled reduced-precision transformer need matched B200 logits "
+        "to set an output tolerance that rejects zero and wrong-token results"
+    )
     
     def __init__(self):
         super().__init__()
