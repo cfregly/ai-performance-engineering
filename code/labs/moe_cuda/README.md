@@ -30,7 +30,7 @@ Representative strict result from `artifacts/runs/20260302_full_strict_chapter_l
 | `moe_backend_selection` | `1.747 ms` | `0.308 ms` | `5.67x` |
 | `router` | `67.265 ms` | `8.674 ms` | `7.75x` |
 
-That spread is the point of the lab. Not every MoE subsystem gets the same win: overlap-only KV transfer is a modest directional step, direct destination placement removes the copy when the serving layout allows it, batched direct placement removes per-chunk launches, and graphed direct placement removes most of the remaining scheduling overhead. The router/backend work is still where the biggest local payoff is showing up.
+Each KV variant uses 32 chunks of 256 tokens and the same 1,024-wide FP16 projection on one GPU. Verification compares the complete destination buffer using the actual input chunks and projection weights. The overlap variant adds stream and event coordination, so its speed depends on whether the copy and compute can overlap enough to recover that cost. The direct variants eliminate the workspace copy and batch the projections. Graph variants replay a captured schedule.
 
 ## Profiler Evidence
 ```bash
@@ -50,7 +50,7 @@ python -m cli.aisp bench verify -t labs/moe_cuda:decode_attention
 
 ## Learning Goals
 - Benchmark decode kernels that stage tokens through shared memory and cp.async pipelines.
-- Optimize KV-transfer strategies (manual, CUDA Graphs) across NVLink fabrics.
+- Measure KV placement with eager copies, stream overlap, and CUDA Graphs on one GPU.
 - Prototype routers that understand MoE grouping, locality, and vectorized loads.
 - Validate CUDA kernels against Python math models before integrating into serving stacks.
 
@@ -75,9 +75,9 @@ python -m cli.aisp bench run --targets labs/moe_cuda --profile minimal
 - Portable runs do not write expectation files unless `--allow-portable-expectations-update` is also provided.
 
 ## Validation Checklist
-- `python -m cli.aisp bench run --targets labs/moe_cuda --profile minimal` runs every baseline/optimized pair and captures NVTX traces.
+- `python -m cli.aisp bench run --targets labs/moe_cuda --profile minimal` runs the canonical pairs. Select `labs/moe_cuda:kv_transfer_graphs` to measure graph replay against the sequential copy baseline.
 - `python -m cli.aisp bench verify -t labs/moe_cuda:decode_attention` compares the CUDA path to the math reference and fails loudly if drift is detected.
-- KV transfer graphs print latency breakdowns showing overlap improvements relative to the baseline script.
+- The KV-transfer variants verify the full destination before the launcher reports a speedup.
 
 ## Notes
 - `kernels/` houses the raw CUDA sources split by component; edit schedules there before rebuilding via the harness.

@@ -299,7 +299,7 @@ def test_ch02_cublas_benchmarks_reuse_output_buffer() -> None:
         assert "self._verify_output_buffer = None" in teardown_section
 
 
-def test_ch02_memory_transfer_verification_reuses_digest_buffer() -> None:
+def test_ch02_memory_transfer_verification_captures_the_complete_copy() -> None:
     for name in ("baseline_memory_transfer.py", "optimized_memory_transfer.py"):
         source = (REPO_ROOT / "ch02" / name).read_text(encoding="utf-8")
         benchmark_section = source.split("def benchmark_fn", maxsplit=1)[1].split(
@@ -308,54 +308,11 @@ def test_ch02_memory_transfer_verification_reuses_digest_buffer() -> None:
         capture_section = source.split("def capture_verification_payload", maxsplit=1)[1].split(
             "def teardown", maxsplit=1
         )[0]
-        teardown_section = source.split("def teardown", maxsplit=1)[1].split(
-            "def get_config", maxsplit=1
-        )[0]
-
-        assert "from ch02.memory_transfer_common import compute_transfer_digest" in source
-        assert "self._digest_buffer: Optional[torch.Tensor] = None" in source
-        assert "self._verify_output_buffer: Optional[torch.Tensor] = None" in source
         assert "torch.inference_mode()" in benchmark_section
-        assert "torch.no_grad()" not in benchmark_section
-        assert "with self._nvtx_range(" not in benchmark_section
-        assert "self._verify_output_buffer = torch.empty(digest_blocks, dtype=torch.int64, device=self.device)" in source
-        assert "digest, self._digest_buffer = compute_transfer_digest(self.device_data, self._digest_buffer)" in capture_section
-        assert "self.output = digest.detach()" in capture_section
-        assert "self._verify_output_buffer.copy_(self.output)" in capture_section
-        assert "output=self._verify_output_buffer" in capture_section
-        assert "blocks = []" not in capture_section
-        assert "blocks.append(" not in capture_section
-        assert "torch.stack(blocks)" not in capture_section
-        assert "digest.detach().clone()" not in capture_section
-        assert "output=self.output.detach().clone()" not in capture_section
-        assert "self._digest_buffer = None" in teardown_section
-        assert "self._verify_output_buffer = None" in teardown_section
-
-
-def test_ch02_memory_transfer_digest_helper_reuses_tail_buffer() -> None:
-    from ch02.memory_transfer_common import compute_transfer_digest
-
-    data = torch.arange(10, dtype=torch.float32)
-    expected_bits = data.view(torch.int32)
-    digest, buffer = compute_transfer_digest(data, None, block_elems=4)
-    ptr = buffer.data_ptr()
-
-    torch.testing.assert_close(
-        digest,
-        torch.tensor(
-            [
-                int(expected_bits[:4].sum()),
-                int(expected_bits[4:8].sum()),
-                int(expected_bits[8:].sum()),
-            ],
-            dtype=torch.int64,
-        ),
-    )
-
-    digest_again, buffer_again = compute_transfer_digest(data, buffer, block_elems=4)
-    assert buffer_again.data_ptr() == ptr
-    assert digest_again.data_ptr() == ptr
-    torch.testing.assert_close(digest_again, digest)
+        assert "self.output = self.device_data" in capture_section
+        assert 'inputs={"host_data": self.host_data}' in capture_section
+        assert "output=self.output" in capture_section
+        assert "output_tolerance=(0.0, 0.0)" in capture_section
 
 
 def test_ch04_optimized_dataparallel_reuses_gradient_staging_buffers() -> None:
@@ -9954,18 +9911,15 @@ def test_ch18_metric_wrappers_defer_output_tensors_outside_hot_loop() -> None:
             assert "self._request_lengths_tensor[idx] = tokens" in setup_section
             assert '"request_lengths": self._request_lengths_tensor' in capture_section
             assert "torch.tensor(self.request_lengths" not in capture_section
-        else:
-            assert "self._output_values = self._payload_output_values" in benchmark_section
         assert "self._output_tensor" in source
         assert "self.output = self._output_tensor" in capture_section
         assert "torch.tensor(self._output_values" not in capture_section
         if relative.endswith(("baseline_vllm_decode_graphs.py", "optimized_vllm_decode_graphs.py")):
-            assert "self._payload_output_values = [float(len(self._trace)), float(sum(self._trace))]" in source
-            assert "self._trace_tensor: Optional[torch.Tensor] = None" in source
-            assert "inputs={\"trace\": self._trace_tensor}" in capture_section
-            assert "torch.tensor(self._trace" not in capture_section
+            assert "self._driver.copy_active_logits(self._output_tensor)" in capture_section
+            assert "self._driver.copy_active_seq_lens(self._active_seq_lens_tensor)" in capture_section
+            assert "inputs=self._driver.verification_inputs(" in capture_section
+            assert "copy_active_logits" not in benchmark_section
             assert "sum(self._trace)" not in benchmark_section
-            assert "[float(len(self._trace))" not in benchmark_section
         if relative.endswith("scheduling_vllm_sglang.py"):
             assert "self._enable_nvtx = get_nvtx_enabled(config) if config else False" in setup_section
             assert "get_config()" not in benchmark_section
@@ -14380,14 +14334,14 @@ def test_ch15_optimized_kv_cache_nvlink_pool_reuses_gather_buffers() -> None:
         torch.testing.assert_close(appended_v[:, 1:2, :], cache_v[1])
 
 
-def test_ch02_grace_coherent_memory_defers_verification_slice_clone() -> None:
+def test_ch02_grace_coherent_memory_captures_the_complete_host_result() -> None:
     for filename in (
         "baseline_grace_coherent_memory.py",
         "optimized_grace_coherent_memory.py",
     ):
         source = (REPO_ROOT / "ch02" / filename).read_text(encoding="utf-8")
         benchmark_section = source.split("def benchmark_fn", maxsplit=1)[1].split(
-            "def capture_verification_payload", maxsplit=1
+            "def refresh_verification_inputs", maxsplit=1
         )[0]
         setup_section = source.split("def setup", maxsplit=1)[1].split(
             "def benchmark_fn", maxsplit=1
@@ -14399,14 +14353,17 @@ def test_ch02_grace_coherent_memory_defers_verification_slice_clone() -> None:
             "def get_config", maxsplit=1
         )[0]
 
-        assert "cpu_data[:1000].detach().cpu().clone()" not in benchmark_section
+        assert "self._impl.run_step()" in benchmark_section
+        assert ".copy_(" not in benchmark_section
         assert "self.output = None" in benchmark_section
         assert "self._verify_output_buffer: Optional[torch.Tensor] = None" in source
-        assert "self._verify_output_buffer = torch.empty_like(self._impl.cpu_data[:1000])" in setup_section
-        assert "output_slice = self._impl.cpu_data[: self._verify_output_buffer.numel()].detach()" in capture_section
-        assert "self._verify_output_buffer.copy_(output_slice)" in capture_section
+        assert "self._verify_input = self._impl.cpu_data.detach().clone()" in setup_section
+        assert "self._verify_output_buffer = torch.empty_like(self._impl.cpu_data)" in setup_section
+        assert "self._impl.cpu_data.copy_(self._verify_input)" in source
+        assert "self._verify_output_buffer.copy_(self._impl.cpu_data)" in capture_section
+        assert 'inputs={"cpu_data": self._verify_input}' in capture_section
         assert "self.output = self._verify_output_buffer" in capture_section
-        assert "self._impl.cpu_data[:1000].detach().clone()" not in capture_section
+        assert "self._verify_input = None" in teardown_section
         assert "self._verify_output_buffer = None" in teardown_section
 
 
