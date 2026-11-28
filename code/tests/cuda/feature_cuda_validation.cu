@@ -59,8 +59,9 @@ bool check(int m, int n, int k) {
         blackwell_ultra_gemm_kernel<32, 32, 32, Stages><<<grid, block>>>(da, db, dc + kGuard, m, n, k);
 #endif
         CUDA_CHECK(cudaGetLastError());
+        // Complete each launch before submitting the next instrumented test.
+        CUDA_CHECK(cudaDeviceSynchronize());
     }
-    CUDA_CHECK(cudaDeviceSynchronize());
     CUDA_CHECK(cudaMemcpy(actual.data(), dc, actual.size() * sizeof(float), cudaMemcpyDeviceToHost));
     bool passed = true;
     for (int i = 0; i < kGuard; ++i) {

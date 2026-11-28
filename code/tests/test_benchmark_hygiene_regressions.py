@@ -51,8 +51,6 @@ KERNEL_FUSION_SIGNATURE_MODULES = (
     "ch12.optimized_kernel_fusion_llm_reuse_static_tensor_and_simplify_setup",
 )
 TIMEOUT_PRONE_SIGNATURE_CASES = (
-    ("ch13.baseline_bandwidth_naive", 16_777_216, (4096, 4096, 16), "float32"),
-    ("ch13.optimized_bandwidth_naive", 16_777_216, (4096, 4096, 16), "float32"),
     ("ch18.baseline_vllm_v1_integration", 8, (128,), "int64"),
     ("ch18.optimized_vllm_v1_integration", 8, (128,), "int64"),
 )
@@ -1581,7 +1579,7 @@ def test_kv_locality_microbench_reuses_copy_stream_and_defers_output_tensor() ->
     assert "torch.tensor([self.rows, self.cols, self.iters]" not in capture_section
 
 
-def test_ch04_grace_blackwell_locality_reuses_verification_views() -> None:
+def test_ch04_grace_blackwell_locality_captures_whole_transfer() -> None:
     for relative, source_buffer in (
         ("ch04/baseline_grace_blackwell_locality.py", "self.host_buf"),
         ("ch04/optimized_grace_blackwell_locality.py", "self.device_template"),
@@ -1604,21 +1602,15 @@ def test_ch04_grace_blackwell_locality_reuses_verification_views() -> None:
             maxsplit=1,
         )[0]
 
-        assert "self._verify_probe: Optional[torch.Tensor] = None" in source
-        assert "self._output_view: Optional[torch.Tensor] = None" in source
         assert "self._materialization_buffer: Optional[torch.Tensor] = None" in source
-        assert f"self._verify_probe = {source_buffer}[: 256 * 256].view(256, 256)" in setup_section
-        assert "self._output_view = self.device_buf[: 256 * 256].view(256, 256)" in setup_section
+        assert f"{source_buffer} = make_locality_data(" in setup_section
         assert "self._materialization_buffer = torch.empty((), device=self.device, dtype=torch.float32)" in setup_section
         assert "torch.sum(self.device_buf, dim=0, out=self._materialization_buffer)" in benchmark_section
         assert "self.device_buf.sum()" not in benchmark_section
-        assert "self.output = self._output_view" in benchmark_section
-        assert "self._output_view.detach()" not in benchmark_section
-        assert "self.device_buf[: 256 * 256]" not in benchmark_section
-        assert "probe = self._verify_probe" in capture_section
-        assert "output = self.output" in capture_section
-        assert "self._verify_probe = None" in teardown_section
-        assert "self._output_view = None" in teardown_section
+        assert "self.output = self.device_buf" in benchmark_section
+        assert f'inputs={{"buf": {source_buffer}}}' in capture_section
+        assert "output=self.output" in capture_section
+        assert "self.output.sum()" in capture_section
         assert "self._materialization_buffer = None" in teardown_section
 
 
@@ -3143,40 +3135,24 @@ def test_ch13_arithmetic_intensity_setup_avoids_redundant_zero_fill() -> None:
         assert "self._verify_output_buffer = None" in target_teardown
 
 
-def test_ch13_bandwidth_pair_samples_verification_output() -> None:
-    for name in ("baseline_bandwidth_naive.py", "optimized_bandwidth_naive.py"):
-        source = (REPO_ROOT / "ch13" / name).read_text(encoding="utf-8")
-        setup_section = source.split("def setup", maxsplit=1)[1].split(
-            "def benchmark_fn",
-            maxsplit=1,
-        )[0]
-        benchmark_section = source.split("def benchmark_fn", maxsplit=1)[1].split(
-            "def capture_verification_payload",
-            maxsplit=1,
-        )[0]
-        capture_section = source.split("def capture_verification_payload", maxsplit=1)[1].split(
-            "def teardown",
-            maxsplit=1,
-        )[0]
-        teardown_section = source.split("def teardown", maxsplit=1)[1].split(
-            "def get_config",
-            maxsplit=1,
-        )[0]
+def test_ch13_bandwidth_pair_captures_complete_output() -> None:
+    from ch13.baseline_bandwidth_naive import BaselineBandwidthNaiveBenchmark
+    from ch13.optimized_bandwidth_naive import OptimizedBandwidthCoalescedBenchmark
 
-        assert "self._verify_indices: torch.Tensor | None = None" in source
-        assert "self._verify_output_buffer: torch.Tensor | None = None" in source
-        assert "verify_count = min(4096, self.size)" in setup_section
-        assert "verify_step = max(self.size // verify_count, 1)" in setup_section
-        assert "self._verify_indices = torch.arange(" in setup_section
-        assert "self._verify_output_buffer = torch.empty(verify_count, device=self.device, dtype=torch.float32)" in setup_section
-        assert "with torch.inference_mode(), self._nvtx_range(" in benchmark_section
-        assert "torch.no_grad()" not in benchmark_section
-        assert "torch.index_select(" not in benchmark_section
-        assert "torch.index_select(self.C, 0, self._verify_indices, out=self._verify_output_buffer)" in capture_section
-        assert "output=self._verify_output_buffer" in capture_section
-        assert "self.C.detach().float().clone()" not in capture_section
-        assert "self._verify_indices = None" in teardown_section
-        assert "self._verify_output_buffer = None" in teardown_section
+    for benchmark in (BaselineBandwidthNaiveBenchmark(), OptimizedBandwidthCoalescedBenchmark()):
+        size = 8192
+        benchmark.size = size
+        benchmark.A = torch.arange(size, dtype=torch.float32)
+        benchmark.B = torch.ones_like(benchmark.A)
+        benchmark.C = (benchmark.A + benchmark.B) * 0.5
+        benchmark.capture_verification_payload()
+
+        assert benchmark.get_input_signature()["shapes"] == {
+            "A": [size], "B": [size], "output": [size],
+        }
+        assert benchmark.get_verify_inputs()["A"] is benchmark.A
+        assert benchmark.get_verify_inputs()["B"] is benchmark.B
+        torch.testing.assert_close(benchmark.get_verify_output(), benchmark.C)
 
 
 def test_ch03_ch05_accumulator_buffers_skip_setup_zero_fill() -> None:
@@ -20542,7 +20518,7 @@ def test_ch19_double_buffering_reuses_copy_events_outside_hot_loop() -> None:
     assert "def _ensure_forward_buffers(" in model_section
     assert "def prepare_forward_buffers(self, x: torch.Tensor) -> None:" in model_section
     assert "self._fc1_forward_view, self._fc2_forward_view = self._ensure_forward_buffers(x)" in model_section
-    assert "def forward_prepared(self, x: torch.Tensor) -> torch.Tensor:" in model_section
+    assert "def forward_prepared(self, x: torch.Tensor, output: Optional[torch.Tensor] = None)" in model_section
     assert "fc1_out = self._fc1_forward_view" in model_section
     assert "fc2_out = self._fc2_forward_view" in model_section
     assert 'raise RuntimeError("forward_prepared() requires prepare_forward_buffers()")' in model_section
@@ -20581,14 +20557,19 @@ def test_ch19_double_buffering_reuses_copy_events_outside_hot_loop() -> None:
     assert "len(buffers)" not in benchmark_section
     assert "len(copy_events)" not in benchmark_section
     assert (
-        "for _batch_idx, slot_idx, next_batch_idx, next_slot_idx in self._micro_batch_schedule:"
+        "for batch_idx, slot_idx, next_batch_idx, next_slot_idx in self._micro_batch_schedule:"
         in benchmark_section
     )
     assert "range(self.micro_batches)" not in benchmark_section
     assert "i % 2" not in benchmark_section
     assert "(i + 1) % 2" not in benchmark_section
-    assert "self.output = self.model.forward_prepared(current_buffer)" in benchmark_section
-    assert "self.output = self.model(current_buffer)" not in benchmark_section
+    assert "self.model.forward_prepared(current_buffer, self._output_batches[batch_idx])" in benchmark_section
+    assert "self.model.forward_prepared(self.buffer, output)" in baseline_benchmark
+    assert "self.buffer.copy_(host_batch, non_blocking=True)" in baseline_benchmark
+    assert "self.output = self._output_storage" in benchmark_section
+    assert "self.output = self._output_storage" in baseline_benchmark
+    assert 'inputs={"host_batches": self._host_input}' in capture_section
+    assert 'inputs={"host_batches": self._host_input}' in baseline_capture
     assert "self.host_batches[next_batch_idx]" in benchmark_section
     assert "copy_events[0].record(self.copy_stream)" in benchmark_section
     assert "next_event.record(self.copy_stream)" in benchmark_section
@@ -20615,7 +20596,11 @@ def test_ch19_buffered_microbatch_mlp_reuses_larger_workspace_capacity() -> None
 
         small = model(torch.randn(1, 3, 4))
         model.prepare_forward_buffers(torch.randn(2, 8, 4))
-        prepared = model.forward_prepared(torch.randn(2, 8, 4))
+        tokens = torch.randn(2, 8, 4)
+        prepared = model.forward_prepared(tokens)
+        output = torch.empty_like(prepared)
+        assert model.forward_prepared(tokens, output) is output
+        torch.testing.assert_close(output, prepared)
         assert model._fc1_buffer.data_ptr() == fc1_ptr
         assert model._fc2_buffer.data_ptr() == fc2_ptr
         assert model._fc1_buffer.numel() == 2 * 8 * 16
@@ -21198,51 +21183,23 @@ def test_ch17_single_prefill_decode_host_handoff_copies_into_existing_kv_cache()
     assert "list(" not in optimized_benchmark
 
 
-def test_ch15_inference_placement_defers_output_tensor_outside_hot_loop() -> None:
-    source = (REPO_ROOT / "ch15" / "baseline_inference_placement.py").read_text(encoding="utf-8")
-    init_section = source.split("def __init__", maxsplit=1)[1].split(
-        "def setup",
-        maxsplit=1,
-    )[0]
-    setup_section = source.split("def setup", maxsplit=1)[1].split(
-        "def benchmark_fn",
-        maxsplit=1,
-    )[0]
-    benchmark_section = source.split("def benchmark_fn", maxsplit=1)[1].split(
-        "def capture_verification_payload", maxsplit=1
-    )[0]
-    capture_section = source.split("def capture_verification_payload", maxsplit=1)[1].split(
-        "def teardown", maxsplit=1
-    )[0]
+def test_ch15_inference_placement_compares_completed_requests_and_reports_policy_costs(tmp_path) -> None:
+    from ch15.baseline_inference_placement import BaselineInferencePlacementBenchmark
+    from ch15.optimized_inference_placement import OptimizedInferencePlacementBenchmark
+    from core.benchmark.verify_runner import VerifyRunner
 
-    assert "torch.tensor(" not in benchmark_section
-    assert "percentiles," in source
-    assert "ttft_p50, ttft_p95 = percentiles(run.ttft_ms, (50, 95))" in benchmark_section
-    assert "decode_p50, decode_p95 = percentiles(run.decode_ms, (50, 95))" in benchmark_section
-    assert "percentile(run.ttft_ms" not in benchmark_section
-    assert "percentile(run.decode_ms" not in benchmark_section
-    assert "total_ms = run.ttft_total_ms + run.decode_total_ms" in benchmark_section
-    assert "sum(run.ttft_ms)" not in benchmark_section
-    assert "sum(run.decode_ms)" not in benchmark_section
-    assert "self._summary_keys = (" in init_section
-    assert "self._summary: Dict[str, float] = {key: 0.0 for key in self._summary_keys}" in init_section
-    assert "self._output_values: list[float] = [0.0] * 7" in init_section
-    assert "self._output_values_ready = False" in source
-    assert "self._output_values_ready = False" in setup_section
-    assert "summary = self._summary" in benchmark_section
-    assert "keys = self._summary_keys" in benchmark_section
-    assert "summary[keys[0]] = ttft_p50" in benchmark_section
-    assert "summary[keys[9]] = run.remote_expert_ms" in benchmark_section
-    assert "self._summary = {" not in benchmark_section
-    assert "self._output_values[0] = ttft_p50" in benchmark_section
-    assert "self._output_values[6] = float(run.cross_node_collectives)" in benchmark_section
-    assert "self._output_values_ready = True" in benchmark_section
-    assert "self._output_values = [" not in benchmark_section
-    assert "if not self._output_values_ready:" in capture_section
-    assert "self._output_tensor: Optional[torch.Tensor] = None" in init_section
-    assert "self._output_tensor = torch.empty(len(self._output_values), dtype=torch.float32)" in setup_section
-    assert "self.output = self._output_tensor" in capture_section
-    assert "torch.tensor(self._output_values" not in capture_section
+    baseline = BaselineInferencePlacementBenchmark()
+    optimized = OptimizedInferencePlacementBenchmark()
+    for benchmark in (baseline, optimized):
+        benchmark.device = torch.device("cpu")
+        benchmark.sessions = 4
+
+    result = VerifyRunner(cache_dir=tmp_path).verify_pair(baseline, optimized)
+    assert result.passed, result.reason
+    assert baseline._summary["placement_baseline.cross_node_kv_moves"] == 4
+    assert optimized._summary["placement_optimized.cross_node_kv_moves"] == 0
+    assert baseline._summary["placement_baseline.cross_node_collectives"] > 4
+    assert optimized._summary["placement_optimized.cross_node_collectives"] == 0
 
 
 def test_ch15_kv_cache_math_preconcats_static_inputs() -> None:

@@ -64,7 +64,6 @@ class BaselineWarpDivergenceILPBenchmark(VerificationPayloadMixin, BaseBenchmark
                 mask_source = 0.92 * mask_source + 0.08 * torch.roll(result, shifts=iteration + 1, dims=0)
 
             self.output = result
-            self.routing_logits = mask_source
 
     def capture_verification_payload(self) -> None:
         self._set_verification_payload(

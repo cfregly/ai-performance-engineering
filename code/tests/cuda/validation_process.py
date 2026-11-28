@@ -1,4 +1,4 @@
-"""Bound a validation command and its compiler/sanitizer descendants on POSIX."""
+"""Run a CUDA validation command in its own process group on POSIX."""
 from __future__ import annotations
 
 from contextlib import suppress
@@ -7,7 +7,7 @@ import signal
 import subprocess
 
 
-def run_command(command: list[str], timeout: float = 300) -> subprocess.CompletedProcess[str]:
+def run_command(command: list[str], timeout: float | None = 300) -> subprocess.CompletedProcess[str]:
     if os.name != "posix":
         raise RuntimeError("CUDA validation process containment requires a POSIX host")
     with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,

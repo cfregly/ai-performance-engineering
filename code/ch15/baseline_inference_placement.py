@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import math
 from typing import Dict, Optional
 
 import torch
 
 from ch15.placement_sim import (  # noqa: E402
     PlacementConfig,
+    PlacementMetrics,
     PlacementSimulator,
     percentiles,
+    sample_request_lengths,
 )
+from core.benchmark.verification import resolve_verification_input_seed
 from core.benchmark.verification_mixin import VerificationPayloadMixin  # noqa: E402
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig  # noqa: E402
 
@@ -37,24 +41,28 @@ class _PlacementBenchmark(VerificationPayloadMixin, BaseBenchmark):
             f"{prefix}.remote_expert_ms",
         )
         self._summary: Dict[str, float] = {key: 0.0 for key in self._summary_keys}
-        self.output = None  # Simulation metrics as tensor
-        self._output_values: list[float] = [0.0] * 7
-        self._output_tensor: Optional[torch.Tensor] = None
-        self._output_values_ready = False
+        self.output: Optional[torch.Tensor] = None
+        self._request_lengths: Optional[tuple[torch.Tensor, torch.Tensor]] = None
+        self._last_run: Optional[PlacementMetrics] = None
         self.register_workload_metadata(requests_per_iteration=float(self.sessions))
-        self._verify_cfg = torch.tensor(
-            [cfg.prefill_tp_size, cfg.decode_tp_size, cfg.decode_microbatch],
-            dtype=torch.int64,
-        )
+        self.input_jitter_bounds = {
+            "prompt_lengths": (cfg.prompt_tokens[0], cfg.prompt_tokens[1] + 1),
+            "decode_lengths": (cfg.decode_tokens[0], cfg.decode_tokens[1] + 1),
+        }
 
     def setup(self) -> None:
-        self._previous_default_dtype = torch.get_default_dtype()
-        torch.set_default_dtype(self.cfg.dtype)  # type: ignore[arg-type]
-        self._output_tensor = torch.empty(len(self._output_values), dtype=torch.float32)
-        self._output_values_ready = False
+        self._request_lengths = sample_request_lengths(
+            self.cfg, sessions=self.sessions, seed=resolve_verification_input_seed(17),
+        )
+        self.register_workload_metadata(
+            requests_per_iteration=float(self.sessions),
+            tokens_per_iteration=float(sum(int(lengths.sum()) for lengths in self._request_lengths)),
+        )
 
     def benchmark_fn(self) -> None:
-        run = self.simulator.simulate(self.cfg, sessions=self.sessions, seed=17)
+        if self._request_lengths is None:
+            raise RuntimeError("Placement requests are not initialized")
+        run = self.simulator.simulate(self.cfg, sessions=self.sessions, request_lengths=self._request_lengths)
         ttft_p50, ttft_p95 = percentiles(run.ttft_ms, (50, 95))
         decode_p50, decode_p95 = percentiles(run.decode_ms, (50, 95))
         total_ms = run.ttft_total_ms + run.decode_total_ms
@@ -74,45 +82,40 @@ class _PlacementBenchmark(VerificationPayloadMixin, BaseBenchmark):
         summary[keys[7]] = run.prefill_collective_ms
         summary[keys[8]] = run.decode_collective_ms
         summary[keys[9]] = run.remote_expert_ms
-        # Capture simulation metrics as tensor for verification
-        self._output_values[0] = ttft_p50
-        self._output_values[1] = ttft_p95
-        self._output_values[2] = decode_p50
-        self._output_values[3] = decode_p95
-        self._output_values[4] = tput_tokens_s
-        self._output_values[5] = float(run.cross_node_kv_moves)
-        self._output_values[6] = float(run.cross_node_collectives)
-        self._output_values_ready = True
-        self.output = None
+        self._last_run = run
 
     def capture_verification_payload(self) -> None:
-        if not self._output_values_ready:
+        if self._last_run is None or self._request_lengths is None:
             raise RuntimeError("benchmark_fn() must run before capture_verification_payload()")
-        if self._output_tensor is None:
-            raise RuntimeError("setup() must initialize verification tensors")
-        for idx, value in enumerate(self._output_values):
-            self._output_tensor[idx] = value
-        self.output = self._output_tensor
+        run = self._last_run
+        prompts, decode = self._request_lengths
+        self.output = torch.tensor(run.completed_tokens, dtype=torch.int64, device="cpu")
+        if (
+            run.sessions != self.sessions
+            or run.tokens_processed != int(prompts.sum() + decode.sum())
+            or not torch.equal(self.output, torch.stack((prompts, decode), dim=-1))
+        ):
+            raise RuntimeError("Placement simulation did not complete the requested workload")
+        if any(not math.isfinite(value) or value < 0 for value in self._summary.values()):
+            raise RuntimeError("Placement simulation reported an invalid modeled metric")
         self._set_verification_payload(
-            inputs={"config": self._verify_cfg},
+            inputs={"prompt_lengths": prompts, "decode_lengths": decode},
             output=self.output,
-            batch_size=1,
+            batch_size=self.sessions,
             parameter_count=0,
             precision_flags={
                 "fp16": False,
                 "bf16": False,
                 "fp8": False,
-                "tf32": torch.backends.cuda.matmul.allow_tf32 if torch.cuda.is_available() else False,
+                "tf32": False,
             },
-            output_tolerance=(1e-3, 1e-3),
+            output_tolerance=(0.0, 0.0),
         )
 
     def teardown(self) -> None:
-        previous = getattr(self, "_previous_default_dtype", None)
-        if isinstance(previous, torch.dtype):
-            torch.set_default_dtype(previous)
-        self._output_tensor = None
-        self._output_values_ready = False
+        self.output = None
+        self._request_lengths = None
+        self._last_run = None
         super().teardown()
 
     def get_config(self) -> Optional[BenchmarkConfig]:

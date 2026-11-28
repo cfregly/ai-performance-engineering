@@ -1827,6 +1827,7 @@ ENTRIES["ch06"] = chapter_entry(
         "`make -C ch06 b200` builds `baseline_add_cuda_sm100` and the optimized vectorized binary for inspection with Nsight Compute.",
         "`python optimized_autotuning.py --search` converges to the same schedule as the curated preset and logs the score table under `artifacts/`.",
         "`python -m ch06.compare` confirms the chapter baseline/optimized pairs stay runnable through the harness after ILP and launch-bound refactors.",
+        "The elementwise and attention ILP pairs repeat the same input on each launch. Both variants run the same per-element arithmetic and launch count, and verification checks the full output. Feeding each result into the next launch would drive the square chain to a constant at FP32 precision.",
     ],
     notes=[
         "`arch_config.py` forces SM-specific compile flags (e.g., disabling pipelines on unsupported GPUs) so targets fail gracefully on older hardware.",
@@ -2913,7 +2914,9 @@ ENTRIES["ch15"] = chapter_entry(
                 | `greedy_sampler` | `3.221 ms` | `0.907 ms` | `3.55x` | skips full-vocab probability materialization for greedy decode |
                 | `speculative_decoding` | `103.323 ms` | `26.761 ms` | `3.86x` | speculative decode orchestration |
 
-                The `greedy_sampler` row is from `artifacts/runs/codex_ch15_greedy_sampler_20260630_212500/`. It is a semantically narrow serving fast path where temperature-positive greedy decode uses logits argmax directly instead of building a probability tensor. The chapter mixes system-level wins from queueing/orchestration with fabric/cache-path wins. Those are both valuable, but they are not the same optimization story."""
+                The `greedy_sampler` row is from `artifacts/runs/codex_ch15_greedy_sampler_20260630_212500/`. It is a semantically narrow serving fast path where temperature-positive greedy decode uses logits argmax directly instead of building a probability tensor. The chapter mixes system-level wins from queueing/orchestration with fabric/cache-path wins. Those are both valuable, but they are not the same optimization story.
+
+                The `inference_placement` simulator compares placement policies on the same prompt and decode lengths. Verification checks every completed request. The latency, throughput, KV moves, and collective counts are estimates from the model."""
             ),
         ),
         MarkdownSection(
@@ -3525,6 +3528,8 @@ ENTRIES["ch19"] = chapter_entry(
                 | `dynamic_quantized_cache` | `1.710 ms` | `1.517 ms` | `1.13x` | adaptive-bitwidth quantized refresh over the same full-cache footprint, with CPU-side verification output so the optimized path no longer pays a large GPU memory penalty |
                 | `memory_double_buffering` | `5.536 ms` | `2.809 ms` | `1.97x` | double-buffered memory path |
                 | `mxfp8_moe` | `16.037 ms` | `2.080 ms` | `7.71x` | lower-precision MoE path with materially better execution behavior |
+
+                The historical `memory_double_buffering` row predates the matched FP16 MLP and full-microbatch output checks. In the current pair, both arms use the same model, pinned inputs, and preallocated outputs. The baseline serializes transfers and compute in one stream, and the optimized arm overlaps them with two streams and two input buffers.
 
                 This chapter is where "low precision" should be read as a systems decision, not just a dtype choice. Some wins come from lower math cost, others from lower memory traffic or better overlap.
 

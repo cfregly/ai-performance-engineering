@@ -95,6 +95,11 @@ class SlidingWindowAttentionBenchmark(VerificationPayloadMixin, BaseBenchmark):
             self._compiled_flex = compile_callable(flex_attn, mode="max-autotune")
             self._compiled_flex(self.q, self.k, self.v)
 
+        self.register_workload_metadata(
+            requests_per_iteration=float(self.q.shape[0]),
+            tokens_per_iteration=float(self.q.shape[0] * self.q.shape[2]),
+        )
+
     def benchmark_fn(self) -> None:
         if self.q is None or self.k is None or self.v is None:
             raise RuntimeError("Benchmark tensors not initialized")

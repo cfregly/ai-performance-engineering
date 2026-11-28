@@ -77,6 +77,20 @@ class PlacementMetrics:
     cross_node_collectives: int
     sessions: int
     tokens_processed: int
+    completed_tokens: List[Tuple[int, int]]
+
+
+def sample_request_lengths(
+    cfg: PlacementConfig, *, sessions: int, seed: int,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    generator = torch.Generator(device="cpu").manual_seed(seed)
+    prompt = torch.randint(
+        cfg.prompt_tokens[0], cfg.prompt_tokens[1] + 1, (sessions,), device="cpu", generator=generator,
+    )
+    decode = torch.randint(
+        cfg.decode_tokens[0], cfg.decode_tokens[1] + 1, (sessions,), device="cpu", generator=generator,
+    )
+    return prompt, decode
 
 
 class PlacementSimulator:
@@ -106,10 +120,20 @@ class PlacementSimulator:
         self.decode_tps = decode_tps
         self.nodes = list(nodes)
 
-    def simulate(self, cfg: PlacementConfig, *, sessions: int = 64, seed: int = 0) -> PlacementMetrics:
+    def simulate(
+        self,
+        cfg: PlacementConfig,
+        *,
+        sessions: int = 64,
+        seed: int = 0,
+        request_lengths: Tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> PlacementMetrics:
         """Run a deterministic batch of synthetic sessions."""
-        g = torch.Generator(device="cpu")
-        g.manual_seed(seed)
+        if request_lengths is None:
+            request_lengths = sample_request_lengths(cfg, sessions=sessions, seed=seed)
+        prompt_lengths, decode_lengths = request_lengths
+        if prompt_lengths.shape != (sessions,) or decode_lengths.shape != (sessions,):
+            raise ValueError("Each session requires exactly one prompt length and one decode length")
 
         ttft_ms: List[float] = []
         decode_ms: List[float] = []
@@ -123,25 +147,11 @@ class PlacementSimulator:
         cross_node_kv_moves = 0
         cross_node_collectives = 0
         tokens_processed = 0
-
-        prompt_token_samples = torch.randint(
-            cfg.prompt_tokens[0],
-            cfg.prompt_tokens[1] + 1,
-            (sessions,),
-            generator=g,
-        ).tolist()
-        decode_token_samples = torch.randint(
-            cfg.decode_tokens[0],
-            cfg.decode_tokens[1] + 1,
-            (sessions,),
-            generator=g,
-        ).tolist()
+        completed_tokens: List[Tuple[int, int]] = []
 
         for sess_idx, (prompt_tokens, decode_tokens) in enumerate(
-            zip(prompt_token_samples, decode_token_samples)
+            zip(prompt_lengths.tolist(), decode_lengths.tolist())
         ):
-            tokens_processed += prompt_tokens + decode_tokens
-
             prefill_node = self.nodes[sess_idx % len(self.nodes)]
             decode_node = (
                 prefill_node if cfg.router_sticky_decode else self.nodes[(sess_idx + 1) % len(self.nodes)]
@@ -197,7 +207,9 @@ class PlacementSimulator:
             decode_collective_ms += decode_collective
             remote_expert_ms += expert_penalty
             if cfg.decode_tp_size > 1 and cfg.decode_span_nodes:
-                cross_node_collectives += 1
+                cross_node_collectives += math.ceil(decode_tokens / max(1, cfg.decode_microbatch))
+            completed_tokens.append((prompt_tokens, decode_tokens))
+            tokens_processed += prompt_tokens + decode_tokens
 
         return PlacementMetrics(
             ttft_ms=ttft_ms,
@@ -210,8 +222,9 @@ class PlacementSimulator:
             remote_expert_ms=remote_expert_ms,
             cross_node_kv_moves=cross_node_kv_moves,
             cross_node_collectives=cross_node_collectives,
-            sessions=sessions,
+            sessions=len(completed_tokens),
             tokens_processed=tokens_processed,
+            completed_tokens=completed_tokens,
         )
 
     def _prefill_latency_ms(
@@ -232,7 +245,7 @@ class PlacementSimulator:
         if tp > 1:
             bw = self.cross_node_gbps if span_nodes else self.nvlink_gbps
             collective_ms = self._allreduce_ms(bytes_per_token * prompt_tokens, bw, shards=tp)
-        return compute_ms, collective_ms
+        return compute_ms + collective_ms, collective_ms
 
     def _decode_latency_ms(
         self,

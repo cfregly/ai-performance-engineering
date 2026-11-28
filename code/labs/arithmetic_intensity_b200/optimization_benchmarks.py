@@ -67,7 +67,6 @@ class Bf16GemmBenchmarkBase(VerificationPayloadMixin, BaseBenchmark):
         self._algorithm_index: int | None = None
         self._algorithm_metadata: dict[str, Any] = {}
         self._benchmark_has_run = False
-        self._verification_reference: torch.Tensor | None = None
         self._primary_timed_output_verification_passed = False
         self._post_timing_verification_passed = False
         self._bf16_policy_context: Any = None
@@ -84,6 +83,16 @@ class Bf16GemmBenchmarkBase(VerificationPayloadMixin, BaseBenchmark):
 
     def _run_implementation(self) -> None:
         raise NotImplementedError
+
+    def _fp32_reference(self) -> torch.Tensor:
+        if self.a is None or self.b is None:
+            raise RuntimeError("GEMM inputs are unavailable")
+        previous = torch.get_float32_matmul_precision()
+        torch.set_float32_matmul_precision("highest")
+        try:
+            return torch.mm(self.a.float(), self.b.float())
+        finally:
+            torch.set_float32_matmul_precision(previous)
 
     def setup(self) -> None:
         try:
@@ -107,19 +116,14 @@ class Bf16GemmBenchmarkBase(VerificationPayloadMixin, BaseBenchmark):
             ).mul_(scale)
             self._output_buffer = torch.empty_like(self.a)
             self._prepare_implementation()
-            previous = torch.get_float32_matmul_precision()
-            torch.set_float32_matmul_precision("highest")
-            try:
-                self._verification_reference = torch.mm(self.a.float(), self.b.float())
-            finally:
-                torch.set_float32_matmul_precision(previous)
+            reference = self._fp32_reference()
             self._output_buffer.fill_(float("nan"))
             torch.cuda.synchronize(self.device)
             self._run_implementation()
             torch.cuda.synchronize(self.device)
             torch.testing.assert_close(
                 self._output_buffer.float(),
-                self._verification_reference,
+                reference,
                 rtol=0.03,
                 atol=0.03,
             )
@@ -148,17 +152,18 @@ class Bf16GemmBenchmarkBase(VerificationPayloadMixin, BaseBenchmark):
             self.a is None
             or self.b is None
             or self._output_buffer is None
-            or self._verification_reference is None
         ):
             raise RuntimeError("benchmark tensors are unavailable")
         torch.cuda.synchronize(self.device)
+        reference = self._fp32_reference()
         torch.testing.assert_close(
             self._output_buffer.float(),
-            self._verification_reference,
+            reference,
             rtol=0.03,
             atol=0.03,
         )
         self._primary_timed_output_verification_passed = True
+        timed_output = self._output_buffer.clone()
         self.output = None
         self._output_buffer.fill_(float("nan"))
         torch.cuda.synchronize(self.device)
@@ -166,11 +171,11 @@ class Bf16GemmBenchmarkBase(VerificationPayloadMixin, BaseBenchmark):
         torch.cuda.synchronize(self.device)
         torch.testing.assert_close(
             self._output_buffer.float(),
-            self._verification_reference,
+            reference,
             rtol=0.03,
             atol=0.03,
         )
-        self.output = self._output_buffer
+        self.output = timed_output
         self._post_timing_verification_passed = True
         self._set_verification_payload(
             inputs={"a": self.a, "b": self.b},
@@ -226,7 +231,6 @@ class Bf16GemmBenchmarkBase(VerificationPayloadMixin, BaseBenchmark):
         self._output_buffer = None
         self.output = None
         self._benchmark_has_run = False
-        self._verification_reference = None
         self._primary_timed_output_verification_passed = False
         self._post_timing_verification_passed = False
         try:
@@ -353,6 +357,7 @@ class NativeCopyBenchmarkBase(VerificationPayloadMixin, BaseBenchmark):
         if not torch.equal(self._output_buffer, self.source):
             raise RuntimeError(f"{self.implementation_id} failed full timed-output equality")
         self._primary_timed_output_verification_passed = True
+        timed_output = self._output_buffer.clone()
         self.output = None
         torch.bitwise_not(self.source, out=self._output_buffer)
         torch.cuda.synchronize(self.device)
@@ -362,7 +367,7 @@ class NativeCopyBenchmarkBase(VerificationPayloadMixin, BaseBenchmark):
             raise RuntimeError(
                 f"{self.implementation_id} failed the fresh post-timing full-tensor audit"
             )
-        self.output = self._output_buffer
+        self.output = timed_output
         self._post_timing_verification_passed = True
         self._set_verification_payload(
             inputs={"source": self.source},

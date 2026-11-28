@@ -67,7 +67,7 @@ def main() -> int:
 
     def run(label: str, command: list[str]) -> subprocess.CompletedProcess:
         start = time.monotonic()
-        result = run_command(command, timeout=300)
+        result = run_command(command, timeout=None)
         log = args.output_dir / f"{label}.txt"
         log.write_text(result.stdout + result.stderr)
         report["checks"].append({"label": label, "command": command, "exit_code": result.returncode,
@@ -83,7 +83,7 @@ def main() -> int:
     target = args.arch.removeprefix("sm_").removesuffix("a")
     for case, (name, count) in enumerate(CASES):
         binary = (args.output_dir / name).resolve()
-        command = [nvcc, "-O2", "-std=c++17", "-rdc=true", f"-arch={args.arch}",
+        command = [nvcc, "-O2", "-std=c++17", "-lineinfo", "-rdc=true", f"-arch={args.arch}",
                    f"-DFEATURE_VALIDATION_CASE={case}", f"-DFEATURE_VALIDATION_TARGET={target}",
                    str(source), "-lcuda", "-o", str(binary)]
         if run(f"{name}-compile", command).returncode:

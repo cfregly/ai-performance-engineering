@@ -58,16 +58,18 @@ def _fused_branchless_kernel(
         torch.mul(result, 1.11, out=positive)
         positive.add_(0.25)
         torch.tanh(positive, out=positive)
-        torch.mul(positive, positive, out=scratch)
+        torch.mul(positive, 0.0005, out=scratch)
+        scratch.mul_(positive)
         positive.mul_(1.003)
-        positive.add_(scratch, alpha=0.0005)
+        positive.add_(scratch)
         
         torch.mul(result, 0.77, out=negative)
         negative.add_(-0.35)
         torch.sin(negative, out=negative)
-        torch.mul(negative, negative, out=scratch)
+        torch.mul(negative, 0.0004, out=scratch)
+        scratch.mul_(negative)
         negative.mul_(0.997)
-        negative.add_(scratch, alpha=-0.0004)
+        negative.sub_(scratch)
         
         # Select result via predicate (no divergence - all threads do same work)
         torch.where(mask, positive, negative, out=result)
@@ -77,8 +79,11 @@ def _fused_branchless_kernel(
         else:
             scratch[:shift].copy_(result[-shift:])
             scratch[shift:].copy_(result[:-shift])
+        # Match the baseline's separate FP32 multiplies and addition. A fused
+        # multiply-add can move a routing logit across the next branch threshold.
+        scratch.mul_(0.08)
         mask_source.mul_(0.92)
-        mask_source.add_(scratch, alpha=0.08)
+        mask_source.add_(scratch)
     
     return result, mask_source
 
@@ -181,7 +186,7 @@ class OptimizedWarpDivergenceILPBenchmark(VerificationPayloadMixin, BaseBenchmar
         with torch.inference_mode(), self._nvtx_range("optimized_warp_divergence_ilp"):
             # Single compiled call on full tensor - no chunking, no concat
             assert self._compiled_fn is not None
-            self.output, self.routing_logits = self._compiled_fn(self.input, self.routing_logits)
+            self.output, _ = self._compiled_fn(self.input, self.routing_logits)
 
     def capture_verification_payload(self) -> None:
         self._set_verification_payload(

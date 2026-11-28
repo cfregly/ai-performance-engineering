@@ -29,6 +29,8 @@ Representative validated results from `artifacts/runs/20260303_163946__bench__pr
 
 The `greedy_sampler` row is from `artifacts/runs/codex_ch15_greedy_sampler_20260630_212500/`. It is a semantically narrow serving fast path where temperature-positive greedy decode uses logits argmax directly instead of building a probability tensor. The chapter mixes system-level wins from queueing/orchestration with fabric/cache-path wins. Those are both valuable, but they are not the same optimization story.
 
+The `inference_placement` simulator compares placement policies on the same prompt and decode lengths. Verification checks every completed request. The latency, throughput, KV moves, and collective counts are estimates from the model.
+
 ## Profiler Evidence
 Use deep-dive harness runs when you want to attribute the gains to scheduling, cache movement, or decode behavior instead of only quoting the runtime delta:
 

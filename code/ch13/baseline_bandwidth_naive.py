@@ -16,7 +16,7 @@ import torch
 
 from typing import Optional
 
-from core.benchmark.verification import simple_signature
+from core.benchmark.verification import InputSignature, PrecisionFlags
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.benchmark_harness import (
     BaseBenchmark,
@@ -47,8 +47,6 @@ class BaselineBandwidthNaiveBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.A: torch.Tensor | None = None
         self.B: torch.Tensor | None = None
         self.C: torch.Tensor | None = None
-        self._verify_indices: torch.Tensor | None = None
-        self._verify_output_buffer: torch.Tensor | None = None
 
         self.rows = 4096
         self.cols = 4096
@@ -69,16 +67,6 @@ class BaselineBandwidthNaiveBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.A = torch.randn(self.size, device=self.device, dtype=torch.float32)
         self.B = torch.randn(self.size, device=self.device, dtype=torch.float32)
         self.C = torch.empty_like(self.A)
-        verify_count = min(4096, self.size)
-        verify_step = max(self.size // verify_count, 1)
-        self._verify_indices = torch.arange(
-            0,
-            verify_step * verify_count,
-            verify_step,
-            device=self.device,
-            dtype=torch.long,
-        )
-        self._verify_output_buffer = torch.empty(verify_count, device=self.device, dtype=torch.float32)
         self.ext = _load_extension()
         
         # Warmup
@@ -99,12 +87,11 @@ class BaselineBandwidthNaiveBenchmark(VerificationPayloadMixin, BaseBenchmark):
             raise RuntimeError("benchmark_fn() must produce output for verification")
 
     def capture_verification_payload(self) -> None:
-        if self.C is None or self._verify_indices is None or self._verify_output_buffer is None:
+        if self.A is None or self.B is None or self.C is None:
             raise RuntimeError("benchmark_fn() must run before capture_verification_payload()")
-        torch.index_select(self.C, 0, self._verify_indices, out=self._verify_output_buffer)
         self._set_verification_payload(
             inputs={"A": self.A, "B": self.B},
-            output=self._verify_output_buffer,
+            output=self.C,
             batch_size=self.size,
             precision_flags={
                 "fp16": False,
@@ -121,8 +108,6 @@ class BaselineBandwidthNaiveBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.A = None
         self.B = None
         self.C = None
-        self._verify_indices = None
-        self._verify_output_buffer = None
         super().teardown()
     
     def get_config(self) -> BenchmarkConfig:
@@ -136,12 +121,14 @@ class BaselineBandwidthNaiveBenchmark(VerificationPayloadMixin, BaseBenchmark):
         )
 
     def get_input_signature(self) -> dict:
-        return simple_signature(
+        return InputSignature(
+            shapes={"A": (self.size,), "B": (self.size,), "output": (self.size,)},
+            dtypes={"A": "float32", "B": "float32", "output": "float32"},
             batch_size=self.size,
-            dtype="float32",
-            rows=self.rows,
-            cols=self.cols,
-            passes=self.passes,
+            parameter_count=0,
+            precision_flags=PrecisionFlags(
+                tf32=torch.cuda.is_available() and torch.backends.cuda.matmul.allow_tf32
+            ),
         ).to_dict()
     
     def get_custom_metrics(self) -> Optional[dict]:

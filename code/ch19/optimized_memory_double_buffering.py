@@ -86,13 +86,15 @@ class BufferedMicrobatchMlp(nn.Module):
     def prepare_forward_buffers(self, x: torch.Tensor) -> None:
         self._fc1_forward_view, self._fc2_forward_view = self._ensure_forward_buffers(x)
 
-    def forward_prepared(self, x: torch.Tensor) -> torch.Tensor:
+    def forward_prepared(self, x: torch.Tensor, output: Optional[torch.Tensor] = None) -> torch.Tensor:
         if torch.is_grad_enabled():
+            if output is not None:
+                raise RuntimeError("Preallocated output requires inference mode")
             return self.forward(x)
         if self._fc1_weight_t is None or self._fc2_weight_t is None:
             self.cache_weight_views()
         fc1_out = self._fc1_forward_view
-        fc2_out = self._fc2_forward_view
+        fc2_out = self._fc2_forward_view if output is None else output
         if fc1_out is None or fc2_out is None:
             raise RuntimeError("forward_prepared() requires prepare_forward_buffers()")
         return self._forward_into_buffers(x, fc1_out, fc2_out)
@@ -141,17 +143,22 @@ class OptimizedMemoryDoubleBufferingBenchmark(VerificationPayloadMixin, BaseBenc
         self.hidden_dim = 1024
         self.micro_batches = 16
         self.host_batches: list[torch.Tensor] = []
+        self._host_input: Optional[torch.Tensor] = None
+        self._output_storage: Optional[torch.Tensor] = None
+        self._output_batches: list[torch.Tensor] = []
         self._verification_payload = None
         self._enable_nvtx = False
         self._payload_parameter_count = 0
-        self.register_workload_metadata(requests_per_iteration=float(self.micro_batches))
+        self.register_workload_metadata(
+            requests_per_iteration=float(self.micro_batches),
+            tokens_per_iteration=float(self.micro_batches * self.batch_size * self.seq_len),
+        )
     
     def setup(self) -> None:
         """Setup: Initialize model and double buffers."""
         config = getattr(self, "_config", None) or self.get_config()
         self._enable_nvtx = get_nvtx_enabled(config) if config else False
         self.model = BufferedMicrobatchMlp(self.hidden_dim)
-        # Optimization: Use FP16 for faster computation - FAIL FAST if not supported
         if self.device.type != "cuda":
             raise RuntimeError("CUDA required for optimized_memory_double_buffering benchmark")
         self.model = self.model.to(self.device).half()
@@ -173,16 +180,11 @@ class OptimizedMemoryDoubleBufferingBenchmark(VerificationPayloadMixin, BaseBenc
         self.buffer_b = torch.empty_like(self.buffer_a)
         self.buffers = [self.buffer_a, self.buffer_b]
         self.model.prepare_forward_buffers(self.buffer_a)
-        self.host_batches = [
-            torch.randn(
-                self.batch_size,
-                self.seq_len,
-                self.hidden_dim,
-                device="cpu",
-                dtype=model_dtype,
-            ).pin_memory()
-            for _ in range(self.micro_batches)
-        ]
+        payload_shape = (self.micro_batches, *self.buffer_a.shape)
+        self._host_input = torch.empty(payload_shape, dtype=model_dtype, device="cpu", pin_memory=True).normal_()
+        self.host_batches = list(self._host_input.unbind(0))
+        self._output_storage = torch.empty(payload_shape, device=self.device, dtype=model_dtype)
+        self._output_batches = list(self._output_storage.unbind(0))
         
         # Create streams for overlapping operations
         self.copy_stream = torch.cuda.Stream()
@@ -234,14 +236,14 @@ class OptimizedMemoryDoubleBufferingBenchmark(VerificationPayloadMixin, BaseBenc
                     buffers[0].copy_(self.host_batches[0], non_blocking=True)
                     copy_events[0].record(self.copy_stream)
 
-                for _batch_idx, slot_idx, next_batch_idx, next_slot_idx in self._micro_batch_schedule:
+                for batch_idx, slot_idx, next_batch_idx, next_slot_idx in self._micro_batch_schedule:
                     current_buffer = buffers[slot_idx]
                     current_event = copy_events[slot_idx]
 
                     with torch.cuda.stream(self.compute_stream):
                         # Ensure the compute stream only waits when the copy has finished.
                         self.compute_stream.wait_event(current_event)
-                        self.output = self.model.forward_prepared(current_buffer)
+                        self.model.forward_prepared(current_buffer, self._output_batches[batch_idx])
                         compute_events[slot_idx].record(self.compute_stream)
 
                     if next_batch_idx is not None and next_slot_idx is not None:
@@ -253,16 +255,19 @@ class OptimizedMemoryDoubleBufferingBenchmark(VerificationPayloadMixin, BaseBenc
                             next_event.record(self.copy_stream)
                 current.wait_stream(self.compute_stream)
                 current.wait_stream(self.copy_stream)
+        self.output = self._output_storage
         if self.output is None or (self.buffer_a is None and self.buffer_b is None):
             raise RuntimeError("benchmark_fn() must produce output and buffers")
 
     def capture_verification_payload(self) -> None:
+        if self._host_input is None or self.output is None:
+            raise RuntimeError("Microbatch inputs and outputs are required for verification")
         self._set_verification_payload(
-            inputs={"buffer": self.buffer_a if self.buffer_a is not None else self.buffer_b},
+            inputs={"host_batches": self._host_input},
             output=self.output,
             batch_size=self.batch_size,
             parameter_count=self._payload_parameter_count,
-            output_tolerance=(0.1, 1.0),
+            output_tolerance=(1e-3, 1e-3),
             precision_flags={
                 "fp16": True,
                 "bf16": False,
@@ -288,6 +293,10 @@ class OptimizedMemoryDoubleBufferingBenchmark(VerificationPayloadMixin, BaseBenc
         self._micro_batch_schedule_count = 0
         self._expected_micro_batch_schedule_count = 0
         self.host_batches = []
+        self._host_input = None
+        self._output_storage = None
+        self._output_batches = []
+        self.output = None
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
     

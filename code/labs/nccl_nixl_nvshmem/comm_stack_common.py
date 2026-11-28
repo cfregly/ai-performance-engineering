@@ -355,12 +355,11 @@ class TierHandoffBenchmark(VerificationPayloadMixin, BaseBenchmark):
         metrics["tier_handoff.bytes_per_iteration_mb"] = self._bytes_per_iteration_mb
 
     def capture_verification_payload(self) -> None:
-        if self.src is None or self.output is None or self.selected_idx is None or self._expected_buffer is None:
+        if self.src is None or self.output is None or self.selected_idx is None:
             raise RuntimeError("benchmark_fn() must run before capture_verification_payload()")
-        torch.index_select(self.src, 0, self.selected_idx, out=self._expected_buffer)
         self._set_verification_payload(
             inputs={
-                "selected_source": self._expected_buffer,
+                "src": self.src,
                 "selected_idx": self.selected_idx,
             },
             output=self.output,

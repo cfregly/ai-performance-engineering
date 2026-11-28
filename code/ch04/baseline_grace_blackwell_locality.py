@@ -16,7 +16,13 @@ from core.harness.benchmark_harness import (  # noqa: E402
     BenchmarkConfig,
     WorkloadMetadata,
 )
+from core.benchmark.verification import resolve_verification_input_seed
 from core.benchmark.verification_mixin import VerificationPayloadMixin
+
+
+def make_locality_data(numel: int, *, pin_memory: bool = False) -> torch.Tensor:
+    generator = torch.Generator(device="cpu").manual_seed(resolve_verification_input_seed(42))
+    return torch.rand(numel, generator=generator, dtype=torch.float32, pin_memory=pin_memory)
 
 
 class BaselineGb200LocalityBenchmark(VerificationPayloadMixin, BaseBenchmark):
@@ -27,43 +33,36 @@ class BaselineGb200LocalityBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.host_buf: Optional[torch.Tensor] = None
         self.device_buf: Optional[torch.Tensor] = None
         self.output: Optional[torch.Tensor] = None
-        self._verify_probe: Optional[torch.Tensor] = None
-        self._output_view: Optional[torch.Tensor] = None
         self._materialization_buffer: Optional[torch.Tensor] = None
-        # Memory copy benchmark - jitter check not applicable
         tokens = float(self.numel)
         self._workload = WorkloadMetadata(tokens_per_iteration=tokens, requests_per_iteration=1.0)
 
     def setup(self) -> None:
         # Pinned host buffer to simulate “remote” access each iteration.
-        self.host_buf = torch.ones(self.numel, dtype=torch.float32, pin_memory=True)
+        self.host_buf = make_locality_data(self.numel, pin_memory=True)
         # Destination buffer on device.
         self.device_buf = torch.empty_like(self.host_buf, device=self.device, pin_memory=False)
-        self._verify_probe = self.host_buf[: 256 * 256].view(256, 256)
-        self._output_view = self.device_buf[: 256 * 256].view(256, 256)
         self._materialization_buffer = torch.empty((), device=self.device, dtype=torch.float32)
         torch.cuda.synchronize(self.device)
 
     def benchmark_fn(self) -> None:
         assert self.host_buf is not None and self.device_buf is not None
-        assert self._output_view is not None and self._materialization_buffer is not None
+        assert self._materialization_buffer is not None
         with torch.inference_mode():
             with self._nvtx_range("host_to_device+compute"):
                 self.device_buf.copy_(self.host_buf, non_blocking=True)
                 self.device_buf.add_(1.0)
-            # Keep the reduction in the workload, but verify via a representative slice.
             torch.sum(self.device_buf, dim=0, out=self._materialization_buffer)
-            self.output = self._output_view
+            self.output = self.device_buf
 
     def capture_verification_payload(self) -> None:
-        if self._verify_probe is None or self.output is None:
+        if self.host_buf is None or self.output is None or self._materialization_buffer is None:
             raise RuntimeError("setup() and benchmark_fn() must be called before capture_verification_payload()")
-        probe = self._verify_probe
-        output = self.output
+        torch.testing.assert_close(self._materialization_buffer, self.output.sum(), rtol=0.0, atol=0.0)
         self._set_verification_payload(
-            inputs={"buf": probe},
-            output=output,
-            batch_size=int(probe.shape[0]),
+            inputs={"buf": self.host_buf},
+            output=self.output,
+            batch_size=self.numel,
             parameter_count=0,
             precision_flags={
                 "fp16": False,
@@ -78,8 +77,6 @@ class BaselineGb200LocalityBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.host_buf = None
         self.device_buf = None
         self.output = None
-        self._verify_probe = None
-        self._output_view = None
         self._materialization_buffer = None
         torch.cuda.empty_cache()
 
