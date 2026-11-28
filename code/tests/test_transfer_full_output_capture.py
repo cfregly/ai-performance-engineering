@@ -174,16 +174,17 @@ def test_ch04_device_markers_expose_wrong_source_delivery(tmp_path) -> None:
             source_device_id=1,
         )
 
-    assert marked_zero[0].item() == 0.0
-    assert marked_one[0].item() == 1.0
-    assert torch.equal(marked_zero[1:], marked_one[1:])
+    assert torch.all(marked_zero != marked_one)
+    wrong_chunk = marked_zero.clone()
+    wrong_chunk[8:12] = marked_one[8:12]
     marked_result = runner.compare_perf_outputs(
-        {"device_0": marked_zero, "device_1": marked_one},
-        {"device_0": marked_one, "device_1": marked_zero},
+        {"device_0": marked_zero},
+        {"device_0": wrong_chunk},
         (0.0, 0.0),
     )
     assert not marked_result.passed
-    assert marked_result.max_diff == 1.0
+    with pytest.raises(RuntimeError, match="destination differs from its source"):
+        _TransferCapture()._capture_complete_transfers([(marked_zero, wrong_chunk)])
 
 
 @pytest.mark.parametrize(
@@ -266,8 +267,8 @@ def test_ch04_multigpu_transfers_mark_sources_and_complete_every_device(
     )
     monkeypatch.setattr(
         torch,
-        "randn",
-        lambda numel, *, device, dtype: real_full((numel,), 7.0, dtype=dtype),
+        "rand",
+        lambda numel, *, device, dtype: real_full((numel,), 0.25, dtype=dtype),
     )
     monkeypatch.setattr(torch, "empty", fake_empty)
     monkeypatch.setattr(torch, "empty_like", fake_empty_like)
@@ -290,10 +291,8 @@ def test_ch04_multigpu_transfers_mark_sources_and_complete_every_device(
         sources = [source for source, _ in benchmark.pairs]
         source_device_ids = list(range(len(sources)))
 
-    assert [source[0].item() for source in sources] == [
-        float(device_id) for device_id in source_device_ids
-    ]
-    assert all(torch.equal(source[1:], sources[0][1:]) for source in sources[1:])
+    for source, device_id in zip(sources, source_device_ids, strict=True):
+        assert torch.all(source == 0.25 + 2 * device_id)
 
     sync_calls.clear()
     benchmark.prepare_timed_iteration()

@@ -16,15 +16,14 @@ def create_device_distinct_transfer_source(
     dtype: torch.dtype,
     source_device_id: int,
 ) -> torch.Tensor:
-    """Create a random source whose first element identifies its source device."""
+    """Give every device a disjoint range of source values."""
     if numel <= 0:
         raise ValueError("Transfer sources must be non-empty")
     if source_device_id < 0:
         raise ValueError("Source device IDs must be non-negative")
 
-    source = torch.randn(numel, device=device, dtype=dtype)
-    source.reshape(-1)[0] = source_device_id
-    return source
+    source = torch.rand(numel, device=device, dtype=dtype)
+    return source.add_(2 * source_device_id)
 
 
 def synchronize_transfer_devices(device_ids: Sequence[int]) -> None:
@@ -147,6 +146,8 @@ class CompleteTransferVerificationMixin:
         for name, destination in outputs.items():
             if torch.isnan(destination).any().item():
                 raise RuntimeError(f"Timed transfer left unwritten values in {name}")
+            if not torch.equal(destination, inputs[name].to(destination.device)):
+                raise RuntimeError(f"Timed transfer destination differs from its source in {name}")
 
         self._transfer_verify_inputs = inputs
         self._transfer_verify_outputs = outputs
