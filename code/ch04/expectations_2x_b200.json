@@ -324,60 +324,6 @@
       },
       "type": "python"
     },
-    "disaggregated": {
-      "example": "disaggregated",
-      "metadata": {
-        "best_memory_savings_pct": -0.6465015265493689,
-        "best_memory_savings_ratio": 0.9935765126781001,
-        "best_optimization": "optimized_disaggregated",
-        "best_optimization_file": "optimized_disaggregated.py",
-        "best_optimization_memory_mb": 156.134765625,
-        "best_optimization_speedup": 1.1909725643980553,
-        "best_optimization_technique": "optimized_disaggregated",
-        "best_optimization_time_ms": 0.06849174385898313,
-        "optimization_goal": "speed"
-      },
-      "metrics": {
-        "baseline_memory_mb": 155.1318359375,
-        "baseline_p75_ms": 0.08144000172615051,
-        "baseline_throughput.bytes_per_s": null,
-        "baseline_throughput.custom_unit_name": null,
-        "baseline_throughput.custom_unit_per_s": null,
-        "baseline_throughput.goodput": null,
-        "baseline_throughput.latency_ms": 0.0815717878238279,
-        "baseline_throughput.requests_per_s": 24518.280809529846,
-        "baseline_throughput.samples_per_s": null,
-        "baseline_throughput.schemaVersion": "1.0",
-        "baseline_throughput.tokens_per_s": 12577878.055288812,
-        "baseline_time_ms": 0.0815717878238279,
-        "best_memory_savings_pct": -0.6465015265493689,
-        "best_memory_savings_ratio": 0.9935765126781001,
-        "best_optimized_memory_mb": 156.134765625,
-        "best_optimized_p75_ms": 0.06835199892520905,
-        "best_optimized_speedup": 1.1909725643980553,
-        "best_optimized_throughput.bytes_per_s": null,
-        "best_optimized_throughput.custom_unit_name": null,
-        "best_optimized_throughput.custom_unit_per_s": null,
-        "best_optimized_throughput.goodput": null,
-        "best_optimized_throughput.latency_ms": 0.06849174385898313,
-        "best_optimized_throughput.requests_per_s": 14600.299885178696,
-        "best_optimized_throughput.samples_per_s": null,
-        "best_optimized_throughput.schemaVersion": "1.0",
-        "best_optimized_throughput.tokens_per_s": null,
-        "best_optimized_time_ms": 0.06849174385898313,
-        "best_speedup": 1.1909725643980553,
-        "is_regression": false
-      },
-      "provenance": {
-        "git_commit": "c3156855a344c00635b8958b323c049e529bb26a",
-        "hardware_key": "2x_b200",
-        "iterations": 20,
-        "profile_name": "none",
-        "timestamp": "2026-01-02T22:22:50.482027",
-        "warmup_iterations": 5
-      },
-      "type": "python"
-    },
     "disaggregated_multigpu": {
       "example": "disaggregated_multigpu",
       "metadata": {

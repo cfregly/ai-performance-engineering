@@ -8,8 +8,25 @@ import torch
 
 import ch13.baseline_regional_compile as baseline_module
 import ch13.optimized_regional_compile as optimized_module
-from core.benchmark.verification import verification_input_seed
+from ch14.baseline_regional_triton import BaselineRegionalTritonBenchmark
+from ch14.optimized_regional_triton import OptimizedRegionalTritonBenchmark
+from core.benchmark.verification import hash_verification_inputs, verification_input_seed
+from core.benchmark.verified_comparison import VerifiedComparisonError, require_matching_python_inputs
 from core.benchmark.verify_runner import VerifyConfig, VerifyRunner
+
+
+REGIONAL_PAIRS = (
+    (baseline_module.BaselineFullGraphCompileBenchmark, optimized_module.OptimizedRegionalCompileBenchmark),
+    (BaselineRegionalTritonBenchmark, OptimizedRegionalTritonBenchmark),
+)
+
+
+@pytest.fixture
+def cpu_regional_compiler(monkeypatch: pytest.MonkeyPatch) -> None:
+    cpu_compile = torch.compile
+    monkeypatch.setattr(
+        torch, "compile", lambda target, **kwargs: cpu_compile(target, **{**kwargs, "backend": "aot_eager"})
+    )
 
 
 def _small_benchmark(benchmark_type):
@@ -60,6 +77,11 @@ def _assert_measured_inputs(benchmark) -> None:
         for name, tensor in benchmark.model.state_dict(keep_vars=True).items()
     })
     actual = benchmark.get_verify_inputs()
+    sequence_lengths = actual.pop("sequence_lengths")
+    expected_order = (
+        benchmark._verify_sequence_lengths if benchmark._verify_all_shapes else benchmark._measured_sequence_lengths
+    )
+    assert sequence_lengths.tolist() == expected_order
     assert actual.keys() == expected.keys()
     for name, tensor in expected.items():
         assert actual[name] is tensor, name
@@ -357,6 +379,71 @@ def test_regional_compile_rejects_a_timed_subset_despite_full_warmup(
             benchmark.capture_verification_payload()
     finally:
         benchmark.teardown()
+
+
+@pytest.mark.parametrize("benchmark_type", [benchmark for pair in REGIONAL_PAIRS for benchmark in pair])
+def test_regional_targets_reject_uneven_timing_overrides(benchmark_type, cpu_regional_compiler) -> None:
+    benchmark = _setup_normal_benchmark(benchmark_type, seed=20261128)
+    try:
+        _run_normal_iterations(benchmark, warmup=10, iterations=6)
+        assert benchmark._measured_sequence_lengths == [12, 16, 4, 8, 12, 16]
+        with pytest.raises(RuntimeError, match=r"weight every sequence bucket equally.*12: 2, 16: 2, 4: 1, 8: 1"):
+            benchmark.capture_verification_payload()
+    finally:
+        benchmark.teardown()
+
+
+@pytest.mark.parametrize("baseline_type,optimized_type", REGIONAL_PAIRS)
+@pytest.mark.parametrize("optimized_warmup", [10, 11])
+def test_regional_timed_receipts_bind_the_order_for_equal_weight_buckets(
+    baseline_type, optimized_type, optimized_warmup: int, cpu_regional_compiler
+) -> None:
+    baseline = _setup_normal_benchmark(baseline_type, seed=20261128)
+    optimized = _setup_normal_benchmark(optimized_type, seed=20261128)
+    try:
+        for benchmark, warmup in ((baseline, 10), (optimized, optimized_warmup)):
+            _run_normal_iterations(benchmark, warmup=warmup, iterations=12)
+            benchmark.capture_verification_payload()
+            inputs = benchmark.get_verify_inputs()
+            assert inputs["sequence_lengths"].dtype is torch.int64
+            expected_order = [12, 16, 4, 8] if warmup == 10 else [16, 4, 8, 12]
+            assert inputs["sequence_lengths"].tolist() == expected_order * 3
+            benchmark._verification_input_hashes = hash_verification_inputs(inputs)
+            assert benchmark.get_workload_metadata().tokens_per_iteration == 20
+
+        torch.testing.assert_close(
+            baseline.get_verify_output(), optimized.get_verify_output(), rtol=1e-2, atol=5e-2
+        )
+        if optimized_warmup == 10:
+            assert require_matching_python_inputs(baseline, optimized)["input_values_match"] is True
+        else:
+            with pytest.raises(VerifiedComparisonError) as error:
+                require_matching_python_inputs(baseline, optimized)
+            assert error.value.code == "input_values_mismatch"
+            assert error.value.evidence["mismatched_inputs"] == ["sequence_lengths"]
+    finally:
+        baseline.teardown()
+        optimized.teardown()
+
+    assert baseline.get_story_metadata() == {
+        "timed_sequence_lengths": [12, 16, 4, 8] * 3,
+        "timed_sequence_counts": {"4": 3, "8": 3, "12": 3, "16": 3},
+    }
+    assert optimized.get_story_metadata()["timed_sequence_counts"] == baseline.get_story_metadata()["timed_sequence_counts"]
+
+
+@pytest.mark.parametrize("baseline_type,optimized_type", REGIONAL_PAIRS)
+def test_regional_direct_pair_with_fresh_inputs_and_jitter(
+    baseline_type, optimized_type, cpu_regional_compiler, tmp_path: Path
+) -> None:
+    baseline = _small_benchmark(baseline_type)
+    optimized = _small_benchmark(optimized_type)
+    result = VerifyRunner(cache_dir=tmp_path, persist_golden=False).verify_pair(
+        baseline, optimized, VerifyConfig(seed=20261128)
+    )
+    assert result.passed, result
+    assert baseline.get_story_metadata() is None
+    assert optimized.get_story_metadata() is None
 
 
 @pytest.mark.parametrize(

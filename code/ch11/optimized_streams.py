@@ -19,6 +19,10 @@ from typing import Optional, List
 
 import torch
 
+from ch11.stream_overlap_base import (
+    _poison_measured_destinations,
+    _require_complete_measured_delivery,
+)
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.profiling.nvtx_helper import canonicalize_nvtx_name
@@ -65,7 +69,7 @@ class OptimizedStreamsBenchmark(VerificationPayloadMixin, BaseBenchmark):
             tokens_per_iteration=processed,
             requests_per_iteration=float(self.num_chunks),
         )
-    
+
     def setup(self) -> None:
         """Setup: Initialize streams, pinned memory, and device buffers."""
         
@@ -110,6 +114,25 @@ class OptimizedStreamsBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.register_workload_metadata(
             tokens_per_iteration=processed,
             requests_per_iteration=float(self.num_chunks),
+        )
+
+    def prepare_timed_iteration(self) -> None:
+        if (
+            self.device_data is None
+            or self.results is None
+            or self._scratch0 is None
+            or self._scratch1 is None
+            or self._verify_output is None
+        ):
+            raise RuntimeError("setup() must initialize stream delivery buffers")
+        _poison_measured_destinations(
+            (
+                *self.device_data,
+                *self.results,
+                self._scratch0,
+                self._scratch1,
+                self._verify_output,
+            )
         )
     
     def _compute(self, data: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
@@ -231,10 +254,18 @@ class OptimizedStreamsBenchmark(VerificationPayloadMixin, BaseBenchmark):
     def capture_verification_payload(self) -> None:
         if self.host_data is None or self.results is None or self._verify_output is None:
             raise RuntimeError("setup() and benchmark_fn() must be called before capture_verification_payload()")
+        _require_complete_measured_delivery(
+            self.results,
+            workload="Chapter 11 streams workload",
+        )
         with torch.no_grad():
             for chunk_idx, result_chunk in enumerate(self.results):
                 start = chunk_idx * self.N
                 self._verify_output[start : start + self.N].copy_(result_chunk)
+        _require_complete_measured_delivery(
+            (self._verify_output,),
+            workload="Chapter 11 streams capture",
+        )
         inputs = {
             f"host_data_{chunk_idx:02d}": host_chunk
             for chunk_idx, host_chunk in enumerate(self.host_data)

@@ -1,12 +1,8 @@
-"""baseline_regional_triton.py - Full-graph compiled block (no Triton fusion).
-
-Baseline for Chapter 14 regional compilation: compile the whole Transformer
-block, leaving the MLP as standard PyTorch ops. Used to contrast with the
-Triton-fused regional MLP in optimized_regional_triton.py.
-"""
+"""Compile the complete transformer block as one region for the Chapter 14 comparison."""
 
 from __future__ import annotations
 
+from collections import Counter
 from typing import Dict, List, Optional
 
 import torch
@@ -94,6 +90,7 @@ class BaselineRegionalTritonBenchmark(VerificationPayloadMixin, BaseBenchmark):
 
     def setup(self) -> None:
         self._step = 0
+        self.story_metadata = None
         self._verify_all_shapes = verification_input_seed.get() is not None
         self._verify_sequence_lengths.clear()
         self._measured_sequence_lengths.clear()
@@ -195,6 +192,7 @@ class BaselineRegionalTritonBenchmark(VerificationPayloadMixin, BaseBenchmark):
             raise RuntimeError("Timed iteration must produce an output")
         self._retain_output(self._latest_sequence_length, self.output)
         self._measured_sequence_lengths.append(self._latest_sequence_length)
+        self._latest_sequence_length = None
         return None
 
     def benchmark_fn(self) -> None:
@@ -227,15 +225,23 @@ class BaselineRegionalTritonBenchmark(VerificationPayloadMixin, BaseBenchmark):
         if self.model is None or self._verify_output_buffer is None:
             raise RuntimeError("setup() must initialize the model and verification output buffer")
         scheduled = set(self.sequence_schedule)
+        sequence_lengths = self._verify_sequence_lengths
         if not self._verify_all_shapes:
-            if not self._measured_sequence_lengths:
+            sequence_lengths = self._measured_sequence_lengths
+            if not sequence_lengths:
                 raise RuntimeError("Timing hooks did not capture a measured sequence bucket")
-            measured = set(self._measured_sequence_lengths)
-            if measured != scheduled:
+            counts = Counter(sequence_lengths)
+            if counts.keys() != scheduled:
                 raise RuntimeError(
                     "Timed iterations must cover every sequence bucket "
-                    f"(expected {self.sequence_schedule}, measured {sorted(measured)})"
+                    f"(expected {self.sequence_schedule}, measured {sorted(counts)})"
                 )
+            if len(set(counts.values())) != 1:
+                raise RuntimeError(f"Timed iterations must weight every sequence bucket equally (counts {dict(counts)})")
+            self.story_metadata = {
+                "timed_sequence_lengths": list(sequence_lengths),
+                "timed_sequence_counts": {str(length): counts[length] for length in self.sequence_schedule},
+            }
             self._workload = WorkloadMetadata(
                 requests_per_iteration=1.0,
                 tokens_per_iteration=float(
@@ -259,6 +265,7 @@ class BaselineRegionalTritonBenchmark(VerificationPayloadMixin, BaseBenchmark):
             (f"parameter_{index}", value.detach())
             for index, value in enumerate(self.model.parameters())
         )
+        verify_inputs["sequence_lengths"] = torch.tensor(sequence_lengths, dtype=torch.int64, device="cpu")
         self._set_verification_payload(
             inputs=verify_inputs,
             output=self._verify_output_buffer,

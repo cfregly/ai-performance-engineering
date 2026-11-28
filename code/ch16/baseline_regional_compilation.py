@@ -171,7 +171,7 @@ class BaselineRegionalCompilationBenchmark(VerificationPayloadMixin, BaseBenchma
 
     def get_config(self) -> BenchmarkConfig:
         return BenchmarkConfig(
-            iterations=1,
+            iterations=10,
             warmup=10,
             setup_timeout_seconds=240,
             measurement_timeout_seconds=240,

@@ -5,7 +5,11 @@ from __future__ import annotations
 from dataclasses import replace
 
 from ch01.baseline_performance import BaselinePerformanceBenchmark
-from ch01.performance_fp16_common import CUDA_FP16_ACCURACY_HOLD, PERFORMANCE_FP16_WORKLOAD
+from ch01.performance_fp16_common import (
+    CUDA_FP16_ACCURACY_HOLD,
+    CUDA_FP16_REQUIRED,
+    PERFORMANCE_FP16_WORKLOAD,
+)
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig
 
 
@@ -28,8 +32,10 @@ class BaselinePerformanceFP16Benchmark(BaselinePerformanceBenchmark):
         return replace(super().get_config(), backend_policy="fp32_strict")
 
     @property
-    def comparison_unavailable_reason(self) -> str | None:
-        return CUDA_FP16_ACCURACY_HOLD if self.device.type == "cuda" else None
+    def comparison_unavailable_reason(self) -> str:
+        if self.device.type == "cuda":
+            return CUDA_FP16_ACCURACY_HOLD
+        return CUDA_FP16_REQUIRED
 
 
 def get_benchmark() -> BaseBenchmark:

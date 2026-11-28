@@ -37,7 +37,7 @@ python -m cli.aisp bench run --targets ch14:triton_persistent --profile deep_div
 
 The expected story is different per workload:
 - `model_compile_reduced_precision`: fewer graph breaks and lower framework overhead, with both paths using the same reduced-precision dtype and the optimized path adding `torch.compile`
-- `regional_triton`: fewer unfused launches and better steady-state scheduling
+- `regional_triton`: compare launches and scheduling when compilation covers the whole transformer or only its MLP, using the same inputs and operations
 - `triton_persistent`: materially longer-lived kernels with less relaunch churn
 
 ## Repro Commands

@@ -1,4 +1,4 @@
-"""optimized_autograd_standard.py - Compiled autograd optimization."""
+"""Replay an FP16 forward, backward, and SGD update in a CUDA graph."""
 
 from __future__ import annotations
 

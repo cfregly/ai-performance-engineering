@@ -14,7 +14,7 @@ class OptimizedPerformanceFP16Benchmark(BaselinePerformanceFP16Benchmark):
     _training_nvtx_label = "optimized_performance_fp16"
 
     def _training_dtype(self) -> torch.dtype:
-        return torch.float16 if self.device.type == "cuda" else torch.float32
+        return torch.float16
 
 
 def get_benchmark() -> BaseBenchmark:

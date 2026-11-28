@@ -35,7 +35,7 @@ The Chapter 1 training loop is intentionally split into three related targets:
 | Target | Isolated change | Intended lesson |
 | --- | --- | --- |
 | `performance` | FP16 math and fused microbatches against FP32 | on hold until a full-training accuracy policy supports the precision change |
-| `performance_fp16` | FP16 math with unchanged microbatch grouping | on hold until B200 calibration verifies the full training updates against FP32 |
+| `performance_fp16` | FP16 math with unchanged microbatch grouping | on hold pending B200 calibration of the full training updates against FP32. The comparison requires CUDA. |
 | `performance_fusion` | fused microbatches in FP32 | isolate launch amortization with FP32 on both sides |
 
 ## Profiler Evidence

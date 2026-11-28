@@ -6,7 +6,11 @@ from typing import List, Optional
 
 import torch
 
-from ch11.stream_overlap_base import resolve_device
+from ch11.stream_overlap_base import (
+    _poison_measured_destinations,
+    _require_complete_measured_delivery,
+    resolve_device,
+)
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig
 from core.profiling.nvtx_helper import canonicalize_nvtx_name
@@ -83,6 +87,25 @@ class BaselineTensorCoresStreamsBenchmark(VerificationPayloadMixin, BaseBenchmar
         )
         torch.cuda.synchronize()
 
+    def prepare_timed_iteration(self) -> None:
+        if (
+            self.host_output is None
+            or self._verify_output_buffer is None
+            or self.device_A_slot is None
+            or self.device_B_slot is None
+            or self.device_C_slot is None
+        ):
+            raise RuntimeError("setup() must initialize tensor-core delivery buffers")
+        _poison_measured_destinations(
+            (
+                self.host_output,
+                self._verify_output_buffer,
+                self.device_A_slot,
+                self.device_B_slot,
+                self.device_C_slot,
+            )
+        )
+
     def benchmark_fn(self) -> None:
         with self._nvtx_range(self.label):
             assert self.stream is not None
@@ -116,7 +139,15 @@ class BaselineTensorCoresStreamsBenchmark(VerificationPayloadMixin, BaseBenchmar
         # benchmark_fn joins the worker stream to the current stream for event
         # timing. Complete that dependency before reading pinned host output.
         torch.cuda.current_stream(self.device).synchronize()
+        _require_complete_measured_delivery(
+            (self.host_output,),
+            workload="Chapter 11 tensor-core stream workload",
+        )
         self._verify_output_buffer.copy_(self.host_output)
+        _require_complete_measured_delivery(
+            (self._verify_output_buffer,),
+            workload="Chapter 11 tensor-core stream capture",
+        )
         self._set_verification_payload(
             inputs={"host_A": self.host_A, "host_B": self.host_B},
             output=self._verify_output_buffer,

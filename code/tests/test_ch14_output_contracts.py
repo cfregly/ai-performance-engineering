@@ -263,7 +263,9 @@ def test_regional_triton_verification_captures_every_scheduled_shape(
         "input_3",
         "input_4",
         "input_5",
+        "sequence_lengths",
     ]
+    assert benchmark.get_verify_inputs()["sequence_lengths"].tolist() == [2, 3, 4, 5]
     expected = torch.cat(
         [
             (benchmark.inputs[seq_len] + 1).reshape(-1)
@@ -284,10 +286,11 @@ def test_regional_triton_timing_keeps_one_shape_per_scheduled_iteration(
 ) -> None:
     benchmark = _configure_regional_contract_control(benchmark_type)
     seen_shapes = []
+    reused_output = torch.empty_like(benchmark.inputs[5]).reshape(-1)
 
     def record_shape(value: torch.Tensor) -> torch.Tensor:
         seen_shapes.append(tuple(value.shape))
-        return value + 1
+        return reused_output[:value.numel()].view_as(value).copy_(value + len(seen_shapes))
 
     benchmark._compiled_model = record_shape
     benchmark._verify_all_shapes = False
@@ -310,12 +313,15 @@ def test_regional_triton_timing_keeps_one_shape_per_scheduled_iteration(
         "input_3",
         "input_4",
         "input_5",
+        "sequence_lengths",
     ]
+    assert benchmark.get_verify_inputs()["sequence_lengths"].tolist() == [4, 5, 2, 3] * 2
+    last_visit = {length: index for index, (_, length, _) in enumerate(seen_shapes, start=1)}
     torch.testing.assert_close(
         benchmark.get_verify_output(),
         torch.cat(
             [
-                (benchmark.inputs[seq_len] + 1).reshape(-1)
+                (benchmark.inputs[seq_len] + last_visit[seq_len]).reshape(-1)
                 for seq_len in benchmark.sequence_schedule
             ]
         ),
@@ -339,12 +345,14 @@ def test_regional_triton_rejects_a_timed_subset_despite_full_warmup(benchmark_ty
 
 
 @pytest.mark.parametrize("benchmark_type", REGIONAL_BENCHMARK_TYPES)
-def test_regional_triton_cannot_record_an_output_from_a_previous_timed_call(benchmark_type) -> None:
+@pytest.mark.parametrize("prepare_next", [False, True])
+def test_regional_triton_cannot_record_an_output_from_a_previous_timed_call(benchmark_type, prepare_next) -> None:
     benchmark = _configure_regional_contract_control(benchmark_type)
     benchmark.prepare_timed_iteration()
     benchmark.benchmark_fn()
     benchmark.finalize_iteration_metrics()
-    benchmark.prepare_timed_iteration()
+    if prepare_next:
+        benchmark.prepare_timed_iteration()
 
     with pytest.raises(RuntimeError, match="Timed iteration must produce an output"):
         benchmark.finalize_iteration_metrics()
@@ -388,24 +396,21 @@ def test_regional_triton_compiled_path_retains_timed_and_direct_shape_outputs(
             torch.cuda.synchronize()
             benchmark.finalize_iteration_metrics()
         benchmark.capture_verification_payload()
-        assert list(benchmark.get_verify_inputs()) == [
-            "input_16",
-            "input_32",
-            "input_48",
-            "input_64",
-        ]
+        expected_inputs = {
+            *(f"input_{length}" for length in benchmark.sequence_schedule),
+            *(f"parameter_{index}" for index, _ in enumerate(benchmark.model.parameters())),
+            "sequence_lengths",
+        }
+        assert benchmark.get_verify_inputs().keys() == expected_inputs
+        assert benchmark.get_verify_inputs()["sequence_lengths"].tolist() == benchmark.sequence_schedule
 
         benchmark._verify_all_shapes = True
         benchmark.benchmark_fn()
         torch.cuda.synchronize()
         benchmark.capture_verification_payload()
 
-        assert list(benchmark.get_verify_inputs()) == [
-            "input_16",
-            "input_32",
-            "input_48",
-            "input_64",
-        ]
+        assert benchmark.get_verify_inputs().keys() == expected_inputs
+        assert benchmark.get_verify_inputs()["sequence_lengths"].tolist() == benchmark.sequence_schedule
         expected_numel = (
             benchmark.batch_size
             * sum(benchmark.sequence_schedule)

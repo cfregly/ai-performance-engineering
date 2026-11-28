@@ -108,3 +108,21 @@ class ReusableReductionMlp(nn.Module):
         else:
             torch.matmul(fc1_out, self._fc2_weight_t, out=fc2_out)
         return fc2_out
+
+
+def disaggregated_phase_parameters(model: nn.Module, *, phase: str) -> dict[str, torch.Tensor]:
+    """Return phase-named tensors in the same layout for eager and buffered MLPs."""
+    if isinstance(model, nn.parallel.DistributedDataParallel):
+        model = model.module
+
+    parameters: dict[str, torch.Tensor] = dict(model.named_parameters())
+    if parameters.keys() != {"fc1.weight", "fc1.bias", "fc2.weight", "fc2.bias"}:
+        raise RuntimeError(f"The {phase} MLP must have two weights and two biases")
+    if isinstance(model, ReusableReductionMlp):
+        # The no-grad matmuls consume cached transposes of the weights.
+        if model._fc1_weight_t is None or model._fc2_weight_t is None:
+            raise RuntimeError(f"The {phase} MLP did not retain its cached weight views")
+        parameters["fc1.weight"] = model._fc1_weight_t.detach().t()
+        parameters["fc2.weight"] = model._fc2_weight_t.detach().t()
+
+    return {f"{phase}.{name}": tensor.detach() for name, tensor in parameters.items()}

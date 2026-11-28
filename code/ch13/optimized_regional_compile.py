@@ -7,6 +7,7 @@ regional compilation as the comparison variable.
 
 from __future__ import annotations
 
+from collections import Counter
 from typing import Dict, List, Optional
 
 import torch
@@ -111,6 +112,7 @@ class OptimizedRegionalCompileBenchmark(VerificationPayloadMixin, BaseBenchmark)
         self._verify_outputs: Dict[int, torch.Tensor] = {}
         self._verify_sequence_lengths: List[int] = []
         self._measured_sequence_lengths: List[int] = []
+        self._latest_sequence_length: Optional[int] = None
         self._measured_capture_started = False
         self._verify_output_buffer: Optional[torch.Tensor] = None
 
@@ -127,10 +129,12 @@ class OptimizedRegionalCompileBenchmark(VerificationPayloadMixin, BaseBenchmark)
 
     def setup(self) -> None:
         self._step = 0
+        self.story_metadata = None
         self._verify_all_shapes = verification_input_seed.get() is not None
         self._verify_outputs.clear()
         self._verify_sequence_lengths.clear()
         self._measured_sequence_lengths.clear()
+        self._latest_sequence_length = None
         self._measured_capture_started = False
         requests_per_iteration = (
             float(len(self.sequence_schedule)) if self._verify_all_shapes else 1.0
@@ -186,6 +190,7 @@ class OptimizedRegionalCompileBenchmark(VerificationPayloadMixin, BaseBenchmark)
 
     def prepare_timed_iteration(self) -> None:
         self.output = None
+        self._latest_sequence_length = None
         if self._verify_all_shapes or self._measured_capture_started:
             return
         self._verify_outputs.clear()
@@ -196,9 +201,10 @@ class OptimizedRegionalCompileBenchmark(VerificationPayloadMixin, BaseBenchmark)
     def finalize_iteration_metrics(self) -> None:
         if self._verify_all_shapes:
             return None
-        if self._step <= 0 or self.output is None:
+        if self._latest_sequence_length is None or self.output is None:
             raise RuntimeError("timed iteration must produce an output")
-        seq_len = self.sequence_schedule[(self._step - 1) % len(self.sequence_schedule)]
+        seq_len = self._latest_sequence_length
+        self._latest_sequence_length = None
         self._verify_outputs[seq_len] = self.output
         self._measured_sequence_lengths.append(seq_len)
         self._verify_sequence_lengths = [
@@ -227,23 +233,32 @@ class OptimizedRegionalCompileBenchmark(VerificationPayloadMixin, BaseBenchmark)
             self.output = self.model(x)
         if self.output is None:
             raise RuntimeError("benchmark_fn() must produce output for verification")
+        self._latest_sequence_length = seq_len
 
     def capture_verification_payload(self) -> None:
         if self._verify_output_buffer is None or self.model is None:
             raise RuntimeError("benchmark_fn() must run before capture_verification_payload()")
         output_buffer = self._verify_output_buffer.reshape(-1)
+        sequence_lengths = self._verify_sequence_lengths
         if self._verify_all_shapes:
             if self._verify_sequence_lengths != self.sequence_schedule:
                 raise RuntimeError("verification must execute every sequence bucket")
         else:
-            if not self._measured_sequence_lengths:
+            sequence_lengths = self._measured_sequence_lengths
+            if not sequence_lengths:
                 raise RuntimeError("Timing hooks did not capture a measured sequence bucket")
-            measured = set(self._measured_sequence_lengths)
-            if measured != set(self.sequence_schedule):
+            counts = Counter(sequence_lengths)
+            if counts.keys() != set(self.sequence_schedule):
                 raise RuntimeError(
                     "Timed iterations must cover every sequence bucket "
-                    f"(expected {self.sequence_schedule}, measured {sorted(measured)})"
+                    f"(expected {self.sequence_schedule}, measured {sorted(counts)})"
                 )
+            if len(set(counts.values())) != 1:
+                raise RuntimeError(f"Timed iterations must weight every sequence bucket equally (counts {dict(counts)})")
+            self.story_metadata = {
+                "timed_sequence_lengths": list(sequence_lengths),
+                "timed_sequence_counts": {str(length): counts[length] for length in self.sequence_schedule},
+            }
             self._workload = WorkloadMetadata(
                 requests_per_iteration=1.0,
                 tokens_per_iteration=float(
@@ -274,6 +289,7 @@ class OptimizedRegionalCompileBenchmark(VerificationPayloadMixin, BaseBenchmark)
             f"model.{name}": tensor
             for name, tensor in self.model.state_dict(keep_vars=True).items()
         })
+        verify_inputs["sequence_lengths"] = torch.tensor(sequence_lengths, dtype=torch.int64, device="cpu")
         self._set_verification_payload(
             inputs=verify_inputs,
             output=verify_output,
@@ -295,6 +311,7 @@ class OptimizedRegionalCompileBenchmark(VerificationPayloadMixin, BaseBenchmark)
         self._verify_outputs.clear()
         self._verify_sequence_lengths.clear()
         self._measured_sequence_lengths.clear()
+        self._latest_sequence_length = None
         self._measured_capture_started = False
         self._verify_output_buffer = None
         super().teardown()

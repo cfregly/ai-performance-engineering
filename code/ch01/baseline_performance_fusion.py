@@ -3,5 +3,11 @@
 from ch01.baseline_performance import BaselinePerformanceBenchmark
 
 
-def get_benchmark() -> BaselinePerformanceBenchmark:
-    return BaselinePerformanceBenchmark()
+class BaselinePerformanceFusionBenchmark(BaselinePerformanceBenchmark):
+    signature_equivalence_group = None
+    signature_equivalence_ignore_fields = None
+    _training_nvtx_label = "baseline_performance_fusion"
+
+
+def get_benchmark() -> BaselinePerformanceFusionBenchmark:
+    return BaselinePerformanceFusionBenchmark()

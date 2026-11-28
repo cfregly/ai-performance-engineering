@@ -111,6 +111,10 @@ int main(int argc, char** argv) {
     // Check GPU
     cudaDeviceProp prop;
     CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
+    if (prop.major < 10) {
+        std::cerr << "SKIPPED: native NVFP4 requires Blackwell (SM 10.0+)." << std::endl;
+        return 3;
+    }
     std::cout << "GPU: " << prop.name << " (SM" << prop.major << "." << prop.minor << ")" << std::endl;
     
     // Matrix dimensions (aligned for tensor cores). Must match the baseline.

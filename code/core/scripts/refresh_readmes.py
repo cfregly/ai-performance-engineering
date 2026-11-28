@@ -1193,7 +1193,7 @@ ENTRIES["ch01"] = chapter_entry(
                 | Target | Isolated change | Intended lesson |
                 | --- | --- | --- |
                 | `performance` | FP16 math and fused microbatches against FP32 | on hold until a full-training accuracy policy supports the precision change |
-                | `performance_fp16` | FP16 math with unchanged microbatch grouping | on hold until B200 calibration verifies the full training updates against FP32 |
+                | `performance_fp16` | FP16 math with unchanged microbatch grouping | on hold pending B200 calibration of the full training updates against FP32. The comparison requires CUDA. |
                 | `performance_fusion` | fused microbatches in FP32 | isolate launch amortization with FP32 on both sides |"""
             ),
         ),
@@ -1520,6 +1520,8 @@ ENTRIES["ch04"] = chapter_entry(
 
                 Result status: the earlier multi-GPU `nvlink_multigpu` and `bandwidth_benchmark_suite_multigpu` expectations are retired because this revision changes their multi-device timing boundary. Remeasure the repaired pairs before publishing another result.
 
+                The earlier single-GPU `disaggregated` expectations are retired. The current comparison uses reusable phase replicas and fixed-shape CUDA graph replay in the optimized arm. It verifies the live weights of both phases and their complete outputs. Run it again on B200 before publishing a timing.
+
                 The chapter has both huge "remove obvious framework overhead" wins and smaller communication-optimization wins. Those should not be read as one uniform scaling story."""
             ),
         ),
@@ -1609,7 +1611,7 @@ ENTRIES["ch04"] = chapter_entry(
         ("`baseline_pcie_staging.py`, `optimized_pcie_staging.py`, `baseline_nvlink_topology_aware.py`, `optimized_nvlink_topology_aware.py`, `baseline_nvlink_multigpu.py`, `optimized_nvlink_multigpu.py`, `baseline_nvlink_topology_aware_multigpu.py`, `optimized_nvlink_topology_aware_multigpu.py`", "PCIe host-staging comparison pair plus NVLink exercises for validating peer bandwidth and topology effects (single- and multi-GPU)."),
         ("`baseline_nixl_tier_handoff.py`, `optimized_nixl_tier_handoff.py`, `nixl_tier_handoff_tool.py`", "Chapter-local NIXL-style memory-tier handoff analogue built on the same selected-block transport workload used by the communication-stack lab, with both benchmark and probe entrypoints."),
         ("`baseline_continuous_batching.py`, `optimized_continuous_batching.py`, `baseline_continuous_batching_multigpu.py`, `optimized_continuous_batching_multigpu.py`", "Continuous-batching comparisons for request pooling and scheduling."),
-        ("`baseline_disaggregated.py`, `optimized_disaggregated.py`, `baseline_disaggregated_multigpu.py`, `optimized_disaggregated_multigpu.py`", "Shared-model versus separate prefill/decode model-storage paths. The multi-GPU pair runs both complete phases on every rank and reduces both outputs over the common WORLD group."),
+        ("`baseline_disaggregated.py`, `optimized_disaggregated.py`, `baseline_disaggregated_multigpu.py`, `optimized_disaggregated_multigpu.py`", "The single-GPU pair compares shared model storage with reusable phase replicas and graph replay. The multi-GPU pair runs both complete phases on every rank and reduces both outputs over the common WORLD group."),
         ("`baseline_gradient_compression_fp16.py`, `optimized_gradient_compression_fp16.py`, `baseline_gradient_compression_int8.py`, `optimized_gradient_compression_int8.py`, `baseline_gradient_compression_fp16_multigpu.py`, `optimized_gradient_compression_fp16_multigpu.py`, `baseline_gradient_compression_int8_multigpu.py`, `optimized_gradient_compression_int8_multigpu.py`", "Gradient compression all-reduce benchmarks comparing small-bucket vs full-buffer compression (single GPU and multi-GPU FP16/INT8 paths)."),
         ("`baseline_gradient_compression_fp16_comm_only.py`, `optimized_gradient_compression_fp16_comm_only.py`, `baseline_gradient_compression_int8_comm_only.py`, `optimized_gradient_compression_int8_comm_only.py`, `baseline_gradient_compression_fp16_comm_only_multigpu.py`, `optimized_gradient_compression_fp16_comm_only_multigpu.py`, `baseline_gradient_compression_int8_comm_only_multigpu.py`, `optimized_gradient_compression_int8_comm_only_multigpu.py`", "Communication-only gradient compression benchmarks with pre-quantized buffers (single GPU and multi-GPU FP16/INT8 paths)."),
         ("`baseline_pipeline_parallel.py`, `optimized_pipeline_parallel_1f1b.py`, `baseline_tensor_parallel.py`, `optimized_tensor_parallel_async.py`, `baseline_torchcomms.py`, `optimized_torchcomms.py`, `baseline_pipeline_parallel_multigpu.py`, `optimized_pipeline_parallel_multigpu_1f1b.py`, `baseline_tensor_parallel_multigpu.py`, `optimized_tensor_parallel_multigpu.py`, `baseline_tensor_parallel_allgather_multigpu.py`, `optimized_tensor_parallel_allgather_multigpu.py`, `baseline_torchcomms_multigpu.py`, `optimized_torchcomms_multigpu.py`", "Pipeline/tensor-parallel and torchcomms overlap studies (single- and multi-GPU)."),
@@ -2845,7 +2847,7 @@ ENTRIES["ch14"] = chapter_entry(
 
                 The expected story is different per workload:
                 - `model_compile_reduced_precision`: fewer graph breaks and lower framework overhead, with both paths using the same reduced-precision dtype and the optimized path adding `torch.compile`
-                - `regional_triton`: fewer unfused launches and better steady-state scheduling
+                - `regional_triton`: compare launches and scheduling when compilation covers the whole transformer or only its MLP, using the same inputs and operations
                 - `triton_persistent`: materially longer-lived kernels with less relaunch churn"""
             ),
         ),

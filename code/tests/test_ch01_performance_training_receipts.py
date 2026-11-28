@@ -5,10 +5,10 @@ from __future__ import annotations
 import pytest
 import torch
 
-from ch01.baseline_performance import BaselinePerformanceBenchmark
+from ch01.baseline_performance_fusion import BaselinePerformanceFusionBenchmark
 from ch01.optimized_performance import OptimizedPerformanceBatchBenchmark
 from ch01.optimized_performance_fusion import OptimizedPerformanceFusionBenchmark
-from core.benchmark.verification import hash_verification_inputs
+from core.benchmark.verification import get_signature_equivalence_spec, hash_verification_inputs
 from core.benchmark.verify_runner import VerifyRunner
 
 
@@ -31,7 +31,7 @@ def _run_two_timed_iterations(benchmark) -> None:
 
 
 def test_ch01_fp32_fusion_receipt_matches_all_training_inputs_and_completed_work() -> None:
-    baseline = _small_cpu_benchmark(BaselinePerformanceBenchmark)
+    baseline = _small_cpu_benchmark(BaselinePerformanceFusionBenchmark)
     optimized = _small_cpu_benchmark(OptimizedPerformanceFusionBenchmark)
     benchmarks = (baseline, optimized)
     try:
@@ -64,7 +64,7 @@ def test_ch01_fp32_fusion_receipt_matches_all_training_inputs_and_completed_work
 
 
 def test_ch01_fusion_receipt_rejects_a_changed_later_microbatch() -> None:
-    baseline = _small_cpu_benchmark(BaselinePerformanceBenchmark)
+    baseline = _small_cpu_benchmark(BaselinePerformanceFusionBenchmark)
     optimized = _small_cpu_benchmark(OptimizedPerformanceFusionBenchmark)
     benchmarks = (baseline, optimized)
     try:
@@ -125,9 +125,12 @@ def test_ch01_fp16_combined_candidate_is_not_a_matched_precision_comparison() ->
 
 
 def test_ch01_fp32_fusion_pair_passes_full_cpu_verification() -> None:
-    baseline = _small_cpu_benchmark(BaselinePerformanceBenchmark)
+    baseline = _small_cpu_benchmark(BaselinePerformanceFusionBenchmark)
     optimized = _small_cpu_benchmark(OptimizedPerformanceFusionBenchmark)
 
+    assert baseline._training_nvtx_label == "baseline_performance_fusion"
+    assert get_signature_equivalence_spec(baseline) is None
+    assert get_signature_equivalence_spec(optimized) is None
     result = VerifyRunner(persist_golden=False).verify_pair(baseline, optimized)
 
     assert result.passed, result.to_dict()

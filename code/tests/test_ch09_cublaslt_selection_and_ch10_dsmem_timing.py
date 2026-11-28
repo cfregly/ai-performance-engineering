@@ -38,6 +38,16 @@ def test_cublaslt_precision_benchmarks_use_a_stable_selection_policy(
     assert "auto-tuned" not in source
 
 
+def test_ch19_native_nvfp4_rejects_older_devices_before_allocating() -> None:
+    source = (CODE_ROOT / "ch19/optimized_fp4_hardware_kernel.cu").read_text(encoding="utf-8")
+    capability_check = source.index("if (prop.major < 10)")
+    end = source.index("std::cout", capability_check)
+    assert source.index("cudaGetDeviceProperties(&prop, 0)") < capability_check
+    assert 'SKIPPED: native NVFP4 requires Blackwell (SM 10.0+).' in source[capability_check:end]
+    assert "return 3;" in source[capability_check:end]
+    assert end < source.index("cudaMalloc", end)
+
+
 def test_cublaslt_heuristic_distinguishes_unavailable_results_from_errors(tmp_path):
     compiler = shutil.which("c++")
     if compiler is None:

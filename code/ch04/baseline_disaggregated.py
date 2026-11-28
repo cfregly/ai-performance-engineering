@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from collections import OrderedDict
 
 import torch
 import torch.nn as nn
@@ -10,6 +11,7 @@ import torch.distributed as dist
 
 from typing import Optional
 
+from ch04.reduction_common import disaggregated_phase_parameters
 from core.common.device_utils import resolve_local_rank
 from core.harness.benchmark_harness import (  # noqa: E402
     BaseBenchmark,
@@ -64,11 +66,11 @@ class BaselineDisaggregatedBenchmark(VerificationPayloadMixin, BaseBenchmark):
             self.world_size = dist.get_world_size()
         
         # One model processes both phases sequentially on the selected GPU.
-        self.model = nn.Sequential(
-            nn.Linear(256, 512),
-            nn.ReLU(inplace=True),
-            nn.Linear(512, 256),
-        )
+        self.model = nn.Sequential(OrderedDict([
+            ("fc1", nn.Linear(256, 512)),
+            ("relu", nn.ReLU(inplace=True)),
+            ("fc2", nn.Linear(512, 256)),
+        ]))
         self.model = self.model.to(self.device).eval()
         
         if self.is_distributed:
@@ -80,7 +82,7 @@ class BaselineDisaggregatedBenchmark(VerificationPayloadMixin, BaseBenchmark):
         # Simulate prefill (long context) and decode (single token) inputs
         self.prefill_input = torch.randn(self.batch_size, self.prefill_len, self.hidden_dim, device=self.device)
         self.decode_input = torch.randn(self.batch_size, 1, self.hidden_dim, device=self.device)
-        torch.cuda.synchronize(self.device)
+        self._synchronize()
     
     def benchmark_fn(self) -> None:
         """Benchmark: Monolithic inference."""
@@ -105,10 +107,18 @@ class BaselineDisaggregatedBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 self.output = decode_output
                 
     def capture_verification_payload(self) -> None:
-        if self.prefill_input is None or self.decode_input is None or self.prefill_output is None or self.output is None:
+        if (
+            self.model is None or self.prefill_input is None or self.decode_input is None
+            or self.prefill_output is None or self.output is None
+        ):
             raise RuntimeError("setup() and benchmark_fn() must be called before capture_verification_payload()")
         self._set_verification_payload(
-            inputs={"prefill": self.prefill_input, "decode": self.decode_input},
+            inputs={
+                "prefill": self.prefill_input,
+                "decode": self.decode_input,
+                **disaggregated_phase_parameters(self.model, phase="prefill"),
+                **disaggregated_phase_parameters(self.model, phase="decode"),
+            },
             output=torch.cat((self.prefill_output, self.output), dim=1).to(dtype=torch.float32),
             batch_size=int(self.batch_size),
             parameter_count=self._payload_parameter_count,

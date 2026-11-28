@@ -1,4 +1,4 @@
-"""optimized_disaggregated.py - Optimized disaggregated inference (single GPU)."""
+"""Reusable prefill and decode replicas with fixed CUDA graph replay on one GPU."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import copy
 
 from typing import Optional
 
-from ch04.reduction_common import ReusableReductionMlp
+from ch04.reduction_common import ReusableReductionMlp, disaggregated_phase_parameters
 from core.common.device_utils import resolve_local_rank
 from core.harness.benchmark_harness import (
     BaseBenchmark,
@@ -21,9 +21,15 @@ from core.harness.benchmark_harness import (
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 
 class OptimizedDisaggregatedBenchmark(VerificationPayloadMixin, BaseBenchmark):
-    """Replay separate phase models on one GPU, with optional torchrun participation."""
+    """Reuse each phase's buffers and replay both fixed shapes through the harness CUDA graph."""
 
     multi_gpu_required = False
+    story_metadata = {
+        "comparison_reason": (
+            "The single-GPU candidate uses reusable prefill and decode replicas "
+            "and defaults to fixed-shape CUDA graph replay"
+        ),
+    }
     
     def __init__(self):
         super().__init__()
@@ -68,7 +74,7 @@ class OptimizedDisaggregatedBenchmark(VerificationPayloadMixin, BaseBenchmark):
         # Actual placement on different ranks is covered by the distributed labs.
         base_model = ReusableReductionMlp(self.hidden_dim, self.hidden_dim * 2).to(self.device).eval()
         self.prefill_model = base_model
-        # Decode model uses identical weights; disaggregation changes placement/scheduling, not math.
+        # The decode replica has the same weights and its own reusable buffers.
         self.decode_model = copy.deepcopy(base_model)
         model_param_count = sum(p.numel() for p in base_model.parameters())
         self._payload_parameter_count = model_param_count
@@ -112,10 +118,18 @@ class OptimizedDisaggregatedBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 self.output = decode_output
 
     def capture_verification_payload(self) -> None:
-        if self.prefill_input is None or self.decode_input is None or self.prefill_output is None or self.output is None:
+        if (
+            self.prefill_model is None or self.decode_model is None or self.prefill_input is None
+            or self.decode_input is None or self.prefill_output is None or self.output is None
+        ):
             raise RuntimeError("setup() and benchmark_fn() must be called before capture_verification_payload()")
         self._set_verification_payload(
-            inputs={"prefill": self.prefill_input, "decode": self.decode_input},
+            inputs={
+                "prefill": self.prefill_input,
+                "decode": self.decode_input,
+                **disaggregated_phase_parameters(self.prefill_model, phase="prefill"),
+                **disaggregated_phase_parameters(self.decode_model, phase="decode"),
+            },
             output=torch.cat((self.prefill_output, self.output), dim=1).to(dtype=torch.float32),
             batch_size=int(self.batch_size),
             parameter_count=self._payload_parameter_count,

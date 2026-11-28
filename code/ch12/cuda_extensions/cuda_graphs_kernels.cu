@@ -44,6 +44,14 @@ static GraphCache g_graph_cache;
                     cudaGetErrorString(_status));                              \
     } while (0)
 
+constexpr int kMaxGraphIterations = 1 << 24;
+constexpr float kPendingCScale = 0x1p-25f;
+static_assert(kMaxGraphIterations * kPendingCScale == 0.5f);
+
+// Element 0 advances through disjoint ranges. A stores the negative count,
+// B scales it into (0, 0.5], and C restores the positive integer count.
+// A starts each new iteration only after C completed the previous one.
+// Zero marks a broken sequence until the next invocation starts.
 __global__ void kernel_a_kernel(
     const float* input,
     float* data,
@@ -53,8 +61,8 @@ __global__ void kernel_a_kernel(
   int idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= n) return;
   if (idx == 0) {
-    // Preserve an exact count of the iteration launches that reached the output.
-    data[0] = iteration == 0 ? 1.0f : data[0] + 1.0f;
+    const bool previous_completed = iteration == 0 || data[0] == static_cast<float>(iteration);
+    data[0] = previous_completed ? -static_cast<float>(iteration + 1) : 0.0f;
     return;
   }
   data[idx] = input[idx] * 1.1f + 0.1f;
@@ -62,12 +70,26 @@ __global__ void kernel_a_kernel(
 
 __global__ void kernel_b_kernel(float* data, int n) {
   int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx > 0 && idx < n) data[idx] = sqrtf(data[idx] * data[idx] + 1.0f);
+  if (idx >= n) return;
+  if (idx == 0) {
+    const float started = -data[0];
+    data[0] = started >= 1.0f && started <= kMaxGraphIterations
+        ? started * kPendingCScale : 0.0f;
+    return;
+  }
+  data[idx] = sqrtf(data[idx] * data[idx] + 1.0f);
 }
 
 __global__ void kernel_c_kernel(float* data, int n) {
   int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx > 0 && idx < n) data[idx] = sinf(data[idx] * 0.1f);
+  if (idx >= n) return;
+  if (idx == 0) {
+    const float pending = data[0];
+    data[0] = pending >= kPendingCScale && pending <= 0.5f
+        ? pending / kPendingCScale : 0.0f;
+    return;
+  }
+  data[idx] = sinf(data[idx] * 0.1f);
 }
 
 static void validate_buffers(const torch::Tensor& input, const torch::Tensor& data) {
@@ -80,7 +102,7 @@ static void validate_buffers(const torch::Tensor& input, const torch::Tensor& da
 
 void separate_kernel_launches(torch::Tensor input, torch::Tensor data, int iterations) {
     validate_buffers(input, data);
-    TORCH_CHECK(iterations > 0 && iterations <= (1 << 24), "iterations must fit exactly in float32");
+    TORCH_CHECK(iterations > 0 && iterations <= kMaxGraphIterations, "iterations must fit exactly in float32");
     const c10::cuda::CUDAGuard guard(data.device());
     
     int n = data.size(0);
@@ -104,7 +126,7 @@ void separate_kernel_launches(torch::Tensor input, torch::Tensor data, int itera
 
 void graph_replay(torch::Tensor input, torch::Tensor data, int iterations) {
     validate_buffers(input, data);
-    TORCH_CHECK(iterations > 0 && iterations <= (1 << 24), "iterations must fit exactly in float32");
+    TORCH_CHECK(iterations > 0 && iterations <= kMaxGraphIterations, "iterations must fit exactly in float32");
     const c10::cuda::CUDAGuard guard(data.device());
     const int device_id = data.get_device();
     const auto current_stream = at::cuda::getCurrentCUDAStream(device_id);

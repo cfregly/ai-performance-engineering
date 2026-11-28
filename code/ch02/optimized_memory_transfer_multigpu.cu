@@ -164,6 +164,8 @@ int main(int argc, char **argv) {
     NVTX_RANGE("transfer_sync");
     CUDA_CHECK(cudaMemcpyPeer(d_dst, dst_device, d_src, src_device, bytes));
   }
+  // The destination is current. cudaMemcpyPeer orders the copy on both devices,
+  // so a destination synchronization completes the copy before the host stops timing.
   CUDA_CHECK(cudaDeviceSynchronize());
   const auto end = std::chrono::high_resolution_clock::now();
 

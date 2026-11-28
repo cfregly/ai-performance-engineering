@@ -1,4 +1,4 @@
-"""optimized_performance_fusion.py - Batch fusion optimization in FP32 (no precision change)."""
+"""Fuse training microbatches while keeping FP32 precision."""
 
 from __future__ import annotations
 
@@ -37,8 +37,6 @@ from ch01.workload_config import WORKLOAD
 class OptimizedPerformanceFusionBenchmark(TrainingVerificationMixin, VerificationPayloadMixin, BaseBenchmark):
     """Batch fusion-only optimization: fuse microbatches while keeping FP32 math."""
 
-    signature_equivalence_group = "ch01_performance_precision"
-    signature_equivalence_ignore_fields = ("precision_flags",)
 
     def __init__(self):
         super().__init__()

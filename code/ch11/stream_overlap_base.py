@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from functools import partial
 from typing import List, Optional
 
@@ -13,6 +14,34 @@ from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig
 from core.profiling.nvtx_helper import canonicalize_nvtx_name
 
 resolve_device = partial(require_cuda_device, "CUDA required for ch11")
+
+
+def _poison_measured_destinations(
+    destinations: Iterable[torch.Tensor],
+) -> None:
+    """Clear reused destinations before a measured stream iteration."""
+    tensors = tuple(destinations)
+    cuda_devices = {tensor.device for tensor in tensors if tensor.is_cuda}
+    for device in cuda_devices:
+        torch.cuda.synchronize(device)
+    with torch.no_grad():
+        for tensor in tensors:
+            tensor.fill_(float("nan"))
+    for device in cuda_devices:
+        torch.cuda.synchronize(device)
+
+
+def _require_complete_measured_delivery(
+    destinations: Iterable[torch.Tensor],
+    *,
+    workload: str,
+) -> None:
+    """Reject a measured iteration that left any destination poisoned."""
+    for destination in destinations:
+        if not bool(torch.isfinite(destination).all()):
+            raise RuntimeError(
+                f"Timed {workload} left unwritten destination values"
+            )
 
 
 class StridedStreamBaseline(VerificationPayloadMixin, BaseBenchmark):
@@ -57,6 +86,17 @@ class StridedStreamBaseline(VerificationPayloadMixin, BaseBenchmark):
         self.chunk_triplets = list(zip(self.host_in_chunks, self.host_out_chunks, self.device_chunks, strict=True))
         torch.cuda.synchronize()
 
+    def prepare_timed_iteration(self) -> None:
+        if (
+            self.host_output is None
+            or self._verify_output_buffer is None
+            or self.device_chunks is None
+        ):
+            raise RuntimeError("setup() must initialize stream delivery buffers")
+        _poison_measured_destinations(
+            (self.host_output, self._verify_output_buffer, *self.device_chunks)
+        )
+
     def benchmark_fn(self) -> None:
         with self._nvtx_range(self.label):
             assert self.host_in_chunks is not None
@@ -86,7 +126,15 @@ class StridedStreamBaseline(VerificationPayloadMixin, BaseBenchmark):
         assert self.host_input is not None
         assert self.host_output is not None
         assert self._verify_output_buffer is not None
+        _require_complete_measured_delivery(
+            (self.host_output,),
+            workload="Chapter 11 stream workload",
+        )
         self._verify_output_buffer.copy_(self.host_output)
+        _require_complete_measured_delivery(
+            (self._verify_output_buffer,),
+            workload="Chapter 11 stream capture",
+        )
         self._set_verification_payload(
             inputs={"host_input": self.host_input},
             output=self._verify_output_buffer,
@@ -217,6 +265,17 @@ class ConcurrentStreamOptimized(VerificationPayloadMixin, BaseBenchmark):
         ]
         torch.cuda.synchronize()
 
+    def prepare_timed_iteration(self) -> None:
+        if (
+            self.host_output is None
+            or self._verify_output_buffer is None
+            or self.device_chunks is None
+        ):
+            raise RuntimeError("setup() must initialize stream delivery buffers")
+        _poison_measured_destinations(
+            (self.host_output, self._verify_output_buffer, *self.device_chunks)
+        )
+
     def benchmark_fn(self) -> None:
         with self._nvtx_range(self.label):
             assert self.streams is not None
@@ -257,7 +316,15 @@ class ConcurrentStreamOptimized(VerificationPayloadMixin, BaseBenchmark):
         # event timing includes the complete workload. Synchronize that same
         # boundary before the CPU reads pinned D2H output for verification.
         torch.cuda.current_stream(self.device).synchronize()
+        _require_complete_measured_delivery(
+            (self.host_output,),
+            workload="Chapter 11 stream workload",
+        )
         self._verify_output_buffer.copy_(self.host_output)
+        _require_complete_measured_delivery(
+            (self._verify_output_buffer,),
+            workload="Chapter 11 stream capture",
+        )
         self._set_verification_payload(
             inputs={"host_input": self.host_input},
             output=self._verify_output_buffer,
