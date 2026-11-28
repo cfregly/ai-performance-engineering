@@ -13,7 +13,6 @@ Key Features:
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import os
@@ -56,6 +55,7 @@ from core.benchmark.verification import (
     get_signature_equivalence_spec,
     get_output_tolerance,
     get_output_tolerances,
+    hash_verification_inputs,
     is_verification_enabled,
     get_tolerance_for_dtype,
     normalize_output_tolerances,
@@ -67,6 +67,7 @@ from core.benchmark.verification import (
     signature_cache_key,
     signature_workload_dict,
     set_deterministic_seeds,
+    tensor_sha256 as _hash_tensor,
     verification_input_seed,
 )
 from core.benchmark.quarantine import (
@@ -113,11 +114,6 @@ def _detect_git_cache_salt() -> str:
     return "nogit"
 
 
-def _hash_tensor(tensor: torch.Tensor) -> str:
-    cpu_bytes = tensor.detach().cpu().contiguous().reshape(-1).view(torch.uint8)
-    return hashlib.sha256(memoryview(cpu_bytes.numpy())).hexdigest()
-
-
 def _checksum_output_tensors(outputs: Mapping[str, torch.Tensor]) -> str:
     """Hash the raw bytes of each named output in a stable order."""
     return "-".join(_hash_tensor(outputs[name])[:16] for name in sorted(outputs))
@@ -139,6 +135,7 @@ class GoldenOutput:
     seed: int
     tolerance: Optional["ToleranceSpec"] = None
     output_tolerances: Optional[OutputToleranceMap] = None
+    input_hashes: Optional[Dict[str, str]] = None
     native_input_hashes: Optional[Dict[str, str]] = None
     native_capture_receipt: Optional[Dict[str, Any]] = None
     
@@ -209,15 +206,13 @@ class GoldenOutputCache:
                         f"Golden output cache entry '{name}' must be a torch.Tensor, got {type(value)}"
                     )
                 outputs[name] = value
-            native_input_hashes = data.get("native_input_hashes")
-            if native_input_hashes is not None and (
-                not isinstance(native_input_hashes, dict)
-                or not all(
-                    isinstance(name, str) and isinstance(digest, str)
-                    for name, digest in native_input_hashes.items()
-                )
-            ):
-                raise TypeError("Golden output cache native_input_hashes must be a string dictionary")
+            for field_name in ("input_hashes", "native_input_hashes"):
+                hashes = data.get(field_name)
+                if hashes is not None and (
+                    not isinstance(hashes, dict)
+                    or not all(isinstance(name, str) and isinstance(digest, str) for name, digest in hashes.items())
+                ):
+                    raise TypeError(f"Golden output cache {field_name} must be a string dictionary")
             native_capture_receipt = data.get("native_capture_receipt")
             if native_capture_receipt is not None and not isinstance(native_capture_receipt, dict):
                 raise TypeError("Golden output cache native_capture_receipt must be a dictionary")
@@ -234,7 +229,8 @@ class GoldenOutputCache:
                     data.get("output_tolerances"),
                     source="golden output cache output_tolerances",
                 ),
-                native_input_hashes=native_input_hashes,
+                input_hashes=data.get("input_hashes"),
+                native_input_hashes=data.get("native_input_hashes"),
                 native_capture_receipt=native_capture_receipt,
             )
             if golden.signature_hash != signature_hash or golden.checksum != golden.compute_checksum():
@@ -262,6 +258,7 @@ class GoldenOutputCache:
             "cache_salt": self.cache_salt,
             "tolerance": self._dump_tolerance(golden.tolerance),
             "output_tolerances": output_tolerances_to_dict(golden.output_tolerances),
+            "input_hashes": golden.input_hashes,
             "native_input_hashes": golden.native_input_hashes,
             "native_capture_receipt": golden.native_capture_receipt,
         }
@@ -1065,6 +1062,7 @@ class VerifyRunner:
         Dict[str, torch.Tensor],
         InputSignature,
         Optional[_OutputToleranceSnapshot],
+        Optional[Dict[str, str]],
     ]:
         """Run a benchmark with specific seed and extract outputs.
         
@@ -1078,7 +1076,7 @@ class VerifyRunner:
         
         Returns:
             Tuple of (outputs, workload_metrics, seed_info, inputs_used,
-            input_signature, output_tolerance_snapshot)
+            input_signature, output_tolerance_snapshot, input_hashes)
         """
         # A direct verification execution must not consume verification receipts
         # left on an instance by an earlier subprocess harness dispatch.
@@ -1203,8 +1201,11 @@ class VerifyRunner:
             if signature is None:
                 raise RuntimeError("get_input_signature() did not produce a signature during verification run")
 
+            input_hashes = None
             tolerance_snapshot: Optional[_OutputToleranceSnapshot] = None
             if capture_output_tolerance:
+                if not getattr(benchmark, "parameter_signature_only", False):
+                    input_hashes = hash_verification_inputs(inputs_for_validation)
                 # Payload-backed benchmarks may release their verification payload
                 # during teardown. Preserve only normalized tolerance metadata (or
                 # its read error) while the payload is still live.
@@ -1277,6 +1278,7 @@ class VerifyRunner:
                 inputs_for_validation,
                 signature,
                 tolerance_snapshot,
+                input_hashes,
             )
 
         finally:
@@ -1436,7 +1438,7 @@ class VerifyRunner:
         try:
             # Run with different seed
             fresh_seed = config.seed + 1000
-            fresh_outputs, _, _, _, _, _ = self._run_with_seed(benchmark, fresh_seed)
+            fresh_outputs, *_ = self._run_with_seed(benchmark, fresh_seed)
             
             # For deterministic algorithms, outputs should match
             # For non-deterministic, they should differ
@@ -1805,7 +1807,7 @@ class VerifyRunner:
 
         try:
             # Run baseline with deterministic seed
-            outputs, metrics, seed_info, inputs, signature, tolerance_snapshot = self._run_with_seed(
+            outputs, metrics, seed_info, inputs, signature, tolerance_snapshot, input_hashes = self._run_with_seed(
                 baseline,
                 config.seed,
                 capture_output_tolerance=True,
@@ -1821,6 +1823,8 @@ class VerifyRunner:
                     details={"error": str(exc)},
                     timestamp=datetime.now(),
                 )
+            if native_capture_receipt is None and not input_hashes:
+                return VerifyResult.fail("Baseline execution did not capture any logical input values")
             if not getattr(baseline, "parameter_signature_only", False):
                 try:
                     self._validate_inputs_match_signature(signature, inputs)
@@ -1883,6 +1887,7 @@ class VerifyRunner:
                 seed=config.seed,
                 tolerance=baseline_tol,
                 output_tolerances=tolerance_snapshot.output_tolerances,
+                input_hashes=input_hashes,
                 native_input_hashes=native_input_hashes,
                 native_capture_receipt=native_capture_receipt,
             )
@@ -1894,6 +1899,8 @@ class VerifyRunner:
             details: Optional[Dict[str, Any]] = None
             if native_capture_receipt is not None:
                 details = {"native_capture": native_capture_receipt}
+            elif input_hashes is not None:
+                details = {"input_hashes": input_hashes}
             if self._last_evaluation_provenance is not None:
                 details = dict(details or {})
                 details["evaluation_provenance"] = self._last_evaluation_provenance.model_dump(mode="json")
@@ -1953,7 +1960,7 @@ class VerifyRunner:
 
         try:
             # Run optimized with same seed
-            outputs, metrics, seed_info, inputs, signature, tolerance_snapshot = self._run_with_seed(
+            outputs, metrics, seed_info, inputs, signature, tolerance_snapshot, input_hashes = self._run_with_seed(
                 optimized,
                 config.seed,
                 # Per-output policy is benchmark-owned and must still be
@@ -2090,6 +2097,24 @@ class VerifyRunner:
                     },
                     timestamp=datetime.now(),
                 )
+            if native_capture_receipt is None:
+                if not golden.input_hashes or not input_hashes:
+                    return VerifyResult.fail("Both executions must capture their logical input values")
+                if golden.input_hashes != input_hashes:
+                    mismatches = sorted(
+                        name for name in golden.input_hashes.keys() | input_hashes.keys()
+                        if golden.input_hashes.get(name) != input_hashes.get(name)
+                    )
+                    return VerifyResult(
+                        passed=False,
+                        reason=QuarantineReason.SIGNATURE_MISMATCH.value,
+                        signature_hash=sig_hash,
+                        details={
+                            "error": "Captured logical input values differ across arms",
+                            "mismatched_inputs": mismatches,
+                        },
+                        timestamp=datetime.now(),
+                    )
             
             if not outputs:
                 return VerifyResult.fail("Optimized produced no extractable outputs")
@@ -2229,6 +2254,7 @@ class VerifyRunner:
             advisory_warnings = [msg for msg in (fresh_msg, jitter_msg) if msg]
             details: Dict[str, Any] = {
                 "input_checks": {
+                    "input_values_match": True,
                     "fresh_seed_rerun_completed": (
                         native_capture_receipt is None and not config.skip_fresh_input_check and fresh_msg is None
                     ),
@@ -2247,6 +2273,8 @@ class VerifyRunner:
                     "fresh_input_exercised": False,
                     "jitter_exercised": False,
                 }
+            elif input_hashes is not None:
+                details["input_hashes"] = input_hashes
 
             return VerifyResult.success(
                 signature_hash=sig_hash,
@@ -2481,7 +2509,7 @@ class VerifyRunner:
 
         # Step 1: Run local verification
         try:
-            outputs, metrics, seed_info, _, signature, _ = self._run_with_seed(
+            outputs, metrics, seed_info, _, signature, _, _ = self._run_with_seed(
                 benchmark, config.seed
             )
         except Exception as e:

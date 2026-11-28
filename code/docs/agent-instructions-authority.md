@@ -497,8 +497,9 @@ Origin: the 2026-06-11 GB300 sm_103a `tcgen05.wait.st` incident (runbook B69/B70
 - If a chapter’s narrative/book references specific chapter-local code, keep a thin chapter wrapper that calls into `core/` rather than moving everything out of the chapter.
 
 ## Verification Interface (CRITICAL)
-- Preferred path: use `VerificationPayloadMixin` + `_set_verification_payload()` inside `benchmark_fn()` (or equivalent path).
-- If a benchmark cannot use the mixin, it MUST explicitly implement `get_verify_output()/get_input_signature()/get_output_tolerance()` with no auto-inference and no fallbacks.
+- Use `VerificationPayloadMixin` and call `_set_verification_payload()` from `capture_verification_payload()` after timing.
+- If a benchmark cannot use the mixin, implement `get_verify_inputs()`, `get_verify_output()`, `get_input_signature()`, and `get_output_tolerance()` explicitly.
+- Expose the logical input tensors that each arm actually used. When an arm packs, reorders, or reduces the precision of its inputs, expose the source operands used to build that representation. The verifier checks their shapes, dtypes, and values after timing.
 - New benchmarks should copy the compliant template (`templates/benchmark_compliant.py`) and keep verification behavior consistent.
 
 ## Chapter Consistency

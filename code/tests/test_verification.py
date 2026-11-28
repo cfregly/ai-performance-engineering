@@ -820,6 +820,47 @@ class TestVerifyRunner:
         assert result.passed is True
         assert result.signature_hash is not None
 
+    @pytest.mark.parametrize("sign", [1, -1])
+    def test_verify_pair_checks_logical_input_values(self, temp_dirs, sign):
+        class SquaredInput(MockBenchmark):
+            def __init__(self, multiplier, *, transpose_storage=False):
+                super().__init__()
+                self.multiplier = multiplier
+                self.transpose_storage = transpose_storage
+                self.input = None
+
+            def setup(self):
+                self.input = self.multiplier * (torch.rand(32, 256) + 1)
+                if self.transpose_storage:
+                    self.input = self.input.t().contiguous().t()
+
+            def benchmark_fn(self):
+                self.output = self.input.square()
+
+            def get_verify_inputs(self):
+                if self.input is None:
+                    raise RuntimeError("Input not initialized")
+                return {"input": self.input}
+
+        runner = VerifyRunner(
+            cache_dir=temp_dirs["cache"],
+            quarantine_manager=QuarantineManager(temp_dirs["quarantine"]),
+        )
+        baseline = SquaredInput(1)
+        optimized = SquaredInput(sign, transpose_storage=True)
+
+        result = runner.verify_pair(baseline, optimized)
+
+        if sign == -1:
+            assert not result.passed
+            assert result.reason == QuarantineReason.SIGNATURE_MISMATCH.value
+            assert result.details["mismatched_inputs"] == ["input"]
+            assert torch.equal(baseline.output, optimized.output)
+            assert torch.count_nonzero(baseline.input != optimized.input) == baseline.input.numel()
+        else:
+            assert result.passed
+            assert result.details["input_checks"]["input_values_match"] is True
+
     def test_verifies_workload_metadata_registered_during_setup(self, tmp_path):
         from core.harness.benchmark_harness import WorkloadMetadata
 
@@ -1057,16 +1098,15 @@ class TestVerifyRunner:
             result = runner.verify_pair(baseline, optimized)
 
         assert result.passed is True
-        assert result.details == {
-            "input_checks": {
-                "fresh_seed_rerun_completed": False,
-                "jitter_exercised": False,
-            },
-            "warnings": [
-                "Fresh input check warning: deterministic-by-design",
-                "Jitter check skipped due to error: no mutable input tensor",
-            ],
+        assert result.details["input_checks"] == {
+            "input_values_match": True,
+            "fresh_seed_rerun_completed": False,
+            "jitter_exercised": False,
         }
+        assert result.details["warnings"] == [
+            "Fresh input check warning: deterministic-by-design",
+            "Jitter check skipped due to error: no mutable input tensor",
+        ]
 
     def test_timing_config_warns_when_get_config_raises(self):
         class BrokenGetConfigBenchmark:

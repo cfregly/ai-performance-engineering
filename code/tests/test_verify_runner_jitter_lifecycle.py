@@ -176,6 +176,7 @@ def test_verify_pair_runs_real_ch05_jitter_in_a_live_lifecycle(tmp_path: Path) -
     assert result.reason is None
     assert not (result.details or {}).get("warnings")
     assert result.details["input_checks"] == {
+        "input_values_match": True,
         "fresh_seed_rerun_completed": True,
         "jitter_exercised": True,
     }

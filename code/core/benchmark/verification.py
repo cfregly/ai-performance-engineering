@@ -18,7 +18,7 @@ import json
 import math
 import os
 import random
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
@@ -63,6 +63,36 @@ class PrecisionFlags:
 # =============================================================================
 # Input Signature
 # =============================================================================
+
+
+def _tensor_bytes(tensor: torch.Tensor) -> memoryview:
+    logical = tensor.detach().cpu().resolve_conj().resolve_neg().contiguous()
+    return memoryview(logical.reshape(-1).view(torch.uint8).numpy())
+
+
+def tensor_sha256(tensor: torch.Tensor) -> str:
+    """Hash a tensor's raw bytes in logical element order."""
+    return hashlib.sha256(_tensor_bytes(tensor)).hexdigest()
+
+
+def hash_verification_inputs(
+    inputs: torch.Tensor | Mapping[str, torch.Tensor],
+) -> dict[str, str]:
+    """Bind the shape, dtype, and values of each captured logical input."""
+    if isinstance(inputs, torch.Tensor):
+        inputs = {"input": inputs}
+    if not isinstance(inputs, Mapping) or not inputs:
+        raise ValueError("Verification input capture requires one or more named tensors")
+
+    digests = {}
+    for name, tensor in inputs.items():
+        if not isinstance(name, str) or not name or not isinstance(tensor, torch.Tensor):
+            raise TypeError("Verification inputs must have nonempty string names and tensor values")
+        metadata = json.dumps([str(tensor.dtype), list(tensor.shape)])
+        digest = hashlib.sha256((metadata + "\n").encode("ascii"))
+        digest.update(_tensor_bytes(tensor))
+        digests[name] = digest.hexdigest()
+    return digests
 
 
 @dataclass
