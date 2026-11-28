@@ -142,6 +142,22 @@ def test_training_single_capture_routes_only_measured_tensors(
     assert 'inputs={"inputs": self.inputs, "targets": self.targets}' in capture_source
 
 
+def test_training_single_uses_matched_ieee_adamw_with_compile_only() -> None:
+    baseline_setup = inspect.getsource(BaselineTrainingSingleBenchmark.setup)
+    optimized_setup = inspect.getsource(OptimizedTrainingSingleBenchmark.setup)
+    baseline_config = BaselineTrainingSingleBenchmark().get_config()
+    optimized_config = OptimizedTrainingSingleBenchmark().get_config()
+
+    assert baseline_config.backend_policy == "fp32_strict"
+    assert optimized_config.backend_policy == "fp32_strict"
+    assert "torch.compile" not in baseline_setup
+    assert 'torch.compile(base_model, mode="reduce-overhead")' in optimized_setup
+    assert "torch.optim.AdamW(self.model.parameters(), lr=0.01)" in baseline_setup
+    assert "torch.optim.AdamW(self.model.parameters(), lr=0.01)" in optimized_setup
+    assert "fused=True" not in optimized_setup
+    assert "allow_tf32" not in optimized_setup
+
+
 class _CompiledLikeWrapper(nn.Module):
     def __init__(self, original_model: nn.Module) -> None:
         super().__init__()

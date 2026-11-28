@@ -38,7 +38,7 @@ class BaselineTrainingSingleBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.criterion: Optional[nn.Module] = None
         self.output: Optional[torch.Tensor] = None
         self.loss: Optional[torch.Tensor] = None
-        # Heavier batch/hidden to highlight benefits of TF32 + fused AdamW in the optimized path.
+        # Heavier batch/hidden makes the compiled comparison representative.
         self.batch_size = 32
         self.hidden_dim = 8192
         self.train_steps = 6
@@ -133,6 +133,7 @@ class BaselineTrainingSingleBenchmark(VerificationPayloadMixin, BaseBenchmark):
             warmup=10,
             enable_memory_tracking=False,
             enable_profiling=False,
+            backend_policy="fp32_strict",
         )
     
     def get_workload_metadata(self):

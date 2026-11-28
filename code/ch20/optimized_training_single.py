@@ -1,8 +1,8 @@
 """optimized_training_single.py - Optimized single-GPU training loop.
 
 Optimizations (Ch20):
-- Enable TF32 matmul where appropriate
-- Prefer fused AdamW when available
+- Compile the same FP32 model used by the eager baseline
+- Keep the same unfused AdamW update semantics
 - Use set_to_none=True for zero_grad
 """
 
@@ -34,7 +34,7 @@ class SimpleModel(nn.Module):
 
 
 class OptimizedTrainingSingleBenchmark(VerificationPayloadMixin, BaseBenchmark):
-    """Optimized single-GPU training loop with TF32-enabled matmul and fused optimizer."""
+    """Compiled single-GPU training loop with matched IEEE FP32 updates."""
     
     def __init__(self):
         super().__init__()
@@ -45,7 +45,6 @@ class OptimizedTrainingSingleBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.criterion: Optional[nn.Module] = None
         self.output: Optional[torch.Tensor] = None
         self.loss: Optional[torch.Tensor] = None
-        self._tf32_state: Optional[tuple[bool, bool]] = None
         self.batch_size = 32
         self.hidden_dim = 8192
         self.train_steps = 6
@@ -58,22 +57,13 @@ class OptimizedTrainingSingleBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._payload_parameter_count = 0
     
     def setup(self) -> None:
-        self._tf32_state = (
-            bool(torch.backends.cuda.matmul.allow_tf32),
-            bool(torch.backends.cudnn.allow_tf32),
-        )
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
-
-        self.model = SimpleModel(hidden_dim=self.hidden_dim).to(self.device).float().train()
+        base_model = SimpleModel(hidden_dim=self.hidden_dim).to(self.device).float().train()
+        self.model = torch.compile(base_model, mode="reduce-overhead")
         self._payload_parameter_count = sum(p.numel() for p in self.model.parameters())
         
         self.inputs = torch.randn(self.batch_size, self.hidden_dim, device=self.device, dtype=torch.float32)
         self.targets = torch.randn(self.batch_size, self.hidden_dim, device=self.device, dtype=torch.float32)
-        try:
-            self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=0.01, fused=True)
-        except TypeError:
-            self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=0.01)
+        self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=0.01)
         self.criterion = nn.MSELoss()
         self.output = None
         self.loss = None
@@ -141,11 +131,6 @@ class OptimizedTrainingSingleBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.criterion = None
         self.output = None
         self.loss = None
-        if self._tf32_state is not None:
-            matmul_tf32, cudnn_tf32 = self._tf32_state
-            torch.backends.cuda.matmul.allow_tf32 = matmul_tf32
-            torch.backends.cudnn.allow_tf32 = cudnn_tf32
-        self._tf32_state = None
         torch.cuda.empty_cache()
     
     def get_config(self) -> BenchmarkConfig:
@@ -156,6 +141,7 @@ class OptimizedTrainingSingleBenchmark(VerificationPayloadMixin, BaseBenchmark):
             warmup=10,
             enable_memory_tracking=False,
             enable_profiling=False,
+            backend_policy="fp32_strict",
         )
     
     def get_workload_metadata(self):
