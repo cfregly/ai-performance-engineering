@@ -10,7 +10,7 @@ from core.engine import get_engine
 
 
 def _write_run(path, timestamp, results):
-    payload = {"timestamp": timestamp, "results": results}
+    payload = {"timestamp": timestamp, "hardware_key": "b200", "validity_profile": "strict", "results": results}
     path.write_text(json.dumps(payload))
 
 
@@ -91,6 +91,7 @@ def test_compare_runs_python_api(tmp_path):
 def _write_measured_run(path: Path, run_id: str, rows: list[dict]) -> None:
     path.write_text(json.dumps({
         "run_id": run_id,
+        "hardware_key": "b200",
         "results": [{"chapter": "ch01", "benchmarks": rows}],
     }), encoding="utf-8")
 
@@ -100,6 +101,7 @@ def _measured_row(name: str, speedup: float, *, status: str = "succeeded", kind:
         "example": name,
         "type": kind,
         "status": status,
+        "validity_profile": "strict",
         "baseline_time_ms": 20.0,
         "best_speedup": speedup,
         "optimizations": [{
@@ -184,3 +186,27 @@ def test_compare_keeps_legacy_name_alias_for_verified_origin_summaries(tmp_path:
     assert "ch01:legacy: 2.00x → 1.25x (Δ -0.75)" in cli.stdout
     assert "Baseline (verified comparison summary, status unrecorded)" in cli.stdout
     assert "Candidate (verified comparison summary)" in cli.stdout
+
+
+def test_compare_matches_each_measured_hardware_and_validity_cohort(tmp_path: Path) -> None:
+    baseline, candidate = tmp_path / "baseline.json", tmp_path / "candidate.json"
+    _write_measured_run(baseline, "baseline", [
+        {**_measured_row("shared", 2.0), "hardware_key": "b200"},
+        {**_measured_row("shared", 8.0), "hardware_key": "2x_b200"},
+        {**_measured_row("profile", 2.0), "validity_profile": "strict"},
+    ])
+    _write_measured_run(candidate, "candidate", [
+        {**_measured_row("shared", 3.0), "hardware_key": "b200"},
+        {**_measured_row("shared", 9.0), "hardware_key": "h100"},
+        {**_measured_row("profile", 9.0), "validity_profile": "portable"},
+    ])
+    result = get_engine().benchmark.compare({"baseline": str(baseline), "candidate": str(candidate)})
+
+    (improvement,) = result["improvements"]
+    assert improvement["key"] == "ch01:shared"
+    assert (improvement["hardware_key"], improvement["validity_profile"]) == ("b200", "strict")
+    assert (improvement["baseline_speedup"], improvement["candidate_speedup"]) == (2.0, 3.0)
+    assert result["regressions"] == []
+    assert result["overlap"] == {
+        "common": 1, "comparable": 1, "added": 2, "removed": 2, "baseline_total": 3, "candidate_total": 3,
+    }

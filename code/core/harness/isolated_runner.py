@@ -59,6 +59,19 @@ def _emit_runner_warning(message: str, **details: Any) -> None:
             pass
 
 
+def _emit_progress_phase(progress_fd: Optional[int], stage: str) -> None:
+    """Publish a delivery-stage transition to the parent supervisor."""
+    if progress_fd is None:
+        return
+    event = {
+        "stage": stage,
+        "status": "running",
+        "started_monotonic": time.monotonic(),
+    }
+    payload = json.dumps(event, separators=(",", ":")) + "\n"
+    os.write(progress_fd, payload.encode("utf-8"))
+
+
 def _apply_owner_markers_from_argv(argv: List[str]) -> None:
     """Mirror owner markers from argv into the process environment.
 
@@ -239,7 +252,18 @@ def run_benchmark(input_data: Dict[str, Any]) -> Dict[str, Any]:
     import importlib.util
     from core.benchmark.wrapper_utils import attach_benchmark_metadata
     from core.harness.verify_output_codec import serialize_verify_tensor, snapshot_verify_output
-    
+
+    progress_fd_raw = input_data.get("progress_fd")
+    delivery_progress_fd = int(progress_fd_raw) if progress_fd_raw is not None else None
+    serialization_started = False
+
+    def _start_serialization() -> None:
+        nonlocal serialization_started
+        if serialization_started:
+            return
+        _emit_progress_phase(delivery_progress_fd, "serialization")
+        serialization_started = True
+
     def _execute() -> Dict[str, Any]:
         """Execute a single benchmark inside an isolated subprocess.
 
@@ -326,13 +350,17 @@ def run_benchmark(input_data: Dict[str, Any]) -> Dict[str, Any]:
             import torch  # local import after benchmark module load
 
             config = BenchmarkConfig(**config_dict)
-            if (
-                "warmup_timeout_seconds" in config_dict
-                and config_dict["warmup_timeout_seconds"] is None
+            for nullable_stage_budget in (
+                "warmup_timeout_seconds",
+                "profiling_timeout_seconds",
             ):
-                # BenchmarkConfig supplies a finite default for an omitted warmup
-                # limit. Preserve an explicitly transported unbounded setting.
-                config.warmup_timeout_seconds = None
+                if (
+                    nullable_stage_budget in config_dict
+                    and config_dict[nullable_stage_budget] is None
+                ):
+                    # BenchmarkConfig supplies finite defaults for omitted stage
+                    # limits. Preserve explicitly transported unbounded settings.
+                    setattr(config, nullable_stage_budget, None)
             if device_str is not None:
                 # The parent transports the device separately from config_dict.
                 # Preserve explicit CPU timing even on a CUDA-capable host.
@@ -420,6 +448,7 @@ def run_benchmark(input_data: Dict[str, Any]) -> Dict[str, Any]:
 
             # Run through the real harness (includes all protections)
             bench_result = harness.benchmark(benchmark, name=benchmark_name)
+            _start_serialization()
             bench_result.runtime_env.update(get_triton_runtime_env_overrides())
 
             # If the benchmark already failed, propagate its errors without
@@ -519,6 +548,7 @@ def run_benchmark(input_data: Dict[str, Any]) -> Dict[str, Any]:
     stdout_buffer = io.StringIO()
     with redirect_stdout(stdout_buffer):
         result = _execute()
+    _start_serialization()
     captured = stdout_buffer.getvalue().strip()
     if captured:
         try:
@@ -637,9 +667,14 @@ def main() -> None:
         
         # Run benchmark
         result = run_benchmark(input_data)
-        
-        # Write result JSON to stdout
-        print(json.dumps(result), flush=True)
+
+        # Keep serialization and the final stdout delivery under the active
+        # lifecycle budget until this worker actually exits.
+        serialized_result = json.dumps(result)
+        progress_fd_raw = input_data.get("progress_fd")
+        progress_fd = int(progress_fd_raw) if progress_fd_raw is not None else None
+        _emit_progress_phase(progress_fd, "client_exit")
+        print(serialized_result, flush=True)
         if result.get("timeout_stage") is not None:
             # The timed-out executor may still have a running thread. The parent
             # reaps this process group after the worker publishes its result.

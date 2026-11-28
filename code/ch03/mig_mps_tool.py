@@ -4,13 +4,16 @@
 from __future__ import annotations
 
 import argparse
-from pathlib import Path
 from typing import List
+
+from core.profiling.gpu_telemetry import normalize_gpu_uuid
+from core.utils.power_sampling import resolve_cuda_nvml_handle
 
 try:
     import pynvml  # type: ignore
-except ImportError as exc:  # pragma: no cover - required dependency
-    raise RuntimeError("mig_mps_tool requires pynvml (nvidia-ml-py)") from exc
+except ImportError:  # pragma: no cover - required when reporting
+    pynvml = None  # type: ignore
+
 
 def _get_mps_processes(handle) -> List[object]:
     for name in (
@@ -28,25 +31,34 @@ def main() -> None:
     parser.add_argument("--device", type=int, default=0, help="CUDA device index.")
     args = parser.parse_args()
 
+    if pynvml is None:
+        raise RuntimeError("mig_mps_tool requires pynvml (nvidia-ml-py)")
     pynvml.nvmlInit()
     try:
-        handle = pynvml.nvmlDeviceGetHandleByIndex(args.device)
+        handle = resolve_cuda_nvml_handle(pynvml, args.device)
         name = pynvml.nvmlDeviceGetName(handle)
-        mig_mode, mig_mode_pending = pynvml.nvmlDeviceGetMigMode(handle)
+        device_uuid = normalize_gpu_uuid(pynvml.nvmlDeviceGetUUID(handle))
+        is_mig_instance = device_uuid is not None and device_uuid.startswith("MIG-")
+        parent = handle
+        if is_mig_instance:
+            parent = pynvml.nvmlDeviceGetDeviceHandleFromMigDeviceHandle(handle)
+        mig_mode, mig_mode_pending = pynvml.nvmlDeviceGetMigMode(parent)
 
         print("MIG/MPS report")
         print(f"  Device: {args.device} ({name})")
+        if is_mig_instance:
+            print(f"  MIG instance: {device_uuid} (mode and inventory are for its parent GPU)")
         print(f"  MIG mode: {mig_mode} (pending: {mig_mode_pending})")
 
         if mig_mode:
             try:
-                count = pynvml.nvmlDeviceGetMaxMigDeviceCount(handle)
+                count = pynvml.nvmlDeviceGetMaxMigDeviceCount(parent)
             except Exception:
                 count = 0
             mig_devices = []
             for idx in range(count):
                 try:
-                    mig_handle = pynvml.nvmlDeviceGetMigDeviceHandleByIndex(handle, idx)
+                    mig_handle = pynvml.nvmlDeviceGetMigDeviceHandleByIndex(parent, idx)
                 except Exception:
                     continue
                 try:

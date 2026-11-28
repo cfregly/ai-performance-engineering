@@ -47,6 +47,11 @@ def _csv_time(value: Any) -> str:
     return f"{value:.4f}" if value is not None else ""
 
 
+def _csv_cohort(row: Dict[str, Any]) -> str:
+    fields = [str(row.get(key) or "").replace('"', '""') for key in ("hardware_key", "validity_profile")]
+    return f'"{fields[0]}","{fields[1]}"'
+
+
 def newer_benchmark_result_label(row: Dict[str, Any]) -> str:
     """Describe a more recent unqualified outcome beside a historical measurement."""
     newer = row.get("newer_diagnostic")
@@ -62,6 +67,8 @@ def benchmark_export_rows(data: Dict[str, Any]) -> List[Tuple[str, Dict[str, Any
     current = []
     historical = []
     for row in data.get("benchmarks", []):
+        if row.get("status") == "unattributed" or row.get("evidence_scope") == "unattributed_history":
+            continue
         if row.get("newer_diagnostic"):
             historical.append(("historical", row))
         else:
@@ -74,7 +81,7 @@ def export_benchmarks_csv(data: Dict[str, Any]) -> str:
     """Export benchmark results to CSV format."""
     lines = [
         "Benchmark,Baseline Time (ms),Optimized Time (ms),Speedup,Chapter/Lab,Status,"
-        "Pair Role,Chapter Alignment,Story Note,Newer Result,Evidence Scope"
+        "Pair Role,Chapter Alignment,Story Note,Newer Result,Evidence Scope,Hardware Key,Validity Profile"
     ]
 
     for scope, b in benchmark_export_rows(data):
@@ -94,7 +101,7 @@ def export_benchmarks_csv(data: Dict[str, Any]) -> str:
 
         lines.append(
             f'"{name}",{baseline},{optimized},{speedup:.2f},"{chapter}","{status}",'
-            f'"{pair_role}","{chapter_alignment}","{story_note}","{newer}","{scope}"'
+            f'"{pair_role}","{chapter_alignment}","{story_note}","{newer}","{scope}",{_csv_cohort(b)}'
         )
 
     return "\n".join(lines)
@@ -105,7 +112,8 @@ def export_detailed_csv(data: Dict[str, Any]) -> str:
     lines = [
         "Benchmark,Chapter,Baseline Time (ms),Optimized Time (ms),Speedup,"
         "Baseline Memory (MB),Optimized Memory (MB),Memory Reduction (%),"
-        "Techniques Applied,LLM Patches,Patch Success Rate,Pair Role,Chapter Alignment,Story Note,Newer Result,Evidence Scope"
+        "Techniques Applied,LLM Patches,Patch Success Rate,Pair Role,Chapter Alignment,Story Note,"
+        "Newer Result,Evidence Scope,Hardware Key,Validity Profile"
     ]
 
     for scope, b in benchmark_export_rows(data):
@@ -132,7 +140,7 @@ def export_detailed_csv(data: Dict[str, Any]) -> str:
             f'"{name}","{chapter}",{baseline},{optimized},{speedup:.2f},'
             f"{baseline_mem:.2f},{optimized_mem:.2f},{mem_reduction:.1f},"
             f'"{techniques_str}",{llm_patches},{patch_success:.0f},"{pair_role}","{chapter_alignment}",'
-            f'"{story_note}","{newer}","{scope}"'
+            f'"{story_note}","{newer}","{scope}",{_csv_cohort(b)}'
         )
 
     return "\n".join(lines)

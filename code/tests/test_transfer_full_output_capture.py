@@ -145,6 +145,35 @@ def test_ch04_in_process_comparison_retains_measured_signature_after_teardown() 
     assert comparison["verification"]["passed"]
 
 
+@pytest.mark.parametrize(
+    ("fault", "expected_error"),
+    [("omit", "Timed transfer left unwritten values"), ("wrong_source", "Timed transfer destination differs")],
+)
+def test_ch04_early_measured_transfer_fault_cannot_be_overwritten(fault, expected_error) -> None:
+    class FaultyTransfer(_CpuTransferBenchmark):
+        def __init__(self):
+            super().__init__()
+            self.sample = 0
+
+        def prepare_timed_iteration(self):
+            super().prepare_timed_iteration()
+            self.sample += 1
+
+        def benchmark_fn(self):
+            if self.sample == 1 and fault == "omit":
+                return
+            super().benchmark_fn()
+            if self.sample == 1 and fault == "wrong_source":
+                self.destination[-1].add_(1)
+
+    benchmark = FaultyTransfer()
+    run = _harness().benchmark_with_manifest(benchmark, capture_input_hashes=True)
+
+    assert benchmark.sample == 1
+    assert run.result.timing.iterations == 0
+    assert any(expected_error in error for error in run.result.errors)
+
+
 def test_ch04_gate_rejects_a_destination_left_over_from_setup(tmp_path) -> None:
     class UnwrittenTransfer(_CpuTransferBenchmark):
         def setup(self) -> None:

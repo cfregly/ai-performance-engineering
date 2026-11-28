@@ -12,16 +12,19 @@ from ch14.baseline_model_compile_reduced_precision import (
 from ch14.optimized_model_compile_reduced_precision import (
     OptimizedModelCompileReducedPrecisionBenchmark,
 )
-from core.benchmark.expectations import ExpectationEntry, RunProvenance
+from core.benchmark.expectations import ExpectationEntry, ExpectationsStore, RunProvenance
+from core.analysis.performance_analyzer import measured_optimizations
 from core.analysis.refresh_expectations_from_run import _expectation_example_key as refresh_expectation_example_key
 from core.benchmark.bench_commands import _expectation_example_key as bench_command_expectation_example_key
 from core.harness.run_benchmarks import (
+    _expectation_cohort,
     _format_failed_no_speedup,
     _resolve_local_contract_from_expectation,
     _should_fail_no_speedup,
     build_expectation_metadata,
     expectation_example_key,
 )
+from tests.comparison_fixtures import comparison_receipts
 from labs.fullstack_cluster.optimized_cluster_gemm_tcgen05_cta2 import (
     get_benchmark as get_fullstack_cluster_gemm_tcgen05_cta2_benchmark,
 )
@@ -176,6 +179,51 @@ def test_small_effect_b200_examples_keep_explicit_local_speed_floors() -> None:
     assert launch_bounds.best_speedup > launch_bounds.minimum_required_speedup
     assert launch_bounds_cuda.minimum_required_speedup == 1.005
     assert launch_bounds_cuda.best_speedup > launch_bounds_cuda.minimum_required_speedup
+
+
+def test_expectation_policy_uses_the_admitted_measured_gpu_cohort() -> None:
+    ch06 = REPO_ROOT / "ch06"
+    devices = [
+        {
+            "ordinal": ordinal,
+            "uuid": f"GPU-00000000-0000-0000-0000-{ordinal + 1:012x}",
+            "model": "NVIDIA B200",
+        }
+        for ordinal in range(2)
+    ]
+    admitted = {
+        **comparison_receipts(),
+        "status": "succeeded",
+        "time_ms": 5.0,
+        "speedup": 2.0,
+        "hardware_key": "b200",
+    }
+    rejected = {
+        **admitted,
+        "status": "failed_verification",
+        "hardware_key": "4x_b200",
+        "transfer_cuda_devices": [],
+    }
+    result = {
+        "hardware_key": "b200",
+        "baseline_time_ms": 10.0,
+        "optimizations": [admitted, rejected],
+    }
+
+    key, error = _expectation_cohort(result, measured_optimizations(result))
+    assert (key, error) == ("b200", None)
+    assert ExpectationsStore(ch06, key).get_entry("launch_bounds").minimum_required_speedup == 1.005
+
+    result["baseline_transfer_cuda_devices"] = devices
+    admitted["transfer_cuda_devices"] = devices
+    key, error = _expectation_cohort(result, measured_optimizations(result))
+    assert (key, error) == ("2x_b200", None)
+    assert ExpectationsStore(ch06, key).get_entry("launch_bounds") is None
+
+    admitted["transfer_cuda_devices"] = [devices[0], {**devices[1], "uuid": devices[0]["uuid"]}]
+    key, error = _expectation_cohort(result, measured_optimizations(result))
+    assert key is None
+    assert "same CUDA device identities" in error
 
 
 def test_model_compile_reduced_precision_b200_withholds_unverified_speed_results() -> None:

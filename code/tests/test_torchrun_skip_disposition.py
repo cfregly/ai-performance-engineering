@@ -1,14 +1,17 @@
 """Only the ranks that actually exit for a capability can skip a torchrun."""
 
+import importlib
 import os
 from pathlib import Path
 import subprocess
 import sys
 
 import pytest
+import torch
 from torch.distributed.elastic.multiprocessing.errors import ChildFailedError, ProcessFailure
 
 from core.benchmark.skip_reason import extract_torchrun_skip_reason, torchrun_skip_record
+from core.harness.benchmark_harness import BenchmarkConfig
 
 
 @pytest.mark.parametrize(
@@ -41,6 +44,23 @@ def test_single_process_skip_requires_its_exit_code():
     stdout = torchrun_skip_record(0, "requires a second device")
     assert extract_torchrun_skip_reason(stdout, "", exit_code=3, used_elastic=False) == "requires a second device"
     assert extract_torchrun_skip_reason(stdout, "", exit_code=1, used_elastic=False) is None
+
+
+@pytest.mark.parametrize(
+    "module_name",
+    [
+        "ch04.baseline_symmetric_memory_perf_multigpu",
+        "ch04.optimized_symmetric_memory_perf_multigpu",
+        "ch04.baseline_gradient_fusion_multigpu",
+        "ch04.optimized_gradient_fusion_multigpu",
+    ],
+)
+def test_chapter4_receipt_uses_the_worker_count_the_launcher_will_use(module_name, monkeypatch):
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    benchmark = importlib.import_module(module_name).get_benchmark()
+
+    with pytest.raises(RuntimeError, match="world_size >= 2"):
+        benchmark.get_torchrun_spec(BenchmarkConfig(nproc_per_node=None))
 
 
 

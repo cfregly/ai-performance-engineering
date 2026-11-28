@@ -166,6 +166,14 @@ def _get_analyzer(data_file: Optional[Path] = None) -> PerformanceAnalyzer:
     return PerformanceAnalyzer(lambda: _load_cli_benchmark_results(data_file))
 
 
+def _analysis_benchmark_label(row: dict) -> str:
+    name = row["name"]
+    hardware_key, validity_profile = row.get("hardware_key"), row.get("validity_profile")
+    if hardware_key and validity_profile:
+        return f"{name} [{hardware_key} / {validity_profile}]"
+    return name
+
+
 def _discover_target_catalog(bench_root: Optional[Path] = None) -> List[Dict[str, Any]]:
     return list(discover_benchmark_target_catalog(bench_root).get("targets", []))
 
@@ -3295,7 +3303,7 @@ if TYPER_AVAILABLE:
                     if e["rank"] == 3
                     else f"#{e['rank']}"
                 )
-                typer.echo(f"  {rank_icon} {e['name']}: {e['primary_metric']}")
+                typer.echo(f"  {rank_icon} {_analysis_benchmark_label(e)}: {e['primary_metric']}")
 
             # Memory leaderboard
             memory = boards.get("memory", {})
@@ -3313,7 +3321,7 @@ if TYPER_AVAILABLE:
                         else f"#{e['rank']}"
                     )
                     typer.echo(
-                        f"  {rank_icon} {e['name']}: {e['primary_metric']} ({e['secondary_metric']})"
+                        f"  {rank_icon} {_analysis_benchmark_label(e)}: {e['primary_metric']} ({e['secondary_metric']})"
                     )
 
         if show_pareto and "pareto" in results:
@@ -3322,10 +3330,10 @@ if TYPER_AVAILABLE:
                 f"\n⭐ PARETO-OPTIMAL BENCHMARKS ({pareto.get('pareto_count', 0)} / {pareto.get('total_count', 0)})"
             )
             typer.echo("-" * 50)
-            typer.echo("  (No other benchmark is better on ALL metrics)")
+            typer.echo("  (No result in the same cohort is at least as good on both metrics and better on one.)")
             for p in pareto.get("pareto_frontier", [])[:top_n]:
                 mem_str = f"-{p['memory_savings']:.0f}% mem" if p["memory_savings"] > 0 else "N/A"
-                typer.echo(f"  ⭐ {p['name']}")
+                typer.echo(f"  ⭐ {_analysis_benchmark_label(p)}")
                 typer.echo(f"      Speed: {p['speedup']:.2f}x | Memory: {mem_str}")
 
         if show_tradeoffs and "tradeoffs" in results:
@@ -3338,14 +3346,14 @@ if TYPER_AVAILABLE:
             if mem_specs:
                 typer.echo("  💾 Memory Efficiency:")
                 for t in mem_specs[:3]:
-                    typer.echo(f"      {t['name']}: {t['benefit']} ({t['cost']})")
+                    typer.echo(f"      {_analysis_benchmark_label(t)}: {t['benefit']} ({t['cost']})")
 
             # Speed specialists
             speed_specs = tradeoffs.get("speed_specialists", [])
             if speed_specs:
                 typer.echo("  🚀 Speed Efficiency (top 3):")
                 for t in speed_specs[:3]:
-                    typer.echo(f"      {t['name']}: {t['benefit']} (eff={t['efficiency_score']})")
+                    typer.echo(f"      {_analysis_benchmark_label(t)}: {t['benefit']} (eff={t['efficiency_score']})")
 
         if show_recommendations and "recommendations" in results:
             recs = results["recommendations"]
@@ -3355,7 +3363,7 @@ if TYPER_AVAILABLE:
                 typer.echo(f"\n  {scenario['icon']} {scenario['name']}")
                 typer.echo(f"     {scenario['description']}")
                 for r in scenario.get("recommendations", [])[:2]:
-                    typer.echo(f"       → {r['name']}: {r['benefit']}")
+                    typer.echo(f"       → {_analysis_benchmark_label(r)}: {r['benefit']}")
 
         if show_chart and "pareto" in results:
             render_ascii_scatter_chart(results["pareto"])
@@ -3367,9 +3375,6 @@ if TYPER_AVAILABLE:
     def render_ascii_scatter_chart(pareto_data: dict, width: int = 60, height: int = 20):
         """Render an ASCII scatter chart of speed vs memory trade-offs."""
         all_points = pareto_data.get("all_points", [])
-        pareto_points = pareto_data.get("pareto_frontier", [])
-        pareto_names = set(p["name"] for p in pareto_points)
-
         if not all_points:
             return
 
@@ -3423,7 +3428,7 @@ if TYPER_AVAILABLE:
             y = height - 1 - y  # Flip y axis
 
             # Mark point
-            if p["name"] in pareto_names:
+            if p.get("is_pareto"):
                 grid[y][x] = "★"  # Pareto optimal
             elif grid[y][x] == " ":
                 grid[y][x] = "·"  # Regular point
@@ -3451,7 +3456,7 @@ if TYPER_AVAILABLE:
         typer.echo(f"                              Speedup (log scale) →")
 
         # Legend
-        typer.echo(f"\n  Legend: ★ = Pareto optimal  · = Regular  ○ = Multiple points")
+        typer.echo("\n  Legend: ★ = Pareto optimal within its cohort  · = Regular  ○ = Multiple points")
 
     @app.command("summary")
     def summary(
@@ -3783,9 +3788,10 @@ if TYPER_AVAILABLE:
         data = _load_cli_benchmark_results(data_file)
         benchmarks = data.get("benchmarks", [])
         diagnostics = data.get("diagnostics", [])
-        rows = data.get("latest_outcomes", benchmarks + diagnostics)
+        rows = data.get("current_outcomes", benchmarks + diagnostics)
+        summary = data.get("summary", {})
 
-        if not rows:
+        if not rows and not diagnostics:
             typer.echo("❌ No benchmark results found. Run `aisp bench run` first.", err=True)
             raise typer.Exit(1)
 
@@ -3799,6 +3805,8 @@ if TYPER_AVAILABLE:
                 normalized = "failed"
             if normalized.startswith("failed_"):
                 return "failed"
+            if normalized.startswith("skipped_"):
+                return "skipped"
             if normalized in {"succeeded", "failed", "skipped"}:
                 return normalized
             return normalized or "unknown"
@@ -3872,6 +3880,8 @@ if TYPER_AVAILABLE:
                 "benchmark": f"{bench['chapter']}:{bench['name']}",
                 "speedup": round(bench["speedup"], 2),
                 "baseline_ms": round(baseline, 1) if baseline is not None else None,
+                "hardware_key": bench.get("hardware_key"),
+                "validity_profile": bench.get("validity_profile"),
             }
             if "newer_diagnostic" in bench:
                 result["newer_diagnostic"] = bench["newer_diagnostic"]
@@ -3887,6 +3897,9 @@ if TYPER_AVAILABLE:
                 "qualified": len(benchmarks),
                 "pass_rate": f"{(passed / total) * 100:.1f}%" if total > 0 else "N/A",
                 "avg_speedup": round(avg_speedup, 2),
+                "aggregate_scope": summary.get("aggregate_scope", "all_attributed_cohorts"),
+                "by_cohort": summary.get("by_cohort", []),
+                "unattributed_history_count": summary.get("unattributed_history_count", 0),
             },
             "regressions": [format_result(b) for b in regressions],
             "improvements": [format_result(b) for b in improvements],
@@ -3977,18 +3990,28 @@ if TYPER_AVAILABLE:
 
         s = result["summary"]
         typer.echo(
-            f"\n📊 Summary: {s['total']} result rows | {s['pass_rate']} pass rate | "
+            f"\n📊 Summary: {s['total']} attributed results | {s['pass_rate']} pass rate | "
             f"{s['failed']} failed, {s['skipped']} skipped, {s['unqualified']} other unqualified"
         )
+        if s["unattributed_history_count"]:
+            typer.echo(f"   History without hardware and validity attribution: {s['unattributed_history_count']}")
         if benchmarks:
-            typer.echo(f"   Average qualified speedup: {s['avg_speedup']:.2f}x")
+            for cohort in s["by_cohort"]:
+                if cohort["qualified"]:
+                    typer.echo(
+                        f"   [{cohort['hardware_key']}, {cohort['validity_profile']}] "
+                        f"{cohort['avg_speedup']:.2f}x average over {cohort['qualified']} qualified results"
+                    )
         else:
             typer.echo("   No qualified speedup comparisons found.")
 
         def print_result(row: dict) -> None:
             baseline = row["baseline_ms"]
             baseline_label = f"{baseline:.1f}ms baseline" if baseline is not None else "baseline unavailable"
-            typer.echo(f"   • {row['benchmark']}: {row['speedup']:.2f}x ({baseline_label})")
+            typer.echo(
+                f"   • {row['benchmark']} [{row['hardware_key']}, {row['validity_profile']}]: "
+                f"{row['speedup']:.2f}x ({baseline_label})"
+            )
             if "newer_diagnostic" in row:
                 diagnostic = row["newer_diagnostic"]
                 typer.echo(f"     Newer run: {diagnostic['status']} ({diagnostic['source_file']})")
@@ -4602,8 +4625,8 @@ if TYPER_AVAILABLE:
             out_path.write_text(json.dumps(data, indent=2))
         elif fmt == "markdown":
             lines = [
-                "| Benchmark | Speedup | Baseline (ms) | Type | Newer Result | Evidence Scope |",
-                "|---|---|---|---|---|---|",
+                "| Benchmark | Speedup | Baseline (ms) | Type | Newer Result | Evidence Scope | Hardware Key | Validity Profile |",
+                "|---|---|---|---|---|---|---|---|",
             ]
             for scope, b in benchmark_export_rows(data):
                 baseline = b.get("baseline_time_ms")
@@ -4611,7 +4634,8 @@ if TYPER_AVAILABLE:
                 newer = newer_benchmark_result_label(b).replace("|", r"\|").replace("\n", " ")
                 lines.append(
                     f"| {b.get('chapter')}:{b.get('name')} | {b.get('speedup', 0):.2f}x | "
-                    f"{baseline_label} | {b.get('type', 'python')} | {newer} | {scope} |"
+                    f"{baseline_label} | {b.get('type', 'python')} | {newer} | {scope} | "
+                    f"{b.get('hardware_key') or ''} | {b.get('validity_profile') or ''} |"
                 )
             out_path.write_text("\n".join(lines))
         elif fmt == "csv":
@@ -4619,7 +4643,10 @@ if TYPER_AVAILABLE:
 
             with out_path.open("w", newline="") as f:
                 writer = csv.writer(f)
-                writer.writerow(["benchmark", "speedup", "baseline_ms", "type", "newer_result", "evidence_scope"])
+                writer.writerow([
+                    "benchmark", "speedup", "baseline_ms", "type", "newer_result", "evidence_scope",
+                    "hardware_key", "validity_profile",
+                ])
                 for scope, b in benchmark_export_rows(data):
                     baseline = b.get("baseline_time_ms")
                     writer.writerow(
@@ -4630,6 +4657,8 @@ if TYPER_AVAILABLE:
                             b.get("type", "python"),
                             newer_benchmark_result_label(b),
                             scope,
+                            b.get("hardware_key"),
+                            b.get("validity_profile"),
                         ]
                     )
         else:
@@ -4665,7 +4694,7 @@ if TYPER_AVAILABLE:
                 label = row["key"] if row["type"] == "python" else f"{row['key']} ({row['type']})"
                 typer.echo(
                     f"  {label}: {row['baseline_speedup']:.2f}x → {row['candidate_speedup']:.2f}x "
-                    f"(Δ {row['delta']:+.2f})"
+                    f"(Δ {row['delta']:+.2f}) [{row['hardware_key']}, {row['validity_profile']}]"
                 )
                 for side in ("baseline", "candidate"):
                     provenance = []
@@ -4686,7 +4715,11 @@ if TYPER_AVAILABLE:
                     detail = f" ({row['error']})" if row["error"] else ""
                     typer.echo(f"  {side} {row['key']} ({row['type']}): {row['status']}{detail}")
 
-        typer.echo("\nℹ️ Use --top to adjust ranked output. The JSON inputs retain all recorded values.")
+        typer.echo(
+            f"\nCompared {comparison['overlap']['comparable']} results "
+            "with matching hardware and validity profiles."
+        )
+        typer.echo("Use --top to adjust ranked output. The JSON inputs retain all recorded values.")
 
     @app.command("tui")
     def tui(
@@ -4771,19 +4804,19 @@ if TYPER_AVAILABLE:
         for name, board in boards.items():
             typer.echo(f"\n{board.get('title', name)}:")
             for e in board.get("entries", [])[:5]:
-                typer.echo(f"  #{e['rank']} {e['name']}: {e['primary_metric']}")
+                typer.echo(f"  #{e['rank']} {_analysis_benchmark_label(e)}: {e['primary_metric']}")
 
     def _print_pareto(data):
         typer.echo(
-            f"\n⭐ Pareto Optimal: {data.get('pareto_count', 0)} / {data.get('total_count', 0)}"
+            f"\n⭐ Pareto Optimal Within Cohort: {data.get('pareto_count', 0)} / {data.get('total_count', 0)}"
         )
         for p in data.get("pareto_frontier", [])[:5]:
-            typer.echo(f"  ⭐ {p['name']}: {p['speedup']:.2f}x, {p['memory_savings']:.0f}% mem")
+            typer.echo(f"  ⭐ {_analysis_benchmark_label(p)}: {p['speedup']:.2f}x, {p['memory_savings']:.0f}% mem")
 
     def _print_whatif(data):
         typer.echo(f"\nMatching: {data.get('matching_count', 0)} benchmarks")
         for r in data.get("recommendations", [])[:5]:
-            typer.echo(f"  • {r['name']}: {r['speedup']:.2f}x")
+            typer.echo(f"  • {_analysis_benchmark_label(r)}: {r['speedup']:.2f}x")
 
     def _print_stacking(data):
         typer.echo("\n✅ Compatible:")
@@ -4793,12 +4826,12 @@ if TYPER_AVAILABLE:
     def _print_power(data):
         typer.echo(f"\nBenchmarks with power data: {data.get('total_benchmarks_with_power', 0)}")
         for e in data.get("efficiency_rankings", [])[:5]:
-            typer.echo(f"  {e['name']}: {e['ops_per_watt']:.4f} ops/W")
+            typer.echo(f"  {_analysis_benchmark_label(e)}: {e['ops_per_watt']:.4f} ops/W")
 
     def _print_cost(data):
         typer.echo(f"\nAssuming ${data.get('hourly_rate', 0):.2f}/hr")
         for c in data.get("cost_rankings", [])[:5]:
-            typer.echo(f"  {c['name']}: {c['savings_pct']:.0f}% savings")
+            typer.echo(f"  {_analysis_benchmark_label(c)}: {c['savings_pct']:.0f}% savings")
 
     def _print_scaling(data):
         for r in data.get("scaling_recommendations", [])[:3]:

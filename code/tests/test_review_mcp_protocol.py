@@ -333,6 +333,8 @@ def test_mcp_exports_legacy_speedup_with_verified_timings(
                         "benchmarks": [
                             {
                                 "example": "legacy_case",
+                                "hardware_key": "b200",
+                                "validity_profile": "strict",
                                 "best_speedup": 1.2,
                                 "baseline_time_ms": 12.0,
                                 **comparison_summary(1.2, 10.0),
@@ -547,6 +549,8 @@ def test_benchmark_comparison_tools_keep_rejected_speedups_out_of_deltas(
         "2026-03-01T00:00:00Z",
         _benchmark_row("qualified_case", 1.2),
         _benchmark_row("rejected_case", 1.2),
+        hardware_key="b200",
+        validity_profile="strict",
     )
     _write_benchmark_run(
         candidate,
@@ -554,6 +558,8 @@ def test_benchmark_comparison_tools_keep_rejected_speedups_out_of_deltas(
         "2026-03-02T00:00:00Z",
         _benchmark_row("qualified_case", 1.5),
         _benchmark_row("rejected_case", 99.0, rejected_status, comparison_verified=comparison_verified),
+        hardware_key="b200",
+        validity_profile="strict",
     )
     arguments = {"baseline": str(baseline), "candidate": str(candidate)}
     direct = _call_registered_tool("benchmark_compare", arguments)

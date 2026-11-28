@@ -1274,23 +1274,27 @@ class _NominalGapObserver:
         normalized_expected_uuid = normalize_gpu_uuid(expected_device_uuid)
         if normalized_expected_uuid is None:
             raise RuntimeError("CUDA device UUID is required for PowerSampler identity")
-        power_sampling.ensure_nvml_initialized()
-        power_handle = power_sampling.pynvml.nvmlDeviceGetHandleByIndex(self.physical_device_index)
-        normalized_power_uuid = normalize_gpu_uuid(
-            power_sampling.pynvml.nvmlDeviceGetUUID(power_handle)
-        )
-        if normalized_power_uuid is None or normalized_power_uuid != normalized_expected_uuid:
-            raise RuntimeError(
-                "PowerSampler NVML device UUID does not match the selected CUDA device UUID"
-            )
-        self.expected_cuda_device_uuid = normalized_expected_uuid
-        self.power_sampler_nvml_device_uuid = normalized_power_uuid
         self.interval_s = interval_s
         self._query_gpu_telemetry = query_gpu_telemetry
         self._power_sampler = power_sampling.PowerSampler(
             [self.physical_device_index],
             interval=interval_s,
+            index_kind="physical",
         )
+        try:
+            power_handle = self._power_sampler.device_handle(self.physical_device_index)
+            normalized_power_uuid = normalize_gpu_uuid(
+                power_sampling.pynvml.nvmlDeviceGetUUID(power_handle)
+            )
+            if normalized_power_uuid != normalized_expected_uuid:
+                raise RuntimeError(
+                    "PowerSampler NVML device UUID does not match the selected CUDA device UUID"
+                )
+        except BaseException:
+            self._power_sampler.close()
+            raise
+        self.expected_cuda_device_uuid = normalized_expected_uuid
+        self.power_sampler_nvml_device_uuid = normalized_power_uuid
         self._stop_event = threading.Event()
         self._ready_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -1344,24 +1348,22 @@ class _NominalGapObserver:
         self._stop_event = threading.Event()
         self._ready_event = threading.Event()
         self._power_sampler.start()
-        self._thread = threading.Thread(target=self._query_loop, daemon=True)
-        self._thread.start()
+        thread = threading.Thread(target=self._query_loop, daemon=True)
+        thread.start()
+        self._thread = thread
         if not self._ready_event.wait(timeout=max(5.0, self.interval_s * 20.0)):
-            self._stop_event.set()
-            self._thread.join()
-            self._thread = None
-            self._power_sampler.stop()
             raise RuntimeError("Timed out waiting for the first telemetry query")
         if self._error is not None:
-            self.stop_without_summary()
             raise RuntimeError("Initial GPU telemetry query failed") from self._error
 
-    def stop_without_summary(self) -> None:
-        self._stop_event.set()
-        if self._thread is not None:
-            self._thread.join()
-            self._thread = None
-        self._power_sampler.stop()
+    def close(self) -> None:
+        try:
+            self._stop_event.set()
+            if self._thread is not None:
+                self._thread.join()
+                self._thread = None
+        finally:
+            self._power_sampler.close()
 
     def stop(
         self,
@@ -1373,12 +1375,15 @@ class _NominalGapObserver:
         minimum_samples: int,
         maximum_gap_s: float,
     ) -> dict[str, Any]:
-        self._stop_event.set()
-        if self._thread is None:
-            raise RuntimeError("Nominal-gap observer was not started")
-        self._thread.join()
-        self._thread = None
-        power_capture = self._power_sampler.stop()
+        try:
+            self._stop_event.set()
+            if self._thread is None:
+                raise RuntimeError("Nominal-gap observer was not started")
+            self._thread.join()
+            self._thread = None
+            power_capture = self._power_sampler.stop()
+        finally:
+            self.close()
         if self._error is not None:
             raise RuntimeError("GPU telemetry sampling failed") from self._error
         power_samples = [
@@ -1529,9 +1534,9 @@ def _measure_nominal_gap_window(
         if observe
         else None
     )
-    if observer is not None:
-        observer.start()
     try:
+        if observer is not None:
+            observer.start()
         settling = _run_fixed_settling_block(
             torch,
             device=device,
@@ -1561,7 +1566,7 @@ def _measure_nominal_gap_window(
         torch.cuda.synchronize(device)
     except BaseException:
         if observer is not None:
-            observer.stop_without_summary()
+            observer.close()
         raise
     window_end_monotonic_s = time.monotonic()
     window_end_epoch_s = time.time()

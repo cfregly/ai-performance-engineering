@@ -5,8 +5,10 @@ import json
 from pathlib import Path
 
 import pytest
+from typer.testing import CliRunner
 
 import mcp.mcp_server as mcp_server
+from core.benchmark.bench_commands import app
 from tests.comparison_fixtures import comparison_receipts
 
 
@@ -22,6 +24,8 @@ def test_benchmark_triage_counts_diagnostics_without_ranking_them(
                 "benchmarks": [
                     {
                         "example": "ok_case",
+                        "hardware_key": "b200",
+                        "validity_profile": "strict",
                         "best_speedup": 1.20,
                         "baseline_time_ms": 10.0,
                         "status": "succeeded",
@@ -48,6 +52,8 @@ def test_benchmark_triage_counts_diagnostics_without_ranking_them(
                     },
                     {
                         "example": "verify_case",
+                        "hardware_key": "b200",
+                        "validity_profile": "strict",
                         "best_speedup": 99.0,
                         "baseline_time_ms": 110.0,
                         "status": "failed_verification",
@@ -55,6 +61,8 @@ def test_benchmark_triage_counts_diagnostics_without_ranking_them(
                     },
                     {
                         "example": "error_case",
+                        "hardware_key": "b200",
+                        "validity_profile": "strict",
                         "best_speedup": 0.25,
                         "baseline_time_ms": 12.0,
                         "status": "failed_error",
@@ -62,6 +70,8 @@ def test_benchmark_triage_counts_diagnostics_without_ranking_them(
                     },
                     {
                         "example": "flat_case",
+                        "hardware_key": "b200",
+                        "validity_profile": "strict",
                         "best_speedup": 1.02,
                         "baseline_time_ms": 12.5,
                         "status": "failed_no_speedup",
@@ -69,6 +79,8 @@ def test_benchmark_triage_counts_diagnostics_without_ranking_them(
                     },
                     {
                         "example": "skipped_case",
+                        "hardware_key": "b200",
+                        "validity_profile": "strict",
                         "best_speedup": 1.00,
                         "baseline_time_ms": 13.0,
                         "status": "skipped_unsupported_hardware",
@@ -83,6 +95,8 @@ def test_benchmark_triage_counts_diagnostics_without_ranking_them(
     else:
         data["results"][0]["benchmarks"].insert(0, {
             "example": "ok_case",
+            "hardware_key": "b200",
+            "validity_profile": "strict",
             "best_speedup": 80.0,
             "baseline_time_ms": 10.0,
             "status": "failed_verification",
@@ -108,7 +122,8 @@ def test_benchmark_triage_counts_diagnostics_without_ranking_them(
     result = json.loads(tool_response["content"][0]["text"])["result"]
     summary = result["summary"]
 
-    assert summary["total_benchmarks"] == (7 if has_qualified_result else 6)
+    assert summary["total_benchmarks"] == (5 if has_qualified_result else 4)
+    assert summary["unattributed_history_count"] == 2
     assert summary["passed"] == int(has_qualified_result)
     assert summary["failed"] == 3
     assert summary["skipped"] == 1
@@ -120,7 +135,22 @@ def test_benchmark_triage_counts_diagnostics_without_ranking_them(
     assert [row["benchmark"] for row in result["improvements"]] == (
         ["ch_test:ok_case"] if has_qualified_result else []
     )
+    if has_qualified_result:
+        assert result["improvements"][0]["hardware_key"] == "b200"
+        assert result["improvements"][0]["validity_profile"] == "strict"
     tools = {item["tool"] for item in result["recommended_tools"]}
     assert "profile_nsys" in tools
     assert ("benchmark_compare_runs" in tools) is has_qualified_result
     assert "Review the failed benchmark results." in result["next_steps_summary"]
+
+    cli = CliRunner().invoke(app, ["triage", "--data-file", str(data_path), "--json"])
+    assert cli.exit_code == 0, cli.output
+    triage = json.loads(cli.output)
+    assert triage["summary"]["total"] == summary["total_benchmarks"]
+    assert triage["summary"]["skipped"] == 1
+    assert triage["summary"]["unqualified"] == 0
+    assert triage["summary"]["unattributed_history_count"] == 2
+    assert triage["summary"]["by_cohort"] == summary["by_cohort"]
+    assert {row["name"] for row in triage["diagnostics"] if row.get("evidence_scope") == "unattributed_history"} == {
+        "baseline_only_case", "missing_variant_timing_case",
+    }

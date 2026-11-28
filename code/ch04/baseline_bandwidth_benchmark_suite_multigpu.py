@@ -159,6 +159,7 @@ class BandwidthSuiteMultiGPU(
         self._pending_timing_pairs = self._empty_timing_pairs
         elapsed_s = max(elapsed_ms_value, 1e-9) / 1000.0
         self.last_bandwidth_gbps = (self._total_bytes_per_benchmark / elapsed_s) / 1e9
+        super().finalize_iteration_metrics()
         return None
 
     def capture_verification_payload(self) -> None:

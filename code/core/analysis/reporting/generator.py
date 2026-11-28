@@ -94,9 +94,22 @@ class BenchmarkData:
     comparison_verified: bool = False
     comparison_verification_version: Optional[int] = None
     comparison_origin: Optional[dict] = None
+    hardware_key: str = ""
+    validity_profile: str = ""
+    evidence_scope: str = ""
+
+    @property
+    def cohort_label(self) -> str:
+        return f"{self.hardware_key or 'Unrecorded'} / {self.validity_profile or 'Unrecorded'}"
+
+    @property
+    def unattributed(self) -> bool:
+        return self.status == "unattributed" or self.evidence_scope == "unattributed_history"
 
     @property
     def qualified(self) -> bool:
+        if self.unattributed:
+            return False
         row = {
             "name": self.name,
             "status": self.status,
@@ -128,6 +141,17 @@ def _report_summary(benchmarks: List[BenchmarkData]) -> tuple:
     best = qualified[0].speedup if qualified else None
     successful = sum(b.speedup > 1.0 for b in qualified)
     return qualified, diagnostics, average, best, successful
+
+
+def _qualified_cohort_summary(qualified: List[BenchmarkData]) -> list[tuple[str, int, float, float]]:
+    cohorts: dict[str, list[float]] = {}
+    for benchmark in qualified:
+        if benchmark.hardware_key and benchmark.validity_profile and benchmark.speedup is not None:
+            cohorts.setdefault(benchmark.cohort_label, []).append(benchmark.speedup)
+    return [
+        (label, len(speedups), sum(speedups) / len(speedups), max(speedups))
+        for label, speedups in sorted(cohorts.items())
+    ]
 
 
 class ReportGenerator:
@@ -297,6 +321,9 @@ class ReportGenerator:
                 comparison_verified=has_verified_comparison_summary(item),
                 comparison_verification_version=item.get("comparison_verification_version"),
                 comparison_origin=item.get("comparison_origin"),
+                hardware_key=str(item.get("hardware_key") or ""),
+                validity_profile=str(item.get("validity_profile") or ""),
+                evidence_scope=str(item.get("evidence_scope") or ""),
             ))
 
         return benchmarks
@@ -306,12 +333,14 @@ class ReportGenerator:
     ) -> str:
         """Generate HTML content for the report."""
         
-        total = sum(b.status != "superseded" for b in benchmarks)
+        total = sum(b.status != "superseded" and not b.unattributed for b in benchmarks)
+        unattributed_count = sum(b.unattributed for b in benchmarks)
         qualified, diagnostics, avg_speedup, best_speedup, successful = _report_summary(benchmarks)
+        cohorts = _qualified_cohort_summary(qualified)
 
-        chapters: Dict[str, List[BenchmarkData]] = {}
+        chapters: Dict[tuple[str, str], List[BenchmarkData]] = {}
         for b in qualified:
-            chapters.setdefault(b.chapter or "Other", []).append(b)
+            chapters.setdefault((b.chapter or "Other", b.cohort_label), []).append(b)
 
         benchmark_rows = ""
         for b in qualified[:50]:
@@ -330,16 +359,17 @@ class ReportGenerator:
                 <td style="padding: 12px; border-bottom: 1px solid #334155; text-align: right;">{_time_label(b.optimized_time_ms)}</td>
                 <td style="padding: 12px; border-bottom: 1px solid #334155; text-align: right; color: {status_color}; font-weight: bold;">{_speedup_label(b.speedup)}</td>
                 <td style="padding: 12px; border-bottom: 1px solid #334155; font-size: 12px;">{escape(techniques_str)}</td>
+                <td style="padding: 12px; border-bottom: 1px solid #334155;">{escape(b.cohort_label)}</td>
             </tr>
             """
 
         chapter_summary = ""
-        for ch, ch_benchmarks in sorted(chapters.items()):
+        for (ch, cohort), ch_benchmarks in sorted(chapters.items()):
             ch_avg = sum(b.speedup for b in ch_benchmarks) / len(ch_benchmarks)
             ch_best = max(b.speedup for b in ch_benchmarks)
             chapter_summary += f"""
             <div style="background: rgba(255,255,255,0.05); padding: 15px; border-radius: 8px; margin-bottom: 10px;">
-                <div style="font-weight: 600; margin-bottom: 5px;">{escape(ch)}</div>
+                <div style="font-weight: 600; margin-bottom: 5px;">{escape(ch)} · {escape(cohort)}</div>
                 <div style="display: flex; gap: 20px; font-size: 14px; color: #94a3b8;">
                     <span>{len(ch_benchmarks)} benchmarks</span>
                     <span>Avg: {ch_avg:.2f}x</span>
@@ -352,7 +382,7 @@ class ReportGenerator:
         for b in qualified[:5]:
             top_performers += f"""
             <div style="display: flex; justify-content: space-between; padding: 10px 0; border-bottom: 1px solid #334155;">
-                <span>{escape(b.name)}</span>
+                <span>{escape(b.name)} · {escape(b.cohort_label)}</span>
                 <span style="color: #22c55e; font-weight: bold;">{_speedup_label(b.speedup)}</span>
             </div>
             """
@@ -365,13 +395,14 @@ class ReportGenerator:
                 diagnostic_rows.append(
                     f"<tr><td>{escape(b.chapter)}:{escape(b.name)}</td>"
                     f"<td>{escape(b.status)}</td><td>{_speedup_label(b.speedup)}</td>"
-                    f"<td>{escape(details)}</td></tr>"
+                    f"<td>{escape(details)}</td><td>{escape(b.cohort_label)}</td></tr>"
                 )
             diagnostics_section = f"""
             <div class="section">
                 <h2 class="section-title">Run Diagnostics</h2>
                 <table>
-                    <thead><tr><th>Benchmark</th><th>Status</th><th>Recorded Speedup</th><th>Details</th></tr></thead>
+                    <thead><tr><th>Benchmark</th><th>Status</th><th>Recorded Speedup</th><th>Details</th>"
+                    <th>Hardware Key / Validity Profile</th></tr></thead>
                     <tbody>{"".join(diagnostic_rows)}</tbody>
                 </table>
             </div>
@@ -381,6 +412,18 @@ class ReportGenerator:
             messages = "".join(f"<li>{escape(item['error'])}</li>" for item in ingest_errors)
             diagnostics_section += (
                 f'<div class="section"><h2 class="section-title">Input Errors</h2><ul>{messages}</ul></div>'
+            )
+
+        cohort_summary = ""
+        if cohorts:
+            cohort_rows = "".join(
+                f"<tr><td>{escape(cohort)}</td><td>{count}</td><td>{average:.2f}x</td><td>{best:.2f}x</td></tr>"
+                for cohort, count, average, best in cohorts
+            )
+            cohort_summary = (
+                '<div class="section"><h2 class="section-title">Results by Cohort</h2><table>'
+                '<thead><tr><th>Hardware Key / Validity Profile</th><th>Qualified</th>'
+                f'<th>Average Speedup</th><th>Best Speedup</th></tr></thead><tbody>{cohort_rows}</tbody></table></div>'
             )
 
         # Generate full HTML
@@ -551,21 +594,26 @@ class ReportGenerator:
         <div class="summary-grid">
             <div class="summary-card">
                 <div class="summary-value">{total}</div>
-                <div class="summary-label">Result Rows</div>
+                <div class="summary-label">Current Result Rows</div>
             </div>
             <div class="summary-card">
                 <div class="summary-value" style="color: #22c55e;">{_speedup_label(best_speedup, 1)}</div>
-                <div class="summary-label">Best Speedup</div>
+                <div class="summary-label">Best Speedup Across Cohorts</div>
             </div>
             <div class="summary-card">
                 <div class="summary-value">{_speedup_label(avg_speedup)}</div>
-                <div class="summary-label">Average Speedup</div>
+                <div class="summary-label">Average Speedup Across Cohorts</div>
             </div>
             <div class="summary-card">
                 <div class="summary-value">{successful}/{len(qualified)}</div>
                 <div class="summary-label">Optimized</div>
             </div>
+            <div class="summary-card">
+                <div class="summary-value">{unattributed_count}</div>
+                <div class="summary-label">Unattributed History</div>
+            </div>
         </div>
+        {cohort_summary}
         
         <div class="section">
             <h2 class="section-title">📊 Qualified Benchmark Results</h2>
@@ -578,6 +626,7 @@ class ReportGenerator:
                         <th style="text-align: right;">Optimized (ms)</th>
                         <th style="text-align: right;">Speedup</th>
                         <th>Techniques</th>
+                        <th>Hardware Key / Validity Profile</th>
                     </tr>
                 </thead>
                 <tbody>
@@ -593,7 +642,7 @@ class ReportGenerator:
                     {top_performers}
                 </div>
                 <div class="card">
-                    <div class="card-title">📁 By Chapter</div>
+                    <div class="card-title">📁 By Chapter and Cohort</div>
                     {chapter_summary}
                 </div>
             </div>
@@ -675,11 +724,12 @@ class ReportGenerator:
         ))
         
         # Summary stats
-        total = sum(b.status != "superseded" for b in benchmarks)
+        total = sum(b.status != "superseded" and not b.unattributed for b in benchmarks)
+        unattributed_count = sum(b.unattributed for b in benchmarks)
         qualified, diagnostics, avg_speedup, best_speedup, successful = _report_summary(benchmarks)
         
         summary_data = [
-            ['Result Rows', 'Best Speedup', 'Average Speedup', 'Optimized'],
+            ['Current Result Rows', 'Best Speedup*', 'Average Speedup*', 'Optimized'],
             [str(total), f'{_speedup_label(best_speedup, 1)}', f'{_speedup_label(avg_speedup)}', f'{successful}/{len(qualified)}'],
         ]
         
@@ -697,12 +747,23 @@ class ReportGenerator:
         ]))
         
         story.append(summary_table)
+        story.append(Paragraph(
+            f"*Across all attributed cohorts. {unattributed_count} unattributed history rows.",
+            styles["Normal"],
+        ))
+        if cohorts := _qualified_cohort_summary(qualified):
+            story.append(Paragraph("Results by Cohort", heading_style))
+            for label, count, average, best in cohorts:
+                story.append(Paragraph(
+                    escape(f"{label} | {count} qualified | Average {average:.2f}x | Best {best:.2f}x"),
+                    styles["Normal"],
+                ))
         story.append(Spacer(1, 30))
         
         # Benchmark table
         story.append(Paragraph("Qualified Benchmark Results", heading_style))
         
-        table_data = [['Benchmark', 'Baseline (ms)', 'Optimized (ms)', 'Speedup']]
+        table_data = [['Benchmark', 'Baseline (ms)', 'Optimized (ms)', 'Speedup', 'Hardware / Profile']]
         
         for b in qualified[:30]:
             display_name = b.name
@@ -713,9 +774,10 @@ class ReportGenerator:
                 _time_label(b.baseline_time_ms),
                 _time_label(b.optimized_time_ms),
                 _speedup_label(b.speedup),
+                Paragraph(escape(b.cohort_label), styles["Normal"]),
             ])
         
-        bench_table = Table(table_data, colWidths=[200, 80, 80, 70])
+        bench_table = Table(table_data, colWidths=[170, 65, 65, 45, 95])
         bench_table.setStyle(TableStyle([
             ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor("#1e293b")),
             ('TEXTCOLOR', (0, 0), (-1, 0), colors.white),
@@ -736,7 +798,10 @@ class ReportGenerator:
             for b in diagnostics:
                 details = " | ".join(part for part in (b.notes, b.run_id, b.source_file) if part)
                 story.append(Paragraph(
-                    escape(f"{b.chapter}:{b.name} | {b.status} | Recorded speedup {_speedup_label(b.speedup)} | {details}"),
+                    escape(
+                        f"{b.chapter}:{b.name} | {b.cohort_label} | {b.status} | "
+                        f"Recorded speedup {_speedup_label(b.speedup)} | {details}"
+                    ),
                     styles["Normal"],
                 ))
 

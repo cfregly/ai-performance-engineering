@@ -519,7 +519,10 @@ def lock_gpu_clocks(device: int = 0, sm_clock_mhz: Optional[int] = None, mem_clo
     if not torch.cuda.is_available():
         raise RuntimeError("lock_gpu_clocks requires CUDA")
     props = torch.cuda.get_device_properties(device)
-    physical_index = _resolve_physical_device_index(device)
+    cuda_uuid = normalize_gpu_uuid(getattr(props, "uuid", None))
+    if cuda_uuid is not None and cuda_uuid.startswith("MIG-"):
+        raise RuntimeError("Application clock controls require a full CUDA GPU.")
+    gpu_selector = cuda_uuid if cuda_uuid is not None else str(_resolve_physical_device_index(device))
 
     def _query_nvml_state() -> _GpuClockControlState:
         """Return the application-clock and persistence state visible via NVML."""
@@ -527,9 +530,14 @@ def lock_gpu_clocks(device: int = 0, sm_clock_mhz: Optional[int] = None, mem_clo
             import pynvml
         except ImportError as exc:
             raise RuntimeError("lock_gpu_clocks requires pynvml for clock verification") from exc
+        initialized = False
         try:
             pynvml.nvmlInit()
-            handle = pynvml.nvmlDeviceGetHandleByIndex(physical_index)
+            initialized = True
+            if cuda_uuid is not None:
+                handle = resolve_nvml_device_handle(pynvml, device, cuda_device_uuid=cuda_uuid)
+            else:
+                handle = pynvml.nvmlDeviceGetHandleByIndex(int(gpu_selector))
             app_sm = int(pynvml.nvmlDeviceGetApplicationsClock(handle, pynvml.NVML_CLOCK_SM))
             app_mem = int(pynvml.nvmlDeviceGetApplicationsClock(handle, pynvml.NVML_CLOCK_MEM))
             cur_sm = int(pynvml.nvmlDeviceGetClockInfo(handle, pynvml.NVML_CLOCK_SM))
@@ -551,20 +559,21 @@ def lock_gpu_clocks(device: int = 0, sm_clock_mhz: Optional[int] = None, mem_clo
                 raise
             raise RuntimeError(f"Failed to query NVML clock control state: {exc}") from exc
         finally:
-            try:
-                pynvml.nvmlShutdown()
-            except Exception as exc:
-                _emit_harness_warning(
-                    "Failed to shut down NVML after querying GPU clock control state",
-                    exc=exc,
-                )
+            if initialized:
+                try:
+                    pynvml.nvmlShutdown()
+                except Exception as exc:
+                    _emit_harness_warning(
+                        "Failed to shut down NVML after querying GPU clock control state",
+                        exc=exc,
+                    )
 
     def _set_persistence(enabled: bool) -> None:
         try:
-            _nvidia_smi(["-i", str(physical_index), "-pm", "1" if enabled else "0"])
+            _nvidia_smi(["-i", gpu_selector, "-pm", "1" if enabled else "0"])
         except (subprocess.CalledProcessError, FileNotFoundError) as exc:
             raise RuntimeError(
-                f"Failed to set GPU {physical_index} persistence mode to {int(enabled)}: {exc}"
+                f"Failed to set GPU {gpu_selector} persistence mode to {int(enabled)}: {exc}"
             ) from exc
 
     def _set_application_clocks(target_sm: int, target_mem: int, *, action: str) -> None:
@@ -572,13 +581,13 @@ def lock_gpu_clocks(device: int = 0, sm_clock_mhz: Optional[int] = None, mem_clo
             _nvidia_smi(
                 [
                     "-i",
-                    str(physical_index),
+                    gpu_selector,
                     f"--applications-clocks={target_mem},{target_sm}",
                 ]
             )
         except (subprocess.CalledProcessError, FileNotFoundError) as exc:
             raise RuntimeError(
-                f"Failed to {action} GPU {physical_index} application clocks to "
+                f"Failed to {action} GPU {gpu_selector} application clocks to "
                 f"SM={target_sm}MHz Mem={target_mem}MHz; hard-clock fallback is not "
                 "restorable and is unsupported"
             ) from exc
@@ -617,7 +626,7 @@ def lock_gpu_clocks(device: int = 0, sm_clock_mhz: Optional[int] = None, mem_clo
             out = _nvidia_smi(
                 [
                     "-i",
-                    str(physical_index),
+                    gpu_selector,
                     "--query-gpu=clocks.max.sm,clocks.max.memory",
                     "--format=csv,noheader,nounits",
                 ]
@@ -867,10 +876,22 @@ class _StageTimeoutReceipt:
     stage: str
     duration: float
     limit: float
+    budget_stage: str
 
 
 class _PhaseDeadlineTracker:
-    """Track independently configured phase budgets from transition receipts."""
+    """Track configured lifecycle budgets continuously through worker exit.
+
+    Setup, warmup, and measurement are sequential budget owners. A completed
+    receipt does not stop its owner because preparation, finalization, and result
+    delivery still belong to that configured budget. Profiling and runtime
+    provenance are independent phases. They pause the current lifecycle owner
+    while their own configured deadline is active.
+    """
+
+    _LIFECYCLE_STAGES = frozenset({"setup", "warmup", "measurement"})
+    _INDEPENDENT_STAGES = frozenset({"profiling", "runtime_provenance"})
+    _DELIVERY_STAGES = frozenset({"finalization", "serialization", "client_exit"})
 
     def __init__(
         self,
@@ -880,8 +901,105 @@ class _PhaseDeadlineTracker:
     ) -> None:
         self._limits = limits
         self._watchdog = watchdog
-        self._active: Dict[str, float] = {}
+        self._owner_stage: Optional[str] = None
+        self._owner_label: Optional[str] = None
+        self._owner_started: Optional[float] = None
+        self._owner_elapsed = 0.0
+        self._label_started: Optional[float] = None
+        self._independent_active: Dict[str, float] = {}
         self._observed_timeout: Optional[_StageTimeoutReceipt] = None
+
+    def _owner_duration(self, now: float) -> float:
+        duration = self._owner_elapsed
+        if self._owner_started is not None:
+            duration += max(0.0, now - self._owner_started)
+        return duration
+
+    def _observe_timeout(
+        self,
+        *,
+        stage: str,
+        budget_stage: str,
+        duration: float,
+        limit: float,
+    ) -> None:
+        if self._observed_timeout is not None:
+            return
+        self._watchdog[stage] = {
+            "status": "timeout",
+            "duration": duration,
+            "budget_stage": budget_stage,
+        }
+        self._observed_timeout = _StageTimeoutReceipt(
+            stage=stage,
+            duration=duration,
+            limit=limit,
+            budget_stage=budget_stage,
+        )
+
+    def _observe_owner_timeout(self, now: float, *, force: bool = False) -> None:
+        if self._owner_stage is None:
+            return
+        limit = self._limits.get(self._owner_stage)
+        if limit is None:
+            return
+        duration = self._owner_duration(now)
+        if force or duration >= float(limit):
+            self._observe_timeout(
+                stage=self._owner_label or self._owner_stage,
+                budget_stage=self._owner_stage,
+                duration=duration,
+                limit=float(limit),
+            )
+
+    def _pause_owner(self, at: float) -> None:
+        if self._owner_started is None:
+            return
+        self._owner_elapsed += max(0.0, at - self._owner_started)
+        self._owner_started = None
+
+    def _resume_owner(self, at: float) -> None:
+        if self._owner_stage is not None and self._owner_started is None:
+            self._owner_started = at
+
+    def _transition_owner(self, stage: str, started: float) -> None:
+        if self._owner_stage == stage:
+            # Setup starts at worker launch. Its in-worker receipt must not reset
+            # the launch-inclusive budget.
+            self._watchdog[stage] = {"status": "running"}
+            return
+        self._observe_owner_timeout(started)
+        self._owner_stage = stage
+        self._owner_label = stage
+        self._owner_elapsed = 0.0
+        self._owner_started = None if self._independent_active else started
+        self._label_started = started
+        self._watchdog[stage] = {"status": "running"}
+
+    def _transition_label(self, stage: str, started: float) -> None:
+        self._observe_owner_timeout(started)
+        previous_label = self._owner_label
+        if (
+            previous_label in self._DELIVERY_STAGES
+            and previous_label != stage
+            and self._watchdog.get(previous_label, {}).get("status") == "running"
+        ):
+            previous_started = self._label_started
+            self._watchdog[previous_label] = {
+                "status": "completed",
+                "duration": (
+                    max(0.0, started - previous_started)
+                    if previous_started is not None
+                    else 0.0
+                ),
+                "budget_stage": self._owner_stage,
+            }
+        self._owner_label = stage
+        self._label_started = started
+        self._watchdog[stage] = {
+            "status": "running",
+            "budget_stage": self._owner_stage,
+        }
 
     def record(self, event: Dict[str, Any]) -> None:
         stage = str(event.get("stage", ""))
@@ -890,45 +1008,88 @@ class _PhaseDeadlineTracker:
             raise ValueError(f"Unknown benchmark phase receipt: {stage!r}")
         if status == "running":
             started = float(event.get("started_monotonic", time.monotonic()))
-            # The supervisor starts setup at worker launch so bootstrap and import
-            # work cannot reset a finite setup budget when setup() begins.
-            self._active.setdefault(stage, started)
-            self._watchdog[stage] = {"status": "running"}
+            if stage in self._LIFECYCLE_STAGES:
+                self._transition_owner(stage, started)
+            elif stage in self._INDEPENDENT_STAGES:
+                if stage not in self._independent_active:
+                    self._observe_owner_timeout(started)
+                    if not self._independent_active:
+                        self._pause_owner(started)
+                    self._independent_active[stage] = started
+                self._watchdog[stage] = {"status": "running"}
+            elif stage in self._DELIVERY_STAGES:
+                self._transition_label(stage, started)
+            else:
+                raise ValueError(f"Unsupported benchmark phase receipt: {stage!r}")
             return
         if status not in {"completed", "skipped", "error", "timeout"}:
             raise ValueError(f"Unknown benchmark phase status: {status!r}")
-        started = self._active.pop(stage, None)
         finished = float(event.get("finished_monotonic", time.monotonic()))
         duration_value = event.get("duration")
-        if duration_value is not None:
-            duration = float(duration_value)
-        elif started is not None:
-            duration = max(0.0, finished - started)
-        else:
-            duration = 0.0
-        self._watchdog[stage] = {"status": status, "duration": duration}
-        limit = self._limits.get(stage)
-        supervised_duration = max(0.0, finished - started) if started is not None else duration
-        if self._observed_timeout is None and limit is not None and (
-            status == "timeout" or supervised_duration >= float(limit)
-        ):
-            self._watchdog[stage] = {
-                "status": "timeout",
-                "duration": supervised_duration,
-            }
-            self._observed_timeout = _StageTimeoutReceipt(
-                stage=stage,
-                duration=supervised_duration,
-                limit=float(limit),
+        reported_duration = float(duration_value) if duration_value is not None else 0.0
+
+        if stage in self._LIFECYCLE_STAGES:
+            if stage == self._owner_stage:
+                duration = self._owner_duration(finished)
+                self._watchdog[stage] = {"status": status, "duration": duration}
+                self._observe_owner_timeout(finished, force=status == "timeout")
+            else:
+                self._watchdog[stage] = {
+                    "status": status,
+                    "duration": reported_duration,
+                }
+            return
+
+        if stage in self._INDEPENDENT_STAGES:
+            started = self._independent_active.pop(stage, None)
+            duration = (
+                max(0.0, finished - started)
+                if started is not None
+                else reported_duration
             )
+            self._watchdog[stage] = {"status": status, "duration": duration}
+            limit = self._limits.get(stage)
+            if limit is not None and (status == "timeout" or duration >= float(limit)):
+                self._observe_timeout(
+                    stage=stage,
+                    budget_stage=stage,
+                    duration=duration,
+                    limit=float(limit),
+                )
+            if started is not None and not self._independent_active:
+                self._resume_owner(finished)
+            return
+
+        if stage in self._DELIVERY_STAGES:
+            duration = (
+                max(0.0, finished - self._label_started)
+                if self._owner_label == stage and self._label_started is not None
+                else reported_duration
+            )
+            self._watchdog[stage] = {
+                "status": status,
+                "duration": duration,
+                "budget_stage": self._owner_stage,
+            }
+            self._observe_owner_timeout(finished, force=status == "timeout")
+            return
+
+        raise ValueError(f"Unsupported benchmark phase receipt: {stage!r}")
 
     def seconds_until_deadline(self, now: Optional[float] = None) -> Optional[float]:
         current = time.monotonic() if now is None else now
-        deadlines = [
-            started + float(limit)
-            for stage, started in self._active.items()
-            if (limit := self._limits.get(stage)) is not None
-        ]
+        if self._observed_timeout is not None:
+            return 0.0
+        deadlines = []
+        for stage, started in self._independent_active.items():
+            limit = self._limits.get(stage)
+            if limit is not None:
+                deadlines.append(started + float(limit))
+        if self._owner_stage is not None and self._owner_started is not None:
+            limit = self._limits.get(self._owner_stage)
+            if limit is not None:
+                remaining = float(limit) - self._owner_elapsed
+                deadlines.append(self._owner_started + max(0.0, remaining))
         if not deadlines:
             return None
         return max(0.0, min(deadlines) - current)
@@ -938,19 +1099,24 @@ class _PhaseDeadlineTracker:
             return self._observed_timeout
         current = time.monotonic() if now is None else now
         expired: List[Tuple[float, str, float, float]] = []
-        for stage, started in self._active.items():
+        for stage, started in self._independent_active.items():
             limit = self._limits.get(stage)
             if limit is None:
                 continue
             deadline = started + float(limit)
             if current >= deadline:
                 expired.append((deadline, stage, started, float(limit)))
-        if not expired:
-            return None
-        _, stage, started, limit = min(expired)
-        duration = max(0.0, current - started)
-        self._watchdog[stage] = {"status": "timeout", "duration": duration}
-        return _StageTimeoutReceipt(stage=stage, duration=duration, limit=limit)
+        if expired:
+            _, stage, started, limit = min(expired)
+            self._observe_timeout(
+                stage=stage,
+                budget_stage=stage,
+                duration=max(0.0, current - started),
+                limit=limit,
+            )
+            return self._observed_timeout
+        self._observe_owner_timeout(current)
+        return self._observed_timeout
 
 
 def _phase_timeout_limits(
@@ -966,6 +1132,9 @@ def _phase_timeout_limits(
         "measurement": measurement_timeout,
         "profiling": config.get_effective_timeout("profiling"),
         "runtime_provenance": _RUNTIME_PROVENANCE_TIMEOUT_SECONDS,
+        "finalization": None,
+        "serialization": None,
+        "client_exit": None,
     }
 
 
@@ -1096,7 +1265,11 @@ from core.profiling.gpu_memory_logger import (
     resolve_gpu_log_path,
     should_enable_gpu_memory_logging,
 )
-from core.profiling.gpu_telemetry import query_gpu_telemetry
+from core.profiling.gpu_telemetry import (
+    normalize_gpu_uuid,
+    query_gpu_telemetry,
+    resolve_nvml_device_handle,
+)
 
 
 class BenchmarkMode(Enum):
@@ -2954,6 +3127,26 @@ class BenchmarkHarness:
         watchdog: Optional[Dict[str, Any]] = None,
     ) -> PydanticBenchmarkResult:
         """Helper to build a timeout result with consistent schema."""
+        result = self._create_failure_result(
+            errors=errors,
+            benchmark_name=benchmark_name,
+            config=config,
+            watchdog=watchdog,
+        )
+        result.timeout_stage = stage
+        result.timeout_duration_seconds = duration
+        result.timeout_limit_seconds = float(limit) if limit is not None else None
+        return result
+
+    def _create_failure_result(
+        self,
+        *,
+        errors: List[str],
+        benchmark_name: str,
+        config: BenchmarkConfig,
+        watchdog: Optional[Dict[str, Any]] = None,
+    ) -> PydanticBenchmarkResult:
+        """Build a zero-sample failure without falsely labeling it a timeout."""
         timeout_timing = TimingStats(
             mean_ms=0.0,
             median_ms=0.0,
@@ -2973,9 +3166,9 @@ class BenchmarkHarness:
         result = PydanticBenchmarkResult(
             timing=timeout_timing,
             errors=errors,
-            timeout_stage=stage,
-            timeout_duration_seconds=duration,
-            timeout_limit_seconds=float(limit) if limit is not None else None,
+            timeout_stage=None,
+            timeout_duration_seconds=None,
+            timeout_limit_seconds=None,
             inference_timing=None,
             memory=None,
             artifacts=None,
@@ -3589,8 +3782,16 @@ class BenchmarkHarness:
             default_bench_config = BenchmarkConfig()
             locked_fields = set(getattr(config, "locked_fields", ()) or ())
             for key, value in bench_config.__dict__.items():
-                # A nullable setup budget can explicitly disable the setup gate.
-                if key.startswith("_") or (value is None and key != "setup_timeout_seconds"):
+                # Nullable stage budgets can explicitly disable their gates after
+                # BenchmarkConfig has supplied defaults for omitted values.
+                nullable_stage_budgets = {
+                    "setup_timeout_seconds",
+                    "warmup_timeout_seconds",
+                    "profiling_timeout_seconds",
+                }
+                if key.startswith("_") or (
+                    value is None and key not in nullable_stage_budgets
+                ):
                     continue
 
                 # The lock set is run-level authority. A benchmark config must
@@ -4136,6 +4337,9 @@ class BenchmarkHarness:
             "profiling": {"status": "pending"},
             "measurement": {"status": "pending"},
             "runtime_provenance": {"status": "pending"},
+            "finalization": {"status": "pending"},
+            "serialization": {"status": "pending"},
+            "client_exit": {"status": "pending"},
         }
         
         # Get benchmark name and module info for error messages
@@ -4189,6 +4393,7 @@ class BenchmarkHarness:
             if value is None and key not in {
                 "setup_timeout_seconds",
                 "warmup_timeout_seconds",
+                "profiling_timeout_seconds",
             }:
                 continue
             if key == "percentiles":
@@ -4373,9 +4578,15 @@ class BenchmarkHarness:
                     stdout, stderr = read_worker_output()
                     _maybe_write_subprocess_stream(stdout, benchmark_name, config, stream="stdout")
                     _maybe_write_subprocess_stderr(stderr, benchmark_name, config)
+                    budget_detail = (
+                        f" using the {parent_timeout.budget_stage} budget"
+                        if parent_timeout.budget_stage != parent_timeout.stage
+                        else ""
+                    )
                     timeout_error_msg = (
                         f"TIMEOUT: Benchmark {parent_timeout.stage} stage exceeded timeout of "
-                        f"{parent_timeout.limit:g} seconds (ran for {parent_timeout.duration:.2f}s)."
+                        f"{parent_timeout.limit:g} seconds{budget_detail} "
+                        f"(ran for {parent_timeout.duration:.2f}s)."
                     )
                     errors.append(timeout_error_msg)
                     return self._create_timeout_result(
@@ -4731,15 +4942,23 @@ class BenchmarkHarness:
                     failure_stage,
                     getattr(config, "measurement_timeout_seconds", config.timeout_seconds),
                 )
-            result = self._create_timeout_result(
-                stage=failure_stage,
-                duration=duration,
-                limit=limit,
-                errors=errors,
-                benchmark_name=benchmark_name,
-                config=config,
-                watchdog=stage_watchdog,
-            )
+            if child_timeout_stage is not None:
+                result = self._create_timeout_result(
+                    stage=failure_stage,
+                    duration=duration,
+                    limit=limit,
+                    errors=errors,
+                    benchmark_name=benchmark_name,
+                    config=config,
+                    watchdog=stage_watchdog,
+                )
+            else:
+                result = self._create_failure_result(
+                    errors=errors,
+                    benchmark_name=benchmark_name,
+                    config=config,
+                    watchdog=stage_watchdog,
+                )
             if child_evaluation is not None:
                 result.evaluation = child_evaluation.model_copy(deep=True)
             if child_runtime_provenance is not None:
@@ -4987,6 +5206,9 @@ class BenchmarkHarness:
             'measurement': {'status': 'pending', 'duration': 0.0},
             'profiling': {'status': 'pending', 'duration': 0.0},
             'runtime_provenance': {'status': 'pending', 'duration': 0.0},
+            'finalization': {'status': 'pending', 'duration': 0.0},
+            'serialization': {'status': 'pending', 'duration': 0.0},
+            'client_exit': {'status': 'pending', 'duration': 0.0},
         }
         stage_start_times: Dict[str, float] = {}
         phase_events: "queue.Queue[Optional[Dict[str, Any]]]" = queue.Queue()
@@ -5263,7 +5485,15 @@ class BenchmarkHarness:
                             if target_sm is not None and target_mem is not None:
                                 target_sm_i = int(target_sm)
                                 target_mem_i = int(target_mem)
-                                physical_index = _resolve_physical_device_index(device_index)
+                                selected_props = torch.cuda.get_device_properties(device_index)
+                                selected_uuid = normalize_gpu_uuid(
+                                    getattr(selected_props, "uuid", None)
+                                )
+                                clock_gpu_selector = (
+                                    selected_uuid
+                                    if selected_uuid is not None
+                                    else str(_resolve_physical_device_index(device_index))
+                                )
 
                                 def _read_app_clocks() -> tuple[int, int]:
                                     snap = query_gpu_telemetry(device_index=device_index, force_refresh=True)
@@ -5277,11 +5507,11 @@ class BenchmarkHarness:
                                     last_lock_retry_error: Optional[BaseException] = None
                                     for _attempt in range(3):
                                         try:
-                                            _nvidia_smi(["-i", str(physical_index), "-pm", "1"])
+                                            _nvidia_smi(["-i", clock_gpu_selector, "-pm", "1"])
                                             _nvidia_smi(
                                                 [
                                                     "-i",
-                                                    str(physical_index),
+                                                    clock_gpu_selector,
                                                     f"--applications-clocks={target_mem_i},{target_sm_i}",
                                                 ]
                                             )
@@ -5470,7 +5700,7 @@ class BenchmarkHarness:
                         finish_stage('measurement')
                     # Collect versions after timed work so metadata enumeration
                     # and runtime queries cannot pre-warm the measured workload.
-                    # A separate bounded grace period covers this receipt stage.
+                    # This receipt stage has its own independent budget.
                     start_stage('runtime_provenance')
                     provenance_start_time.append(time.monotonic())
                     worker_runtime_provenance = capture_runtime_provenance()
@@ -5495,6 +5725,10 @@ class BenchmarkHarness:
                     if stage_watchdog['runtime_provenance']['status'] == 'running':
                         finish_stage('runtime_provenance', status='error')
                 finally:
+                    # Keep the current configured lifecycle budget active through
+                    # teardown and result construction. The isolated runner changes
+                    # this label to serialization and client_exit before it leaves.
+                    start_stage('finalization')
                     # Mark execution as complete before teardown
                     execution_complete.set()
                     
@@ -5570,6 +5804,8 @@ class BenchmarkHarness:
                             except Exception as e:
                                 errors.append(f"Failed to restore entry CUDA device: {str(e)}")
                                 times_ms = cast(List[float], [])
+                    if stage_watchdog['finalization']['status'] == 'running':
+                        finish_stage('finalization')
         
         # ALWAYS run with timeout (required, default 15 seconds). Thread-mode benchmarks execute
         # inside a managed executor so we can recycle workers if a benchmark hangs.
@@ -5612,6 +5848,7 @@ class BenchmarkHarness:
                     continue
                 if event is None:
                     future.result()
+                    timeout_receipt = deadline_tracker.expired()
                     break
                 deadline_tracker.record(event)
                 timeout_receipt = deadline_tracker.expired()
@@ -5641,9 +5878,15 @@ class BenchmarkHarness:
                     logger.error("   Use subprocess mode when a hard process-level stop is required")
                     logger.error("=" * 80)
 
+                    budget_detail = (
+                        f" using the {timeout_receipt.budget_stage} budget"
+                        if timeout_receipt.budget_stage != timeout_stage
+                        else ""
+                    )
                     timeout_error_msg = (
                         f"TIMEOUT: Benchmark {timeout_stage} stage exceeded timeout of "
-                        f"{timeout_limit:g} seconds (ran for {timeout_duration:.2f}s). "
+                        f"{timeout_limit:g} seconds{budget_detail} "
+                        f"(ran for {timeout_duration:.2f}s). "
                         "Thread mode cannot force-stop a hung native call."
                     )
                     errors.append(timeout_error_msg)
@@ -5713,23 +5956,7 @@ class BenchmarkHarness:
                     logger.error(f"  {detail}")
                 logger.error("=" * 80)
             
-            failure_stage = next(
-                (stage for stage, meta in stage_watchdog.items() if meta.get('status') in ('error', 'timeout')),
-                "measurement",
-            )
-            failure_meta = stage_watchdog.get(failure_stage, {})
-            duration = failure_meta.get("duration", 0.0) or 0.0
-            limit_lookup = {
-                "setup": config.get_effective_timeout("setup"),
-                "warmup": config.get_effective_timeout("warmup"),
-                "profiling": config.get_effective_timeout("profiling"),
-                "measurement": getattr(config, 'measurement_timeout_seconds', config.timeout_seconds),
-            }
-            limit = limit_lookup.get(failure_stage, getattr(config, 'measurement_timeout_seconds', config.timeout_seconds))
-            return attach_evaluation(self._create_timeout_result(
-                stage=failure_stage,
-                duration=duration,
-                limit=limit,
+            return attach_evaluation(self._create_failure_result(
                 errors=errors,
                 benchmark_name=benchmark_name,
                 config=config,

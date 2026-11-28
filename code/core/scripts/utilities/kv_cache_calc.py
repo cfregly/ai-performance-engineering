@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import argparse
 
-GB_DIVISOR = 1024.0 ** 3
+BYTES_PER_GIB = 1024 ** 3
 
 
 def parse_args() -> argparse.Namespace:
@@ -15,7 +15,10 @@ def parse_args() -> argparse.Namespace:
 
     # Model shape
     parser.add_argument("--layers", "-L", type=int, required=True, help="Number of transformer layers (L).")
-    parser.add_argument("--hidden", "-H", type=int, required=True, help="Hidden size / model width (H).")
+    parser.add_argument(
+        "--hidden", "-H", type=int, required=True,
+        help="KV projection width per token (KV head count times head dimension).",
+    )
     parser.add_argument("--tokens", "-T", type=int, required=True, help="Tokens per sequence stored in KV (T).")
     parser.add_argument("--batch", "-N", type=int, default=1, help="Number of concurrent sequences (N). Default: 1")
 
@@ -31,7 +34,7 @@ def parse_args() -> argparse.Namespace:
     )
 
     # GPU memory context
-    parser.add_argument("--gpu-mem-gb", type=float, default=None, help="Total GPU memory in GB to compare against.")
+    parser.add_argument("--gpu-mem-gb", type=float, default=None, help="Total GPU memory in GiB.")
     parser.add_argument(
         "--kv-overhead-frac",
         type=float,
@@ -44,7 +47,7 @@ def parse_args() -> argparse.Namespace:
         "--reserve-activations-gb",
         type=float,
         default=0.0,
-        help="Target GB to keep free for activations and everything else. Requires --gpu-mem-gb to be meaningful.",
+        help="GiB to keep free for other allocations. Requires --gpu-mem-gb.",
     )
 
     return parser.parse_args()
@@ -62,8 +65,8 @@ def bytes_per_elem_from_dtype(dtype: str, custom_b: float | None) -> float:
     return custom_b
 
 
-def bytes_to_gb(x_bytes: float) -> float:
-    return x_bytes / GB_DIVISOR
+def bytes_to_gib(byte_count: float) -> float:
+    return byte_count / BYTES_PER_GIB
 
 
 def main() -> None:
@@ -85,7 +88,7 @@ def main() -> None:
 
     print("=== KV Cache Calculator ===")
     print(f"L (layers)              : {L}")
-    print(f"H (hidden size)         : {H}")
+    print(f"H (KV projection width): {H}")
     print(f"T (tokens per sequence) : {T}")
     print(f"N (concurrent sequences): {N}")
     print(f"dtype                   : {args.dtype}")
@@ -94,57 +97,57 @@ def main() -> None:
     print()
 
     print("Raw KV (no overhead):")
-    print(f"  KV per sequence  : {bytes_to_gb(kv_bytes_per_seq):8.3f} GB")
-    print(f"  KV total (N seq) : {bytes_to_gb(kv_bytes_total):8.3f} GB")
+    print(f"  KV per sequence  : {bytes_to_gib(kv_bytes_per_seq):8.3f} GiB")
+    print(f"  KV total (N seq) : {bytes_to_gib(kv_bytes_total):8.3f} GiB")
     print()
 
     print("KV with overhead:")
-    kv_per_seq_gb = bytes_to_gb(kv_bytes_per_seq_with_overhead)
-    kv_total_gb = bytes_to_gb(kv_bytes_total_with_overhead)
-    print(f"  KV per sequence  : {kv_per_seq_gb:8.3f} GB")
-    print(f"  KV total (N seq) : {kv_total_gb:8.3f} GB")
+    kv_per_seq_gib = bytes_to_gib(kv_bytes_per_seq_with_overhead)
+    kv_total_gib = bytes_to_gib(kv_bytes_total_with_overhead)
+    print(f"  KV per sequence  : {kv_per_seq_gib:8.3f} GiB")
+    print(f"  KV total (N seq) : {kv_total_gib:8.3f} GiB")
     print()
 
     if args.gpu_mem_gb is not None:
-        gpu_gb = args.gpu_mem_gb
-        frac = kv_total_gb / gpu_gb
-        leftover_gb = gpu_gb - kv_total_gb
+        gpu_gib = args.gpu_mem_gb
+        frac = kv_total_gib / gpu_gib
+        leftover_gib = gpu_gib - kv_total_gib
 
-        print(f"GPU memory context: {gpu_gb:.3f} GB total")
-        print(f"  KV uses                 : {kv_total_gb:8.3f} GB")
+        print(f"GPU memory context: {gpu_gib:.3f} GiB total")
+        print(f"  KV uses                 : {kv_total_gib:8.3f} GiB")
         print(f"  KV fraction             : {frac * 100.0:8.3f} %")
-        print(f"  GPU mem left after KV   : {leftover_gb:8.3f} GB")
+        print(f"  GPU mem left after KV   : {leftover_gib:8.3f} GiB")
         print()
 
         if kv_bytes_per_seq_with_overhead > 0:
-            max_N = int((gpu_gb * GB_DIVISOR) // kv_bytes_per_seq_with_overhead)
+            max_N = int((gpu_gib * BYTES_PER_GIB) // kv_bytes_per_seq_with_overhead)
             print("Capacity at this sequence length (no reserve):")
             print(f"  Max N (concurrent sequences) ≈ {max_N}")
             print()
 
         if args.reserve_activations_gb > 0.0:
-            reserve_gb = args.reserve_activations_gb
-            budget_for_kv_gb = gpu_gb - reserve_gb
+            reserve_gib = args.reserve_activations_gb
+            budget_for_kv_gib = gpu_gib - reserve_gib
 
-            print(f"Requested reserve for activations/other: {reserve_gb:.3f} GB")
+            print(f"Requested reserve for activations/other: {reserve_gib:.3f} GiB")
 
-            if budget_for_kv_gb <= 0:
+            if budget_for_kv_gib <= 0:
                 print("  Reserve is larger than or equal to total GPU memory.")
                 print("  No budget left for KV under this setting.")
             else:
-                print(f"  Budget for KV under this reserve : {budget_for_kv_gb:8.3f} GB")
+                print(f"  Budget for KV under this reserve : {budget_for_kv_gib:8.3f} GiB")
 
-                if kv_total_gb <= budget_for_kv_gb:
-                    slack_gb = budget_for_kv_gb - kv_total_gb
+                if kv_total_gib <= budget_for_kv_gib:
+                    slack_gib = budget_for_kv_gib - kv_total_gib
                     print("  Status: OK, KV fits within the reserved budget.")
-                    print(f"  Extra slack beyond reserve       : {slack_gb:8.3f} GB")
+                    print(f"  Extra slack beyond reserve       : {slack_gib:8.3f} GiB")
                 else:
-                    over_gb = kv_total_gb - budget_for_kv_gb
+                    over_gib = kv_total_gib - budget_for_kv_gib
                     print("  Status: KV exceeds budget under this reserve.")
-                    print(f"  KV exceeds budget by             : {over_gb:8.3f} GB")
+                    print(f"  KV exceeds budget by             : {over_gib:8.3f} GiB")
 
                     max_N_reserve = int(
-                        (budget_for_kv_gb * GB_DIVISOR) // kv_bytes_per_seq_with_overhead
+                        (budget_for_kv_gib * BYTES_PER_GIB) // kv_bytes_per_seq_with_overhead
                     )
                     print()
                     print("  Capacity with this reserve:")

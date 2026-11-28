@@ -5,18 +5,11 @@ from __future__ import annotations
 
 import argparse
 import time
-from typing import Optional
+from contextlib import nullcontext
 
 import torch
 
-from core.utils.power_sampling import PowerSampler, ensure_nvml_initialized
-
-try:
-    import pynvml  # type: ignore
-except ImportError as exc:  # pragma: no cover - required dependency
-    raise RuntimeError(
-        "power_perf_watt_tool requires pynvml (nvidia-ml-py) when CUDA is available."
-    ) from exc
+from core.utils.power_sampling import PowerSampler
 
 
 def _parse_dtype(name: str) -> torch.dtype:
@@ -28,17 +21,6 @@ def _parse_dtype(name: str) -> torch.dtype:
     if name not in mapping:
         raise ValueError(f"Unsupported dtype '{name}'. Choose from {sorted(mapping)}.")
     return mapping[name]
-
-
-def _set_power_limit(handle, limit_watts: float) -> None:
-    min_limit, max_limit = pynvml.nvmlDeviceGetPowerManagementLimitConstraints(handle)
-    limit_mw = int(limit_watts * 1000)
-    if limit_mw < min_limit or limit_mw > max_limit:
-        raise ValueError(
-            f"Requested power limit {limit_watts:.1f} W outside supported range "
-            f"{min_limit / 1000:.1f}-{max_limit / 1000:.1f} W."
-        )
-    pynvml.nvmlDeviceSetPowerManagementLimit(handle, limit_mw)
 
 
 def run(args: argparse.Namespace) -> None:
@@ -54,32 +36,23 @@ def run(args: argparse.Namespace) -> None:
     a = torch.randn(args.m, args.k, device=device, dtype=dtype)
     b = torch.randn(args.k, args.n, device=device, dtype=dtype)
 
-    ensure_nvml_initialized()
-    handle = pynvml.nvmlDeviceGetHandleByIndex(args.device)
-    original_limit: Optional[int] = None
-    if args.power_limit_watts is not None:
-        original_limit = pynvml.nvmlDeviceGetPowerManagementLimit(handle)
-        _set_power_limit(handle, args.power_limit_watts)
+    with PowerSampler([args.device], interval=args.sample_interval, index_kind="logical") as sampler:
+        cap = args.power_limit_watts
+        cap_context = nullcontext() if cap is None else sampler.control_power_limit(args.device)
+        with cap_context as set_power_limit:
+            if set_power_limit is not None:
+                set_power_limit(cap)
+            for _ in range(args.warmup):
+                _ = torch.matmul(a, b)
+            torch.cuda.synchronize(device)
 
-    sampler: Optional[PowerSampler] = None
-    try:
-        sampler = PowerSampler([args.device], interval=args.sample_interval)
-        for _ in range(args.warmup):
-            _ = torch.matmul(a, b)
-        torch.cuda.synchronize(device)
-
-        sampler.start()
-        start = time.perf_counter()
-        for _ in range(args.iterations):
-            _ = torch.matmul(a, b)
-        torch.cuda.synchronize(device)
-        elapsed_s = time.perf_counter() - start
-        power = sampler.stop()
-    finally:
-        if original_limit is not None:
-            pynvml.nvmlDeviceSetPowerManagementLimit(handle, int(original_limit))
-        if sampler is not None:
-            sampler.close()
+            sampler.start()
+            start = time.perf_counter()
+            for _ in range(args.iterations):
+                _ = torch.matmul(a, b)
+            torch.cuda.synchronize(device)
+            elapsed_s = time.perf_counter() - start
+            power = sampler.stop()
 
     flops_per_iter = 2.0 * args.m * args.n * args.k
     total_flops = flops_per_iter * args.iterations

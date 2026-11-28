@@ -61,6 +61,7 @@ class OptimizedRegionalCompilationBenchmark(VerificationPayloadMixin, BaseBenchm
         self._iteration = 0
         self.output: Optional[torch.Tensor] = None
         self.graph_cache: Dict[int, GraphCacheEntry] = {}
+        self._prepared_graph_output: Optional[Tuple[int, GraphCacheEntry, int]] = None
         self.compile_warmup_ms: float = 0.0
         self.capture_ms: float = 0.0
         self._verify_input: Optional[torch.Tensor] = None
@@ -90,6 +91,7 @@ class OptimizedRegionalCompilationBenchmark(VerificationPayloadMixin, BaseBenchm
         self.sequence_schedule = [self.max_seq_len]
         self._sequence_schedule_len = len(self.sequence_schedule)
         self._iteration = 0
+        self._prepared_graph_output = None
         model = RegionalCompilationTransformer(
             n_layers=candidate["n_layers"],
             d_model=self.d_model,
@@ -176,10 +178,16 @@ class OptimizedRegionalCompilationBenchmark(VerificationPayloadMixin, BaseBenchm
         self.capture_ms = float(capture_start.elapsed_time(capture_stop))
 
     def prepare_timed_iteration(self) -> None:
+        self.output = None
+        self._payload_verify_input = None
+        self._prepared_graph_output = None
         seq_len = self.sequence_schedule[self._iteration % self._sequence_schedule_len]
-        _, _, output = self.graph_cache[seq_len]
+        entry = self.graph_cache[seq_len]
+        _, _, output = entry
         with torch.inference_mode():
             output.fill_(float("nan"))
+        self._synchronize()
+        self._prepared_graph_output = (seq_len, entry, output.data_ptr())
 
     def benchmark_fn(self) -> None:
         if self.model is None:
@@ -195,12 +203,26 @@ class OptimizedRegionalCompilationBenchmark(VerificationPayloadMixin, BaseBenchm
 
         self._payload_verify_input = self._input_view_for(seq_len)
 
+    def finalize_iteration_metrics(self) -> None:
+        if self._prepared_graph_output is None or self.output is None:
+            raise RuntimeError("Measured regional compilation replay did not produce its prepared output")
+        seq_len, entry, pointer = self._prepared_graph_output
+        _, static_input, static_output = entry
+        if (
+            self.graph_cache.get(seq_len) is not entry
+            or self.output is not static_output
+            or self.output.data_ptr() != pointer
+            or self.output.shape != static_input.shape
+        ):
+            raise RuntimeError("Measured regional compilation replay did not retain the scheduled bucket output")
+        if not torch.isfinite(self.output).all():
+            raise RuntimeError("Measured regional compilation replay did not write a finite output")
+
     def capture_verification_payload(self) -> None:
         verify_input = self._payload_verify_input
         if self.model is None or self.output is None or self._verify_output_buffer is None:
             raise RuntimeError("benchmark_fn() must run before capture_verification_payload()")
-        if not torch.isfinite(self.output).all():
-            raise RuntimeError("Measured regional compilation replay did not write a finite output")
+        self.finalize_iteration_metrics()
         if verify_input is None:
             raise RuntimeError("Verification input not initialized")
         verify_output = self._verify_output_buffer[
@@ -230,8 +252,8 @@ class OptimizedRegionalCompilationBenchmark(VerificationPayloadMixin, BaseBenchm
         """Replay one sample and optionally verify it against the eager forward."""
         self.prepare_timed_iteration()
         self.benchmark_fn()
-        if self.output is None or not torch.isfinite(self.output).all():
-            raise RuntimeError("Measured regional compilation replay did not write a finite output")
+        self.finalize_iteration_metrics()
+        assert self.output is not None
         if compare_eager:
             assert self.model is not None and self._payload_verify_input is not None
             with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
@@ -291,6 +313,7 @@ class OptimizedRegionalCompilationBenchmark(VerificationPayloadMixin, BaseBenchm
 
     def teardown(self) -> None:
         self.graph_cache.clear()
+        self._prepared_graph_output = None
         self.output = None
         self._compiled_model = None
         self.model = None

@@ -5,17 +5,12 @@ from __future__ import annotations
 
 import argparse
 import time
-from typing import Iterable, Optional
+from typing import Iterable
 
 import torch
 
 from core.harness.benchmark_harness import lock_gpu_clocks, ramp_gpu_clocks
-from core.utils.power_sampling import PowerSampler, ensure_nvml_initialized
-
-try:
-    import pynvml  # type: ignore
-except ImportError as exc:  # pragma: no cover - required dependency
-    raise RuntimeError("power_tuning_tool requires pynvml (nvidia-ml-py)") from exc
+from core.utils.power_sampling import PowerSampler
 
 
 def _parse_dtype(name: str) -> torch.dtype:
@@ -41,17 +36,6 @@ def _parse_power_limits(csv: str) -> Iterable[float]:
     return limits
 
 
-def _set_power_limit(handle, limit_watts: float) -> None:
-    min_limit, max_limit = pynvml.nvmlDeviceGetPowerManagementLimitConstraints(handle)
-    limit_mw = int(limit_watts * 1000)
-    if limit_mw < min_limit or limit_mw > max_limit:
-        raise ValueError(
-            f"Requested power limit {limit_watts:.1f} W outside supported range "
-            f"{min_limit / 1000:.1f}-{max_limit / 1000:.1f} W."
-        )
-    pynvml.nvmlDeviceSetPowerManagementLimit(handle, limit_mw)
-
-
 def _run_gemm(
     *,
     device: torch.device,
@@ -61,7 +45,7 @@ def _run_gemm(
     dtype: torch.dtype,
     iterations: int,
     warmup: int,
-    sample_interval: float,
+    sampler: PowerSampler,
 ) -> tuple[float, dict]:
     a = torch.randn(m, k, device=device, dtype=dtype)
     b = torch.randn(k, n, device=device, dtype=dtype)
@@ -70,7 +54,6 @@ def _run_gemm(
         _ = torch.matmul(a, b)
     torch.cuda.synchronize(device)
 
-    sampler = PowerSampler([device.index], interval=sample_interval)
     sampler.start()
     start = time.perf_counter()
     for _ in range(iterations):
@@ -78,7 +61,6 @@ def _run_gemm(
     torch.cuda.synchronize(device)
     elapsed_s = time.perf_counter() - start
     power = sampler.stop()
-    sampler.close()
     return elapsed_s, power
 
 
@@ -118,44 +100,41 @@ def main() -> None:
     dtype = _parse_dtype(args.dtype)
     limits = list(_parse_power_limits(args.power_limits))
 
-    ensure_nvml_initialized()
-    handle = pynvml.nvmlDeviceGetHandleByIndex(args.device)
-    original_limit = pynvml.nvmlDeviceGetPowerManagementLimit(handle)
-
     print("Power tuning sweep")
     print(f"  Device: cuda:{args.device}")
     print(f"  GEMM: {args.m}x{args.k} @ {args.k}x{args.n} ({args.dtype})")
     print(f"  Limits: {', '.join(f'{l:.1f}W' for l in limits)}")
 
-    try:
-        with lock_gpu_clocks(device=args.device, sm_clock_mhz=args.sm_clock_mhz, mem_clock_mhz=args.mem_clock_mhz):
-            ramp_gpu_clocks(device=args.device)
-            for limit in limits:
-                _set_power_limit(handle, limit)
-                elapsed_s, power = _run_gemm(
-                    device=device,
-                    m=args.m,
-                    n=args.n,
-                    k=args.k,
-                    dtype=dtype,
-                    iterations=args.iterations,
-                    warmup=args.warmup,
-                    sample_interval=args.sample_interval,
-                )
-                flops_per_iter = 2.0 * args.m * args.n * args.k
-                total_flops = flops_per_iter * args.iterations
-                tflops = (total_flops / elapsed_s) / 1e12
-                avg_power = float(power["avg_watts"])
-                perf_per_watt = (total_flops / elapsed_s) / avg_power
+    with (
+        PowerSampler([args.device], interval=args.sample_interval, index_kind="logical") as sampler,
+        lock_gpu_clocks(device=args.device, sm_clock_mhz=args.sm_clock_mhz, mem_clock_mhz=args.mem_clock_mhz),
+        sampler.control_power_limit(args.device) as set_power_limit,
+    ):
+        ramp_gpu_clocks(device=args.device)
+        for limit in limits:
+            set_power_limit(limit)
+            elapsed_s, power = _run_gemm(
+                device=device,
+                m=args.m,
+                n=args.n,
+                k=args.k,
+                dtype=dtype,
+                iterations=args.iterations,
+                warmup=args.warmup,
+                sampler=sampler,
+            )
+            flops_per_iter = 2.0 * args.m * args.n * args.k
+            total_flops = flops_per_iter * args.iterations
+            tflops = (total_flops / elapsed_s) / 1e12
+            avg_power = float(power["avg_watts"])
+            perf_per_watt = (total_flops / elapsed_s) / avg_power
 
-                print("-")
-                print(f"  Power limit: {limit:.1f} W")
-                print(f"    Time: {elapsed_s:.4f} s")
-                print(f"    Throughput: {tflops:.2f} TFLOP/s")
-                print(f"    Power: avg {avg_power:.1f} W, max {float(power['max_watts']):.1f} W")
-                print(f"    Perf/Watt: {perf_per_watt / 1e12:.3f} TFLOP/J")
-    finally:
-        pynvml.nvmlDeviceSetPowerManagementLimit(handle, int(original_limit))
+            print("-")
+            print(f"  Power limit: {limit:.1f} W")
+            print(f"    Time: {elapsed_s:.4f} s")
+            print(f"    Throughput: {tflops:.2f} TFLOP/s")
+            print(f"    Power: avg {avg_power:.1f} W, max {float(power['max_watts']):.1f} W")
+            print(f"    Perf/Watt: {perf_per_watt / 1e12:.3f} TFLOP/J")
 
 
 if __name__ == "__main__":

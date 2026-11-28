@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextvars import ContextVar
 import math
 from dataclasses import dataclass
 from typing import Optional
@@ -99,6 +100,17 @@ class TopKKernelOutputs:
     indices: torch.Tensor
     q_grad: Optional[torch.Tensor] = None
     k_grad: Optional[torch.Tensor] = None
+
+
+@dataclass
+class _DenseRefinementSample:
+    grouped_rows: Optional[torch.Tensor] = None
+    dense_selection_ran: bool = False
+
+
+_active_refinement_sample: ContextVar[Optional[_DenseRefinementSample]] = ContextVar(
+    "top_k_active_refinement_sample", default=None
+)
 
 
 def _workload_parser() -> argparse.ArgumentParser:
@@ -681,7 +693,13 @@ def _finalize_topk_with_dense_rank_refinement(
     topk_indices = ranked_indices[..., : workload.top_k]
     probs = torch.softmax(selected_values, dim=-1)
 
-    if refine_rows.any():
+    dense_selection_ran = bool(refine_rows.any())
+    observation = _active_refinement_sample.get()
+    if observation is not None:
+        observation.grouped_rows = refine_rows
+        observation.dense_selection_ran = dense_selection_ran
+
+    if dense_selection_ran:
         # Match the baseline's batch, head and query dimensions so tied topk
         # indices use the same kernel and ordering. This fallback is timed.
         refined_probs, refined_indices = baseline_top_k_select(q, k, workload)
@@ -916,6 +934,11 @@ class TopKKernelBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._custom_metrics: dict[str, float] = {}
         self._verify_outputs: Optional[dict[str, torch.Tensor]] = None
         self._loss_weights_flat: Optional[torch.Tensor] = None
+        self._refinement_sample: Optional[_DenseRefinementSample] = None
+        self._refinement_counts: list[tuple[int, int]] = []
+        if backend in {"triton", "cuda"}:
+            self.prepare_timed_iteration = self._prepare_refinement_sample
+            self.finalize_iteration_metrics = self._finalize_refinement_sample
         self._refresh_workload_metadata()
 
     def _refresh_workload_metadata(self) -> None:
@@ -931,6 +954,8 @@ class TopKKernelBenchmark(VerificationPayloadMixin, BaseBenchmark):
         )
 
     def setup(self) -> None:
+        self._refinement_sample = None
+        self._refinement_counts.clear()
         self.inputs = build_inputs(self.workload, self.device)
         self._loss_weights_flat = self.inputs.loss_weights.reshape(-1)
         self.outputs = None
@@ -990,6 +1015,30 @@ class TopKKernelBenchmark(VerificationPayloadMixin, BaseBenchmark):
         }
         self._synchronize()
 
+    def _prepare_refinement_sample(self) -> None:
+        self._refinement_sample = _DenseRefinementSample()
+
+    def _run_optimized_selection(self, q: torch.Tensor, k: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if self._refinement_sample is None:
+            return run_optimized_top_k_select(q, k, self.workload, self.backend)
+        token = _active_refinement_sample.set(self._refinement_sample)
+        try:
+            return run_optimized_top_k_select(q, k, self.workload, self.backend)
+        finally:
+            _active_refinement_sample.reset(token)
+
+    def _finalize_refinement_sample(self) -> None:
+        sample = self._refinement_sample
+        self._refinement_sample = None
+        if sample is None or sample.grouped_rows is None:
+            raise RuntimeError("Timed Top-K selection did not record its dense refinement decision")
+        if sample.dense_selection_ran:
+            refined_rows = int(torch.count_nonzero(sample.grouped_rows).item())
+            dense_query_rows = sample.grouped_rows.numel() * self.workload.gqa_size
+        else:
+            refined_rows = dense_query_rows = 0
+        self._refinement_counts.append((refined_rows, dense_query_rows))
+
     def benchmark_fn(self) -> None:
         if self.inputs is None:
             raise RuntimeError("Top-K inputs not initialized")
@@ -1010,12 +1059,7 @@ class TopKKernelBenchmark(VerificationPayloadMixin, BaseBenchmark):
                             self.workload,
                         )
                     else:
-                        probs, indices = run_optimized_top_k_select(
-                            self.inputs.q,
-                            self.inputs.k,
-                            self.workload,
-                            self.backend,
-                        )
+                        probs, indices = self._run_optimized_selection(self.inputs.q, self.inputs.k)
             elif self.backend == "baseline":
                 probs, indices = baseline_top_k_select(
                     self.inputs.q,
@@ -1023,12 +1067,7 @@ class TopKKernelBenchmark(VerificationPayloadMixin, BaseBenchmark):
                     self.workload,
                 )
             else:
-                probs, indices = run_optimized_top_k_select(
-                    self.inputs.q,
-                    self.inputs.k,
-                    self.workload,
-                    self.backend,
-                )
+                probs, indices = self._run_optimized_selection(self.inputs.q, self.inputs.k)
 
             q_grad = None
             k_grad = None
@@ -1096,6 +1135,7 @@ class TopKKernelBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.outputs = None
         self._verify_outputs = None
         self._loss_weights_flat = None
+        self._refinement_sample = None
         torch.cuda.empty_cache()
 
     def get_config(self) -> BenchmarkConfig:
@@ -1116,6 +1156,14 @@ class TopKKernelBenchmark(VerificationPayloadMixin, BaseBenchmark):
 
     def get_custom_metrics(self) -> Optional[dict]:
         return dict(self._custom_metrics)
+
+    def get_story_metadata(self) -> Optional[dict[str, object]]:
+        if not self._refinement_counts:
+            return None
+        return {
+            "topk.refined_grouped_rows_per_sample": [refined for refined, _ in self._refinement_counts],
+            "topk.dense_query_rows_per_sample": [dense for _, dense in self._refinement_counts],
+        }
 
     def validate_result(self) -> Optional[str]:
         if self.outputs is None:

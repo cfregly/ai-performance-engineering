@@ -157,6 +157,8 @@ def _status_bucket(value: Optional[str]) -> Optional[str]:
         return None
     if normalized.startswith("failed_"):
         return "failed"
+    if normalized.startswith("skipped_"):
+        return "skipped"
     return normalized
 
 
@@ -188,6 +190,9 @@ def _build_summary(
         "avg_speedup": avg_speedup,
         "max_speedup": max_speedup,
         "min_speedup": min_speedup,
+        "aggregate_scope": raw_summary.get("aggregate_scope", "all_attributed_cohorts"),
+        "by_cohort": raw_summary.get("by_cohort", []),
+        "unattributed_history_count": raw_summary.get("unattributed_history_count", 0),
     }
 
 
@@ -286,6 +291,8 @@ def _load_run_file(path: Path) -> Dict[str, Any]:
             "chapter": row["chapter"],
             "name": row["name"],
             "type": row["type"],
+            "hardware_key": row.get("hardware_key"),
+            "validity_profile": row.get("validity_profile"),
             "status": row["status"],
             "status_source": row.get("status_source"),
             "measurement_source": row.get("measurement_source"),
@@ -330,7 +337,7 @@ def benchmark_data(params: Dict[str, Any]) -> Dict[str, Any]:
     data = get_engine().benchmark.data()
     benchmarks = [_normalize_benchmark_record(b) for b in data.get("benchmarks", [])]
     diagnostics = [_normalize_benchmark_record(b) for b in data.get("diagnostics", [])]
-    outcomes = data.get("latest_outcomes", benchmarks + diagnostics)
+    outcomes = data.get("current_outcomes", benchmarks + diagnostics)
     raw_summary = data.get("summary", {}) or {}
 
     include_diagnostics = any(
@@ -482,7 +489,7 @@ def benchmark_overview(_: Dict[str, Any]) -> Dict[str, Any]:
     benchmarks = [_normalize_benchmark_record(b) for b in data.get("benchmarks", [])]
     diagnostics = [_normalize_benchmark_record(b) for b in data.get("diagnostics", [])]
     raw_summary = data.get("summary", {}) or {}
-    outcomes = data.get("latest_outcomes", benchmarks + diagnostics)
+    outcomes = data.get("current_outcomes", benchmarks + diagnostics)
     summary = _build_summary(outcomes, raw_summary)
 
     status_counts = {
@@ -498,13 +505,17 @@ def benchmark_overview(_: Dict[str, Any]) -> Dict[str, Any]:
         reverse=True,
     )[:20]
 
-    chapter_stats: Dict[str, Dict[str, Any]] = {}
+    chapter_stats: Dict[Tuple[str, Optional[str], Optional[str]], Dict[str, Any]] = {}
     for bench in outcomes:
         chapter = str(bench.get("chapter", "unknown"))
+        hardware_key = bench.get("hardware_key")
+        validity_profile = bench.get("validity_profile")
         entry = chapter_stats.setdefault(
-            chapter,
+            (chapter, hardware_key, validity_profile),
             {
                 "chapter": chapter,
+                "hardware_key": hardware_key,
+                "validity_profile": validity_profile,
                 "count": 0,
                 "succeeded": 0,
                 "avg_speedup": 0.0,
@@ -525,6 +536,8 @@ def benchmark_overview(_: Dict[str, Any]) -> Dict[str, Any]:
         chapter_summary.append(
             {
                 "chapter": entry["chapter"],
+                "hardware_key": entry["hardware_key"],
+                "validity_profile": entry["validity_profile"],
                 "count": entry["count"],
                 "succeeded": succeeded_count,
                 "avg_speedup": avg_speedup,
@@ -560,12 +573,18 @@ def benchmark_compare(params: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def compare_benchmark_files(baseline_path: Path, candidate_path: Path, *, top: int) -> Dict[str, Any]:
-    """Compare qualified results and report all rejected rows by input file."""
+    """Compare results from the same measured cohort and retain rejected rows."""
     baseline = _load_run_file(baseline_path)
     candidate = _load_run_file(candidate_path)
 
-    base_map = {(b["chapter"], b["name"], b["type"]): b for b in baseline["outcomes"]}
-    cand_map = {(b["chapter"], b["name"], b["type"]): b for b in candidate["outcomes"]}
+    def cohort_key(row: dict) -> tuple[str, str, str, str, str]:
+        return (
+            row["chapter"], row["name"], row["type"],
+            row["hardware_key"] or "", row["validity_profile"] or "",
+        )
+
+    base_map = {cohort_key(row): row for row in baseline["outcomes"]}
+    cand_map = {cohort_key(row): row for row in candidate["outcomes"]}
 
     common_keys = sorted(set(base_map.keys()) & set(cand_map.keys()))
     added_keys = sorted(set(cand_map.keys()) - set(base_map.keys()))
@@ -593,6 +612,8 @@ def compare_benchmark_files(baseline_path: Path, candidate_path: Path, *, top: i
                 "chapter": base["chapter"],
                 "name": base["name"],
                 "type": base["type"],
+                "hardware_key": base["hardware_key"],
+                "validity_profile": base["validity_profile"],
                 "baseline_speedup": base_speedup,
                 "candidate_speedup": cand_speedup,
                 "delta": delta,

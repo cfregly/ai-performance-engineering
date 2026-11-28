@@ -5916,7 +5916,8 @@ def tool_benchmark_triage(params: Dict[str, Any]) -> Dict[str, Any]:
             return normalized
         return normalized or "unknown"
 
-    latest = data.get("latest_outcomes", benchmarks + diagnostics)
+    latest = data.get("current_outcomes", benchmarks + diagnostics)
+    summary = data.get("summary", {})
     latest_diagnostics = [row for row in latest if not is_qualified_benchmark(row)]
     status_counts_raw: Dict[str, int] = {}
     for b in latest_diagnostics:
@@ -6037,6 +6038,15 @@ def tool_benchmark_triage(params: Dict[str, Any]) -> Dict[str, Any]:
     else:
         priority = "No qualified regressions found."
 
+    def format_comparison(row: dict) -> dict:
+        return {
+            "benchmark": f"{row.get('chapter')}:{row.get('name')}",
+            "speedup": row["speedup"],
+            "baseline_ms": row.get("baseline_time_ms"),
+            "hardware_key": row.get("hardware_key"),
+            "validity_profile": row.get("validity_profile"),
+        }
+
     result = {
         "success": True,
         "data_file": str(data_path),
@@ -6052,23 +6062,12 @@ def tool_benchmark_triage(params: Dict[str, Any]) -> Dict[str, Any]:
             },
             "pass_rate": f"{(passed / total) * 100:.1f}%" if total > 0 else "N/A",
             "avg_speedup": sum(b["speedup"] for b in benchmarks) / passed if passed else 0,
+            "aggregate_scope": summary.get("aggregate_scope", "all_attributed_cohorts"),
+            "by_cohort": summary.get("by_cohort", []),
+            "unattributed_history_count": summary.get("unattributed_history_count", 0),
         },
-        "regressions": [
-            {
-                "benchmark": f"{b.get('chapter')}:{b.get('name')}",
-                "speedup": b.get("speedup", 0),
-                "baseline_ms": b.get("baseline_time_ms", 0),
-            }
-            for b in regressions
-        ],
-        "improvements": [
-            {
-                "benchmark": f"{b.get('chapter')}:{b.get('name')}",
-                "speedup": b.get("speedup", 0),
-                "baseline_ms": b.get("baseline_time_ms", 0),
-            }
-            for b in improvements
-        ],
+        "regressions": [format_comparison(row) for row in regressions],
+        "improvements": [format_comparison(row) for row in improvements],
         "top_issues": [],
         "recommended_tools": recommended_tools,
         "optimization_plan": optimization_plan,

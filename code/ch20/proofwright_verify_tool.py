@@ -1,16 +1,7 @@
-"""proofwright_verify_tool.py - Agentic formal verification of CUDA kernels.
+"""Demonstrate a ProofWright-style workflow with sampled GELU comparisons.
 
-This demonstrates ProofWright-style automated formal verification using
-LLM-based agents to provide end-to-end correctness guarantees for GPU kernels.
-
-ProofWright (announced November 2025) and similar tools provide:
-1. **Memory Safety Proofs**: Guaranteed no out-of-bounds access
-2. **Thread Safety Proofs**: No data races or deadlocks
-3. **Semantic Correctness**: Output matches formal specification
-4. **Automatic Edge Case Discovery**: LLM agents explore input space
-
-This is a simulation of the workflow - actual ProofWright requires
-integration with formal verification backends (Z3, Dafny, etc.).
+The memory and thread analyses are illustrative steps. Numerical comparisons
+exercise concrete tensors against PyTorch's tanh GELU implementation.
 """
 
 from __future__ import annotations
@@ -19,6 +10,8 @@ import torch
 from typing import Optional, List, Tuple, Dict, Any, Callable
 from dataclasses import dataclass, field
 from enum import Enum
+
+from ch20.kernel_verification_tool import gelu_reference
 
 from core.benchmark.utils import scalar_tensor_to_float
 from core.benchmark.verification_mixin import VerificationPayloadMixin
@@ -30,21 +23,24 @@ from core.harness.benchmark_harness import (
 
 
 class VerificationStatus(Enum):
-    """Formal verification status."""
+    """Outcome of a simulated property analysis or numerical check."""
     PROVEN = "proven"
     REFUTED = "refuted"
     UNKNOWN = "unknown"
+    SAMPLED_PASS = "sampled_pass"
     TIMEOUT = "timeout"
 
 
 @dataclass
 class VerificationProof:
-    """Represents a formal verification proof."""
+    """Record the evidence available for a verification property."""
     property_name: str
     status: VerificationStatus
     proof_steps: List[str] = field(default_factory=list)
     counterexample: Optional[Dict[str, Any]] = None
     verification_time_ms: float = 0.0
+    evidence: str = "simulation"
+    sample_count: int = 0
     
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -53,6 +49,8 @@ class VerificationProof:
             "steps": len(self.proof_steps),
             "has_counterexample": self.counterexample is not None,
             "time_ms": self.verification_time_ms,
+            "evidence": self.evidence,
+            "sample_count": self.sample_count,
         }
 
 
@@ -68,7 +66,7 @@ class KernelSpec:
 
 
 class ProofWrightAgent:
-    """Simulated LLM-based verification agent.
+    """Walk through an illustrative kernel verification workflow.
     
     In a real implementation, this would:
     1. Parse CUDA kernel source code
@@ -89,12 +87,16 @@ class ProofWrightAgent:
             "proven": 0,
             "refuted": 0,
             "unknown": 0,
+            "simulated": 0,
+            "sampled_passed": 0,
         }
         self._report_proofs: List[Dict[str, Any]] = []
         self._report_payload: Dict[str, Any] = {
             "summary": self._report_summary,
             "proofs": self._report_proofs,
             "verification_complete": False,
+            "formal_proof": False,
+            "sampled_comparison_passed": False,
         }
     
     def _generate_spec_from_kernel(self, kernel_source: str) -> KernelSpec:
@@ -139,35 +141,21 @@ class ProofWrightAgent:
         kernel_source: str,
         spec: KernelSpec,
     ) -> VerificationProof:
-        """Verify memory safety properties.
-        
-        Checks:
-        - All pointer dereferences are within bounds
-        - No buffer overflows/underflows
-        - Proper NULL pointer handling
-        - Alignment requirements met
-        """
+        """Outline the checks a memory-safety proof would require."""
         import time
         start = time.perf_counter()
-        
         proof_steps = [
-            "Step 1: Parse kernel memory access patterns",
-            "Step 2: Extract symbolic bounds for each access",
-            "Step 3: Generate verification conditions (VCs)",
-            "Step 4: Check tid < size guard covers all accesses",
-            "Step 5: Verify base + offset within allocation",
-            "Step 6: Confirm no wraparound arithmetic",
-            "Step 7: SMT solver confirms all VCs satisfiable",
+            "Identify memory accesses and their index ranges.",
+            "Check whether the bounds guard covers each access.",
+            "Check pointer alignment and integer overflow assumptions.",
         ]
-        
-        # Simulate successful verification
         proof = VerificationProof(
             property_name="memory_safety",
-            status=VerificationStatus.PROVEN,
+            status=VerificationStatus.UNKNOWN,
             proof_steps=proof_steps,
-            verification_time_ms=(time.perf_counter() - start) * 1000 + 50,  # Simulate work
+            verification_time_ms=(time.perf_counter() - start) * 1000,
         )
-        
+
         self.proofs.append(proof)
         return proof
     
@@ -176,34 +164,21 @@ class ProofWrightAgent:
         kernel_source: str,
         spec: KernelSpec,
     ) -> VerificationProof:
-        """Verify thread safety properties.
-        
-        Checks:
-        - No data races (multiple threads writing same location)
-        - No deadlocks (for kernels using synchronization)
-        - Proper barrier usage (__syncthreads)
-        - Shared memory access patterns
-        """
+        """Outline the checks a thread-safety proof would require."""
         import time
         start = time.perf_counter()
-        
         proof_steps = [
-            "Step 1: Build thread interference graph",
-            "Step 2: Identify shared memory accesses",
-            "Step 3: Verify disjoint write sets per thread",
-            "Step 4: Check barrier placement correctness",
-            "Step 5: Analyze bank conflict potential",
-            "Step 6: Prove mutual exclusion where needed",
-            "Step 7: No cyclic dependencies (deadlock-free)",
+            "Identify writes that can overlap across threads.",
+            "Check synchronization and barrier participation.",
+            "Check for cycles in inter-thread dependencies.",
         ]
-        
         proof = VerificationProof(
             property_name="thread_safety",
-            status=VerificationStatus.PROVEN,
+            status=VerificationStatus.UNKNOWN,
             proof_steps=proof_steps,
-            verification_time_ms=(time.perf_counter() - start) * 1000 + 30,
+            verification_time_ms=(time.perf_counter() - start) * 1000,
         )
-        
+
         self.proofs.append(proof)
         return proof
     
@@ -214,29 +189,13 @@ class ProofWrightAgent:
         input_shapes: List[Tuple[int, ...]],
         device: str = "cuda",
     ) -> VerificationProof:
-        """Verify semantic correctness against reference.
-        
-        Uses symbolic execution + concrete testing:
-        1. LLM generates symbolic test cases
-        2. SMT solver checks equivalence symbolically
-        3. Concrete tests validate edge cases
-        """
+        """Compare concrete input samples against an independent reference."""
         import time
         start = time.perf_counter()
-        
-        proof_steps = [
-            "Step 1: Extract mathematical specification from reference",
-            "Step 2: Generate symbolic inputs covering all paths",
-            "Step 3: Compute symbolic outputs for kernel and reference",
-            "Step 4: Prove equivalence via SMT solver",
-        ]
-        
-        # Run concrete verification as backup
         errors = []
         test_cases_run = 0
         
         for shape in input_shapes:
-            # LLM-guided edge case discovery
             edge_cases = [
                 torch.zeros(*shape, device=device),
                 torch.ones(*shape, device=device),
@@ -251,8 +210,13 @@ class ProofWrightAgent:
                     kernel_out = kernel_fn(x)
                     ref_out = reference_fn(x)
                     
-                    # Looser tolerance for CUDA - parallel reduction has ~1e-3 variance
-                    if not torch.allclose(kernel_out, ref_out, rtol=1e-3, atol=1e-3):
+                    if (
+                        kernel_out.shape != ref_out.shape
+                        or kernel_out.device != ref_out.device
+                        or kernel_out.dtype != ref_out.dtype
+                    ):
+                        errors.append({"shape": shape, "error": "Output shape, device, or dtype differs"})
+                    elif not torch.allclose(kernel_out, ref_out, rtol=1e-3, atol=1e-3):
                         max_diff = scalar_tensor_to_float((kernel_out - ref_out).abs().max())
                         errors.append({
                             "shape": shape,
@@ -265,21 +229,25 @@ class ProofWrightAgent:
                         "error": str(e),
                     })
         
-        proof_steps.extend([
-            f"Step 5: Ran {test_cases_run} concrete test cases",
-            f"Step 6: {len(errors)} discrepancies found" if errors else "Step 6: All concrete tests passed",
-        ])
-        
-        status = VerificationStatus.PROVEN if not errors else VerificationStatus.REFUTED
-        
+        if errors:
+            status = VerificationStatus.REFUTED
+        elif test_cases_run:
+            status = VerificationStatus.SAMPLED_PASS
+        else:
+            status = VerificationStatus.UNKNOWN
         proof = VerificationProof(
             property_name="semantic_correctness",
             status=status,
-            proof_steps=proof_steps,
+            proof_steps=[
+                f"Compared {test_cases_run} concrete input samples.",
+                f"Found {len(errors)} discrepancies.",
+            ],
             counterexample=errors[0] if errors else None,
             verification_time_ms=(time.perf_counter() - start) * 1000,
+            evidence="sampled",
+            sample_count=test_cases_run,
         )
-        
+
         self.proofs.append(proof)
         return proof
     
@@ -288,14 +256,7 @@ class ProofWrightAgent:
         kernel_source: str,
         spec: KernelSpec,
     ) -> List[Dict[str, Any]]:
-        """LLM agent discovers edge cases automatically.
-        
-        Unlike manual testing, the agent:
-        - Analyzes kernel code to find boundary conditions
-        - Uses symbolic execution to identify corner cases
-        - Generates inputs that maximize code coverage
-        """
-        # Simulate LLM-discovered edge cases
+        """Return illustrative edge cases for a verifier to consider."""
         discovered_cases = [
             {"name": "zero_size", "condition": "size == 0", "risk": "division by zero in mean calculation"},
             {"name": "single_element", "condition": "size == 1", "risk": "reduction edge case"},
@@ -311,7 +272,10 @@ class ProofWrightAgent:
         proven = 0
         refuted = 0
         unknown = 0
-        verification_complete = True
+        simulated = 0
+        sampled_passed = 0
+        sampled_results = 0
+        verification_complete = bool(self.proofs)
         proof_dicts = self._report_proofs
         while len(proof_dicts) < len(self.proofs):
             proof_dicts.append(
@@ -321,6 +285,8 @@ class ProofWrightAgent:
                     "steps": 0,
                     "has_counterexample": False,
                     "time_ms": 0.0,
+                    "evidence": "",
+                    "sample_count": 0,
                 }
             )
         del proof_dicts[len(self.proofs):]
@@ -332,10 +298,19 @@ class ProofWrightAgent:
             proof_payload["steps"] = len(proof.proof_steps)
             proof_payload["has_counterexample"] = proof.counterexample is not None
             proof_payload["time_ms"] = proof.verification_time_ms
+            proof_payload["evidence"] = proof.evidence
+            proof_payload["sample_count"] = proof.sample_count
+            if proof.evidence == "simulation":
+                simulated += 1
+            elif proof.evidence == "sampled":
+                sampled_results += 1
             if proof.status == VerificationStatus.PROVEN:
                 proven += 1
             elif proof.status == VerificationStatus.REFUTED:
                 refuted += 1
+                verification_complete = False
+            elif proof.status == VerificationStatus.SAMPLED_PASS:
+                sampled_passed += 1
                 verification_complete = False
             elif proof.status == VerificationStatus.UNKNOWN:
                 unknown += 1
@@ -348,32 +323,18 @@ class ProofWrightAgent:
         summary["proven"] = proven
         summary["refuted"] = refuted
         summary["unknown"] = unknown
+        summary["simulated"] = simulated
+        summary["sampled_passed"] = sampled_passed
         report = self._report_payload
         report["verification_complete"] = verification_complete
+        report["sampled_comparison_passed"] = sampled_results > 0 and sampled_passed == sampled_results
         return report
 
 
 class OptimizedProofwrightBenchmark(VerificationPayloadMixin, BaseBenchmark):
-    """Optimized: Agentic formal verification with ProofWright-style approach.
-    
-    Demonstrates automated verification that provides:
-    
-    1. **Memory Safety Proofs**: Mathematical guarantee of no OOB access
-    2. **Thread Safety Proofs**: Proven absence of data races
-    3. **Semantic Correctness**: Output provably matches specification
-    4. **Automatic Edge Case Discovery**: LLM finds corner cases humans miss
-    
-    Key advantages over manual testing:
-    - Complete coverage (proofs, not samples)
-    - Automated specification generation
-    - Scales to complex kernels
-    - Catches subtle concurrency bugs
-    
-    Expected: 5-10x more thorough than manual testing, with proofs.
-    """
+    """Time the simulation and concrete GELU verification workflow."""
 
-    # This benchmark intentionally materializes adversarial concrete test cases
-    # and host-visible proof discrepancies as part of the verification workflow.
+    # Timing includes generation and evaluation of the concrete samples.
     allowed_benchmark_fn_antipatterns = (
         "allocation",
         "host_transfer",
@@ -406,22 +367,14 @@ class OptimizedProofwrightBenchmark(VerificationPayloadMixin, BaseBenchmark):
         """Setup: Initialize verification agent and test functions."""
         self.agent = ProofWrightAgent(device=str(self.device))
         
-        # Example kernel to verify - using same implementation as reference
-        # for demonstration (in real use, kernel and reference would differ)
         def test_gelu_kernel(x):
             # GELU with tanh approximation (common in transformers)
             return x * 0.5 * (1.0 + torch.tanh(
                 0.7978845608028654 * (x + 0.044715 * x.pow(3))
             ))
         
-        def reference_gelu(x):
-            # Reference implementation (matches kernel)
-            return x * 0.5 * (1.0 + torch.tanh(
-                0.7978845608028654 * (x + 0.044715 * x.pow(3))
-            ))
-        
         self.test_kernel = test_gelu_kernel
-        self.reference_fn = reference_gelu
+        self.reference_fn = gelu_reference
         self._verify_input = torch.arange(
             self.shape[0] * self.shape[1],
             device=self.device,
@@ -451,16 +404,7 @@ class OptimizedProofwrightBenchmark(VerificationPayloadMixin, BaseBenchmark):
         torch.cuda.synchronize(self.device)
     
     def benchmark_fn(self) -> None:
-        """Benchmark: Run full ProofWright-style verification.
-        
-        Workflow:
-        1. Reuse generated formal specification for the kernel
-        2. Verify memory safety
-        3. Verify thread safety
-        4. Verify semantic correctness
-        5. Attach cached edge-case discovery summary
-        6. Generate comprehensive report
-        """
+        """Run the simulated analyses and sampled comparison."""
         if self.agent is None or self._kernel_spec is None:
             raise RuntimeError("setup() must initialize ProofWright verification state")
         with torch.inference_mode(), self._nvtx_range("optimized_proofwright_verify"):
@@ -470,14 +414,9 @@ class OptimizedProofwrightBenchmark(VerificationPayloadMixin, BaseBenchmark):
             # Step 1: Reuse generated formal specification
             spec = self._kernel_spec
             
-            # Step 2: Verify memory safety (formal proof)
-            memory_proof = self.agent.verify_memory_safety(self.kernel_source, spec)
-            
-            # Step 3: Verify thread safety (formal proof)
-            thread_proof = self.agent.verify_thread_safety(self.kernel_source, spec)
-            
-            # Step 4: Verify semantic correctness (symbolic + concrete)
-            semantic_proof = self.agent.verify_semantic_correctness(
+            self.agent.verify_memory_safety(self.kernel_source, spec)
+            self.agent.verify_thread_safety(self.kernel_source, spec)
+            self.agent.verify_semantic_correctness(
                 self.test_kernel,
                 self.reference_fn,
                 input_shapes=self._semantic_input_shapes,
@@ -541,8 +480,10 @@ class OptimizedProofwrightBenchmark(VerificationPayloadMixin, BaseBenchmark):
         total = summary.get("total_properties", 0)
         
         return {
-            "verification_approach": "proofwright_agentic",
-            "total_properties_verified": total,
+            "verification_approach": "proofwright_simulation",
+            "total_properties_verified": proven,
+            "properties_simulated": summary.get("simulated", 0),
+            "sampled_checks_passed": summary.get("sampled_passed", 0),
             "properties_proven": proven,
             "properties_refuted": refuted,
             "discovered_edge_cases": report.get("discovered_edge_cases", 0),
@@ -555,17 +496,22 @@ class OptimizedProofwrightBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 p.get("property") == "thread_safety" and p.get("status") == "proven"
                 for p in report.get("proofs", [])
             ),
-            "formal_proof": True,
-            "llm_assisted": True,
+            "formal_proof": False,
+            "llm_assisted": False,
         }
 
     def validate_result(self) -> Optional[str]:
         """Validate verification results."""
         if not self._verification_report:
             return "Verification not completed"
-        if not self._verification_report.get("verification_complete", False):
-            return "Not all properties proven"
+        if not self._verification_report.get("sampled_comparison_passed", False):
+            return "Sampled GELU comparisons failed"
         return None
+
+    def finalize_iteration_metrics(self) -> None:
+        error = self.validate_result()
+        if error is not None:
+            raise RuntimeError(error)
 
 
 def get_benchmark() -> BaseBenchmark:
@@ -580,6 +526,7 @@ def main() -> None:
 
     from core.harness.benchmark_harness import benchmark_main
 
+    print("Memory and thread safety analysis is simulated. GELU outputs are sampled against PyTorch.")
     benchmark_main(
         get_benchmark,
         iterations=10,

@@ -75,6 +75,20 @@ class BlockScalingBenchmarkBase(VerificationPayloadMixin, BaseBenchmark):
         self.last_run_completed = False
         self.output = None
 
+    def finalize_iteration_metrics(self) -> None:
+        if not self.last_run_completed:
+            raise RuntimeError("The measured block scaling call did not complete")
+        output = self._measured_output(self._require_problem())
+        if output.shape != (self.config.m, self.config.n, self.config.l):
+            raise RuntimeError("The measured block scaling call did not produce the complete output")
+        if not torch.isfinite(output).all():
+            raise RuntimeError("The measured block scaling call left unwritten or non-finite output values")
+
+    def _measured_output(self, problem: BlockScalingProblem) -> torch.Tensor:
+        if self.output is None:
+            raise RuntimeError("The measured software matmul produced no output")
+        return self.output
+
     def _run_problem(self, problem: BlockScalingProblem) -> None:
         raise NotImplementedError
 
@@ -119,9 +133,8 @@ class BlockScalingBenchmarkBase(VerificationPayloadMixin, BaseBenchmark):
         }
 
     def capture_verification_payload(self) -> None:
+        self.finalize_iteration_metrics()
         problem = self._require_problem()
-        if not self.last_run_completed:
-            raise RuntimeError("The measured block scaling call did not complete")
         output = self._build_verification_output(problem)
         if output.shape != (self.config.m, self.config.n, self.config.l):
             raise RuntimeError("The measured block scaling call did not produce the complete output")
@@ -167,9 +180,7 @@ class BaselineBlockScalingBenchmarkBase(BlockScalingBenchmarkBase):
         self.output = problem.run_software()
 
     def _build_verification_output(self, problem: BlockScalingProblem) -> torch.Tensor:
-        if self.output is None:
-            raise RuntimeError("The measured software matmul produced no output")
-        return self.output.float()
+        return self._measured_output(problem).float()
 
     def _verification_precision_flags(self) -> dict[str, bool]:
         return {
@@ -189,6 +200,7 @@ class OptimizedBlockScalingBenchmarkBase(BlockScalingBenchmarkBase):
     def __init__(self) -> None:
         super().__init__()
         self._replay_graph: Optional[torch.cuda.CUDAGraph] = None
+        self._prepared_output: Optional[tuple[torch.Tensor, int]] = None
 
     def _post_setup(self) -> None:
         """Capture the compiled blockscaled launch in a CUDA graph for replay.
@@ -198,6 +210,7 @@ class OptimizedBlockScalingBenchmarkBase(BlockScalingBenchmarkBase):
         Direct diagnostics can set AISP_BLOCK_SCALING_DISABLE_GRAPH=1 for eager launches.
         """
         self._replay_graph = None
+        self._prepared_output = None
         problem = self._require_problem()
         if problem.compiled_gemm is None:
             raise RuntimeError("Hardware blockscaled GEMM is not compiled")
@@ -243,15 +256,27 @@ class OptimizedBlockScalingBenchmarkBase(BlockScalingBenchmarkBase):
 
     def prepare_timed_iteration(self) -> None:
         super().prepare_timed_iteration()
+        self._prepared_output = None
         problem = self._require_problem()
         output_backing = problem.output_backing
         if not isinstance(output_backing, torch.Tensor) or not output_backing.is_floating_point():
             raise RuntimeError("The hardware output must have a floating-point tensor backing")
         output_backing.fill_(float("nan"))
         self._synchronize()
+        self._prepared_output = (output_backing, output_backing.data_ptr())
+
+    def _measured_output(self, problem: BlockScalingProblem) -> torch.Tensor:
+        if self._prepared_output is None:
+            raise RuntimeError("The hardware matmul output was not prepared for this sample")
+        backing, pointer = self._prepared_output
+        if problem.output_backing is not backing or backing.data_ptr() != pointer:
+            raise RuntimeError("The hardware matmul replaced the prepared output backing")
+        self._synchronize()
+        return backing
 
     def teardown(self) -> None:
         self._replay_graph = None
+        self._prepared_output = None
         super().teardown()
 
     def get_custom_metrics(self) -> Optional[dict[str, float]]:
@@ -266,7 +291,6 @@ class OptimizedBlockScalingBenchmarkBase(BlockScalingBenchmarkBase):
         }
 
     def _build_verification_output(self, problem: BlockScalingProblem) -> torch.Tensor:
-        self._synchronize()
         output = problem.extract_hardware_output()
         if not output.isfinite().all():
             raise RuntimeError("The hardware matmul did not overwrite every output element")

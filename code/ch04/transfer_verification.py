@@ -7,6 +7,7 @@ from collections.abc import Callable, Sequence
 import torch
 
 from core.benchmark.verification import InputSignature, PrecisionFlags, coerce_input_signature
+from core.profiling.gpu_telemetry import normalize_gpu_uuid
 
 
 def create_device_distinct_transfer_source(
@@ -77,6 +78,7 @@ class CompleteTransferVerificationMixin:
     _transfer_verify_inputs: dict[str, torch.Tensor]
     _transfer_verify_outputs: dict[str, torch.Tensor]
     _transfer_input_signature: InputSignature | None = None
+    _transfer_cuda_devices: list[dict] | None = None
 
     @staticmethod
     def _device_label(device: torch.device) -> str:
@@ -112,11 +114,62 @@ class CompleteTransferVerificationMixin:
     def capture_verification_payload(self) -> None:
         self._capture_complete_transfers(self._verification_transfers())
 
+    def finalize_iteration_metrics(self) -> None:
+        self._validate_complete_transfers(self._verification_transfers())
+
     def _capture_complete_transfers(
         self,
         transfers: Sequence[tuple[torch.Tensor, torch.Tensor]],
     ) -> None:
         self._transfer_input_signature = None
+        self._transfer_cuda_devices = None
+        inputs, outputs = self._validate_complete_transfers(transfers)
+        all_tensors = (*inputs.values(), *outputs.values())
+        self._transfer_input_signature = coerce_input_signature(InputSignature(
+            shapes={name: tuple(tensor.shape) for name, tensor in inputs.items()},
+            dtypes={name: str(tensor.dtype) for name, tensor in inputs.items()},
+            batch_size=len(outputs),
+            parameter_count=0,
+            precision_flags=PrecisionFlags(
+                fp16=all(tensor.dtype == torch.float16 for tensor in all_tensors),
+                bf16=all(tensor.dtype == torch.bfloat16 for tensor in all_tensors),
+                fp8=False,
+                tf32=False,
+            ),
+        ))
+        self._transfer_verify_inputs = inputs
+        self._transfer_verify_outputs = outputs
+        if getattr(self, "multi_gpu_required", False):
+            self._transfer_cuda_devices = self._describe_transfer_cuda_devices(
+                {tensor.device for tensor in all_tensors if tensor.is_cuda},
+            )
+
+    @staticmethod
+    def _describe_transfer_cuda_devices(devices: set[torch.device]) -> list[dict]:
+        records = []
+        for device in sorted(devices, key=str):
+            try:
+                properties = torch.cuda.get_device_properties(device)
+            except (AssertionError, RuntimeError):
+                records.append({"ordinal": device.index})
+                continue
+            records.append({
+                "ordinal": device.index,
+                "uuid": normalize_gpu_uuid(getattr(properties, "uuid", None)),
+                "model": getattr(properties, "name", None),
+            })
+        return records
+
+    def get_story_metadata(self) -> dict | None:
+        metadata = super().get_story_metadata() or {}
+        if self._transfer_cuda_devices is not None:
+            metadata["transfer_cuda_devices"] = self._transfer_cuda_devices
+        return metadata or None
+
+    def _validate_complete_transfers(
+        self,
+        transfers: Sequence[tuple[torch.Tensor, torch.Tensor]],
+    ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
         if not transfers:
             raise RuntimeError("At least one completed transfer is required for verification")
 
@@ -152,21 +205,7 @@ class CompleteTransferVerificationMixin:
             if not torch.equal(destination, inputs[name].to(destination.device)):
                 raise RuntimeError(f"Timed transfer destination differs from its source in {name}")
 
-        all_tensors = (*inputs.values(), *outputs.values())
-        self._transfer_input_signature = coerce_input_signature(InputSignature(
-            shapes={name: tuple(tensor.shape) for name, tensor in inputs.items()},
-            dtypes={name: str(tensor.dtype) for name, tensor in inputs.items()},
-            batch_size=len(outputs),
-            parameter_count=0,
-            precision_flags=PrecisionFlags(
-                fp16=all(tensor.dtype == torch.float16 for tensor in all_tensors),
-                bf16=all(tensor.dtype == torch.bfloat16 for tensor in all_tensors),
-                fp8=False,
-                tf32=False,
-            ),
-        ))
-        self._transfer_verify_inputs = inputs
-        self._transfer_verify_outputs = outputs
+        return inputs, outputs
 
     def _clear_complete_transfer_capture(self) -> None:
         # Keep the measured shape and dtype metadata for in-process comparison.

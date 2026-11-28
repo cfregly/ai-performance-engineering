@@ -2,8 +2,8 @@
 
 Runs a small end-to-end workflow that:
 1. evaluates the Chapter 20 FlexAttention kernel candidate,
-2. summarizes manual verification checks, and
-3. summarizes ProofWright-style formal verification checks.
+2. runs manual GELU comparisons against PyTorch, and
+3. demonstrates a ProofWright-style workflow with simulated analyses and sampled comparisons.
 
 The goal is not to simulate a full RL loop, but to give the chapter a single
 supported entrypoint that ties generation and verification together.
@@ -20,15 +20,11 @@ from typing import Any, Dict
 import torch
 
 from ch20 import ai_kernel_generator
-from ch20.kernel_verification_tool import ManualKernelVerifier
+from ch20.kernel_verification_tool import ManualKernelVerifier, gelu_reference as _reference_gelu
 from ch20.proofwright_verify_tool import ProofWrightAgent
 
 
 def _gelu_kernel(x: torch.Tensor) -> torch.Tensor:
-    return x * 0.5 * (1.0 + torch.tanh(0.7978845608028654 * (x + 0.044715 * x.pow(3))))
-
-
-def _reference_gelu(x: torch.Tensor) -> torch.Tensor:
     return x * 0.5 * (1.0 + torch.tanh(0.7978845608028654 * (x + 0.044715 * x.pow(3))))
 
 
@@ -77,6 +73,7 @@ def _run_kernel_candidate(args: argparse.Namespace) -> Dict[str, Any]:
     elapsed_ms = (time.perf_counter() - start) * 1000.0
     return {
         "device": args.device,
+        "implementation": "eager" if args.device == "cpu" else "compiled",
         "dtype": str(dtype).replace("torch.", ""),
         "batch": args.batch,
         "heads": args.heads,
@@ -117,24 +114,32 @@ def _run_proofwright_verification(device: str) -> Dict[str, Any]:
         "memory_safety": memory.to_dict(),
         "thread_safety": thread.to_dict(),
         "semantic_correctness": semantic.to_dict(),
-        "summary": report.get("summary", {}),
-        "formal_proof": True,
+        "summary": report["summary"],
+        "sampled_comparison_passed": report["sampled_comparison_passed"],
+        "formal_proof": report["formal_proof"],
     }
 
 
 def main() -> int:
     args = _parse_args()
+    candidate = _run_kernel_candidate(args)
+    manual = _run_manual_verification(args.device)
+    proofwright = _run_proofwright_verification(args.device)
+    sampled_checks_passed = proofwright["sampled_comparison_passed"] and all(
+        manual[name]["passed"] for name in ("random_tests", "edge_cases", "boundary_tests")
+    )
     workflow = {
-        "kernel_candidate": _run_kernel_candidate(args),
-        "manual_verification": _run_manual_verification(args.device),
-        "proofwright_verification": _run_proofwright_verification(args.device),
+        "kernel_candidate": candidate,
+        "manual_verification": manual,
+        "proofwright_verification": proofwright,
+        "sampled_checks_passed": sampled_checks_passed,
     }
     if args.output_json:
         args.output_json.parent.mkdir(parents=True, exist_ok=True)
         args.output_json.write_text(json.dumps(workflow, indent=2), encoding="utf-8")
         print(f"Wrote {args.output_json}")
     print(json.dumps(workflow, indent=2))
-    return 0
+    return 0 if sampled_checks_passed else 1
 
 
 if __name__ == "__main__":

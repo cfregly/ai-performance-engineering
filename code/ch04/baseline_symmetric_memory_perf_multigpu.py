@@ -29,6 +29,7 @@ from core.harness.benchmark_harness import (
     BenchmarkConfig,
     LaunchVia,
     TorchrunLaunchSpec,
+    resolve_torchrun_nproc_per_node,
 )
 
 
@@ -211,9 +212,7 @@ class BaselineSymmetricMemoryPerfBenchmark(
             raise RuntimeError(
                 "Symmetric-memory perf child-result transport requires nnodes == 1"
             )
-        nproc_per_node = int(
-            effective_config.nproc_per_node or torch.cuda.device_count()
-        )
+        nproc_per_node = resolve_torchrun_nproc_per_node(effective_config.nproc_per_node)
         env = self.prepare_symmetric_memory_perf_child_result(
             variant="baseline",
             world_size=nproc_per_node,

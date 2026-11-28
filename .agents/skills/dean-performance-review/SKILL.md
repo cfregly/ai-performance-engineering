@@ -59,6 +59,8 @@ precision. Confirm that the timed samples cover every advertised shape and
 request slot. Slots may have the same shape with different inputs, scales, or
 destinations. On multi-GPU paths, distinguish sources in every copied chunk
 and include completion on every participating device in the measured boundary.
+Record the devices that actually supply and receive the verified tensors in each
+arm. Match the measured hardware and validity profile before comparing runs.
 
 For benchmark classes, run the static hot-path checks as part of the normal linter:
 
@@ -161,6 +163,8 @@ compiled shapes before capture, time replay separately, and verify a failed
 capture cannot produce a timing for eager execution under the same target.
 Run the same preparation and finalization hooks during profiling. Give each
 hook its own trace range outside the range for the measured workload.
+If an optimized path can fall back on input-dependent rows, count the affected
+rows and the full work the fallback performed. Read the counts outside timing.
 
 For training, retain the parameters at the start of measurement and verify the
 measured updates, gradients or optimizer state that the workload promises.
@@ -191,6 +195,9 @@ writing the same buffer could hide lost work.
 For worker changes, check the selected factory path and merged run settings
 inside the actual child. Loading the same module name from two checkouts can
 expose stale module selection.
+Exercise native work that hangs during teardown. Verify the configured stage
+limit reaches the parent and the worker exits. Give profiling its configured
+budget and check that lengthy provenance work leaves that budget intact.
 
 Report these fields:
 

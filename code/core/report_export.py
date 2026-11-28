@@ -11,10 +11,17 @@ from typing import Any, Dict
 from core.profile_artifacts import benchmark_export_rows, newer_benchmark_result_label
 
 
+def _cohort_cells(row: dict[str, Any]) -> str:
+    hardware = escape(str(row.get("hardware_key") or "Unrecorded"))
+    validity = escape(str(row.get("validity_profile") or "Unrecorded"))
+    return f"<td>{hardware}</td><td>{validity}</td>"
+
+
 def _benchmark_table(title: str, rows: list[dict[str, Any]], *, historical: bool = False) -> list[str]:
     parts = [
         f"<div class='card'><h2>{title}</h2><table><thead><tr>"
-        "<th>Benchmark</th><th>Baseline</th><th>Optimized</th><th>Speedup</th></tr></thead><tbody>"
+        "<th>Benchmark</th><th>Baseline</th><th>Optimized</th><th>Speedup</th>"
+        "<th>Hardware Key</th><th>Validity Profile</th></tr></thead><tbody>"
     ]
     for row in rows:
         speedup = row.get("speedup", 1.0)
@@ -31,7 +38,8 @@ def _benchmark_table(title: str, rows: list[dict[str, Any]], *, historical: bool
                 name += f"<br><small>Newer result: {escape(newer)}</small>"
         parts.append(
             f"<tr><td>{name}</td><td>{baseline_label}</td>"
-            f"<td>{optimized_label}</td><td><span class='badge badge-{badge}'>{speedup:.2f}x</span></td></tr>"
+            f"<td>{optimized_label}</td><td><span class='badge badge-{badge}'>{speedup:.2f}x</span></td>"
+            f"{_cohort_cells(row)}</tr>"
         )
     parts.append("</tbody></table></div>")
     return parts
@@ -52,6 +60,7 @@ def generate_html_report(
     rows = benchmark_export_rows(benchmarks)
     current = [row for scope, row in rows if scope == "current"]
     historical = [row for scope, row in rows if scope == "historical"]
+    summary = benchmarks.get("summary", {})
     title = f"GPU Performance Report - {gpu_name}" if gpu_name else "GPU Performance Report"
 
     html_parts = [
@@ -76,6 +85,11 @@ def generate_html_report(
         f"<div class='card'><div class='stat'>{len(current)}</div><div class='label'>Current Benchmarks</div></div>",
     ]
 
+    if unattributed_count := summary.get("unattributed_history_count"):
+        html_parts.append(
+            f"<div class='card'><div class='stat'>{unattributed_count}</div>"
+            "<div class='label'>Unattributed History</div></div>"
+        )
     if (optimization_score := score.get("score")) is not None:
         html_parts.append(
             f"<div class='card'><div class='stat'>{optimization_score}/100</div>"
@@ -93,6 +107,19 @@ def generate_html_report(
         )
 
     html_parts.append("</div>")
+    if cohorts := summary.get("by_cohort"):
+        html_parts.append(
+            "<div class='card'><h2>Results by Cohort</h2><table><thead><tr>"
+            "<th>Hardware Key</th><th>Validity Profile</th><th>Current Outcomes</th>"
+            "<th>Qualified</th><th>Average Speedup</th></tr></thead><tbody>"
+        )
+        for row in cohorts:
+            average = f"{row['avg_speedup']:.2f}x" if row["qualified"] else "n/a"
+            html_parts.append(
+                f"<tr>{_cohort_cells(row)}<td>{row['total_benchmarks']}</td><td>{row['qualified']}</td>"
+                f"<td>{average}</td></tr>"
+            )
+        html_parts.append("</tbody></table></div>")
     html_parts.extend(_benchmark_table("📊 Top Benchmarks", current[:10]))
     if historical:
         html_parts.extend(_benchmark_table("Historical Measurements", historical, historical=True))

@@ -133,7 +133,6 @@ from core.benchmark.expectations import (
     UPDATE_EXPECTATIONS_HELP_TEXT,
     METRIC_DIRECTIONS,
     THROUGHPUT_METRIC_DIRECTIONS,
-    detect_expectation_key,
     has_verified_comparison,
     select_best_optimization,
     compute_speedup,
@@ -519,7 +518,79 @@ def _append_benchmark_result(
 ) -> None:
     """Attach normalized failure metadata before persisting a benchmark row."""
     _attach_failure_metadata(result_entry)
+    _bind_verified_transfer_hardware(result_entry)
     benchmark_results.append(result_entry)
+
+
+def _transfer_device_set(receipt: object) -> Optional[set[tuple[int, str, str]]]:
+    if not isinstance(receipt, list) or len(receipt) < 2:
+        return None
+    devices = set()
+    for device in receipt:
+        if not isinstance(device, dict):
+            return None
+        ordinal, uuid, model = (device.get(key) for key in ("ordinal", "uuid", "model"))
+        if (
+            type(ordinal) is not int or ordinal < 0
+            or not isinstance(uuid, str)
+            or re.fullmatch(r"GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", uuid) is None
+            or not isinstance(model, str) or not model.strip()
+        ):
+            return None
+        devices.add((ordinal, uuid, model.strip()))
+    if len({ordinal for ordinal, _, _ in devices}) != len(receipt):
+        return None
+    if len({uuid for _, uuid, _ in devices}) != len(receipt):
+        return None
+    return devices
+
+
+def _verified_transfer_cohort(
+    result: Dict[str, Any], admitted: List[Dict[str, Any]],
+) -> tuple[Optional[str], Optional[str]]:
+    baseline = _transfer_device_set(result.get("baseline_transfer_cuda_devices"))
+    if baseline is None:
+        return None, "The baseline transfer capture lacks complete CUDA device identities"
+    models = {model for _, _, model in baseline}
+    if len(models) != 1:
+        return None, "The measured transfer devices have different GPU models"
+    if not admitted:
+        return None, "No admitted optimization retained transfer device identities"
+    for optimization in admitted:
+        if _transfer_device_set(optimization.get("transfer_cuda_devices")) != baseline:
+            return None, (
+                "An admitted optimization lacks the same CUDA device identities as the baseline transfer"
+            )
+    model_key = _slugify(next(iter(models))).removeprefix("nvidia_")
+    if model_key and model_key != "unknown":
+        return f"{len(baseline)}x_{model_key}", None
+    return None, "The measured transfer GPU model could not be identified"
+
+
+def _bind_verified_transfer_hardware(result: Dict[str, Any]) -> None:
+    """Attribute the verified Python transfers to their captured device sets."""
+    if "baseline_transfer_cuda_devices" not in result or result.get("status") != "succeeded":
+        return
+    result["hardware_key"] = None
+    if qualified_speedup(result) is None:
+        return
+    result["hardware_key"], error = _verified_transfer_cohort(result, measured_optimizations(result))
+    if error:
+        result["hardware_attribution_error"] = error
+
+
+def _expectation_cohort(
+    result: Dict[str, Any], admitted: List[Dict[str, Any]],
+) -> tuple[Optional[str], Optional[str]]:
+    """Resolve the hardware shared by the measured baseline and admitted variants."""
+    if "baseline_transfer_cuda_devices" in result or any("transfer_cuda_devices" in opt for opt in admitted):
+        return _verified_transfer_cohort(result, admitted)
+    key = result.get("hardware_key")
+    if not isinstance(key, str) or key == "unknown" or not re.fullmatch(r"[a-z0-9]+(?:_[a-z0-9]+)*", key):
+        return None, "The baseline has no measured hardware cohort"
+    if any(opt.get("hardware_key") != key for opt in admitted):
+        return None, "An admitted optimization lacks the same measured hardware cohort as the baseline"
+    return key, None
 
 
 
@@ -1946,12 +2017,6 @@ def check_hardware_limitation(error_msg: str, *, related_errors: Sequence[str] =
         # Don't skip - reset should handle this. Return None to let it fail normally.
         return None
     
-    # CUDA pipeline API unavailable (older GPUs)
-    if 'cuda pipeline api unavailable' in error_lower:
-        return "CUDA Pipeline API not supported on this GPU"
-    if 'requires compute capability >= 8.0' in error_lower and 'pipeline' in error_lower:
-        return "CUDA Pipeline API requires compute capability >= 8.0"
-    
     # Triton version limitations - missing features in installed Triton version
     if 'triton' in error_lower and ('missing required' in error_lower or 'is missing' in error_lower):
         # Extract feature names if possible
@@ -1986,12 +2051,6 @@ def check_hardware_limitation(error_msg: str, *, related_errors: Sequence[str] =
         or "install nvidia-cutlass-dsl" in error_lower
     ):
         return "CUTLASS Python package (nvidia-cutlass-dsl / cutlass_library) is not installed"
-    if (
-        "no suitable algorithm found for nvfp4 gemm" in error_lower
-        or "fp4 not supported at all on this system" in error_lower
-    ):
-        return "cuBLASLt NVFP4 algorithm unavailable on this driver/toolchain"
-    
     # Segmentation faults - these should be prevented by pre-compilation
     # If they still occur after pre-compilation, it's a real issue, not a limitation
     if 'segmentation fault' in error_lower or 'segfault' in error_lower or 'sigsegv' in error_lower:
@@ -5318,7 +5377,7 @@ def _record_baseline_device(
     *,
     single_device: bool,
 ) -> None:
-    """Bind an attempted baseline to its selected device before setup can fail."""
+    """Bind an attempted arm to its selected device before setup can fail."""
     device = torch.device(getattr(benchmark, "_device", None) or harness_device)
     if device.type == harness_device.type == "cuda" and device.index is None and harness_device.index is not None:
         device = harness_device
@@ -5834,28 +5893,36 @@ def _test_chapter_impl(
     logger.info(f"Testing {chapter_name.upper()}")
     logger.info(f"{'='*80}")
 
-    expectation_hardware_key = detect_expectation_key()
     allow_mixed_provenance_for_writes = _allow_mixed_provenance_for_expectation_writes(
         update_expectations=bool(update_expectations),
         allow_mixed_provenance=bool(allow_mixed_provenance),
     )
+    expectation_stores: Dict[str, ExpectationsStore] = {}
 
-    expectations_store = ExpectationsStore(
-        chapter_dir,
-        expectation_hardware_key,
-        accept_regressions=accept_regressions or update_expectations,
-        allow_mixed_provenance=allow_mixed_provenance_for_writes,
-    )
-    expectation_path = _repo_relative_path(expectations_store.path, repo_root)
-    logger.info(f"  Expectations key: {expectation_hardware_key} (file: {expectation_path})")
-    emit_event(
-        event_logger,
-        logger,
-        "expectations_context",
-        chapter=chapter_name,
-        hardware_key=expectation_hardware_key,
-        expectation_file=str(expectation_path),
-    )
+    def _new_expectations_store(hardware_key: str) -> ExpectationsStore:
+        return ExpectationsStore(
+            chapter_dir,
+            hardware_key,
+            accept_regressions=accept_regressions or update_expectations,
+            allow_mixed_provenance=allow_mixed_provenance_for_writes,
+        )
+
+    def _expectations_store_for(hardware_key: str) -> ExpectationsStore:
+        if hardware_key not in expectation_stores:
+            store = _new_expectations_store(hardware_key)
+            expectation_stores[hardware_key] = store
+            path = _repo_relative_path(store.path, repo_root)
+            logger.info("  Expectations key: %s (file: %s)", hardware_key, path)
+            emit_event(
+                event_logger,
+                logger,
+                "expectations_context",
+                chapter=chapter_name,
+                hardware_key=hardware_key,
+                expectation_file=str(path),
+            )
+        return expectation_stores[hardware_key]
+
     git_commit = None
     try:
         git_commit = get_git_info().get("commit")
@@ -6126,8 +6193,8 @@ def _test_chapter_impl(
     def _run_with_config(
         benchmark_obj,
         run_id: str,
+        device_observation: Dict[str, Any],
         target_label: Optional[str] = None,
-        baseline_result_entry: Optional[Dict[str, Any]] = None,
     ):
         configured = copy.deepcopy(base_config)
         if target_label and getattr(configured, "target_label", None) is None:
@@ -6138,26 +6205,22 @@ def _test_chapter_impl(
             defaults_obj=_defaults_obj,
             locked_fields=locked_fields,
         )
-        single_device = False
-        if merged.use_subprocess or baseline_result_entry is not None:
-            required, exact = _resolve_required_world_size(benchmark_obj, merged)
-            single_device = (
-                exact and required == 1 and merged.minimum_visible_gpus is None
-                and not _is_multi_gpu_benchmark(benchmark_obj)
-            )
-            if merged.use_subprocess and single_device:
-                merged.single_gpu = True
-                merged.locked_fields = sorted(set(merged.locked_fields) | {"single_gpu"})
+        required, exact = _resolve_required_world_size(benchmark_obj, merged)
+        single_device = (
+            exact and required == 1 and merged.minimum_visible_gpus is None
+            and not _is_multi_gpu_benchmark(benchmark_obj)
+        )
+        if merged.use_subprocess and single_device:
+            merged.single_gpu = True
+            merged.locked_fields = sorted(set(merged.locked_fields) | {"single_gpu"})
         merged.capture_input_hashes = verify_input
         merged.capture_verify_output = verify_output
         logger.info("merged config launch_via=%s execution_mode=%s", merged.launch_via, merged.execution_mode)
         local_harness = BenchmarkHarness(mode=BenchmarkMode.CUSTOM, config=merged)
-        if baseline_result_entry is None:
-            return local_harness.benchmark_with_manifest(benchmark_obj, run_id=run_id), merged
         declared_device = getattr(benchmark_obj, "_device", None)
         single_device = single_device and merged.launch_via != LaunchVia.TORCHRUN
         _record_baseline_device(
-            baseline_result_entry, benchmark_obj, local_harness.device, merged, single_device=single_device,
+            device_observation, benchmark_obj, local_harness.device, merged, single_device=single_device,
         )
         try:
             return local_harness.benchmark_with_manifest(benchmark_obj, run_id=run_id), merged
@@ -6165,7 +6228,7 @@ def _test_chapter_impl(
             setup_device = getattr(benchmark_obj, "_device", None)
             if setup_device is not None and setup_device != declared_device:
                 _record_baseline_device(
-                    baseline_result_entry, benchmark_obj, local_harness.device, merged, single_device=single_device,
+                    device_observation, benchmark_obj, local_harness.device, merged, single_device=single_device,
                 )
 
     # ---------------------------------------------------------------------
@@ -6397,12 +6460,6 @@ def _test_chapter_impl(
                 'error': None,
             }
             example_key = expectation_example_key(example_name, example_type)
-            local_expectation = expectations_store.get_entry(example_key)
-            expectation_goal, expectation_min_speedup = _resolve_local_contract_from_expectation(local_expectation)
-            if expectation_goal:
-                result_entry['optimization_goal'] = expectation_goal
-            if expectation_min_speedup is not None:
-                result_entry['minimum_required_speedup'] = expectation_min_speedup
 
             baseline_signature = None
             baseline_equivalence = None
@@ -6525,7 +6582,7 @@ def _test_chapter_impl(
                     baseline_benchmark,
                     run_id=run_id,
                     target_label=f"{chapter_name}:{example_name}",
-                    baseline_result_entry=result_entry,
+                    device_observation=result_entry,
                 )
                 baseline_result = baseline_run.result
                 baseline_errors = list(getattr(baseline_result, "errors", None) or [])
@@ -6615,7 +6672,9 @@ def _test_chapter_impl(
                 )
                 baseline_memory = baseline_result.memory
                 baseline_custom_metrics = getattr(baseline_result, "custom_metrics", None) or {}
-                baseline_story_metadata = getattr(baseline_result, "story_metadata", None) or {}
+                baseline_story_metadata = dict(getattr(baseline_result, "story_metadata", None) or {})
+                if "transfer_cuda_devices" in baseline_story_metadata:
+                    result_entry["baseline_transfer_cuda_devices"] = baseline_story_metadata.pop("transfer_cuda_devices")
                 if not baseline_custom_metrics:
                     getter = getattr(baseline_benchmark, "get_custom_metrics", None)
                     if callable(getter):
@@ -7205,6 +7264,7 @@ def _test_chapter_impl(
             # optimization variant can make runs prohibitively slow. Collect candidates
             # during timing, then profile only the best optimization after selection.
             optimized_profile_candidates: Dict[str, Dict[str, Any]] = {}
+            optimized_contracts: Dict[str, tuple[Optional[str], Optional[float]]] = {}
 
             # Test each optimization
             for optimized_path in optimized_paths:
@@ -7260,24 +7320,16 @@ def _test_chapter_impl(
                     )
                     continue
                 opt_goal = None
-                
-                # Capture optimization goal from the OPTIMIZED benchmark (not baseline)
-                try:
-                    if optimized_benchmark is not None:
-                        opt_goal = optimized_benchmark.get_optimization_goal()
-                        result_entry['optimization_goal'] = _resolve_optimization_goal(
-                            opt_goal, expectation_goal
-                        )
-                        min_speedup = optimized_benchmark.get_min_speedup_for_success()
-                        min_speedup_f = _coerce_finite_float(min_speedup)
-                        if (
-                            expectation_min_speedup is None
-                            and min_speedup_f is not None
-                            and min_speedup_f > 0
-                        ):
-                            result_entry['minimum_required_speedup'] = min_speedup_f
-                except AttributeError:
-                    pass  # Old benchmarks without get_optimization_goal()
+                if optimized_benchmark is not None:
+                    get_goal = getattr(optimized_benchmark, "get_optimization_goal", None)
+                    if (
+                        callable(get_goal)
+                        and getattr(get_goal, "__func__", None) is not BaseBenchmark.get_optimization_goal
+                    ):
+                        opt_goal = str(get_goal() or "").strip().lower() or None
+                    get_minimum = getattr(optimized_benchmark, "get_min_speedup_for_success", None)
+                    opt_minimum = _coerce_positive_float(get_minimum()) if callable(get_minimum) else None
+                    optimized_contracts[opt_name] = (opt_goal, opt_minimum)
                 
                 if optimized_benchmark is None:
                     load_error = get_last_load_error() or ""
@@ -7362,9 +7414,11 @@ def _test_chapter_impl(
                         step=f"{chapter_name}:{example_name}",
                         step_detail=f"optimized timing ({technique})",
                     )
+                    device_observation: Dict[str, Any] = {}
                     optimized_run, optimized_config = _run_with_config(
                         optimized_benchmark,
                         run_id=opt_run_id,
+                        device_observation=device_observation,
                         target_label=f"{chapter_name}:{example_name}",
                     )
                     optimized_result = optimized_run.result
@@ -7466,7 +7520,9 @@ def _test_chapter_impl(
                     optimized_timing = optimized_result.timing
                     optimized_memory = optimized_result.memory
                     optimized_custom_metrics = getattr(optimized_result, "custom_metrics", None) or {}
-                    optimized_story_metadata = getattr(optimized_result, "story_metadata", None) or {}
+                    optimized_story_metadata = dict(getattr(optimized_result, "story_metadata", None) or {})
+                    uses_transfer_devices = "transfer_cuda_devices" in optimized_story_metadata
+                    optimized_transfer_devices = optimized_story_metadata.pop("transfer_cuda_devices", None)
                     if not optimized_custom_metrics:
                         getter = getattr(optimized_benchmark, "get_custom_metrics", None)
                         if callable(getter):
@@ -7502,6 +7558,7 @@ def _test_chapter_impl(
                         'status': 'succeeded',
                         'time_ms': optimized_time,
                         'optimization_goal': str(opt_goal or "speed").strip().lower(),
+                        'hardware_key': device_observation.get("hardware_key"),
                     }
                     opt_result["timing_configuration"] = _timing_configuration_receipt(
                         iterations=optimized_config.iterations,
@@ -7786,6 +7843,8 @@ def _test_chapter_impl(
                         opt_result['custom_metrics'] = optimized_custom_metrics
                     if optimized_story_metadata:
                         opt_result['story_metadata'] = optimized_story_metadata
+                    if uses_transfer_devices:
+                        opt_result["transfer_cuda_devices"] = optimized_transfer_devices
                     if scenario_speedup is not None:
                         opt_result['scenario_speedup'] = scenario_speedup
                     if throughput_payload:
@@ -8328,9 +8387,37 @@ def _test_chapter_impl(
 
             update_result = None
             if baseline_ok and has_success:
-                example_key = expectation_example_key(result_entry['example'], result_entry.get('type', 'python'))
-                optimization_goal = (result_entry.get("optimization_goal") or "speed").strip().lower()
-                best_opt = select_best_optimization(result_entry.get("optimizations", []), goal=optimization_goal)
+                admitted = measured_optimizations(result_entry)
+                expectations_store = None
+                old_entry = None
+                if admitted:
+                    hardware_key, attribution_error = _expectation_cohort(result_entry, admitted)
+                    result_entry["hardware_key"] = hardware_key
+                    if attribution_error:
+                        result_entry["hardware_attribution_error"] = attribution_error
+                        message = f"Expectation validation skipped. {attribution_error}."
+                        logger.info("    %s", message)
+                        result_entry["expectation"] = {
+                            "status": "unavailable",
+                            "message": message,
+                            "validation_issues": [],
+                            "persisted": False,
+                        }
+                    if hardware_key is not None:
+                        expectations_store = _expectations_store_for(hardware_key)
+                        old_entry = expectations_store.get_entry(example_key)
+
+                executable_goal = None
+                executable_minimum = None
+                for opt in admitted:
+                    opt_goal, opt_minimum = optimized_contracts.get(opt["file"], (None, None))
+                    executable_goal = opt_goal or executable_goal
+                    executable_minimum = opt_minimum or executable_minimum
+                expectation_goal, expectation_minimum = _resolve_local_contract_from_expectation(old_entry)
+                optimization_goal = _resolve_optimization_goal(executable_goal, expectation_goal)
+                result_entry["optimization_goal"] = optimization_goal
+                result_entry["minimum_required_speedup"] = executable_minimum or expectation_minimum
+                best_opt = select_best_optimization(admitted, goal=optimization_goal)
                 if (
                     enable_profiling
                     and profiling_output_dir
@@ -8742,42 +8829,36 @@ def _test_chapter_impl(
                     best_opt,
                     profiling_requested=bool(enable_profiling and profiling_output_dir),
                 )
-                if best_opt:
+                if best_opt and expectations_store is not None:
                     emit_progress(
                         "expectations",
                         step=f"{chapter_name}:{example_name}",
                         step_detail="expectations update",
                     )
-                    old_entry = expectations_store.get_entry(example_key)
-                    provenance = _expectation_provenance_from_result(
-                        result_entry,
-                        git_commit=git_commit or "unknown",
-                        hardware_key=expectation_hardware_key,
-                        profile_name=profile_type,
-                        timestamp=datetime.now().isoformat(),
-                        execution_environment=execution_environment.kind,
-                        validity_profile=validity_profile,
-                        dmi_product_name=execution_environment.dmi_product_name,
-                        # Both variants receive the same --target-extra-arg values.
-                        target_override_argv=_resolve_target_override_argv(baseline_config),
-                    )
-                    entry = _expectation_entry_from_result(
-                        result_entry,
-                        best_opt,
-                        example_key=example_key,
-                        default_type="python",
-                        provenance=provenance,
-                    )
-                    update_result = None
                     if expectation_validation_enabled:
-                        active_expectations_store = expectations_store
-                        if not expectation_writes_enabled:
-                            active_expectations_store = ExpectationsStore(
-                                chapter_dir,
-                                expectation_hardware_key,
-                                accept_regressions=accept_regressions or update_expectations,
-                                allow_mixed_provenance=allow_mixed_provenance_for_writes,
-                            )
+                        provenance = _expectation_provenance_from_result(
+                            result_entry,
+                            git_commit=git_commit or "unknown",
+                            hardware_key=expectations_store.hardware_key,
+                            profile_name=profile_type,
+                            timestamp=datetime.now().isoformat(),
+                            execution_environment=execution_environment.kind,
+                            validity_profile=validity_profile,
+                            dmi_product_name=execution_environment.dmi_product_name,
+                            # Both variants receive the same --target-extra-arg values.
+                            target_override_argv=_resolve_target_override_argv(baseline_config),
+                        )
+                        entry = _expectation_entry_from_result(
+                            result_entry,
+                            best_opt,
+                            example_key=example_key,
+                            default_type="python",
+                            provenance=provenance,
+                        )
+                        active_expectations_store = (
+                            expectations_store if expectation_writes_enabled
+                            else _new_expectations_store(expectations_store.hardware_key)
+                        )
                         update_result, expectation_payload = (
                             _update_expectation_entry_after_profiler_gate(
                                 active_expectations_store,
@@ -8931,7 +9012,9 @@ def _test_chapter_impl(
             _reset_parent_execution_state()
 
     logger.info(f"  Recorded benchmark entries: {len(benchmark_results)}")
-    expectations_store.save()
+    if expectation_writes_enabled:
+        for store in expectation_stores.values():
+            store.save()
 
     # LLM Analysis and Patching
     llm_patch_metrics = {

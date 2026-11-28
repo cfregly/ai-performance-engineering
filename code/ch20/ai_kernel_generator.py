@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Chapter 20 FlexAttention demo targeting NVIDIA Blackwell (SM10x)."""
+"""Chapter 20 FlexAttention demo for CUDA and eager CPU execution."""
 from __future__ import annotations
 
 import argparse
@@ -30,24 +30,28 @@ def _using_cuda() -> bool:
 
 
 def _ensure_environment(device_name: str) -> None:
+    global _DEVICE  # pylint: disable=global-statement
+    if device_name == "cpu":
+        _DEVICE = torch.device("cpu")
+        return
+    if device_name != "cuda":
+        raise ValueError(f"Unsupported attention device {device_name!r}")
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA device not detected. Cannot run with --device cuda.")
+
     try:
         import triton  # noqa: F401  # pylint: disable=unused-import
-    except Exception as exc:  # pragma: no cover - import guard
-        raise RuntimeError("Triton >= 3.5 required for Blackwell kernels") from exc
+    except ImportError as exc:
+        raise RuntimeError("Triton is required for the compiled CUDA FlexAttention path") from exc
 
-    global _DEVICE  # pylint: disable=global-statement
-    if device_name == "cuda":
-        if not torch.cuda.is_available():
-            raise RuntimeError("CUDA device not detected; cannot run with --device cuda")
-        torch.cuda.set_device(0)
-        _ = torch.empty(1, device="cuda")  # ensure context created
-        major, minor = torch.cuda.get_device_capability()
-        if major < 10:
-            print(f"Warning: expected Blackwell SM10x/SM12x GPU, detected SM{major}{minor}.")
-        enable_tf32()
-        _DEVICE = torch.device("cuda")
-    else:
-        _DEVICE = torch.device("cpu")
+    device = torch.device("cuda", 0)
+    torch.cuda.set_device(device)
+    _ = torch.empty(1, device=device)  # Initialize the CUDA context.
+    major, minor = torch.cuda.get_device_capability(device)
+    if major < 10:
+        print(f"Warning: expected Blackwell SM10x/SM12x GPU, detected SM{major}{minor}.")
+    enable_tf32()
+    _DEVICE = device
 
 
 def _relative_position_score(score, _batch, _head, q_idx, kv_idx):
@@ -99,17 +103,16 @@ def _reference_attention(q, k, v, scale, causal):
     return torch.einsum("bhqk,bhkd->bhqd", probs, v)
 
 
-def _compiled_flex_attention():
+def _flex_attention_callable():
     global _COMPILED_FLEX  # pylint: disable=global-statement
+    if not _using_cuda():
+        return flex_attention
     if _COMPILED_FLEX is None:
-        if _using_cuda():
-            if dynamo_config is not None and hasattr(dynamo_config, "error_on_graph_break"):
-                dynamo_config.error_on_graph_break = True  # type: ignore[attr-defined]
-            elif dynamo_config is not None and hasattr(dynamo_config, "raise_on_graph_break"):
-                dynamo_config.raise_on_graph_break = True  # type: ignore[attr-defined]
-            _COMPILED_FLEX = torch.compile(flex_attention, fullgraph=True, dynamic=True)
-        else:
-            _COMPILED_FLEX = flex_attention
+        if dynamo_config is not None and hasattr(dynamo_config, "error_on_graph_break"):
+            dynamo_config.error_on_graph_break = True  # type: ignore[attr-defined]
+        elif dynamo_config is not None and hasattr(dynamo_config, "raise_on_graph_break"):
+            dynamo_config.raise_on_graph_break = True  # type: ignore[attr-defined]
+        _COMPILED_FLEX = torch.compile(flex_attention, fullgraph=True, dynamic=True)
     return _COMPILED_FLEX
 
 
@@ -126,8 +129,8 @@ def _attention_case(*, batch, heads, seqlen, head_dim, dtype, causal=True):
     return q, k, v, scale, block_mask
 
 
-def _run_fused_attention(fused_fn, q, k, v, scale, block_mask):
-    return fused_fn(
+def _run_attention(attention, q, k, v, scale, block_mask):
+    return attention(
         q,
         k,
         v,
@@ -146,10 +149,15 @@ def run_once(*, batch, heads, seqlen, head_dim, dtype, causal=True):
         dtype=dtype,
         causal=causal,
     )
-    fused_fn = _compiled_flex_attention()
-    out_fused = _run_fused_attention(fused_fn, q, k, v, scale, block_mask)
+    attention = _flex_attention_callable()
+    output = _run_attention(attention, q, k, v, scale, block_mask)
     out_ref = _reference_attention(q, k, v, scale, causal)
-    return scalar_tensor_to_float((out_fused - out_ref).abs().max())
+    if output.shape != q.shape or output.device != q.device or output.dtype != q.dtype:
+        raise RuntimeError("FlexAttention output does not match the requested shape, device, and dtype")
+    max_error = scalar_tensor_to_float((output - out_ref).abs().max())
+    if not math.isfinite(max_error):
+        raise RuntimeError("FlexAttention verification produced a non-finite error")
+    return max_error
 
 
 def benchmark(*, batch, heads, seqlen, head_dim, dtype, repeat=10):
@@ -163,9 +171,9 @@ def benchmark(*, batch, heads, seqlen, head_dim, dtype, repeat=10):
         head_dim=head_dim,
         dtype=dtype,
     )
-    fused_fn = _compiled_flex_attention()
+    attention = _flex_attention_callable()
     for _ in range(3):
-        _run_fused_attention(fused_fn, q, k, v, scale, block_mask)
+        _run_attention(attention, q, k, v, scale, block_mask)
     count = max(repeat, 1)
     if _using_cuda():
         torch.cuda.synchronize()
@@ -174,17 +182,18 @@ def benchmark(*, batch, heads, seqlen, head_dim, dtype, repeat=10):
         current_stream = torch.cuda.current_stream(_DEVICE)
         start.record(current_stream)
         for _ in range(count):
-            _run_fused_attention(fused_fn, q, k, v, scale, block_mask)
+            _run_attention(attention, q, k, v, scale, block_mask)
         end.record(current_stream)
         end.synchronize()
         avg_ms = start.elapsed_time(end) / count
     else:
         start_time = time.perf_counter()
         for _ in range(count):
-            _run_fused_attention(fused_fn, q, k, v, scale, block_mask)
+            _run_attention(attention, q, k, v, scale, block_mask)
         avg_ms = (time.perf_counter() - start_time) * 1000.0 / count
+    mode = "compiled CUDA" if _using_cuda() else "eager CPU"
     print(
-        "FlexAttention fused kernel: "
+        f"FlexAttention ({mode}): "
         f"{avg_ms:.1f} ms (device={_DEVICE}, B={batch}, H={heads}, Q={seqlen}, "
         f"D={head_dim}, dtype={dtype})"
     )
@@ -192,7 +201,7 @@ def benchmark(*, batch, heads, seqlen, head_dim, dtype, repeat=10):
 
 def _parse_args():
     parser = argparse.ArgumentParser(
-        description="FlexAttention verifier/benchmark for Blackwell"
+        description="FlexAttention verification and timing on CUDA or CPU"
     )
     parser.add_argument("--batch", type=int, default=1)
     parser.add_argument("--heads", type=int, default=16)
@@ -227,14 +236,11 @@ def main() -> None:
     dtype = _resolve_dtype(args.dtype)
     seqlen = args.seqlen
     if not _using_cuda():
-        if dtype is torch.float16:
-            print("FP16 not supported on CPU fallback; promoting to bfloat16.")
-            dtype = torch.bfloat16
         if dtype is not torch.float32:
-            print("CPU fallback uses float32 for accuracy.")
+            print("CPU mode uses float32.")
             dtype = torch.float32
         if seqlen > 2048:
-            print(f"Reducing sequence length from {seqlen} to 2048 for CPU fallback.")
+            print(f"Reducing sequence length from {seqlen} to 2048 for CPU mode.")
             seqlen = 2048
     max_err = run_once(
         batch=args.batch,

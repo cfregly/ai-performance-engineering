@@ -550,7 +550,6 @@ def _open_cpu_control_gate(monkeypatch: pytest.MonkeyPatch) -> None:
             return getattr(actual_torch, name)
 
     monkeypatch.setattr(run_benchmarks_module, "torch", _TorchGateProxy())
-    monkeypatch.setattr(run_benchmarks_module, "detect_expectation_key", lambda: "cpu")
     monkeypatch.setattr(run_benchmarks_module, "get_gpu_state", lambda **_kwargs: {})
     monkeypatch.setattr(
         run_benchmarks_module,

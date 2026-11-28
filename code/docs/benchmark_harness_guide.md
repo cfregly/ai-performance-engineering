@@ -92,7 +92,10 @@ or profiler evidence that failed validation stays ineligible.
 4. Returns results via JSON (Pydantic models)
 5. Parent process handles timeouts and cleanup
 
-**Timeout handling**: Uses `subprocess.communicate(timeout=...)` with process group killing (`os.killpg`) for reliable termination.
+**Timeout handling**: The parent reads phase transitions from a dedicated pipe and
+waits for the launched worker on a separate exit signal. A forked descendant cannot
+keep the parent waiting by inheriting the progress pipe. When a configured budget
+expires, the parent terminates the worker's process group with `os.killpg`.
 
 #### Threading Mode (Fallback)
 
@@ -168,22 +171,29 @@ See `CONTRIBUTING.md` for detailed warmup guidelines.
 
 ### 4. **Timeouts**
 
-The Python worker tracks the stages independently.
+The Python worker reports phase transitions until it exits. Setup, warmup, and
+measurement are sequential budget owners. Their configured budgets stay active
+across the related preparation and delivery work instead of disappearing between
+phase receipts.
 
-| Stage | Configuration | Work |
-|-------|---------------|------|
-| Setup | `setup_timeout_seconds` | Worker startup in subprocess mode, model loading and compilation during setup |
-| Warmup | `warmup_timeout_seconds` | Warmup iterations and autotuning |
-| Measurement | `measurement_timeout_seconds` | Measured iterations and their output checks |
-| Profiling | `profiling_timeout_seconds` | Nsight Systems or Nsight Compute activity |
+| Budget owner | Configuration | Work |
+|--------------|---------------|------|
+| Setup | `setup_timeout_seconds` | Worker startup in subprocess mode, model loading, compilation, and post-setup preparation before warmup or measurement |
+| Warmup | `warmup_timeout_seconds` | Warmup iterations, autotuning, and preparation before measurement |
+| Measurement | `measurement_timeout_seconds` | Measured iterations, output checks, teardown, result serialization, stdout delivery, and worker exit |
+| Profiling | `profiling_timeout_seconds` | Profile-only activity. This pauses the measurement budget. |
+| Runtime provenance | Harness runtime-provenance budget | Runtime receipt collection. This pauses the measurement budget. |
 
 The [benchmark defaults](../core/benchmark/defaults.py) define the starting values.
-Use `timeout_multiplier` to scale the configured budgets. An explicit
-`setup_timeout_seconds=None` leaves setup unbounded. Later stages continue to use
-their configured budgets, and runtime provenance collection has its own budget.
+Use `timeout_multiplier` to scale the configured budgets. An explicit `None`
+leaves that stage unbounded when the benchmark or caller deliberately preserves
+it. An omitted warmup or profiling budget still receives its normal configured
+default. Runtime provenance collection has its own budget.
 
-Timeout results retain the stage, elapsed time and configured limit. In
-subprocess mode the coordinator terminates the worker's process group and
+Timeout results retain the exact active stage, cumulative elapsed time charged to
+the budget, and configured limit. For example, a teardown hang reports
+`timeout_stage="finalization"` with `budget_stage="measurement"` in the watchdog.
+In subprocess mode the coordinator terminates the worker's process group and
 continues the sweep. A native call can outlive a timeout in thread mode, so use
 subprocess mode when the coordinator must enforce a stop.
 

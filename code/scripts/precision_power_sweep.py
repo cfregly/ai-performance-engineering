@@ -320,7 +320,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--gpus",
-        help="Comma-separated GPU indices for power sampling (default: all).",
+        help="Comma-separated logical CUDA indices for power sampling (default: all visible GPUs).",
     )
     parser.add_argument(
         "--sample-interval",
@@ -410,7 +410,7 @@ def main() -> None:
         print("⚠ Power sampling requested but CUDA device not in use; ignoring GPU list.")
         gpu_indices = []
 
-    sampler = PowerSampler(gpu_indices, args.sample_interval)
+    sampler = PowerSampler(gpu_indices, args.sample_interval, index_kind="logical")
     results: List[PrecisionRunResult] = []
 
     try:

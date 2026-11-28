@@ -154,7 +154,6 @@ def test_test_chapter_impl_uses_cuda_wrapper_detector_without_nameerror(tmp_path
 
     monkeypatch.setattr(run_benchmarks, "is_cuda_binary_benchmark_file", _tracked_detector)
     monkeypatch.setattr(run_benchmarks, "dump_environment_and_capabilities", lambda: None)
-    monkeypatch.setattr(run_benchmarks, "detect_expectation_key", lambda: "test")
     monkeypatch.setattr(run_benchmarks, "detect_execution_environment", lambda: {"kind": "test"})
     monkeypatch.setattr(run_benchmarks, "get_git_info", lambda: {"commit": "deadbeef"})
     monkeypatch.setattr(run_benchmarks, "clean_build_directories", lambda _chapter_dir: None)

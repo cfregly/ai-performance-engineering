@@ -51,7 +51,7 @@ python -m cli.aisp tools ch20-ai-kernel-workflow -- --device cpu --seqlen 512
 ## Learning Goals
 - Chain memory, pipeline, and KV-cache optimizations together to see cumulative impact.
 - Generate automatic reports that compare baseline vs tuned end-to-end runs.
-- Prototype new kernels via the AI kernel generator and slot them into the harness.
+- Check FlexAttention output against an independent tensor reference on CPU or CUDA.
 - Validate improvements with workload-specific acceptance tests.
 
 ## Directory Layout
@@ -77,10 +77,10 @@ python -m cli.aisp bench run --targets ch20 --profile minimal
 
 ## Validation Checklist
 - `python -m ch20.compare` reports ratios for variants with verified timed outputs.
-- `python -m ch20.ai_kernel_generator --emit test.cu` produces CUDA kernels that compile via `nvcc` and integrate into the harness without manual edits.
+- `python -m cli.aisp tools ch20-ai-kernel-generator -- --device cpu --dtype fp32` checks and times eager CPU FlexAttention.
 - `python -m cli.aisp bench run --targets ch20:integrated_kv_cache --profile deep_dive` is the stronger canonical end-to-end paged-cache proof after restoring block-wise processing in the optimized path.
 
 ## Notes
 - `core/optimization/inductor_guard.py` is the canonical helper for gating Inductor cudagraph features in the compiled chapter 20 paths.
 - `training_single` holds IEEE FP32 and unfused AdamW constant across arms. Verification checks the measured predictions, loss, every parameter, and each AdamW step and moment tensor.
-- `ai_kernel_generator.py` logs generated code to `artifacts/` for reproducibility; capture the log with your proof-of-benefit bundle.
+- The kernel workflow compares sampled GELU outputs with PyTorch and labels its memory and thread analyses as simulations.

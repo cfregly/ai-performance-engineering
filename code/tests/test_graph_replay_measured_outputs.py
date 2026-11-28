@@ -8,6 +8,7 @@ import torch
 
 from ch09.optimized_compute_bound import OptimizedComputeBoundBenchmark
 from ch16 import optimized_piece_graphs, optimized_regional_compilation
+from core.harness.benchmark_harness import BenchmarkConfig, BenchmarkHarness
 
 
 @pytest.mark.parametrize("replayed", [False, True])
@@ -158,3 +159,62 @@ def test_regional_demo_compares_the_measured_output(monkeypatch):
         benchmark.run(compare_eager=True)
     graph.replay = lambda: output.copy_(values)
     torch.testing.assert_close(benchmark.run(compare_eager=True), values)
+
+
+
+@pytest.mark.parametrize("profiled", (False, True), ids=("timing", "profile-timing"))
+@pytest.mark.parametrize("replace_bucket", (False, True), ids=("unwritten-tail", "replaced-bucket"))
+def test_regional_timing_checks_each_bucket_before_the_next_launch(
+    monkeypatch, tmp_path, profiled: bool, replace_bucket: bool
+) -> None:
+    monkeypatch.setattr(optimized_regional_compilation, "resolve_device", lambda: torch.device("cpu"))
+    benchmark = optimized_regional_compilation.OptimizedRegionalCompilationBenchmark()
+    benchmark.model = torch.nn.Identity()
+    benchmark.sequence_schedule = [3, 5]
+    benchmark._sequence_schedule_len = len(benchmark.sequence_schedule)
+    benchmark.max_seq_len = 5
+    benchmark._verify_input = torch.arange(10, dtype=torch.float32).reshape(1, 5, 2)
+    benchmark._verify_output_buffer = torch.empty_like(benchmark._verify_input)
+    measured_buckets = []
+
+    def make_replay(seq_len, inputs, output):
+        def replay():
+            if torch.isnan(output).any():
+                measured_buckets.append(seq_len)
+                if seq_len == 3:
+                    if replace_bucket:
+                        graph = benchmark.graph_cache[seq_len][0]
+                        benchmark.graph_cache[seq_len] = (graph, inputs, inputs.clone())
+                    else:
+                        output[:, :-1].copy_(inputs[:, :-1])
+                    return
+            output.copy_(inputs)
+        return replay
+
+    for seq_len in benchmark.sequence_schedule:
+        inputs = benchmark._input_view_for(seq_len)
+        output = torch.zeros_like(inputs)
+        graph = SimpleNamespace(replay=make_replay(seq_len, inputs, output))
+        benchmark.graph_cache[seq_len] = (graph, inputs, output)
+        benchmark.benchmark_fn()
+        torch.testing.assert_close(output, inputs)
+
+    config = BenchmarkConfig(
+        device=torch.device("cpu"), iterations=3, warmup=5, use_subprocess=False,
+        enable_profiling=profiled, profiling_output_dir=str(tmp_path),
+        enable_memory_tracking=False, enforce_environment_validation=False,
+    )
+    harness = BenchmarkHarness(config=config)
+    harness._ensure_runtime_initialized()
+    time_benchmark = (
+        harness._benchmark_with_profiling if profiled else harness._benchmark_without_profiling
+    )
+    expected = "did not retain the scheduled bucket" if replace_bucket else "did not write a finite output"
+    with pytest.raises(RuntimeError, match=expected):
+        time_benchmark(benchmark.benchmark_fn, config)
+
+    assert measured_buckets == [3]
+    torch.testing.assert_close(benchmark.run(), benchmark._verify_input)
+    assert measured_buckets == [3, 5]
+    benchmark.capture_verification_payload()
+    torch.testing.assert_close(benchmark.get_verify_output(), benchmark._verify_input)

@@ -124,7 +124,7 @@ def test_report_supersession_uses_the_recorded_hardware_and_validity_profile(
 def test_report_retains_two_proven_cohorts_and_ignores_an_unbound_profile(tmp_path: Path) -> None:
     _write_cohort_run(tmp_path, "b200", "2026-01-01", model="NVIDIA B200", profile="strict", status="succeeded")
     _write_cohort_run(
-        tmp_path, "h100", "2026-01-02", model="NVIDIA H100", profile="portable", status="succeeded", sidecar=True,
+        tmp_path, "b200-portable", "2026-01-02", model="NVIDIA B200", profile="portable", status="succeeded", sidecar=True,
     )
     _write_cohort_run(
         tmp_path, "unbound", "2026-01-03", model="NVIDIA B200", profile="strict",
@@ -139,9 +139,39 @@ def test_report_retains_two_proven_cohorts_and_ignores_an_unbound_profile(tmp_pa
     assert diagnostic["hardware_key"] == "b200"
     assert "validity_profile" not in diagnostic
     entries = PerformanceAnalyzer(lambda: data).get_categorized_leaderboards()["leaderboards"]["speed"]["entries"]
-    assert {(row["name"], row["hardware_key"], row["validity_profile"]) for row in entries} == {
-        ("ch01:gemm", "b200", "strict"), ("ch01:gemm", "h100", "portable"),
+    assert {(row["name"], row["hardware_key"], row["validity_profile"], row["cohort_rank"]) for row in entries} == {
+        ("ch01:gemm", "b200", "strict", 1), ("ch01:gemm", "b200", "portable", 1),
     }
+    assert {row["validity_profile"] for row in data["summary"]["by_cohort"]} == {"strict", "portable"}
+
+
+def test_cli_analysis_shows_cohorts_in_text_rankings(tmp_path: Path) -> None:
+    from typer.testing import CliRunner
+    from core.benchmark.bench_commands import _analysis_benchmark_label, app
+
+    path = tmp_path / "benchmark_test_results.json"
+    data = []
+    for hardware, validity, speedup in (("b200", "strict", 2.0), ("2x_b200", "portable", 4.0)):
+        data.append({
+            "example": "gemm", "status": "succeeded", "baseline_time_ms": 12.0,
+            "hardware_key": hardware, "validity_profile": validity, "best_speedup": speedup,
+            "optimizations": [_verified_optimization(speedup, 12.0 / speedup)],
+        })
+    _write_results(path, "2026-01-01", "multi-cohort", data)
+    runner = CliRunner()
+
+    analysis = runner.invoke(app, ["analyze", "--data-file", str(path)])
+    menu = runner.invoke(app, ["tui", "--data-file", str(path)], input="1\n2\n8\nq\n")
+
+    assert analysis.exit_code == 0, analysis.output
+    assert menu.exit_code == 0, menu.output
+    for label in ("ch01:gemm [b200 / strict]", "ch01:gemm [2x_b200 / portable]"):
+        assert analysis.output.count(label) >= 3
+        assert menu.output.count(label) == 2
+    assert "No result in the same cohort" in analysis.output
+    assert "Pareto Optimal Within Cohort" in menu.output
+    assert "Pareto optimal within its cohort" in menu.output
+    assert _analysis_benchmark_label({"name": "legacy", "hardware_key": "b200"}) == "legacy"
 
 
 def test_native_wrapper_report_uses_the_exact_python_baseline_file(tmp_path: Path) -> None:
@@ -410,6 +440,19 @@ def test_unattributed_measurements_stay_visible_without_joining_current_exports(
     ]
     assert data["summary"]["avg_speedup"] == 3.0
     assert data["summary"]["max_speedup"] == 4.0
+    assert data["summary"]["total_benchmarks"] == 2
+    assert data["summary"]["unattributed_history_count"] == 4
+    assert data["summary"]["failed"] == 0
+    assert {row["run_id"] for row in data["current_outcomes"]} == {"single", "dual"}
+    assert {row["run_id"] for row in data["unattributed_history"]} == {
+        "unknown_early", "unknown_later", "unknown_profile", "unknown_failure",
+    }
+    assert {
+        (entry["hardware_key"], entry["validity_profile"]): (
+            entry["total_benchmarks"], entry["qualified"], entry["avg_speedup"],
+        )
+        for entry in data["summary"]["by_cohort"]
+    } == {("b200", "strict"): (1, 1, 2.0), ("2x_b200", "strict"): (1, 1, 4.0)}
     assert data["superseded_benchmarks"] == []
     diagnostics = {row["run_id"]: row for row in data["diagnostics"]}
     unknown = {
@@ -425,12 +468,29 @@ def test_unattributed_measurements_stay_visible_without_joining_current_exports(
 
     for export in (export_benchmarks_csv, export_detailed_csv):
         rows = list(csv.DictReader(io.StringIO(export(data))))
-        assert [(row["Evidence Scope"], row["Speedup"]) for row in rows] == [
-            ("current", "4.00"), ("current", "2.00"),
+        assert [
+            (row["Evidence Scope"], row["Speedup"], row["Hardware Key"], row["Validity Profile"])
+            for row in rows
+        ] == [
+            ("current", "4.00", "2x_b200", "strict"), ("current", "2.00", "b200", "strict"),
         ]
     dashboard = generate_html_report(data, {}, {}, {}, {}, {})
+    assert "<div class='stat'>4</div><div class='label'>Unattributed History</div>" in dashboard
+    assert "<td>2x_b200</td><td>strict</td>" in dashboard
+    assert "<td>b200</td><td>strict</td>" in dashboard
+    analyzer = PerformanceAnalyzer(lambda: data)
+    assert {point["hardware_key"] for point in analyzer.get_pareto_frontier()["pareto_frontier"]} == {
+        "b200", "2x_b200",
+    }
+    assert {row["hardware_key"] for row in analyzer.get_tradeoff_analysis()["tradeoffs"]} == {
+        "b200", "2x_b200",
+    }
     report_path = generate_report(data, tmp_path / "report.html", format="html")
     ranking, report_history = report_path.read_text(encoding="utf-8").split("Run Diagnostics", 1)
+    assert "By Chapter and Cohort" in ranking
+    assert "<td>2x_b200 / strict</td><td>1</td><td>4.00x</td>" in ranking
+    assert "<td>b200 / strict</td><td>1</td><td>2.00x</td>" in ranking
+    assert "Unattributed History" in ranking
     for run_id, value in unknown.items():
         speedup = f"{value:.2f}x"
         assert speedup not in ranking and speedup not in dashboard
@@ -757,8 +817,10 @@ def test_cli_triage_retains_an_unattributed_only_run(tmp_path: Path) -> None:
 
     assert result.exit_code == 0, result.output
     payload = json.loads(result.stdout)
+    assert payload["summary"]["total"] == 0
     assert payload["summary"]["passed"] == 0
-    assert payload["summary"]["unqualified"] == 1
+    assert payload["summary"]["unqualified"] == 0
+    assert payload["summary"]["unattributed_history_count"] == 1
     assert payload["improvements"] == []
     assert payload["diagnostics"][0]["status"] == "unattributed"
 

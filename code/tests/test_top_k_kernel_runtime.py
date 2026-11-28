@@ -955,3 +955,68 @@ def test_forward_benchmark_uses_inference_mode_without_output_clones(
         assert bench.outputs.indices.data_ptr() == indices.data_ptr()
     finally:
         bench.teardown()
+
+
+@pytest.mark.parametrize("backend", ("cuda", "triton"))
+def test_top_k_reports_one_refined_row_and_the_full_dense_work(backend, monkeypatch) -> None:
+    monkeypatch.setattr(topk_common, "resolve_device", lambda: torch.device("cpu"))
+    workload = TopKKernelWorkload(
+        batch_size=2, heads=4, kv_heads=2, q_len=2, compressed_k_len=4,
+        head_dim=8, top_k=2, selection_block_size=1,
+    )
+    benchmark = TopKKernelBenchmark(backend=backend, label="cpu_refinement_receipt")
+    benchmark.workload = workload
+    q = torch.zeros((2, 4, 2, 8), dtype=torch.float16)
+    k = torch.zeros((2, 2, 4, 8), dtype=torch.float16)
+    q[..., 0] = 1
+    k[..., 0] = torch.tensor([4, 3, 2, 1], dtype=torch.float16)
+    benchmark.inputs = topk_common.TopKKernelInputs(q, k, torch.empty(0))
+    dense_select = topk_common.baseline_top_k_select
+    dense_calls = []
+    count_calls = []
+
+    def track_dense(queries, keys, config):
+        dense_calls.append((queries.shape, keys.shape))
+        return dense_select(queries, keys, config)
+
+    if backend == "cuda":
+        original_scores = topk_common._run_cuda_reduced_group_block_scores
+        monkeypatch.setattr(
+            topk_common, "_run_cuda_reduced_group_block_scores",
+            lambda queries, keys, config, *, use_cutlass: original_scores(queries, keys, config),
+        )
+    else:
+        monkeypatch.setattr(
+            topk_common, "_run_triton_group_block_scores",
+            lambda grouped, blocks, config: grouped.sum(dim=3) @ blocks.transpose(-1, -2) * config.scale,
+        )
+    monkeypatch.setattr(topk_common, "baseline_top_k_select", track_dense)
+    original_count = torch.count_nonzero
+
+    def track_count(rows):
+        count_calls.append(rows.shape)
+        return original_count(rows)
+
+    monkeypatch.setattr(torch, "count_nonzero", track_count)
+
+    benchmark.benchmark_fn()
+    assert benchmark.get_story_metadata() is None
+
+    for ambiguous in (False, True, False):
+        q[1, 2:, 1, 0] = 0 if ambiguous else 1
+        expected_probs, expected_indices = dense_select(q, k, workload)
+        benchmark.prepare_timed_iteration()
+        previous_count_calls = len(count_calls)
+        benchmark.benchmark_fn()
+        assert len(count_calls) == previous_count_calls
+        benchmark.finalize_iteration_metrics()
+        torch.testing.assert_close(benchmark.outputs.probs, expected_probs, rtol=0, atol=0)
+        assert torch.equal(benchmark.outputs.indices, expected_indices)
+
+    assert dense_calls == [(q.shape, k.shape)]
+    assert count_calls == [torch.Size((2, 2, 2))]
+    benchmark.teardown()
+    assert benchmark.get_story_metadata() == {
+        "topk.refined_grouped_rows_per_sample": [0, 1, 0],
+        "topk.dense_query_rows_per_sample": [0, 16, 0],
+    }

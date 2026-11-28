@@ -12,11 +12,12 @@ from core.common.device_utils import get_preferred_device
 
 _ARCH_CFG = get_arch_config()
 
-def demonstrate_memory_profiling():
+def demonstrate_memory_profiling() -> None:
     """Demonstrate PyTorch memory profiling capabilities."""
-    device_obj, cuda_err = get_preferred_device()
-    device = device_obj.type
-    cuda_ok = device == 'cuda' and cuda_err is None
+    device, cuda_err = get_preferred_device()
+    cuda_ok = device.type == "cuda" and cuda_err is None
+    if cuda_ok and device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
 
     if cuda_err:
         print(f"WARNING: CUDA unavailable ({cuda_err}); running demo on CPU.")
@@ -24,7 +25,7 @@ def demonstrate_memory_profiling():
     # Clear any existing allocations
     if cuda_ok:
         torch.cuda.empty_cache()
-        torch.cuda.reset_peak_memory_stats()
+        torch.cuda.reset_peak_memory_stats(device)
     
     print("=== Memory Profiling Demo ===")
     
@@ -54,43 +55,38 @@ def demonstrate_memory_profiling():
     if cuda_ok:
         # Memory snapshot before training
         print("\nInitial memory state:")
-        print(f"Allocated: {torch.cuda.memory_allocated() / 1e6:.1f} MB")
-        print(f"Reserved: {torch.cuda.memory_reserved() / 1e6:.1f} MB")
+        print(f"Allocated: {torch.cuda.memory_allocated(device) / 1e6:.1f} MB")
+        print(f"Reserved: {torch.cuda.memory_reserved(device) / 1e6:.1f} MB")
 
         # Take memory snapshot
         torch.cuda.memory._record_memory_history(max_entries=200000)
     
-    # Training loop with memory tracking
-    for epoch in range(2):
-        optimizer.zero_grad()
-        
-        # Forward pass
-        output = model(input_data)
-        loss = criterion(output, target)
-        
-        # Backward pass
-        loss.backward()
-        optimizer.step()
-        
+    try:
+        for epoch in range(2):
+            optimizer.zero_grad()
+            output = model(input_data)
+            loss = criterion(output, target)
+            loss.backward()
+            optimizer.step()
+
+            if cuda_ok:
+                print(f"\nEpoch {epoch + 1}:")
+                print(f"Allocated: {torch.cuda.memory_allocated(device) / 1e6:.1f} MB")
+                print(f"Reserved: {torch.cuda.memory_reserved(device) / 1e6:.1f} MB")
+                print(f"Peak allocated: {torch.cuda.max_memory_allocated(device) / 1e6:.1f} MB")
+
         if cuda_ok:
-            print(f"\nEpoch {epoch + 1}:")
-            print(f"Allocated: {torch.cuda.memory_allocated() / 1e6:.1f} MB")
-            print(f"Reserved: {torch.cuda.memory_reserved() / 1e6:.1f} MB")
-            print(f"Peak allocated: {torch.cuda.max_memory_allocated() / 1e6:.1f} MB")
+            torch.cuda.memory._dump_snapshot("memory_snapshot.pickle")
+            snapshot = torch.cuda.memory.memory_snapshot()
+            print("\nSaved the allocator snapshot to memory_snapshot.pickle.")
+            print(f"Current allocator snapshot contains {len(snapshot)} segments.")
+    finally:
+        if cuda_ok:
+            torch.cuda.memory._record_memory_history(enabled=None)
 
     if cuda_ok:
-        # Memory snapshot
-        torch.cuda.memory._dump_snapshot("memory_snapshot.json")
-        snapshot = torch.cuda.memory.memory_snapshot()
-        print(f"\nMemory snapshot contains {len(snapshot)} records")
-        
-        # Load memory_snapshot.json in https://pytorch.org/memory_viz for interactive analysis
-        
-        # Stop recording
-        torch.cuda.memory._record_memory_history(enabled=None)
-        
         # Detailed memory stats
-        memory_stats = torch.cuda.memory_stats()
+        memory_stats = torch.cuda.memory_stats(device)
         print(f"\nDetailed Memory Statistics:")
         print(f"Peak allocated bytes: {memory_stats.get('allocated_bytes.all.peak', 0) / 1e6:.1f} MB")
         print(f"Peak reserved bytes: {memory_stats.get('reserved_bytes.all.peak', 0) / 1e6:.1f} MB")
@@ -136,8 +132,7 @@ def demonstrate_memory_optimization():
     if cuda_ok:
         print(f"Peak memory with checkpointing: {torch.cuda.max_memory_allocated() / 1e6:.1f} MB")
 
-    # 2. Memory-efficient attention (scaled_dot_product_attention)
-    print("\n2. Memory-efficient attention:")
+    print("\n2. Scaled dot-product attention")
 
     def efficient_attention_demo() -> None:
         batch_size, seq_len, embed_dim = 8, 256, 256
@@ -154,7 +149,7 @@ def demonstrate_memory_optimization():
                 query, key, value, is_causal=True
             )
             if cuda_ok:
-                print(f"Memory-efficient attention peak: {torch.cuda.max_memory_allocated() / 1e6:.1f} MB")
+                print(f"Scaled dot-product attention peak PyTorch allocations {torch.cuda.max_memory_allocated() / 1e6:.1f} MB")
         else:
             print("scaled_dot_product_attention not available in this PyTorch version")
 
@@ -166,7 +161,7 @@ def demonstrate_memory_optimization():
     def mixed_precision_demo() -> None:
         model = nn.Linear(512, 512).to(device)
         optimizer = torch.optim.Adam(model.parameters())
-        scaler = torch.cuda.amp.GradScaler(enabled=cuda_ok)
+        scaler = torch.amp.GradScaler("cuda", enabled=cuda_ok)
 
         x = torch.randn(16, 512, device=device)
         target = torch.randn(16, 512, device=device)
@@ -192,154 +187,108 @@ def demonstrate_memory_optimization():
 
     mixed_precision_demo()
 
-def demonstrate_pytorch_29_memory_features():
-    """
-    Demonstrate PyTorch 2.10 memory features (NEW).
-    
-    PyTorch 2.10 adds:
-    - Improved memory snapshot v2 API
-    - Better profiler integration
-    - Blackwell-specific metrics
-    """
+def demonstrate_pytorch_29_memory_features() -> None:
+    """Demonstrate CUDA memory history, attention settings, and profiling."""
     if not torch.cuda.is_available():
-        print("CUDA not available, skipping PyTorch 2.10 memory demos")
+        print("CUDA is unavailable. Skipping the CUDA memory demo.")
         return
-    
-    print("\n=== PyTorch 2.10 Memory Features ===")
-    
-    device = 'cuda'
-    
-    # 1. Memory snapshot v2 with enhanced metadata
-    print("\n1. Enhanced Memory Snapshot (v2 API):")
-    
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    print("\n=== PyTorch CUDA Memory Features ===")
+    print("\n1. CUDA allocator history")
     model = nn.Sequential(
         nn.Linear(1024, 2048),
         nn.ReLU(inplace=True),
-        nn.Linear(2048, 1024)
+        nn.Linear(2048, 1024),
     ).to(device)
-    
     x = torch.randn(32, 1024, device=device)
-    
-    # Enable memory history with context
+
     torch.cuda.memory._record_memory_history(
-        enabled=True,
-        context="pytorch_29_demo",  # NEW in 2.9: context tagging
-        stacks="python",  # Record Python stack traces
-        max_entries=10000
+        enabled="all",
+        context="all",
+        stacks="python",
+        max_entries=10000,
     )
-    
-    # Run forward pass
-    y = model(x)
-    loss = y.sum()
-    loss.backward()
-    
-    # Get snapshot with enhanced metadata
-    snapshot = torch.cuda.memory._snapshot()
-    
-    print(f"   Snapshot entries: {len(snapshot)}")
-    print(f"   Memory events tracked with Python stacks")
-    print(f"   Export with: torch.cuda.memory._dump_snapshot('snapshot.pkl')")
-    
-    torch.cuda.memory._record_memory_history(False)
-    
-    # 2. Memory-efficient attention backend selection (PyTorch 2.10)
-    print("\n2. Memory-Efficient Attention Backend (FlashAttention-3 for Blackwell):")
-    
-    # Enable specific backends
-    if hasattr(torch.backends.cuda, "enable_flash_sdp"):
-        torch.backends.cuda.enable_flash_sdp(True)  # FlashAttention-3
-        torch.backends.cuda.enable_mem_efficient_sdp(True)
-        torch.backends.cuda.enable_math_sdp(False)  # Disable slow fallback
-        
-        print("    FlashAttention-3 enabled (Blackwell-optimized)")
-        print("    Memory-efficient backend enabled")
-        print("    Math backend disabled (slow fallback)")
-        
-        # Check which backend is selected
-        if hasattr(torch.backends.cuda, "preferred_sdp_backend"):
-            backend = torch.backends.cuda.preferred_sdp_backend
-            print(f"   Preferred backend: {backend}")
-    
-    # 3. Architecture-specific memory metrics
-    print("\n3. Architecture-Specific Memory Metrics:")
-    
-    device_props = torch.cuda.get_device_properties(0)
-    compute_capability = f"{device_props.major}.{device_props.minor}"
-    arch = _ARCH_CFG.arch
-    
-    if arch == "blackwell":
-        print(f"   Detected: Blackwell B200/B300 (CC {compute_capability})")
-        print(f"   HBM3e Total: {device_props.total_memory / 1e9:.1f} GB")
-        print("   Memory bandwidth: ~7.8 TB/s")
-        print(f"   L2 Cache: {device_props.l2_cache_size / 1024 / 1024:.1f} MB")
-        
-        # Check HBM3e utilization
-        allocated = torch.cuda.memory_allocated() / device_props.total_memory
-        print(f"   HBM3e utilization: {allocated * 100:.1f}%")
-    elif arch == "grace_blackwell":
-        print(f"   Detected: Grace-Blackwell GB10 (CC {compute_capability})")
-        print(f"   Total GPU memory: {device_props.total_memory / 1e9:.1f} GB")
-        print(f"   L2 Cache: {device_props.l2_cache_size / 1024 / 1024:.1f} MB")
-        print("   Bandwidth metrics: consult Nsight Compute on GB10 for peak values")
-    else:
-        print(f"   Non-Blackwell GPU detected (CC {compute_capability})")
-    
-    # 4. Advanced profiler integration (PyTorch 2.10)
-    print("\n4. PyTorch Profiler with Blackwell Features:")
-    
+    try:
+        model(x).sum().backward()
+        snapshot = torch.cuda.memory._snapshot()
+    finally:
+        torch.cuda.memory._record_memory_history(enabled=None)
+
+    print(f"   The process snapshot contains {len(snapshot['segments'])} CUDA allocator segments.")
+    print("   The recorder was configured to collect Python stacks.")
+    print("   Export a snapshot with torch.cuda.memory._dump_snapshot('snapshot.pkl').")
+
+    print("\n2. CUDA scaled dot-product attention settings")
+    for name, flag in (
+        ("Flash", "flash_sdp_enabled"),
+        ("Memory-efficient", "mem_efficient_sdp_enabled"),
+        ("Math", "math_sdp_enabled"),
+        ("cuDNN", "cudnn_sdp_enabled"),
+    ):
+        enabled = getattr(torch.backends.cuda, flag, None)
+        if callable(enabled):
+            status = "enabled" if enabled() else "disabled"
+            print(f"   {name} backend {status} in the current settings.")
+    print("   PyTorch selects a backend for each attention call based on its inputs.")
+
+    print("\n3. Selected GPU memory")
+    device_props = torch.cuda.get_device_properties(device)
+    capability = f"{device_props.major}.{device_props.minor}"
+    print(f"   {device_props.name} on {device}, compute capability {capability}.")
+    print(f"   Total device memory {device_props.total_memory / 1e9:.1f} GB.")
+    allocated = torch.cuda.memory_allocated(device)
+    print(f"   PyTorch allocations {allocated / 1e6:.1f} MB.")
+    l2_cache_size = getattr(device_props, "l2_cache_size", 0) or getattr(device_props, "L2_cache_size", 0)
+    if l2_cache_size:
+        print(f"   L2 cache {l2_cache_size / 1024**2:.1f} MiB.")
+
+    print("\n4. PyTorch CPU and CUDA profiler")
     from torch.profiler import profile, ProfilerActivity
-    
+
     model_profiler = nn.Sequential(
         nn.Linear(512, 1024),
         nn.GELU(),
-        nn.Linear(1024, 512)
+        nn.Linear(1024, 512),
     ).to(device)
-    
     x_profiler = torch.randn(16, 512, device=device)
-    
-    # Check if experimental config is available (PyTorch 2.10+)
+
     experimental_config = None
-    use_experimental = False
-    if hasattr(torch._C, '_profiler') and hasattr(torch._C._profiler, '_ExperimentalConfig'):
+    if hasattr(torch._C, "_profiler") and hasattr(torch._C._profiler, "_ExperimentalConfig"):
         experimental_config = torch._C._profiler._ExperimentalConfig(
             verbose=True,
-            enable_cuda_sync_events=True,  # Blackwell-specific sync tracking
+            enable_cuda_sync_events=True,
             adjust_timestamps=True,
         )
-        use_experimental = True
-    
+
     with profile(
         activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
         record_shapes=True,
         profile_memory=True,
         with_stack=True,
         with_flops=True,
-        experimental_config=experimental_config if use_experimental else None,
+        experimental_config=experimental_config,
     ) as prof:
-        output = model_profiler(x_profiler)
-        loss = output.sum()
-        loss.backward()
-    
-    print(f"   {'' if use_experimental else ''} Experimental Blackwell features: {use_experimental}")
-    print(f"   Profiler captured {len(prof.key_averages())} events")
-    
-    # Print top memory consumers
-    print("\n   Top memory-consuming operations:")
-    for event in prof.key_averages().table(sort_by="self_cuda_memory_usage", row_limit=3).split('\n')[:5]:
-        print(f"   {event}")
-    
-    print("\n=== End PyTorch 2.10 Memory Features ===")
+        model_profiler(x_profiler).sum().backward()
+
+    events = prof.key_averages()
+    if experimental_config is not None:
+        print("   CUDA synchronization events were requested.")
+    print(f"   Profiler summarized {len(events)} operation groups.")
+    print("\n   Top operations by self CUDA memory usage")
+    for line in events.table(sort_by="self_cuda_memory_usage", row_limit=3).splitlines()[:5]:
+        print(f"   {line}")
+
+    print("\n=== End PyTorch CUDA Memory Features ===")
 
 
 if __name__ == "__main__":
     demonstrate_memory_profiling()
     demonstrate_memory_optimization()
-    demonstrate_pytorch_29_memory_features()  # NEW in PyTorch 2.10
+    demonstrate_pytorch_29_memory_features()
 
 # Architecture-specific optimizations
 if torch.cuda.is_available():
-    device_props = torch.cuda.get_device_properties(0)
-
     inductor = getattr(torch, "_inductor", None)
     triton_cfg = getattr(getattr(inductor, "config", None), "triton", None) if inductor else None
 

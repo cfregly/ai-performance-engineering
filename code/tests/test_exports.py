@@ -151,6 +151,8 @@ def test_csv_and_html_exports_label_a_later_rejection(benchmark_export_root: Pat
         assert historical["Benchmark"] == "superseded_case"
         assert historical["Speedup"] == "2.00"
         assert historical["Evidence Scope"] == "historical"
+        assert historical["Hardware Key"] == "b200"
+        assert historical["Validity Profile"] == "strict"
         assert historical["Newer Result"] == "failed_verification (later, 2026-04-02)"
     assert "Earlier qualified result" in export_benchmarks_csv(data)
     _assert_current_and_historical_html(generate_html_report(data, {}, {}, {}, {}, {}))
@@ -196,12 +198,14 @@ def test_bench_export_preserves_evidence_scope(benchmark_export_root: Path, form
         assert historical["benchmark"] == "ch01:superseded_case"
         assert historical["speedup"] == "2.00"
         assert historical["evidence_scope"] == "historical"
+        assert historical["hardware_key"] == "b200"
+        assert historical["validity_profile"] == "strict"
         assert "failed_verification (later" in historical["newer_result"]
     elif format_name == "markdown":
-        assert "| ch01:current_case | 1.20x | 12.000 | python |  | current |" in content
+        assert "| ch01:current_case | 1.20x | 12.000 | python |  | current | b200 | strict |" in content
         assert (
             "| ch01:superseded_case | 2.00x | 20.000 | python | "
-            "failed_verification (later, 2026-04-02) | historical |"
+            "failed_verification (later, 2026-04-02) | historical | b200 | strict |"
         ) in content
     else:
         data = json.loads(content)

@@ -1,5 +1,7 @@
 """Exercise chapter verification on timed CPU outputs from isolated workers."""
 
+import json
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -7,6 +9,101 @@ import pytest
 
 from core.harness import run_benchmarks
 from tests.test_e2e_failure_isolation_resume import _write_real_cpu_pair
+
+
+@pytest.mark.parametrize("policy", ["write", "preview", "portable-disabled", "unattributed"])
+def test_chapter_uses_expectations_for_the_measured_cohort(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, policy: str,
+) -> None:
+    chapter = tmp_path / "ch92"
+    chapter.mkdir()
+    _write_real_cpu_pair(chapter)
+    visible_expectations = chapter / "expectations_2x_b200.json"
+    visible_data = json.dumps({
+        "hardware_key": "2x_b200",
+        "examples": {"real_cpu": {"metadata": {"minimum_required_speedup": 2.0}}},
+    })
+    visible_expectations.write_text(visible_data)
+    actual_expectations = chapter / "expectations_cpu.json"
+    actual_data = json.dumps({
+        "hardware_key": "cpu",
+        "examples": {
+            "real_cpu": {
+                "metrics": {"baseline_time_ms": 0.01, "best_optimized_time_ms": 10.0},
+                "metadata": {"optimization_goal": "memory", "minimum_required_speedup": 1.07},
+            },
+        },
+    })
+    actual_expectations.write_text(actual_data)
+    if policy == "write":
+        optimized = chapter / "optimized_real_cpu.py"
+        optimized.write_text(optimized.read_text().replace(
+            "    def get_optimization_goal(self):",
+            "    def get_min_speedup_for_success(self):\n"
+            "        return 1.02\n\n"
+            "    def get_optimization_goal(self):",
+        ))
+
+    # Open the chapter gate only. Both isolated workers still measure real CPU tensors.
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    actual_is_available = run_benchmarks.torch.cuda.is_available
+
+    def chapter_cuda_gate() -> bool:
+        if sys._getframe(1).f_code is run_benchmarks._test_chapter_impl.__code__:
+            return True
+        return actual_is_available()
+
+    monkeypatch.setattr(run_benchmarks.torch.cuda, "is_available", chapter_cuda_gate)
+    monkeypatch.setattr(run_benchmarks, "detect_expectation_key", lambda: "2x_b200", raising=False)
+    monkeypatch.setattr(run_benchmarks, "dump_environment_and_capabilities", lambda: None)
+    if policy == "unattributed":
+        record_device = run_benchmarks._record_baseline_device
+
+        def hide_measured_cohort(observation, *args, **kwargs):
+            record_device(observation, *args, **kwargs)
+            observation["hardware_key"] = None
+
+        monkeypatch.setattr(run_benchmarks, "_record_baseline_device", hide_measured_cohort)
+
+    result = run_benchmarks.test_chapter(
+        chapter,
+        only_examples=["real_cpu"],
+        iterations=1,
+        warmup=5,
+        enforce_environment_validation=False,
+        validity_profile="portable",
+        allow_portable_expectations_update=policy != "portable-disabled",
+        update_expectations=policy != "preview",
+    )
+    entry, = result["benchmarks"]
+    variant, = entry["optimizations"]
+    assert variant["comparison_verified"] is True
+    assert visible_expectations.read_text() == visible_data
+    assert entry["optimization_goal"] == "comparison"
+    assert entry["hardware_key"] == (None if policy == "unattributed" else "cpu")
+    assert entry["minimum_required_speedup"] == {
+        "write": 1.02, "preview": 1.07, "portable-disabled": 1.07, "unattributed": None,
+    }[policy]
+    outcome = entry["expectation"]
+    if policy == "write":
+        actual = json.loads(actual_expectations.read_text())
+        assert actual["hardware_key"] == "cpu"
+        stored, = actual["examples"].values()
+        assert stored["provenance"]["hardware_key"] == "cpu"
+        assert stored["metadata"]["optimization_goal"] == "comparison"
+        assert stored["metadata"]["minimum_required_speedup"] == 1.02
+        return
+    assert actual_expectations.read_text() == actual_data
+    if policy == "preview":
+        assert outcome["persisted"] is False
+        assert outcome["entry"]["provenance"]["hardware_key"] == "cpu"
+        assert "preview only" in outcome["message"]
+    elif policy == "portable-disabled":
+        assert outcome["status"] == "skipped"
+    else:
+        assert outcome["status"] == "unavailable"
+        assert outcome["persisted"] is False
+        assert "no measured hardware cohort" in outcome["message"]
 
 
 @pytest.mark.parametrize(
@@ -76,7 +173,6 @@ def test_chapter_applies_pair_output_tolerance(
 
     monkeypatch.setattr(run_benchmarks, "torch", ChapterTorch())
     monkeypatch.setattr(run_benchmarks, "dump_environment_and_capabilities", lambda: None)
-    monkeypatch.setattr(run_benchmarks, "detect_expectation_key", lambda: "cpu")
     monkeypatch.setattr(run_benchmarks, "get_gpu_state", lambda **_kwargs: {})
     monkeypatch.setattr(run_benchmarks, "reset_cuda_state", lambda **_kwargs: None)
     monkeypatch.setattr(run_benchmarks, "reset_gpu_state", lambda: None)

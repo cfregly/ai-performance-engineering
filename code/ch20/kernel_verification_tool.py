@@ -8,9 +8,8 @@ correctness, which are labor-intensive and incomplete:
 3. Manual edge case identification (error-prone, incomplete)
 4. Print debugging (doesn't scale)
 
-ProofWright and other formal verification tools automate these processes
-using LLM-based agents and formal methods for end-to-end correctness
-guarantees.
+The demo compares a tensor implementation with an independent PyTorch
+reference on concrete examples.
 """
 
 from __future__ import annotations
@@ -25,6 +24,11 @@ from core.harness.benchmark_harness import (
     BenchmarkConfig,
     WorkloadMetadata,
 )
+
+
+def gelu_reference(x: torch.Tensor) -> torch.Tensor:
+    """Evaluate the tanh GELU specification with PyTorch's implementation."""
+    return torch.nn.functional.gelu(x, approximate="tanh")
 
 
 class ManualKernelVerifier:
@@ -232,14 +236,8 @@ class BaselineKernelVerificationBenchmark(VerificationPayloadMixin, BaseBenchmar
                 0.7978845608028654 * (x + 0.044715 * x.pow(3))
             ))
         
-        def reference_gelu(x):
-            # Reference implementation (same as kernel - should match exactly)
-            return x * 0.5 * (1.0 + torch.tanh(
-                0.7978845608028654 * (x + 0.044715 * x.pow(3))
-            ))
-        
         self.test_kernel = test_gelu_kernel
-        self.reference_fn = reference_gelu
+        self.reference_fn = gelu_reference
         self._verify_input = torch.arange(
             self.shape[0] * self.shape[1],
             device=self.device,
@@ -347,7 +345,14 @@ class BaselineKernelVerificationBenchmark(VerificationPayloadMixin, BaseBenchmar
         """Validate verification results."""
         if not self._verification_results:
             return "Verification not completed"
+        if not all(result["passed"] for result in self._verification_results.values()):
+            return "Sampled GELU comparisons failed"
         return None
+
+    def finalize_iteration_metrics(self) -> None:
+        error = self.validate_result()
+        if error is not None:
+            raise RuntimeError(error)
 
 
 def get_benchmark() -> BaseBenchmark:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import time
+from collections import defaultdict
 from datetime import datetime
 from math import isfinite
 from pathlib import Path
@@ -454,6 +455,41 @@ def _reported_cohort(
     return hardware_key, validity_profile
 
 
+def _cohort_key(row: dict) -> tuple[Optional[str], Optional[str]]:
+    return row.get("hardware_key"), row.get("validity_profile")
+
+
+def _cohort_fields(row: dict) -> dict:
+    return {
+        field: row[field]
+        for field in ("hardware_key", "validity_profile")
+        if row.get(field) is not None
+    }
+
+
+def _summarize_outcomes(outcomes: list[dict], benchmarks: list[dict]) -> dict:
+    speedups = [row["speedup"] for row in benchmarks]
+    memory = [row for row in benchmarks if row["optimization_goal"] == "memory"]
+    failed_regression = sum(row["status"] == "failed_regression" for row in outcomes)
+    return {
+        "total_benchmarks": len(outcomes),
+        "avg_speedup": sum(speedups) / len(speedups) if speedups else 0,
+        "max_speedup": max(speedups, default=0),
+        "min_speedup": min(speedups, default=0),
+        "successful": len(benchmarks),
+        "failed": sum(row["status"].startswith("failed") for row in outcomes) - failed_regression,
+        "failed_regression": failed_regression,
+        "skipped": sum(row["status"].startswith("skipped") for row in outcomes),
+        "qualified": len(benchmarks),
+        "memory_optimizations": len(memory),
+        "speed_optimizations": len(benchmarks) - len(memory),
+        "best_memory_savings_pct": max(
+            (row["memory_savings_pct"] for row in memory if row["memory_savings_pct"] is not None),
+            default=0,
+        ),
+    }
+
+
 def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[List[Path]] = None) -> dict:
     """Select current results by cohort and retain measurement history and diagnostics."""
     if data_file is not None:
@@ -506,11 +542,12 @@ def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[
                     row["validity_profile"] = validity_profile
                 qualified = is_qualified_benchmark(row)
                 if hardware_key is None or validity_profile is None:
+                    row["evidence_scope"] = "unattributed_history"
                     if qualified:
                         row["status"] = "unattributed"
                         reason = "Verified measurement lacks a complete hardware and validity cohort"
-                        detail = row.get("error")
-                        row["error"] = f"{reason}. {detail}" if detail else reason
+                        details = [reason, row.get("error"), bench.get("hardware_attribution_error")]
+                        row["error"] = ". ".join(detail for detail in details if isinstance(detail, str) and detail)
                     diagnostics.append(row)
                     unattributed_outcomes.append(row)
                     continue
@@ -546,38 +583,43 @@ def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[
                 },
             })
 
-    outcomes = [*latest_outcomes.values(), *unattributed_outcomes]
+    current_outcomes = list(latest_outcomes.values())
     benchmarks = sorted(
-        (row for row in outcomes if is_qualified_benchmark(row)),
+        (row for row in current_outcomes if is_qualified_benchmark(row)),
         key=lambda row: row["speedup"],
         reverse=True,
     )
-    speedups = [row["speedup"] for row in benchmarks]
-    memory = [row for row in benchmarks if row["optimization_goal"] == "memory"]
-    failed_regression = sum(row["status"] == "failed_regression" for row in outcomes)
+    outcomes_by_cohort = defaultdict(list)
+    qualified_by_cohort = defaultdict(list)
+    for row in current_outcomes:
+        outcomes_by_cohort[_cohort_key(row)].append(row)
+    for row in benchmarks:
+        qualified_by_cohort[_cohort_key(row)].append(row)
+    summaries_by_cohort = [
+        {
+            "hardware_key": key[0],
+            "validity_profile": key[1],
+            **_summarize_outcomes(rows, qualified_by_cohort[key]),
+        }
+        for key, rows in sorted(outcomes_by_cohort.items())
+    ]
     return {
         "timestamp": latest[1] or time.strftime("%Y-%m-%d %H:%M:%S"),
         "benchmarks": benchmarks,
         "superseded_benchmarks": superseded_benchmarks,
         "diagnostics": diagnostics,
-        "latest_outcomes": outcomes,
+        "latest_outcomes": [*current_outcomes, *unattributed_outcomes],
+        "current_outcomes": current_outcomes,
+        "unattributed_history": unattributed_outcomes,
         "ingest_errors": ingest_errors,
         "aggregated": True,
         "source_count": len(benchmarks),
         "summary": {
-            "total_benchmarks": len(outcomes),
-            "avg_speedup": sum(speedups) / len(speedups) if speedups else 0,
-            "max_speedup": max(speedups, default=0),
-            "min_speedup": min(speedups, default=0),
-            "successful": len(benchmarks),
-            "failed": sum(row["status"].startswith("failed") for row in outcomes) - failed_regression,
-            "failed_regression": failed_regression,
-            "skipped": sum(row["status"].startswith("skipped") for row in outcomes),
-            "qualified": len(benchmarks),
+            **_summarize_outcomes(current_outcomes, benchmarks),
+            "aggregate_scope": "all_attributed_cohorts",
+            "by_cohort": summaries_by_cohort,
+            "unattributed_history_count": len(unattributed_outcomes),
             "diagnostic_rows": len(diagnostics),
-            "memory_optimizations": len(memory),
-            "speed_optimizations": len(benchmarks) - len(memory),
-            "best_memory_savings_pct": max((row["memory_savings_pct"] for row in memory), default=0),
         },
     }
 
@@ -592,7 +634,12 @@ class PerformanceAnalyzer:
         return self._data_loader() or {}
 
     def _qualified_benchmarks(self) -> List[dict]:
-        return [row for row in self._load_data().get("benchmarks", []) if is_qualified_benchmark(row)]
+        return [
+            row for row in self._load_data().get("benchmarks", [])
+            if not row.get("newer_diagnostic")
+            and row.get("evidence_scope") != "unattributed_history"
+            and is_qualified_benchmark(row)
+        ]
 
     def get_categorized_leaderboards(self) -> dict:
         benchmarks = self._qualified_benchmarks()
@@ -606,7 +653,7 @@ class PerformanceAnalyzer:
         throughput_benchmarks.sort(key=lambda x: x.get("speedup", 0), reverse=True)
 
         def format_benchmark(b, category):
-            cohort = {field: b[field] for field in ("hardware_key", "validity_profile") if b.get(field) is not None}
+            cohort = _cohort_fields(b)
             if category == "memory":
                 return {
                     "rank": 0,
@@ -625,36 +672,37 @@ class PerformanceAnalyzer:
                 **cohort,
             }
 
-        speed_board = [format_benchmark(b, "speed") for b in speed_benchmarks[:10]]
-        for i, b in enumerate(speed_board):
-            b["rank"] = i + 1
-
-        memory_board = [format_benchmark(b, "memory") for b in memory_benchmarks[:10]]
-        for i, b in enumerate(memory_board):
-            b["rank"] = i + 1
-
-        throughput_board = [format_benchmark(b, "throughput") for b in throughput_benchmarks[:10]]
-        for i, b in enumerate(throughput_board):
-            b["rank"] = i + 1
+        def format_board(rows, category):
+            board = []
+            cohort_counts = defaultdict(int)
+            for rank, row in enumerate(rows[:10], start=1):
+                entry = format_benchmark(row, category)
+                entry["rank"] = rank
+                key = _cohort_key(row)
+                if None not in key:
+                    cohort_counts[key] += 1
+                    entry["cohort_rank"] = cohort_counts[key]
+                board.append(entry)
+            return board
 
         return {
             "leaderboards": {
                 "speed": {
                     "title": "🚀 Speed Champions",
                     "metric_label": "Speedup",
-                    "entries": speed_board,
+                    "entries": format_board(speed_benchmarks, "speed"),
                     "count": len(speed_benchmarks),
                 },
                 "memory": {
                     "title": "💾 Memory Champions",
                     "metric_label": "Memory Saved",
-                    "entries": memory_board,
+                    "entries": format_board(memory_benchmarks, "memory"),
                     "count": len(memory_benchmarks),
                 },
                 "throughput": {
                     "title": "📈 Throughput Champions",
                     "metric_label": "Throughput",
-                    "entries": throughput_board,
+                    "entries": format_board(throughput_benchmarks, "throughput"),
                     "count": len(throughput_benchmarks),
                 },
             },
@@ -679,22 +727,21 @@ class PerformanceAnalyzer:
                     "memory_savings": memory_savings,
                     "goal": b.get("optimization_goal", "speed"),
                     "is_pareto": False,
+                    **_cohort_fields(b),
                 }
             )
 
-        pareto_points: List[Dict[str, Any]] = []
-        for i, p in enumerate(points):
-            is_dominated = False
-            for j, q in enumerate(points):
-                if i == j:
-                    continue
-                if q["speedup"] >= p["speedup"] and q["memory_savings"] >= p["memory_savings"]:
-                    if q["speedup"] > p["speedup"] or q["memory_savings"] > p["memory_savings"]:
-                        is_dominated = True
-                        break
-            if not is_dominated:
-                p["is_pareto"] = True
-                pareto_points.append(p)
+        points_by_cohort = defaultdict(list)
+        for point in points:
+            points_by_cohort[_cohort_key(point)].append(point)
+        for cohort_points in points_by_cohort.values():
+            for point in cohort_points:
+                point["is_pareto"] = not any(
+                    peer["speedup"] >= point["speedup"] and peer["memory_savings"] >= point["memory_savings"]
+                    and (peer["speedup"] > point["speedup"] or peer["memory_savings"] > point["memory_savings"])
+                    for peer in cohort_points
+                )
+        pareto_points = [point for point in points if point["is_pareto"]]
 
         return {
             "pareto_frontier": pareto_points,
@@ -736,6 +783,7 @@ class PerformanceAnalyzer:
                     "cost_per_percent": round(cost_per_percent, 3),
                     "benefit": benefit_label,
                     "cost": cost_label,
+                    **_cohort_fields(b),
                 }
             )
 
@@ -768,6 +816,7 @@ class PerformanceAnalyzer:
                         "name": f"{b.get('chapter')}:{b.get('name')}",
                         "benefit": f"-{b.get('memory_savings_pct', 0):.0f}% memory",
                         "tradeoff": f"{b.get('speedup', 1):.2f}x speed",
+                        **_cohort_fields(b),
                     }
                     for b in memory_opts[:3]
                 ],
@@ -791,6 +840,7 @@ class PerformanceAnalyzer:
                         "tradeoff": f"{b.get('memory_savings_pct', 0):.0f}% mem change"
                         if b.get("memory_savings_pct")
                         else "Minimal memory impact",
+                        **_cohort_fields(b),
                     }
                     for b in speed_opts[:3]
                 ],
@@ -814,6 +864,7 @@ class PerformanceAnalyzer:
                         "tradeoff": f"{b.get('memory_savings_pct', 0):.0f}% mem"
                         if b.get("memory_savings_pct")
                         else "Neutral",
+                        **_cohort_fields(b),
                     }
                     for b in balanced[:3]
                 ],
@@ -834,6 +885,7 @@ class PerformanceAnalyzer:
                             if b.get("memory_savings_pct", 0) > 0
                             else f"{b.get('speedup', 1):.2f}x speed",
                             "tradeoff": b.get("optimization_goal", "speed"),
+                            **_cohort_fields(b),
                         }
                         for b in training_opts[:3]
                     ],
@@ -873,6 +925,7 @@ class PerformanceAnalyzer:
                     "memory_savings_pct": b.get("memory_savings_pct", 0),
                     "latency_ms": opt_latency_ms,
                     "throughput": opt_throughput,
+                    **_cohort_fields(b),
                 }
             )
 
@@ -969,6 +1022,7 @@ class PerformanceAnalyzer:
                         "time_ms": time_ms,
                         "ops_per_watt": round(ops_per_watt, 4),
                         "energy_j": round(power_w * time_ms / 1000, 2),
+                        **_cohort_fields(b),
                     }
                 )
 
@@ -995,16 +1049,20 @@ class PerformanceAnalyzer:
 
         for b in benchmarks:
             name = b.get("name", "").lower()
-            speedup = b.get("speedup", 1)
+            entry = {
+                "name": f"{b.get('chapter')}:{b.get('name')}",
+                "speedup": b.get("speedup", 1),
+                **_cohort_fields(b),
+            }
 
             if "attention" in name or "flash" in name or "sdpa" in name:
-                categories["attention"].append({"name": f"{b.get('chapter')}:{b.get('name')}", "speedup": speedup})
+                categories["attention"].append(entry)
             if "matmul" in name or "gemm" in name:
-                categories["matmul"].append({"name": f"{b.get('chapter')}:{b.get('name')}", "speedup": speedup})
+                categories["matmul"].append(entry)
             if "memory" in name or "kv" in name or "cache" in name:
-                categories["memory"].append({"name": f"{b.get('chapter')}:{b.get('name')}", "speedup": speedup})
+                categories["memory"].append(entry)
             if "training" in name or "grad" in name:
-                categories["training"].append({"name": f"{b.get('chapter')}:{b.get('name')}", "speedup": speedup})
+                categories["training"].append(entry)
 
         scaling_recommendations = [
             {
@@ -1082,6 +1140,7 @@ class PerformanceAnalyzer:
                     "optimized_cost_per_m": round(optimized_cost_per_m, 4),
                     "savings_per_m": round(savings_per_m, 4),
                     "savings_pct": round(savings_pct, 1),
+                    **_cohort_fields(b),
                 }
             )
 

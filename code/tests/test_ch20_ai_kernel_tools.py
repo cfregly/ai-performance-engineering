@@ -1,0 +1,114 @@
+from __future__ import annotations
+
+import builtins
+import json
+import time
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from ch20 import ai_kernel_generator as generator
+from ch20 import ai_kernel_workflow_tool as workflow
+from ch20.kernel_verification_tool import gelu_reference
+from ch20.proofwright_verify_tool import ProofWrightAgent, VerificationStatus
+
+
+def test_cpu_flex_attention_checks_actual_output_without_triton(monkeypatch):
+    monkeypatch.setattr(generator, "_DEVICE", torch.device("cuda"))
+    original_import = builtins.__import__
+
+    def reject_triton(name, *args, **kwargs):
+        if name.split(".")[0] == "triton":
+            pytest.fail("Explicit CPU selection must not import Triton")
+        return original_import(name, *args, **kwargs)
+
+    with monkeypatch.context() as context:
+        context.setattr(builtins, "__import__", reject_triton)
+        generator._ensure_environment("cpu")
+
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(42)
+        max_error = generator.run_once(
+            batch=1, heads=2, seqlen=64, head_dim=32, dtype=torch.float32
+        )
+    assert 0 <= max_error < 1e-4
+
+
+def test_cuda_selection_fails_when_unavailable_without_relabeling_cpu(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(generator, "_DEVICE", torch.device("cpu"))
+
+    with pytest.raises(RuntimeError, match="CUDA device not detected"):
+        generator._ensure_environment("cuda")
+    assert generator._DEVICE.type == "cpu"
+
+
+def test_cpu_and_cuda_attention_do_not_share_the_compiled_cache(monkeypatch):
+    monkeypatch.setattr(generator, "_DEVICE", torch.device("cpu"))
+    monkeypatch.setattr(generator, "_COMPILED_FLEX", None)
+    monkeypatch.setattr(generator, "dynamo_config", None)
+    compile_calls = []
+    compiled = object()
+
+    def compile_attention(fn, **kwargs):
+        compile_calls.append((fn, kwargs))
+        return compiled
+
+    monkeypatch.setattr(torch, "compile", compile_attention)
+
+    assert generator._flex_attention_callable() is generator.flex_attention
+    assert generator._COMPILED_FLEX is None
+    generator._DEVICE = torch.device("cuda", 0)
+    assert generator._flex_attention_callable() is compiled
+    generator._ensure_environment("cpu")
+    assert generator._flex_attention_callable() is generator.flex_attention
+    generator._DEVICE = torch.device("cuda", 0)
+    assert generator._flex_attention_callable() is compiled
+    assert compile_calls == [(generator.flex_attention, {"fullgraph": True, "dynamic": True})]
+
+
+def test_proofwright_separates_simulation_from_sampled_gelu_evidence(monkeypatch):
+    agent = ProofWrightAgent(device="cpu")
+    spec = agent._generate_spec_from_kernel(workflow.KERNEL_SOURCE)
+    times = iter((10.0, 10.001, 20.0, 20.002))
+    with monkeypatch.context() as context:
+        context.setattr(time, "perf_counter", lambda: next(times))
+        memory = agent.verify_memory_safety(workflow.KERNEL_SOURCE, spec)
+        thread = agent.verify_thread_safety(workflow.KERNEL_SOURCE, spec)
+
+    assert memory.status is thread.status is VerificationStatus.UNKNOWN
+    assert memory.evidence == thread.evidence == "simulation"
+    assert memory.verification_time_ms == pytest.approx(1)
+    assert thread.verification_time_ms == pytest.approx(2)
+
+    numerical = agent.verify_semantic_correctness(workflow._gelu_kernel, gelu_reference, [(2, 2)], "cpu")
+    assert numerical.status is VerificationStatus.SAMPLED_PASS
+    assert numerical.evidence == "sampled"
+    assert numerical.sample_count == 5
+    report = agent.generate_verification_report()
+    assert report["summary"]["proven"] == 0
+    assert report["summary"]["simulated"] == 2
+    assert report["sampled_comparison_passed"] is True
+    assert report["verification_complete"] is False
+    assert report["formal_proof"] is False
+
+
+def test_workflow_rejects_a_faulty_gelu_result_on_real_cpu_checks(monkeypatch, capsys):
+    monkeypatch.setattr(generator, "_DEVICE", torch.device("cuda"))
+    monkeypatch.setattr(
+        workflow, "_parse_args",
+        lambda: SimpleNamespace(device="cpu", dtype="fp32", batch=1, heads=2, seqlen=64, head_dim=32, output_json=None),
+    )
+    candidate = workflow._gelu_kernel
+    monkeypatch.setattr(workflow, "_gelu_kernel", lambda x: candidate(x) + 0.25)
+
+    assert workflow.main() == 1
+
+    result = json.loads(capsys.readouterr().out)
+    assert result["kernel_candidate"]["max_abs_error"] < 1e-4
+    assert result["manual_verification"]["random_tests"]["passed"] is False
+    assert result["proofwright_verification"]["semantic_correctness"]["status"] == "refuted"
+    assert result["proofwright_verification"]["semantic_correctness"]["has_counterexample"] is True
+    assert result["proofwright_verification"]["formal_proof"] is False
+    assert result["sampled_checks_passed"] is False

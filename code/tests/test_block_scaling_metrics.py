@@ -81,10 +81,17 @@ def test_explicit_eager_block_scaling_launch_is_labeled(monkeypatch) -> None:
     monkeypatch.setattr(torch.cuda, "Stream", reject_stream)
     a = torch.ones((2, 2))
     b = torch.eye(2)
+    backing = torch.empty((2, 2, 1))
+
+    def run_eager():
+        launches.append("eager")
+        backing.copy_((a @ b).unsqueeze(-1))
+
     problem = SimpleNamespace(
         compiled_gemm=object(),
-        run_hardware=lambda: launches.append("eager"),
-        extract_hardware_output=lambda: (a @ b).unsqueeze(-1),
+        run_hardware=run_eager,
+        extract_hardware_output=lambda: backing.float(),
+        output_backing=backing,
         baseline_a=a,
         baseline_b=b,
         baseline_sfa=torch.ones_like(a),
@@ -96,6 +103,7 @@ def test_explicit_eager_block_scaling_launch_is_labeled(monkeypatch) -> None:
     benchmark.device = torch.device("cpu")
     benchmark.config = BlockScalingConfig(mnkl=(2, 2, 2, 1))
     benchmark.setup()
+    benchmark.prepare_timed_iteration()
     benchmark.benchmark_fn()
     benchmark.capture_verification_payload()
 
@@ -123,3 +131,104 @@ def test_block_scaling_eager_cannot_qualify_under_the_graph_target(monkeypatch) 
     assert not result.passed
     assert "COMPARISON_UNAVAILABLE:" in result.reason
     assert "labs.block_scaling.compare_block_scaling" in result.reason
+
+
+
+@pytest.mark.parametrize("profiled", (False, True), ids=("timing", "profile-timing"))
+@pytest.mark.parametrize("graph_requested", (False, True), ids=("eager", "graph-replay"))
+@pytest.mark.parametrize("replace_backing", (False, True), ids=("unwritten-tail", "replaced-backing"))
+def test_hardware_block_scaling_rejects_the_first_bad_sample(
+    monkeypatch, tmp_path, profiled: bool, graph_requested: bool, replace_backing: bool
+) -> None:
+    monkeypatch.setenv("AISP_BLOCK_SCALING_DISABLE_GRAPH", "0" if graph_requested else "1")
+    monkeypatch.setenv("AISP_BLOCK_SCALING_SKIP_VERIFY", "1")
+    monkeypatch.setenv("AISP_BLOCK_SCALING_MNKL", "3,5,4,2")
+    benchmark = OptimizedBlockScalingBenchmark()
+    benchmark.device = torch.device("cpu")
+    a = torch.ones((2, 3, 4), dtype=torch.bfloat16)
+    b = torch.arange(40, dtype=torch.bfloat16).reshape(2, 5, 4)
+    expected = torch.bmm(a, b.transpose(1, 2)).permute(1, 2, 0)
+    backing = torch.zeros_like(expected)
+    launches = []
+    conversions = []
+
+    def launch(mode):
+        if torch.isnan(backing).any():
+            launches.append(mode)
+            if len(launches) == 1:
+                if replace_backing:
+                    problem.output_backing = expected.clone()
+                else:
+                    backing[..., 0].copy_(expected[..., 0])
+                return
+        backing.copy_(expected)
+
+    def extract():
+        conversions.append(True)
+        return backing.float()
+
+    problem = SimpleNamespace(
+        compiled_gemm=object(),
+        run_hardware=lambda: launch("eager"),
+        extract_hardware_output=extract,
+        output_backing=backing,
+        baseline_a=a,
+        baseline_b=b,
+        baseline_sfa=torch.ones_like(a),
+        baseline_sfb=torch.ones_like(b),
+    )
+    monkeypatch.setattr(block_scaling_benchmarks, "build_problem", lambda *_args, **_kwargs: problem)
+    if graph_requested:
+        monkeypatch.setattr(
+            benchmark, "_post_setup",
+            lambda: setattr(benchmark, "_replay_graph", SimpleNamespace(replay=lambda: launch("graph"))),
+        )
+
+    config = BenchmarkConfig(
+        device=torch.device("cpu"), iterations=3, warmup=5, use_subprocess=False,
+        enable_profiling=profiled, profiling_output_dir=str(tmp_path),
+        enable_memory_tracking=False, enforce_environment_validation=False,
+    )
+    harness = BenchmarkHarness(config=config)
+    harness._ensure_runtime_initialized()
+    time_benchmark = (
+        harness._benchmark_with_profiling if profiled else harness._benchmark_without_profiling
+    )
+    benchmark.setup()
+    benchmark.benchmark_fn()
+    torch.testing.assert_close(backing, expected)
+
+    with pytest.raises(RuntimeError, match=(
+        "replaced the prepared output backing" if replace_backing else "left unwritten or non-finite output"
+    )):
+        time_benchmark(benchmark.benchmark_fn, config)
+
+    mode = "graph" if graph_requested else "eager"
+    assert launches == [mode]
+    assert conversions == []
+
+    problem.output_backing = backing
+    benchmark.prepare_timed_iteration()
+    benchmark.benchmark_fn()
+    benchmark.finalize_iteration_metrics()
+    assert launches == [mode, mode]
+    assert conversions == []
+
+    benchmark.capture_verification_payload()
+    assert conversions == [True]
+    torch.testing.assert_close(benchmark.get_verify_output(), expected.float())
+
+
+def test_block_scaling_software_sample_requires_a_fresh_output(monkeypatch) -> None:
+    monkeypatch.delenv("AISP_BLOCK_SCALING_DISABLE_GRAPH", raising=False)
+    benchmark = BaselineBlockScalingBenchmark()
+    benchmark.config = BlockScalingConfig(mnkl=(2, 2, 2, 1))
+    result = torch.ones((2, 2, 1))
+    benchmark.problem = SimpleNamespace(run_software=lambda: result)
+    benchmark.benchmark_fn()
+
+    benchmark.prepare_timed_iteration()
+    benchmark.problem.run_software = lambda: None
+    benchmark.benchmark_fn()
+    with pytest.raises(RuntimeError, match="software matmul produced no output"):
+        benchmark.finalize_iteration_metrics()

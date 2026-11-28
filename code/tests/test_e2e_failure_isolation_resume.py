@@ -285,7 +285,6 @@ def test_preflight_failure_does_not_block_real_cpu_subprocess_target(
             return getattr(actual_torch, name)
 
     monkeypatch.setattr(run_benchmarks_module, "torch", _TorchGateProxy())
-    monkeypatch.setattr(run_benchmarks_module, "detect_expectation_key", lambda: "cpu")
     monkeypatch.setattr(run_benchmarks_module, "get_gpu_state", lambda **_kwargs: {})
     monkeypatch.setattr(run_benchmarks_module, "reset_cuda_state", lambda **_kwargs: None)
     monkeypatch.setattr(run_benchmarks_module, "reset_gpu_state", lambda: None)
