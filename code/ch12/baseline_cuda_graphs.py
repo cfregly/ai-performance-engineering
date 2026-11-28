@@ -41,6 +41,12 @@ class BaselineCudaGraphsBenchmark(VerificationPayloadMixin, BaseBenchmark):
         # Warm up kernel launches so compilation/init costs are excluded.
         self._extension.separate_kernel_launches(self._verify_input, self.data, 1)
         self._verify_output_buffer = torch.empty_like(self.data)
+
+    def prepare_timed_iteration(self) -> None:
+        if self.data is None:
+            raise RuntimeError("setup() must initialize the output buffer")
+        self.data.fill_(float("nan"))
+        self._synchronize()
     
     def benchmark_fn(self) -> None:
         """Benchmark: Separate kernel launches."""
@@ -52,6 +58,8 @@ class BaselineCudaGraphsBenchmark(VerificationPayloadMixin, BaseBenchmark):
     def capture_verification_payload(self) -> None:
         if self.data is None or self._verify_output_buffer is None:
             raise RuntimeError("benchmark_fn() must produce output for verification")
+        if torch.isnan(self.data).any().item():
+            raise RuntimeError("Timed CUDA-graph workload left unwritten output values")
         self._verify_output_buffer.copy_(self.data)
         self._set_verification_payload(
             inputs={"input": self._verify_input},

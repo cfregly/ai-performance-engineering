@@ -70,6 +70,13 @@ class BaselineKVTransferBenchmark(VerificationPayloadMixin, BaseBenchmark):
         )
         self._synchronize()
 
+    def prepare_timed_iteration(self) -> None:
+        if self.kv_dest is None:
+            raise RuntimeError("setup() must initialize the KV destination")
+        self.output = None
+        self.kv_dest.fill_(float("nan"))
+        self._synchronize()
+
     def benchmark_fn(self) -> None:
         if (
             self.input_chunks is None
@@ -93,6 +100,8 @@ class BaselineKVTransferBenchmark(VerificationPayloadMixin, BaseBenchmark):
     def capture_verification_payload(self) -> None:
         if self.input_chunks is None or self.weight is None or self.output is None:
             raise RuntimeError("benchmark_fn() must run before capture_verification_payload()")
+        if self.kv_dest is None or torch.isnan(self.kv_dest).any().item():
+            raise RuntimeError("Timed KV transfer left unwritten destination values")
         self._set_verification_payload(
             inputs={"input_chunks": self.input_chunks, "weight": self.weight},
             output=self.output,

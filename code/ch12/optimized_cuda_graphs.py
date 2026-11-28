@@ -43,6 +43,12 @@ class OptimizedCudaGraphsBenchmark(VerificationPayloadMixin, BaseBenchmark):
         # Capture with the same input and output buffers used for each replay.
         self._extension.graph_replay(self._verify_input, self.data, self.iterations)
         torch.cuda.synchronize(self.device)
+
+    def prepare_timed_iteration(self) -> None:
+        if self.data is None:
+            raise RuntimeError("setup() must initialize the output buffer")
+        self.data.fill_(float("nan"))
+        self._synchronize()
     
     def benchmark_fn(self) -> None:
         """Benchmark: CUDA graph replay."""
@@ -54,6 +60,8 @@ class OptimizedCudaGraphsBenchmark(VerificationPayloadMixin, BaseBenchmark):
     def capture_verification_payload(self) -> None:
         if self.data is None or self._verify_output_buffer is None:
             raise RuntimeError("benchmark_fn() must produce output for verification")
+        if torch.isnan(self.data).any().item():
+            raise RuntimeError("Timed CUDA-graph workload left unwritten output values")
         self._verify_output_buffer.copy_(self.data)
         self._set_verification_payload(
             inputs={"input": self._verify_input},
