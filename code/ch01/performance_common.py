@@ -12,11 +12,12 @@ from core.utils.compile_utils import configure_tf32, restore_tf32
 TF32State = tuple[tuple[str | None, str | None], str]
 
 
-def seed_chapter1(seed: int = 42) -> None:
-    """Seed CPU and CUDA deterministically for benchmark reproducibility."""
-    torch.manual_seed(seed)
+def seed_chapter1(seed: int | None = None) -> None:
+    """Rewind the generators without replacing a harness-selected seed."""
+    active_seed = torch.initial_seed() if seed is None else seed
+    torch.manual_seed(active_seed)
     if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
+        torch.cuda.manual_seed_all(active_seed)
 
 
 def build_training_mlp(hidden_dim: int) -> torch.nn.Sequential:
@@ -65,6 +66,242 @@ def preallocate_fused_microbatches(
         fused_batches.append(fused_batch)
         fused_targets.append(fused_target)
     return fused_batches, fused_targets
+
+
+def refresh_preallocated_fused_microbatches(
+    microbatches: Sequence[torch.Tensor],
+    targets: Sequence[torch.Tensor],
+    fusion: int,
+    fused_batches: Sequence[torch.Tensor],
+    fused_targets: Sequence[torch.Tensor],
+) -> None:
+    """Refresh preallocated packed tensors from their logical source operands."""
+    expected_groups = (len(microbatches) + fusion - 1) // fusion
+    if len(fused_batches) != expected_groups or len(fused_targets) != expected_groups:
+        raise RuntimeError("Fused training buffers do not cover every logical microbatch")
+
+    group_index = 0
+    for start in range(0, len(microbatches), fusion):
+        batch_group = microbatches[start : start + fusion]
+        target_group = targets[start : start + fusion]
+        fused_batch = fused_batches[group_index]
+        fused_target = fused_targets[group_index]
+
+        row_offset = 0
+        for batch in batch_group:
+            next_row_offset = row_offset + int(batch.shape[0])
+            fused_batch[row_offset:next_row_offset].copy_(batch)
+            row_offset = next_row_offset
+        if row_offset != int(fused_batch.shape[0]):
+            raise RuntimeError("Fused input rows do not match their logical microbatches")
+
+        target_offset = 0
+        for target in target_group:
+            next_target_offset = target_offset + int(target.shape[0])
+            fused_target[target_offset:next_target_offset].copy_(target)
+            target_offset = next_target_offset
+        if target_offset != int(fused_target.shape[0]):
+            raise RuntimeError("Fused target rows do not match their logical targets")
+        group_index += 1
+
+
+def validate_preallocated_fused_microbatches(
+    microbatches: Sequence[torch.Tensor],
+    targets: Sequence[torch.Tensor],
+    fusion: int,
+    fused_batches: Sequence[torch.Tensor],
+    fused_targets: Sequence[torch.Tensor],
+) -> None:
+    """Fail when a packed timed input is stale relative to its declared sources."""
+    expected_groups = (len(microbatches) + fusion - 1) // fusion
+    if len(fused_batches) != expected_groups or len(fused_targets) != expected_groups:
+        raise RuntimeError("Fused training buffers do not cover every logical microbatch")
+
+    for group_index, start in enumerate(range(0, len(microbatches), fusion)):
+        expected_batches = microbatches[start : start + fusion]
+        expected_targets = targets[start : start + fusion]
+        fused_batch = fused_batches[group_index]
+        fused_target = fused_targets[group_index]
+
+        row_offset = 0
+        for batch in expected_batches:
+            next_row_offset = row_offset + int(batch.shape[0])
+            if not torch.equal(fused_batch[row_offset:next_row_offset], batch):
+                raise RuntimeError("Timed fused input is stale relative to a declared microbatch")
+            row_offset = next_row_offset
+        if row_offset != int(fused_batch.shape[0]):
+            raise RuntimeError("Fused input rows do not match their logical microbatches")
+
+        target_offset = 0
+        for target in expected_targets:
+            next_target_offset = target_offset + int(target.shape[0])
+            if not torch.equal(fused_target[target_offset:next_target_offset], target):
+                raise RuntimeError("Timed fused target is stale relative to a declared target")
+            target_offset = next_target_offset
+        if target_offset != int(fused_target.shape[0]):
+            raise RuntimeError("Fused target rows do not match their logical targets")
+
+
+class TrainingVerificationMixin:
+    """Bind a timed training loop to its full input stream and final state."""
+
+    def _initialize_training_verification(
+        self,
+        *,
+        updates_per_iteration: int,
+        microbatches_per_iteration: int,
+        samples_per_iteration: int,
+    ) -> None:
+        if self.model is None or self.optimizer is None:
+            raise RuntimeError("Model and optimizer must exist before training verification is initialized")
+        if not self.microbatches or not self.targets:
+            raise RuntimeError("Training inputs must exist before training verification is initialized")
+        if len(self.microbatches) != len(self.targets):
+            raise RuntimeError("Every training microbatch must have a target")
+        if updates_per_iteration <= 0 or microbatches_per_iteration <= 0 or samples_per_iteration <= 0:
+            raise ValueError("Training work counts must be positive")
+
+        self._training_initial_parameters = tuple(
+            (name, parameter.detach().clone())
+            for name, parameter in self.model.named_parameters()
+        )
+        self._training_parameters = tuple(self.model.parameters())
+        self.input_jitter_bounds = {
+            f"microbatch_{index:03d}": (-16.0, 16.0)
+            for index in range(len(self.microbatches))
+        }
+        self._expected_training_updates = int(updates_per_iteration)
+        self._expected_training_microbatches = int(microbatches_per_iteration)
+        self._expected_training_samples = int(samples_per_iteration)
+        self._timed_training_started = False
+        self._prepared_training_iterations = 0
+        self._training_parameter_versions_at_start = None
+        self._training_result = None
+
+    def _refresh_training_input_materialization(self) -> None:
+        """Refresh a packed representation after a logical input changes."""
+
+    def _validate_training_input_materialization(self) -> None:
+        """Validate that a packed timed representation still matches its sources."""
+
+    def _restore_training_initial_state(self) -> None:
+        if self.model is None or self.optimizer is None or self._training_initial_parameters is None:
+            raise RuntimeError("Training verification state is not initialized")
+        current_parameters = tuple(self.model.named_parameters())
+        if len(current_parameters) != len(self._training_initial_parameters):
+            raise RuntimeError("Model parameter structure changed after setup")
+        with torch.no_grad():
+            for (name, parameter), (initial_name, initial_parameter) in zip(
+                current_parameters,
+                self._training_initial_parameters,
+                strict=True,
+            ):
+                if name != initial_name or parameter.shape != initial_parameter.shape:
+                    raise RuntimeError("Model parameter structure changed after setup")
+                parameter.copy_(initial_parameter)
+        self.optimizer.state.clear()
+        self.optimizer.zero_grad(set_to_none=True)
+        self._prepared_training_iterations = 0
+        self._training_parameter_versions_at_start = None
+        self._training_result = None
+
+    def prepare_timed_iteration(self) -> None:
+        """Restore setup weights once and record each measured training call."""
+        if not self._timed_training_started:
+            self._restore_training_initial_state()
+            self._timed_training_started = True
+            self._synchronize()
+        if self._training_parameter_versions_at_start is None:
+            self._training_parameter_versions_at_start = tuple(
+                parameter._version for parameter in self._training_parameters
+            )
+        self._prepared_training_iterations += 1
+
+    def refresh_verification_inputs(self) -> None:
+        """Rebuild all timed state after the verifier mutates a logical input."""
+        self._restore_training_initial_state()
+        self._refresh_training_input_materialization()
+        self._timed_training_started = True
+        self._training_parameter_versions_at_start = tuple(
+            parameter._version for parameter in self._training_parameters
+        )
+        self._synchronize()
+
+    def _capture_training_verification_result(self) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
+        if self._prepared_training_iterations <= 0 or self._training_parameter_versions_at_start is None:
+            raise RuntimeError("A complete timed training iteration is required before verification capture")
+        parameter_version_deltas = tuple(
+            parameter._version - initial_version
+            for parameter, initial_version in zip(
+                self._training_parameters,
+                self._training_parameter_versions_at_start,
+                strict=True,
+            )
+        )
+        expected_updates = self._prepared_training_iterations * self._expected_training_updates
+        if not parameter_version_deltas or any(
+            delta != expected_updates for delta in parameter_version_deltas
+        ):
+            raise RuntimeError(
+                "Timed training work was incomplete: "
+                f"expected {expected_updates} optimizer updates per parameter, "
+                f"observed version deltas={parameter_version_deltas}"
+            )
+        completed_microbatches = (
+            self._prepared_training_iterations * self._expected_training_microbatches
+        )
+        completed_samples = self._prepared_training_iterations * self._expected_training_samples
+        self._validate_training_input_materialization()
+
+        inputs = {
+            f"microbatch_{index:03d}": tensor
+            for index, tensor in enumerate(self.microbatches)
+        }
+        inputs.update(
+            {
+                f"target_{index:03d}": tensor
+                for index, tensor in enumerate(self.targets)
+            }
+        )
+        inputs.update(
+            {
+                f"initial_weight_{index:03d}_{name}": tensor
+                for index, (name, tensor) in enumerate(self._training_initial_parameters)
+            }
+        )
+
+        metadata_values = (
+            self._prepared_training_iterations,
+            expected_updates,
+            completed_microbatches,
+            completed_samples,
+        )
+        output = torch.empty(
+            self.parameter_count + len(metadata_values),
+            device=self.device,
+            dtype=torch.float32,
+        )
+        offset = 0
+        with torch.no_grad():
+            for parameter in self._training_parameters:
+                next_offset = offset + parameter.numel()
+                output[offset:next_offset].copy_(parameter.detach().reshape(-1))
+                offset = next_offset
+            output[offset:].copy_(
+                torch.tensor(metadata_values, device=self.device, dtype=output.dtype)
+            )
+        if offset != self.parameter_count:
+            raise RuntimeError("Captured model parameter count does not match the declared parameter count")
+        self._training_result = output
+        return inputs, output
+
+    def _clear_training_verification(self) -> None:
+        self._training_initial_parameters = None
+        self._training_parameters = None
+        self._training_result = None
+        self._timed_training_started = False
+        self._prepared_training_iterations = 0
+        self._training_parameter_versions_at_start = None
 
 
 def set_tf32_state(enabled: bool) -> TF32State:

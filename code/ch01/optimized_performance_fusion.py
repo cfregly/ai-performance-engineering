@@ -25,14 +25,17 @@ from ch01.performance_common import (
     TF32State,
     get_environment_custom_metrics,
     preallocate_fused_microbatches,
+    refresh_preallocated_fused_microbatches,
     restore_tf32_state,
     seed_chapter1,
     set_tf32_state,
+    TrainingVerificationMixin,
+    validate_preallocated_fused_microbatches,
 )
 from ch01.workload_config import WORKLOAD
 
 
-class OptimizedPerformanceFusionBenchmark(VerificationPayloadMixin, BaseBenchmark):
+class OptimizedPerformanceFusionBenchmark(TrainingVerificationMixin, VerificationPayloadMixin, BaseBenchmark):
     """Batch fusion-only optimization: fuse microbatches while keeping FP32 math."""
 
     signature_equivalence_group = "ch01_performance_precision"
@@ -86,6 +89,11 @@ class OptimizedPerformanceFusionBenchmark(VerificationPayloadMixin, BaseBenchmar
         )
 
         self.optimizer = torch.optim.SGD(self.model.parameters(), lr=1e-3)
+        self._initialize_training_verification(
+            updates_per_iteration=(len(self.microbatches) + self.fusion - 1) // self.fusion,
+            microbatches_per_iteration=len(self.microbatches),
+            samples_per_iteration=sum(int(batch.shape[0]) for batch in self.microbatches),
+        )
         for _ in range(3):
             self.optimizer.zero_grad(set_to_none=True)
             logits = self.model(self.microbatches[0])
@@ -112,6 +120,24 @@ class OptimizedPerformanceFusionBenchmark(VerificationPayloadMixin, BaseBenchmar
                 loss.backward()
                 self.optimizer.step()
 
+    def _refresh_training_input_materialization(self) -> None:
+        refresh_preallocated_fused_microbatches(
+            self.microbatches,
+            self.targets,
+            self.fusion,
+            self._fused_batches,
+            self._fused_targets,
+        )
+
+    def _validate_training_input_materialization(self) -> None:
+        validate_preallocated_fused_microbatches(
+            self.microbatches,
+            self.targets,
+            self.fusion,
+            self._fused_batches,
+            self._fused_targets,
+        )
+
     def capture_verification_payload(self) -> None:
         if self.model is None or self._verify_input is None or self._verify_output is None:
             raise RuntimeError("setup() and benchmark_fn() must run before capture_verification_payload()")
@@ -119,9 +145,10 @@ class OptimizedPerformanceFusionBenchmark(VerificationPayloadMixin, BaseBenchmar
         with torch.no_grad():
             verify_output = self.model(self._verify_input)
             self._verify_output.copy_(verify_output)
+        training_inputs, training_result = self._capture_training_verification_result()
         self._set_verification_payload(
-            inputs={"verify_input": self._verify_input},
-            output=self._verify_output,
+            inputs=training_inputs,
+            output=training_result,
             batch_size=self._verify_input.shape[0],
             parameter_count=int(self.parameter_count),
             precision_flags={
@@ -134,6 +161,7 @@ class OptimizedPerformanceFusionBenchmark(VerificationPayloadMixin, BaseBenchmar
         )
 
     def teardown(self) -> None:
+        self._clear_training_verification()
         del self.model, self.microbatches, self.targets, self.optimizer
         self._fused_batches = None
         self._fused_targets = None

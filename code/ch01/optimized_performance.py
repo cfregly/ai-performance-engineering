@@ -26,9 +26,12 @@ from ch01.performance_common import (
     TF32State,
     get_environment_custom_metrics,
     preallocate_fused_microbatches,
+    refresh_preallocated_fused_microbatches,
     restore_tf32_state,
     seed_chapter1,
     set_tf32_state,
+    TrainingVerificationMixin,
+    validate_preallocated_fused_microbatches,
 )
 from ch01.workload_config import WORKLOAD
 
@@ -37,10 +40,15 @@ def _warn_cuda_probe_failure(message: str) -> None:
     print(f"WARNING: {message}")
 
 
-class OptimizedPerformanceBatchBenchmark(VerificationPayloadMixin, BaseBenchmark):
+class OptimizedPerformanceBatchBenchmark(TrainingVerificationMixin, VerificationPayloadMixin, BaseBenchmark):
     """Combine FP16 tensor-core math with fused microbatch execution."""
 
     allow_cpu = True
+    comparison_unavailable_reason = (
+        "On CUDA, optimized_performance trains in FP16 while baseline_performance trains in FP32. "
+        "That changes precision in addition to batch fusion, so the pair has no matched-precision "
+        "full-training result. Use performance_fusion for the FP32 fusion comparison."
+    )
     signature_equivalence_group = "ch01_performance_precision"
     signature_equivalence_ignore_fields = ("precision_flags",)
     
@@ -49,6 +57,7 @@ class OptimizedPerformanceBatchBenchmark(VerificationPayloadMixin, BaseBenchmark
         self.device = get_usable_cuda_or_cpu(warning_handler=_warn_cuda_probe_failure)
         self.workload = WORKLOAD
         self.batch_size = batch_size if batch_size != 32 else self.workload.microbatch_size
+        self.num_microbatches = self.workload.performance_microbatches
         self.model = None
         self.microbatches = None
         self.targets = None
@@ -84,11 +93,11 @@ class OptimizedPerformanceBatchBenchmark(VerificationPayloadMixin, BaseBenchmark
         self.parameter_count = sum(p.numel() for p in self.model.parameters())
         microbatches = [
             torch.randn(self.batch_size, self.hidden_dim, device=self.device, dtype=dtype).contiguous()
-            for _ in range(self.workload.performance_microbatches)
+            for _ in range(self.num_microbatches)
         ]
         targets = [
             torch.randint(0, 10, (self.batch_size,), device=self.device)
-            for _ in range(self.workload.performance_microbatches)
+            for _ in range(self.num_microbatches)
         ]
         self.microbatches = microbatches
         self.targets = targets
@@ -99,6 +108,11 @@ class OptimizedPerformanceBatchBenchmark(VerificationPayloadMixin, BaseBenchmark
         self._verify_output = torch.empty(self._verify_input.shape[0], 10, device=self.device, dtype=torch.float32)
         
         self.optimizer = torch.optim.SGD(self.model.parameters(), lr=1e-3)
+        self._initialize_training_verification(
+            updates_per_iteration=(len(self.microbatches) + self.fusion - 1) // self.fusion,
+            microbatches_per_iteration=len(self.microbatches),
+            samples_per_iteration=sum(int(batch.shape[0]) for batch in self.microbatches),
+        )
         # Warm up compiled model so the measurement loop only sees steady-state cost.
         for _ in range(3):
             self.optimizer.zero_grad(set_to_none=True)
@@ -128,6 +142,24 @@ class OptimizedPerformanceBatchBenchmark(VerificationPayloadMixin, BaseBenchmark
                 loss.backward()
                 self.optimizer.step()
 
+    def _refresh_training_input_materialization(self) -> None:
+        refresh_preallocated_fused_microbatches(
+            self.microbatches,
+            self.targets,
+            self.fusion,
+            self._fused_batches,
+            self._fused_targets,
+        )
+
+    def _validate_training_input_materialization(self) -> None:
+        validate_preallocated_fused_microbatches(
+            self.microbatches,
+            self.targets,
+            self.fusion,
+            self._fused_batches,
+            self._fused_targets,
+        )
+
     def capture_verification_payload(self) -> None:
         if (
             self.model is None
@@ -139,9 +171,10 @@ class OptimizedPerformanceBatchBenchmark(VerificationPayloadMixin, BaseBenchmark
         with torch.inference_mode():
             verify_output = self.model(self._verify_model_input)
             self._verify_output.copy_(verify_output)
+        training_inputs, training_result = self._capture_training_verification_result()
         self._set_verification_payload(
-            inputs={"verify_input": self._verify_input},
-            output=self._verify_output,
+            inputs=training_inputs,
+            output=training_result,
             batch_size=self._verify_input.shape[0],
             parameter_count=int(self.parameter_count),
             precision_flags={
@@ -156,6 +189,7 @@ class OptimizedPerformanceBatchBenchmark(VerificationPayloadMixin, BaseBenchmark
     
     def teardown(self) -> None:
         """Cleanup."""
+        self._clear_training_verification()
         del self.model, self.microbatches, self.targets, self.optimizer
         self._fused_batches = None
         self._fused_targets = None

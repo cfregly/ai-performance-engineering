@@ -31,6 +31,7 @@ from ch01.performance_common import (
     restore_tf32_state,
     seed_chapter1,
     set_tf32_state,
+    TrainingVerificationMixin,
 )
 from ch01.workload_config import WORKLOAD
 
@@ -39,7 +40,7 @@ def _warn_cuda_probe_failure(message: str) -> None:
     print(f"WARNING: {message}")
 
 
-class BaselinePerformanceBenchmark(VerificationPayloadMixin, BaseBenchmark):
+class BaselinePerformanceBenchmark(TrainingVerificationMixin, VerificationPayloadMixin, BaseBenchmark):
     """Benchmark implementation following BaseBenchmark."""
 
     allow_cpu = True
@@ -99,6 +100,11 @@ class BaselinePerformanceBenchmark(VerificationPayloadMixin, BaseBenchmark):
         )
         
         self.optimizer = torch.optim.SGD(self.model.parameters(), lr=1e-3)
+        self._initialize_training_verification(
+            updates_per_iteration=(len(self.microbatches) + self.fusion - 1) // self.fusion,
+            microbatches_per_iteration=len(self.microbatches),
+            samples_per_iteration=sum(int(batch.shape[0]) for batch in self.microbatches),
+        )
         # Warm up: run a few iterations so kernel autotuning/caches are populated
         # before the harness starts timing (and to amortize compile overhead if enabled).
         for _ in range(3):
@@ -148,9 +154,10 @@ class BaselinePerformanceBenchmark(VerificationPayloadMixin, BaseBenchmark):
         with torch.no_grad():
             verify_output = self.model(self._verify_input)
             self._verify_output.copy_(verify_output)
+        training_inputs, training_result = self._capture_training_verification_result()
         self._set_verification_payload(
-            inputs={"verify_input": self._verify_input},
-            output=self._verify_output,
+            inputs=training_inputs,
+            output=training_result,
             batch_size=self._verify_input.shape[0],
             parameter_count=int(self.parameter_count),
             precision_flags={
@@ -159,12 +166,13 @@ class BaselinePerformanceBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 "fp8": False,
                 "tf32": torch.cuda.is_available() and bool(torch.backends.cuda.matmul.allow_tf32),
             },
-            output_tolerance=(0.5, 0.5),
+            output_tolerance=(1e-4, 1e-5),
         )
 
     
     def teardown(self) -> None:
         """Cleanup."""
+        self._clear_training_verification()
         del self.model, self.microbatches, self.targets, self.optimizer
         self._microbatch_groups = None
         self._target_groups = None
