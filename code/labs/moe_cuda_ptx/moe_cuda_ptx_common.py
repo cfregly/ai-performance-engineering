@@ -26,7 +26,6 @@ resolve_device = lambda: require_cuda_device("MoE CUDA/PTX lab requires CUDA.")
 _MXFP8_BLOCK_SIZE = 32
 _MXFP8_E4M3_MAX = 448.0
 _MXFP8_E8M0_MIN = float(2.0 ** -127)
-_QUANT_VERIFY_MAX_NUMEL = 2 * (4 * 32 + 4 * 8)
 
 
 @dataclass(frozen=True)
@@ -814,80 +813,6 @@ def dequantize_mxfp8(qmat: QuantizedMatrix, *, dtype: torch.dtype) -> torch.Tens
     return values[:rows, :cols].to(dtype=dtype)
 
 
-def _quant_verification_pieces(bundle: QuantizedBundle) -> tuple[torch.Tensor, ...]:
-    pieces: list[torch.Tensor] = [
-        bundle.forward.quantized[:4, :32],
-        bundle.forward.scales[:4, :8],
-    ]
-    if bundle.transpose is not None:
-        pieces.append(bundle.transpose.quantized[:4, :32])
-        pieces.append(bundle.transpose.scales[:4, :8])
-    return tuple(pieces)
-
-
-def quant_verification_numel(bundle: QuantizedBundle) -> int:
-    return sum(piece.numel() for piece in _quant_verification_pieces(bundle))
-
-
-def build_quant_verification_tensor(bundle: QuantizedBundle, out: torch.Tensor) -> torch.Tensor:
-    verification = out[: quant_verification_numel(bundle)]
-    offset = 0
-    for piece in _quant_verification_pieces(bundle):
-        flat = piece.reshape(-1)
-        next_offset = offset + flat.numel()
-        verification[offset:next_offset].copy_(flat)
-        offset = next_offset
-    return verification
-
-
-def build_tensor_slice_verification(
-    output: torch.Tensor,
-    out: torch.Tensor,
-) -> torch.Tensor:
-    rows = min(32, output.shape[0])
-    cols = min(32, output.shape[1])
-    output_slice = output[:rows, :cols]
-    verification = out[: rows * cols]
-    verification.view(rows, cols).copy_(output_slice)
-    return verification
-
-
-def build_backward_verification(
-    output: torch.Tensor,
-    x_grad: torch.Tensor,
-    gate_grad: torch.Tensor,
-    down_grad: torch.Tensor,
-    out: torch.Tensor,
-) -> torch.Tensor:
-    verification = out[: backward_verification_numel(output, x_grad, gate_grad, down_grad)]
-    offset = 0
-    for piece in (
-        output[: min(8, output.shape[0]), : min(16, output.shape[1])],
-        x_grad[: min(8, x_grad.shape[0]), : min(16, x_grad.shape[1])],
-        gate_grad[0, : min(8, gate_grad.shape[1]), : min(8, gate_grad.shape[2])],
-        down_grad[0, : min(8, down_grad.shape[1]), : min(8, down_grad.shape[2])],
-    ):
-        flat = piece.reshape(-1)
-        next_offset = offset + flat.numel()
-        verification[offset:next_offset].copy_(flat)
-        offset = next_offset
-    return verification
-
-
-def backward_verification_numel(
-    output: torch.Tensor,
-    x_grad: torch.Tensor,
-    gate_grad: torch.Tensor,
-    down_grad: torch.Tensor,
-) -> int:
-    return (
-        min(8, output.shape[0]) * min(16, output.shape[1])
-        + min(8, x_grad.shape[0]) * min(16, x_grad.shape[1])
-        + min(8, gate_grad.shape[1]) * min(8, gate_grad.shape[2])
-        + min(8, down_grad.shape[1]) * min(8, down_grad.shape[2])
-    )
-
-
 def grouped_work_unit_count(
     counts_cpu: Sequence[int],
     *,
@@ -927,6 +852,7 @@ class MoECudaPtxBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.quantized: Optional[QuantizedBundle] = None
         self.x_grad: Optional[torch.Tensor] = None
         self.gate_grad: Optional[torch.Tensor] = None
+        self.up_grad: Optional[torch.Tensor] = None
         self.down_grad: Optional[torch.Tensor] = None
         self._bwd_x: Optional[torch.Tensor] = None
         self._bwd_tokens: Optional[torch.Tensor] = None
@@ -938,11 +864,6 @@ class MoECudaPtxBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._grouped_output_buffer: Optional[torch.Tensor] = None
         self._padded_tokens_buffer: Optional[torch.Tensor] = None
         self._verify_output_buffer: Optional[torch.Tensor] = None
-        self._quant_verify_output_buffer: Optional[torch.Tensor] = None
-        self._backward_verify_output_buffer: Optional[torch.Tensor] = None
-        self._quant_shape_tensor: Optional[torch.Tensor] = None
-        self._verification_shape_tensor: Optional[torch.Tensor] = None
-        self._routing_verification_tensor: Optional[torch.Tensor] = None
         self._benchmark_impl: Optional[Callable[[], None]] = None
         self._layer_accuracy_limits: Optional[LayerAccuracyLimits] = None
         self._layer_reference_inputs: Optional[dict[str, torch.Tensor]] = None
@@ -1053,6 +974,7 @@ class MoECudaPtxBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.quantized = None
         self.x_grad = None
         self.gate_grad = None
+        self.up_grad = None
         self.down_grad = None
         self._bwd_x = None
         self._bwd_tokens = None
@@ -1066,52 +988,9 @@ class MoECudaPtxBenchmark(VerificationPayloadMixin, BaseBenchmark):
         )
         self._grouped_output_buffer = None
         self._padded_tokens_buffer = None
-        verify_rows = min(32, max(self.workload.num_tokens, self.workload.routed_tokens))
-        verify_cols = min(32, self.workload.hidden_dim)
-        self._verify_output_buffer = torch.empty(
-            self.state.x.numel() if layer_forward else verify_rows * verify_cols,
-            device=self.device,
-            dtype=torch.float32,
+        self._verify_output_buffer = (
+            torch.empty_like(self.state.x, dtype=torch.float32) if layer_forward else None
         )
-        self._quant_verify_output_buffer = torch.empty(
-            _QUANT_VERIFY_MAX_NUMEL,
-            device=self.device,
-            dtype=torch.float32,
-        )
-        self._backward_verify_output_buffer = torch.empty(
-            backward_verification_numel(
-                self.state.x,
-                self.state.x,
-                self.state.gate_proj,
-                self.state.down_proj,
-            ),
-            device=self.device,
-            dtype=torch.float32,
-        )
-        self._quant_shape_tensor = torch.tensor(
-            [
-                self.workload.num_tokens,
-                self.workload.hidden_dim,
-                self.workload.top_k,
-                self.workload.num_experts,
-            ],
-            dtype=torch.int64,
-            device="cpu",
-        )
-        self._verification_shape_tensor = torch.tensor(
-            [
-                self.workload.num_tokens,
-                self.workload.hidden_dim,
-                self.workload.expert_ffn_dim,
-                self.workload.num_experts,
-                self.workload.top_k,
-            ],
-            dtype=torch.int64,
-            device="cpu",
-        )
-        self._routing_verification_tensor = self.state.expert_indices[
-            : min(32, self.state.expert_indices.shape[0])
-        ].detach().cpu()
 
         if self.packed is not None and self.target.startswith("moe_grouped_gemm"):
             if self.backend == "baseline" and self.target == "moe_grouped_gemm_fwd":
@@ -1295,6 +1174,7 @@ class MoECudaPtxBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.quantized = None
         self.x_grad = None
         self.gate_grad = None
+        self.up_grad = None
         self.down_grad = None
 
     def _benchmark_quant(self) -> None:
@@ -1347,12 +1227,15 @@ class MoECudaPtxBenchmark(VerificationPayloadMixin, BaseBenchmark):
             or self._bwd_tokens.grad is None
             or self._bwd_gate_proj is None
             or self._bwd_gate_proj.grad is None
+            or self._bwd_up_proj is None
+            or self._bwd_up_proj.grad is None
             or self._bwd_down_proj is None
             or self._bwd_down_proj.grad is None
         ):
             raise RuntimeError("Grouped GEMM backward did not produce expected gradients")
         self.x_grad = self._bwd_tokens.grad.detach()
         self.gate_grad = self._bwd_gate_proj.grad.detach()
+        self.up_grad = self._bwd_up_proj.grad.detach()
         self.down_grad = self._bwd_down_proj.grad.detach()
 
     def _benchmark_layer_forward(self) -> None:
@@ -1385,12 +1268,15 @@ class MoECudaPtxBenchmark(VerificationPayloadMixin, BaseBenchmark):
             or self._bwd_x.grad is None
             or self._bwd_gate_proj is None
             or self._bwd_gate_proj.grad is None
+            or self._bwd_up_proj is None
+            or self._bwd_up_proj.grad is None
             or self._bwd_down_proj is None
             or self._bwd_down_proj.grad is None
         ):
             raise RuntimeError("Layer backward did not produce expected gradients")
         self.x_grad = self._bwd_x.grad.detach()
         self.gate_grad = self._bwd_gate_proj.grad.detach()
+        self.up_grad = self._bwd_up_proj.grad.detach()
         self.down_grad = self._bwd_down_proj.grad.detach()
 
     def benchmark_fn(self) -> None:
@@ -1405,20 +1291,12 @@ class MoECudaPtxBenchmark(VerificationPayloadMixin, BaseBenchmark):
         if self.state is None:
             raise RuntimeError("setup() must run before verification capture")
 
-        mode = self.workload.mode
         if self.target == "moe_quant":
-            if self.quantized is None:
-                raise RuntimeError("benchmark_fn() did not produce quantized outputs")
-            if self._quant_shape_tensor is None:
-                raise RuntimeError("setup() must initialize quant verification shape tensor")
-            if self._quant_verify_output_buffer is None:
-                raise RuntimeError("setup() must initialize quant verification output buffer")
+            if self.packed is None or self.quantized is None:
+                raise RuntimeError("The timed quantizer did not retain its inputs and outputs")
             self._set_verification_payload(
-                inputs={"shape": self._quant_shape_tensor},
-                output=build_quant_verification_tensor(
-                    self.quantized,
-                    self._quant_verify_output_buffer,
-                ),
+                inputs={"routed_tokens": self.packed.packed_tokens},
+                output=self.quantized.forward.quantized.view(torch.uint8),
                 batch_size=self.workload.num_tokens,
                 parameter_count=0,
                 precision_flags={"bf16": self.workload.dtype == torch.bfloat16, "fp16": self.workload.dtype == torch.float16},
@@ -1429,42 +1307,25 @@ class MoECudaPtxBenchmark(VerificationPayloadMixin, BaseBenchmark):
 
         if self.outputs is None:
             raise RuntimeError("benchmark_fn() did not produce outputs")
-        if self._verification_shape_tensor is None or self._routing_verification_tensor is None:
-            raise RuntimeError("setup() must initialize verification input tensors")
-
-        inputs = {
-            "shape": self._verification_shape_tensor,
-            "routing": self._routing_verification_tensor,
-        }
-
-        if self.target == "moe_grouped_gemm_bwd" or mode == "fwd_bwd":
-            if self.x_grad is None or self.gate_grad is None or self.down_grad is None:
-                raise RuntimeError("Backward mode did not capture gradients")
-            if self._backward_verify_output_buffer is None:
-                raise RuntimeError("setup() must initialize backward verification buffer")
-            verification = build_backward_verification(
-                self.outputs,
-                self.x_grad,
-                self.gate_grad,
-                self.down_grad,
-                self._backward_verify_output_buffer,
-            )
-        elif self.target == "moe_layer":
+        verification = self.outputs
+        if self.target == "moe_layer" and self.workload.mode == "forward":
             self._check_layer_forward_output()
             if self._verify_output_buffer is None or self._layer_reference_inputs is None:
                 raise RuntimeError("setup() must initialize full layer verification storage")
-            verification = self._verify_output_buffer.view_as(self.outputs)
+            verification = self._verify_output_buffer
             verification.copy_(self.outputs)
-            inputs = {"shape": self._verification_shape_tensor}
-            inputs.update({name: getattr(self.state, name) for name in self._layer_reference_inputs})
+            inputs = {name: getattr(self.state, name) for name in self._layer_reference_inputs}
             self._refresh_layer_reference = self._verification_run
+        elif self.target == "moe_grouped_gemm_fwd" and self.packed is not None:
+            inputs = {
+                "routed_tokens": self.packed.packed_tokens,
+                "expert_counts": self.packed.counts,
+                "gate_proj": self.state.gate_proj,
+                "up_proj": self.state.up_proj,
+                "down_proj": self.state.down_proj,
+            }
         else:
-            verification = build_tensor_slice_verification(self.outputs, self._verify_output_buffer)
-
-        # The layer path does not quantize. Its full-output scale-invariant
-        # policy must pass first; this legacy pairwise budget is not sufficient
-        # on its own (even its smaller absolute bound can accept all zeros).
-        tolerance = (2e-2, 2e-2)
+            inputs = self._backward_inputs()
 
         self._set_verification_payload(
             inputs=inputs,
@@ -1478,8 +1339,71 @@ class MoECudaPtxBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 "fp16": self.workload.dtype == torch.float16,
                 "tf32": torch.backends.cuda.matmul.allow_tf32,
             },
-            output_tolerance=tolerance,
+            output_tolerance=(2e-2, 2e-2),
         )
+
+    def _backward_inputs(self) -> dict[str, torch.Tensor]:
+        if (
+            self.state is None
+            or self._bwd_gate_proj is None
+            or self._bwd_up_proj is None
+            or self._bwd_down_proj is None
+        ):
+            raise RuntimeError("Timed backward operands were not retained")
+        if self.target == "moe_grouped_gemm_bwd":
+            if self.packed is None or self._bwd_tokens is None or self._packed_loss_grad is None:
+                raise RuntimeError("Timed grouped backward operands were not retained")
+            inputs = {
+                "routed_tokens": self._bwd_tokens,
+                "expert_counts": self.packed.counts,
+                "loss_gradient": self._packed_loss_grad,
+            }
+        else:
+            if self._bwd_x is None:
+                raise RuntimeError("Timed layer backward activations were not retained")
+            inputs = {
+                "x": self._bwd_x,
+                "expert_indices": self.state.expert_indices,
+                "expert_weights": self.state.expert_weights,
+                "loss_gradient": self.state.loss_grad,
+            }
+        inputs.update({
+            "gate_proj": self._bwd_gate_proj,
+            "up_proj": self._bwd_up_proj,
+            "down_proj": self._bwd_down_proj,
+        })
+        return inputs
+
+    def get_verify_output(self) -> torch.Tensor | dict[str, torch.Tensor]:
+        output = super().get_verify_output()
+        if self.target == "moe_quant":
+            if self.quantized is None:
+                raise RuntimeError("The complete quantized output is unavailable")
+            outputs = {
+                "forward_quantized": output,
+                "forward_scales": self.quantized.forward.scales.view(torch.uint8),
+            }
+            if self.quantized.transpose is not None:
+                outputs.update({
+                    "transpose_quantized": self.quantized.transpose.quantized.view(torch.uint8),
+                    "transpose_scales": self.quantized.transpose.scales.view(torch.uint8),
+                })
+            elif self.workload.mode == "fwd_bwd":
+                raise RuntimeError("The timed quantizer did not create the transpose")
+            return outputs
+        if self.target == "moe_grouped_gemm_bwd" or (
+            self.target == "moe_layer" and self.workload.mode == "fwd_bwd"
+        ):
+            if self.x_grad is None or self.gate_grad is None or self.up_grad is None or self.down_grad is None:
+                raise RuntimeError("The timed backward call did not retain every gradient")
+            return {
+                "output": output,
+                "input_gradient": self.x_grad,
+                "gate_gradient": self.gate_grad,
+                "up_gradient": self.up_grad,
+                "down_gradient": self.down_grad,
+            }
+        return output
 
     def _check_layer_forward_output(self) -> dict[str, float]:
         if self.outputs is None or self._layer_reference_output is None or self._layer_accuracy_limits is None:
@@ -1495,6 +1419,7 @@ class MoECudaPtxBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.quantized = None
         self.x_grad = None
         self.gate_grad = None
+        self.up_grad = None
         self.down_grad = None
         self._bwd_x = None
         self._bwd_tokens = None
@@ -1506,11 +1431,6 @@ class MoECudaPtxBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._grouped_output_buffer = None
         self._padded_tokens_buffer = None
         self._verify_output_buffer = None
-        self._quant_verify_output_buffer = None
-        self._backward_verify_output_buffer = None
-        self._quant_shape_tensor = None
-        self._verification_shape_tensor = None
-        self._routing_verification_tensor = None
         self._benchmark_impl = None
         self._layer_accuracy_limits = None
         self._layer_reference_inputs = None
@@ -1566,13 +1486,17 @@ class MoECudaPtxBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 self._check_layer_forward_output()
             except AssertionError as exc:
                 return str(exc)
-        if self.target == "moe_grouped_gemm_bwd" or self.workload.mode == "fwd_bwd":
-            if self.x_grad is None or self.gate_grad is None or self.down_grad is None:
+        if self.target == "moe_grouped_gemm_bwd" or (
+            self.target == "moe_layer" and self.workload.mode == "fwd_bwd"
+        ):
+            if self.x_grad is None or self.gate_grad is None or self.up_grad is None or self.down_grad is None:
                 return "Backward path did not produce gradients"
             if not torch.isfinite(self.x_grad).all():
                 return "Input gradients contain non-finite values"
             if not torch.isfinite(self.gate_grad).all():
                 return "Gate gradients contain non-finite values"
+            if not torch.isfinite(self.up_grad).all():
+                return "Up projection gradients contain non-finite values"
             if not torch.isfinite(self.down_grad).all():
                 return "Down projection gradients contain non-finite values"
         return None

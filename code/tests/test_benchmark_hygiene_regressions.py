@@ -22270,7 +22270,7 @@ def test_ch13_regional_compile_moves_verification_materialization_out_of_hot_loo
         assert "self._verify_outputs[seq_len] = self.output" in source
         assert "self._measured_sequence_lengths.append(seq_len)" in source
         assert "output_buffer = self._verify_output_buffer.reshape(-1)" in capture_section
-        assert "for seq_len in packed_sequence_lengths:" in capture_section
+        assert "for seq_len in self.sequence_schedule:" in capture_section
         assert "output_buffer[offset:next_offset].copy_(output.reshape(-1))" in capture_section
         assert 'f"input_{seq_len}": self.inputs[seq_len]' in capture_section
         assert "output=verify_output" in capture_section
@@ -24156,7 +24156,7 @@ def test_decode_common_reuses_cached_decode_step_range() -> None:
         assert "for _ in range(self.cfg.decode_tokens):" not in section
 
 
-def test_flashattention4_reuses_verification_slice_buffer() -> None:
+def test_flashattention4_reuses_full_verification_buffer() -> None:
     source = (
         REPO_ROOT / "labs" / "flashattention4" / "flashattention4_benchmarks.py"
     ).read_text(encoding="utf-8")
@@ -24175,10 +24175,9 @@ def test_flashattention4_reuses_verification_slice_buffer() -> None:
 
     assert "self._verify_output_buffer: Optional[torch.Tensor] = None" in source
     assert "self._verify_output_buffer = torch.empty(" in setup_section
-    assert "(1, 1, min(128, self.config.seq_len), min(16, self.config.head_dim))" in setup_section
+    assert "self.inputs.q.shape" in setup_section
     assert "verify_output = self._verify_output_buffer" in capture_section
-    assert "output_slice = self.output[" in capture_section
-    assert "verify_output.copy_(output_slice, non_blocking=False)" in capture_section
+    assert "verify_output.copy_(self.output)" in capture_section
     assert "output=verify_output" in capture_section
     assert ".cpu()" not in capture_section
     assert ".clone()" not in capture_section

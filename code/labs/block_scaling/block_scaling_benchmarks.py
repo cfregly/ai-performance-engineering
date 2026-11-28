@@ -16,7 +16,6 @@ from labs.block_scaling.block_scaling_common import (
     load_lab_config_from_env,
     theoretical_flops,
     verification_inputs,
-    verification_output_slice,
 )
 
 
@@ -34,7 +33,7 @@ class BlockScalingBenchmarkBase(VerificationPayloadMixin, BaseBenchmark):
         self.problem: Optional[BlockScalingProblem] = None
         self.last_run_completed = False
         self.verification_summary: Optional[dict[str, float]] = None
-        self._verify_output_buffer: Optional[torch.Tensor] = None
+        self.output: Optional[torch.Tensor] = None
         self._workload = WorkloadMetadata(
             requests_per_iteration=float(self.config.l),
             custom_units_per_iteration=theoretical_flops(self.config),
@@ -43,11 +42,7 @@ class BlockScalingBenchmarkBase(VerificationPayloadMixin, BaseBenchmark):
 
     def setup(self) -> None:
         self.problem = build_problem(self.config, compile_hardware=self.compile_hardware)
-        self._verify_output_buffer = torch.empty(
-            (min(128, self.config.m), min(128, self.config.n), min(1, self.config.l)),
-            device=self.problem.c_ref.device,
-            dtype=torch.float32,
-        )
+        self.output = None
         self.last_run_completed = False
         self.verification_summary = None
         self._post_setup()
@@ -67,6 +62,10 @@ class BlockScalingBenchmarkBase(VerificationPayloadMixin, BaseBenchmark):
                 self._run_problem(problem)
         self.last_run_completed = True
 
+    def prepare_timed_iteration(self) -> None:
+        self.last_run_completed = False
+        self.output = None
+
     def _run_problem(self, problem: BlockScalingProblem) -> None:
         raise NotImplementedError
 
@@ -77,7 +76,7 @@ class BlockScalingBenchmarkBase(VerificationPayloadMixin, BaseBenchmark):
         self.problem = None
         self.last_run_completed = False
         self.verification_summary = None
-        self._verify_output_buffer = None
+        self.output = None
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
@@ -112,9 +111,20 @@ class BlockScalingBenchmarkBase(VerificationPayloadMixin, BaseBenchmark):
 
     def capture_verification_payload(self) -> None:
         problem = self._require_problem()
+        if not self.last_run_completed:
+            raise RuntimeError("The measured block scaling call did not complete")
         output = self._build_verification_output(problem)
+        if output.shape != (self.config.m, self.config.n, self.config.l):
+            raise RuntimeError("The measured block scaling call did not produce the complete output")
+        inputs = verification_inputs(self.config)
+        inputs.update({
+            "a": problem.baseline_a,
+            "b": problem.baseline_b,
+            "scale_a": problem.baseline_sfa,
+            "scale_b": problem.baseline_sfb,
+        })
         self._set_verification_payload(
-            inputs=verification_inputs(self.config),
+            inputs=inputs,
             output=output,
             batch_size=self.config.l,
             parameter_count=0,
@@ -143,10 +153,12 @@ class BaselineBlockScalingBenchmarkBase(BlockScalingBenchmarkBase):
     benchmark_path = "software_dequant_bf16"
     nvtx_label = "block_scaling_software_dequant"
     def _run_problem(self, problem: BlockScalingProblem) -> None:
-        problem.run_software()
+        self.output = problem.run_software()
 
     def _build_verification_output(self, problem: BlockScalingProblem) -> torch.Tensor:
-        return verification_output_slice(problem.run_software(), self._verify_output_buffer)
+        if self.output is None:
+            raise RuntimeError("The measured software matmul produced no output")
+        return self.output.float()
 
     def _verification_precision_flags(self) -> dict[str, bool]:
         return {
@@ -175,8 +187,8 @@ class OptimizedBlockScalingBenchmarkBase(BlockScalingBenchmarkBase):
         host time is exposed on the GPU timeline. Replaying a pre-captured
         graph (~2us launch) removes it. Inputs are static device buffers
         (identical to the eager path), so every replay re-executes the full
-        GEMM on the same data; the verification path still calls
-        problem.run_hardware() eagerly and is unaffected. Set
+        GEMM on the same data. Verification reads the output produced by
+        the measured launch. Set
         AISP_BLOCK_SCALING_DISABLE_GRAPH=1 to fall back to eager launches.
         """
         import os as _os
@@ -226,6 +238,15 @@ class OptimizedBlockScalingBenchmarkBase(BlockScalingBenchmarkBase):
         else:
             problem.run_hardware()
 
+    def prepare_timed_iteration(self) -> None:
+        super().prepare_timed_iteration()
+        problem = self._require_problem()
+        output_backing = problem.tensor_backings[-1]
+        if not isinstance(output_backing, torch.Tensor) or not output_backing.is_floating_point():
+            raise RuntimeError("The hardware output must have a floating-point tensor backing")
+        output_backing.fill_(float("nan"))
+        self._synchronize()
+
     def teardown(self) -> None:
         self._replay_graph = None
         super().teardown()
@@ -236,9 +257,11 @@ class OptimizedBlockScalingBenchmarkBase(BlockScalingBenchmarkBase):
         return metrics
 
     def _build_verification_output(self, problem: BlockScalingProblem) -> torch.Tensor:
-        problem.run_hardware()
         self._synchronize()
-        return verification_output_slice(problem.extract_hardware_output(), self._verify_output_buffer)
+        output = problem.extract_hardware_output()
+        if not output.isfinite().all():
+            raise RuntimeError("The hardware matmul did not overwrite every output element")
+        return output
 
     def _verification_precision_flags(self) -> dict[str, bool]:
         return {"fp16": False, "bf16": True}

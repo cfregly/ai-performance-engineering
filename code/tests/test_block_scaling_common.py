@@ -16,7 +16,6 @@ from labs.block_scaling.block_scaling_common import (
     parse_int_tuple,
     parse_software_dtype,
     verification_inputs,
-    verification_output_slice,
 )
 
 
@@ -83,17 +82,35 @@ def test_override_config_and_parse_helpers() -> None:
     assert config.mnkl == DEFAULT_MNKL
 
 
-def test_verification_output_slice_caps_to_small_tile() -> None:
-    output = torch.randn(256, 192, 4)
-    sliced = verification_output_slice(output)
+def test_block_scaling_retains_the_complete_measured_software_result() -> None:
+    from labs.block_scaling.block_scaling_benchmarks import BaselineBlockScalingBenchmarkBase
 
-    assert sliced.shape == (128, 128, 1)
-    torch.testing.assert_close(sliced, output[:128, :128, :1].float())
+    benchmark = BaselineBlockScalingBenchmarkBase()
+    benchmark.device = torch.device("cpu")
+    benchmark.config = BlockScalingConfig(mnkl=(3, 5, 4, 2))
+    a = torch.arange(24, dtype=torch.float32).view(2, 3, 4)
+    b = torch.arange(40, dtype=torch.float32).view(2, 5, 4)
+    c = torch.empty(3, 5, 2)
+    scale_a, scale_b = torch.ones_like(a), torch.ones_like(b)
+    benchmark.problem = BlockScalingProblem(
+        config=benchmark.config, module=None, a_ref=a, b_ref=b, c_ref=c,
+        sfa_ref=scale_a, sfb_ref=scale_b, baseline_a=a, baseline_b=b,
+        baseline_sfa=scale_a, baseline_sfb=scale_b, a_tensor=None, b_tensor=None,
+        sfa_tensor=None, sfb_tensor=None, c_tensor=None, current_stream=None,
+        tensor_backings=(),
+    )
+    benchmark.prepare_timed_iteration()
+    benchmark.benchmark_fn()
+    expected = benchmark.output.clone()
+    with torch.inference_mode():
+        benchmark.output[-1, -1, -1] = -1
+    benchmark.capture_verification_payload()
 
-    buffer = torch.empty(128, 128, 1, dtype=torch.float32)
-    buffered = verification_output_slice(output, buffer)
-    assert buffered.data_ptr() == buffer.data_ptr()
-    torch.testing.assert_close(buffered, output[:128, :128, :1].float())
+    assert benchmark.get_verify_output().shape == (3, 5, 2)
+    assert benchmark.get_verify_output()[-1, -1, -1].item() == -1.0
+    assert expected[-1, -1, -1].item() > 0.0
+    assert benchmark.get_verify_inputs()["a"] is a
+    assert benchmark.get_verify_inputs()["scale_b"] is scale_b
 
 
 def test_block_scaling_verify_close_batches_error_materialization() -> None:

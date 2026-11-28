@@ -455,113 +455,53 @@ def test_moe_cuda_ptx_backward_reuses_prepared_autograd_leaves() -> None:
     assert "self.state.loss_grad.index_select" not in grouped_run_source
 
 
-def test_moe_cuda_ptx_verification_reuses_capture_buffers() -> None:
-    quant_helper_source = inspect.getsource(moe_common.build_quant_verification_tensor)
-    helper_source = inspect.getsource(moe_common.build_tensor_slice_verification)
-    backward_helper_source = inspect.getsource(moe_common.build_backward_verification)
-    setup_source = inspect.getsource(moe_common.MoECudaPtxBenchmark.setup)
-    capture_source = inspect.getsource(moe_common.MoECudaPtxBenchmark.capture_verification_payload)
-    teardown_source = inspect.getsource(moe_common.MoECudaPtxBenchmark.teardown)
+def test_moe_cuda_ptx_verifies_complete_gradients_from_actual_backward() -> None:
+    bench = moe_common.MoECudaPtxBenchmark(target="moe_layer", backend="baseline", label="test")
+    bench.device = torch.device("cpu")
+    bench.workload = moe_common.MoECudaPtxWorkload(
+        num_tokens=32, hidden_dim=64, expert_ffn_dim=32, mode="fwd_bwd",
+    )
+    bench.state = moe_common.build_state(bench.workload, bench.device)
+    bench._prepare_backward_tensors()
+    bench._benchmark_impl = bench._select_benchmark_impl()
+    bench.benchmark_fn()
+    bench.capture_verification_payload()
 
-    assert "out: torch.Tensor" in quant_helper_source
-    assert "verification = out[: quant_verification_numel(bundle)]" in quant_helper_source
-    assert "verification[offset:next_offset].copy_(flat)" in quant_helper_source
-    assert "torch.cat" not in quant_helper_source
-    assert "out: torch.Tensor" in helper_source
-    assert "rows = min(32, output.shape[0])" in helper_source
-    assert "cols = min(32, output.shape[1])" in helper_source
-    assert "output_slice = output[:rows, :cols]" in helper_source
-    assert "verification = out[: rows * cols]" in helper_source
-    assert "verification.view(rows, cols).copy_(output_slice)" in helper_source
-    assert "if out is None" not in helper_source
-    assert "output_slice.reshape(-1).float().clone()" not in helper_source
-    assert "out: torch.Tensor" in backward_helper_source
-    assert "verification = out[: backward_verification_numel(" in backward_helper_source
-    assert "verification[offset:next_offset].copy_(flat)" in backward_helper_source
-    assert "torch.cat" not in backward_helper_source
-    assert "self._verify_output_buffer = torch.empty(" in setup_source
-    assert "self._quant_verify_output_buffer = torch.empty(" in setup_source
-    assert "self._backward_verify_output_buffer = torch.empty(" in setup_source
-    assert "backward_verification_numel(" in setup_source
-    assert "self._quant_shape_tensor = torch.tensor(" in setup_source
-    assert "self._verification_shape_tensor = torch.tensor(" in setup_source
-    assert "self._routing_verification_tensor = self.state.expert_indices[" in setup_source
-    assert 'inputs={"shape": self._quant_shape_tensor}' in capture_source
-    assert "build_quant_verification_tensor(" in capture_source
-    assert "self._quant_verify_output_buffer" in capture_source
-    assert '"shape": self._verification_shape_tensor' in capture_source
-    assert '"routing": self._routing_verification_tensor' in capture_source
-    assert "build_tensor_slice_verification(self.outputs, self._verify_output_buffer)" in capture_source
-    assert "self._backward_verify_output_buffer" in capture_source
-    assert "self.state.expert_indices[: min(32" not in capture_source
-    assert "torch.tensor(" not in capture_source
-    assert "self._verify_output_buffer = None" in teardown_source
-    assert "self._quant_verify_output_buffer = None" in teardown_source
-    assert "self._backward_verify_output_buffer = None" in teardown_source
-    assert "self._quant_shape_tensor = None" in teardown_source
-    assert "self._verification_shape_tensor = None" in teardown_source
-    assert "self._routing_verification_tensor = None" in teardown_source
+    outputs = bench.get_verify_output()
+    assert set(outputs) == {"output", "input_gradient", "gate_gradient", "up_gradient", "down_gradient"}
+    torch.testing.assert_close(outputs["output"], bench.outputs)
+    torch.testing.assert_close(outputs["up_gradient"], bench._bwd_up_proj.grad)
+    assert outputs["down_gradient"].shape == bench.state.down_proj.shape
+    assert bench.get_verify_inputs()["loss_gradient"] is bench.state.loss_grad
+    last_update = outputs["up_gradient"][-1, -1, -1].item()
+    bench.up_grad[-1, -1, -1] += 3.0
+    assert bench.get_verify_output()["up_gradient"][-1, -1, -1].item() != last_update
 
-    output = torch.arange(24, dtype=torch.bfloat16).view(4, 6)
-    out = torch.empty(24, dtype=torch.float32)
-    first = moe_common.build_tensor_slice_verification(output, out)
-    second = moe_common.build_tensor_slice_verification(output + 1, out)
 
-    assert first.data_ptr() == out.data_ptr()
-    assert second.data_ptr() == out.data_ptr()
-    torch.testing.assert_close(second, (output + 1).reshape(-1).float())
+def test_moe_cuda_ptx_quantization_binds_tokens_and_all_output_bytes() -> None:
+    bench = moe_common.MoECudaPtxBenchmark(target="moe_quant", backend="baseline", label="test")
+    bench.device = torch.device("cpu")
+    bench.workload = moe_common.MoECudaPtxWorkload(
+        num_tokens=32, hidden_dim=64, expert_ffn_dim=32, mode="fwd_bwd",
+    )
+    bench.state = moe_common.build_state(bench.workload, bench.device)
+    bench.packed = moe_common.pack_topk_routes(
+        bench.state.x, bench.state.expert_indices, bench.state.expert_weights,
+        num_experts=bench.workload.num_experts,
+        counts_cpu=bench.state.route_counts_cpu,
+    )
+    bench._benchmark_impl = bench._select_benchmark_impl()
+    bench.benchmark_fn()
+    bench.capture_verification_payload()
 
-    bwd_output = torch.arange(24, dtype=torch.bfloat16).view(4, 6)
-    x_grad = torch.arange(35, dtype=torch.float32).view(5, 7)
-    gate_grad = torch.arange(2 * 5 * 7, dtype=torch.bfloat16).view(2, 5, 7)
-    down_grad = torch.arange(2 * 6 * 9, dtype=torch.bfloat16).view(2, 6, 9)
-    bwd_out = torch.empty(
-        moe_common.backward_verification_numel(bwd_output, x_grad, gate_grad, down_grad),
-        dtype=torch.float32,
-    )
-    bwd_result = moe_common.build_backward_verification(
-        bwd_output,
-        x_grad,
-        gate_grad,
-        down_grad,
-        bwd_out,
-    )
-    expected = torch.cat(
-        (
-            bwd_output[:4, :6].reshape(-1).float(),
-            x_grad[:5, :7].reshape(-1).float(),
-            gate_grad[0, :5, :7].reshape(-1).float(),
-            down_grad[0, :6, :8].reshape(-1).float(),
-        ),
-        dim=0,
-    )
-    assert bwd_result.data_ptr() == bwd_out.data_ptr()
-    torch.testing.assert_close(bwd_result, expected)
-
-    forward = moe_common.QuantizedMatrix(
-        quantized=torch.arange(5 * 40, dtype=torch.float32).view(5, 40),
-        scales=torch.arange(5 * 10, dtype=torch.float32).view(5, 10),
-        original_shape=(5, 40),
-    )
-    transpose = moe_common.QuantizedMatrix(
-        quantized=torch.arange(6 * 36, dtype=torch.float32).view(6, 36),
-        scales=torch.arange(6 * 9, dtype=torch.float32).view(6, 9),
-        original_shape=(6, 36),
-    )
-    bundle = moe_common.QuantizedBundle(forward=forward, transpose=transpose)
-    quant_out = torch.empty(moe_common.quant_verification_numel(bundle), dtype=torch.float32)
-    quant_result = moe_common.build_quant_verification_tensor(bundle, quant_out)
-    quant_expected = torch.cat(
-        (
-            forward.quantized[:4, :32].reshape(-1),
-            forward.scales[:4, :8].reshape(-1),
-            transpose.quantized[:4, :32].reshape(-1),
-            transpose.scales[:4, :8].reshape(-1),
-        ),
-        dim=0,
-    )
-    assert quant_result.data_ptr() == quant_out.data_ptr()
-    torch.testing.assert_close(quant_result, quant_expected)
+    outputs = bench.get_verify_output()
+    assert set(outputs) == {"forward_quantized", "forward_scales", "transpose_quantized", "transpose_scales"}
+    assert bench.get_verify_inputs()["routed_tokens"] is bench.packed.packed_tokens
+    assert outputs["forward_quantized"].shape == bench.quantized.forward.quantized.shape
+    assert outputs["transpose_scales"].shape == bench.quantized.transpose.scales.shape
+    last_scale = outputs["transpose_scales"][-1, -1].item()
+    bench.quantized.transpose.scales.view(torch.uint8)[-1, -1] ^= 1
+    assert bench.get_verify_output()["transpose_scales"][-1, -1].item() != last_scale
 
 
 def test_moe_cuda_ptx_build_state_reuses_route_count_tuple() -> None:

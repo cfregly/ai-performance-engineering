@@ -202,17 +202,7 @@ def test_blackwell_grouped_gemm_reuses_packed_token_view() -> None:
     assert "with self._nvtx_range(self.label):" not in benchmark_section
     assert "torch.no_grad()" not in benchmark_section
     assert "packed_tokens_view=self._packed_tokens_view" in benchmark_section
-    assert "self._verify_output_buffer: Optional[torch.Tensor] = None" in source
-    assert "self._verification_shape_tensor: Optional[torch.Tensor] = None" in source
-    assert "self._verify_output_buffer = torch.empty(" in setup_section
-    assert "self._verification_shape_tensor = torch.tensor(" in setup_section
-    assert "verification_slice = self.output[" in capture_section
-    assert "self._verify_output_buffer.copy_(verification_slice)" in capture_section
-    assert 'inputs={"shape": self._verification_shape_tensor}' in capture_section
-    assert "output=self._verify_output_buffer" in capture_section
     assert "torch.tensor(" not in capture_section
-    assert "self._verify_output_buffer = None" in source
-    assert "self._verification_shape_tensor = None" in source
 
     workload = BlackwellGroupedGemmWorkload(
         num_tokens=17,

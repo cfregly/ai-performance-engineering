@@ -5,8 +5,6 @@ import torch
 
 from labs.moe_cuda_ptx.moe_cuda_ptx_common import (
     MoECudaPtxWorkload,
-    backward_verification_numel,
-    build_backward_verification,
     build_state,
     run_layer_baseline,
     run_layer_cuda,
@@ -19,7 +17,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def test_run_layer_cuda_fwd_bwd_matches_reference_verification_slice() -> None:
+def test_run_layer_cuda_fwd_bwd_matches_complete_reference() -> None:
     workload = MoECudaPtxWorkload(
         num_tokens=128,
         hidden_dim=128,
@@ -43,18 +41,6 @@ def test_run_layer_cuda_fwd_bwd_matches_reference_verification_slice() -> None:
     )
     ref_output = run_layer_baseline(ref_state, workload)
     (ref_output * state.loss_grad).sum().backward()
-    ref_verify = build_backward_verification(
-        ref_output,
-        x_ref.grad,
-        gate_ref.grad,
-        down_ref.grad,
-        torch.empty(
-            backward_verification_numel(ref_output, x_ref.grad, gate_ref.grad, down_ref.grad),
-            device=ref_output.device,
-            dtype=torch.float32,
-        ),
-    )
-
     x_opt = state.x.detach().clone().requires_grad_(True)
     gate_opt = state.gate_proj.detach().clone().requires_grad_(True)
     up_opt = state.up_proj.detach().clone().requires_grad_(True)
@@ -70,16 +56,11 @@ def test_run_layer_cuda_fwd_bwd_matches_reference_verification_slice() -> None:
     )
     opt_output = run_layer_cuda(opt_state, workload)
     (opt_output * state.loss_grad).sum().backward()
-    opt_verify = build_backward_verification(
-        opt_output,
-        x_opt.grad,
-        gate_opt.grad,
-        down_opt.grad,
-        torch.empty(
-            backward_verification_numel(opt_output, x_opt.grad, gate_opt.grad, down_opt.grad),
-            device=opt_output.device,
-            dtype=torch.float32,
-        ),
-    )
-
-    torch.testing.assert_close(opt_verify, ref_verify, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(opt_output, ref_output, atol=2e-2, rtol=2e-2)
+    for actual, reference in zip(
+        (x_opt, gate_opt, up_opt, down_opt),
+        (x_ref, gate_ref, up_ref, down_ref),
+        strict=True,
+    ):
+        assert actual.grad is not None and reference.grad is not None
+        torch.testing.assert_close(actual.grad, reference.grad, atol=2e-2, rtol=2e-2)

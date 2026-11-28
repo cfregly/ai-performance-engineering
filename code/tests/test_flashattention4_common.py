@@ -399,13 +399,13 @@ def test_experimental_windowed_skip_reason_requires_nonfinite_failures() -> None
     ) is None
 
 
-def test_flashattention_capture_verification_payload_uses_small_cpu_slice() -> None:
+def test_flashattention_capture_keeps_the_full_output_and_attention_mask() -> None:
     bench = BaselineFlashAttention4DenseBenchmark()
     bench.inputs = FlashAttention4Inputs(
         q=torch.randn(2, 8, 256, 32),
         k=torch.randn(2, 8, 256, 32),
         v=torch.randn(2, 8, 256, 32),
-        dense_mask=None,
+        dense_mask=torch.tril(torch.ones(256, 256, dtype=torch.bool)),
         block_mask=None,
         alibi_slopes=None,
         softcap_scale=None,
@@ -414,10 +414,14 @@ def test_flashattention_capture_verification_payload_uses_small_cpu_slice() -> N
         block_size=128,
     )
     bench.output = torch.randn(2, 8, 256, 32)
-    bench._verify_output_buffer = torch.empty(1, 1, 128, 16, dtype=torch.float32)
+    bench._verify_output_buffer = torch.empty_like(bench.output)
 
     bench.capture_verification_payload()
 
     verify_output = bench.get_verify_output()
-    assert verify_output.shape == (1, 1, 128, 16)
-    assert verify_output.device.type == "cpu"
+    torch.testing.assert_close(verify_output, bench.output)
+    torch.testing.assert_close(bench.get_verify_inputs()["attention_mask"], bench.inputs.dense_mask)
+    before = verify_output.clone()
+    bench.output[-1, -1, -1, -1] += 3.0
+    bench.capture_verification_payload()
+    assert not torch.equal(bench.get_verify_output(), before)

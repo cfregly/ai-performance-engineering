@@ -66,7 +66,7 @@ class FlashAttention4BenchmarkBase(VerificationPayloadMixin, BaseBenchmark):
         torch.backends.cudnn.allow_tf32 = False
         self.inputs = build_reference_inputs(self.config, device=self.device, include_block_mask=True)
         self._verify_output_buffer = torch.empty(
-            (1, 1, min(128, self.config.seq_len), min(16, self.config.head_dim)),
+            self.inputs.q.shape,
             device=self.device,
             dtype=torch.float32,
         )
@@ -114,20 +114,18 @@ class FlashAttention4BenchmarkBase(VerificationPayloadMixin, BaseBenchmark):
         if self.inputs is None or self.output is None or self._verify_output_buffer is None:
             raise RuntimeError("setup() and benchmark_fn() must run first")
         verify_output = self._verify_output_buffer
-        output_slice = self.output[
-            :1,
-            :1,
-            : min(self.output.shape[2], verify_output.shape[2]),
-            : min(self.output.shape[3], verify_output.shape[3]),
-        ].detach()
-        verify_output = verify_output[:, :, : output_slice.shape[2], : output_slice.shape[3]]
-        verify_output.copy_(output_slice, non_blocking=False)
+        if self.output.shape != verify_output.shape:
+            raise RuntimeError("Timed attention output does not match the query shape")
+        verify_output.copy_(self.output)
+        inputs = {"q": self.inputs.q, "k": self.inputs.k, "v": self.inputs.v}
+        if self.inputs.dense_mask is not None:
+            inputs["attention_mask"] = self.inputs.dense_mask
+        if self.inputs.alibi_slopes is not None:
+            inputs["alibi_slopes"] = self.inputs.alibi_slopes
+        if self.inputs.softcap_scale is not None:
+            inputs["softcap_scale"] = torch.tensor(self.inputs.softcap_scale, dtype=torch.float64)
         self._set_verification_payload(
-            inputs={
-                "q": self.inputs.q.detach(),
-                "k": self.inputs.k.detach(),
-                "v": self.inputs.v.detach(),
-            },
+            inputs=inputs,
             output=verify_output,
             batch_size=self.config.batch,
             parameter_count=0,
