@@ -31,14 +31,13 @@ class BaselineMemoryTransferBenchmark(VerificationPayloadMixin, BaseBenchmark):
     
     def setup(self) -> None:
         """Setup: Initialize tensors and verification output."""
-        # Seed FIRST for deterministic verification
-        
         # Baseline uses pageable host memory (slower H2D transfers vs pinned DMA).
         self.host_data = torch.randn(self.N, dtype=torch.float32, pin_memory=False)
         self.device_data = torch.empty(self.N, dtype=torch.float32, device=self.device)
         
-        # Populate the destination once before warmup.
-        self.device_data.copy_(self.host_data, non_blocking=False)
+    def prepare_timed_iteration(self) -> None:
+        assert self.device_data is not None
+        self.device_data.fill_(float("nan"))
         self._synchronize()
     
     def benchmark_fn(self) -> None:
@@ -51,6 +50,8 @@ class BaselineMemoryTransferBenchmark(VerificationPayloadMixin, BaseBenchmark):
         if self.host_data is None or self.device_data is None:
             raise RuntimeError("benchmark_fn() must run before capture_verification_payload()")
         self._synchronize()
+        if torch.isnan(self.device_data).any().item():
+            raise RuntimeError("Timed host transfer left unwritten destination values")
         self.output = self.device_data
         self._set_verification_payload(
             inputs={"host_data": self.host_data},

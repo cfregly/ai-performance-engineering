@@ -35,11 +35,12 @@ Use two ranks to measure distributed sharding. One-rank selectors provide
 single-device correctness controls.
 
 ## Symmetric-memory transport
-The two symmetric-memory selectors use two ranks. They train the same seeded
-model with the same inputs, normalized squared loss, and optimizer updates.
-Only the parameter broadcast transport changes. The result includes complete
-outputs and compares them with an independent NCCL replay. Reported step time
-uses the training interval of the slowest rank.
+Both symmetric-memory selectors use two ranks. Each rank starts with the same
+model and gets the same local data and regression target in both arms. Local
+updates differ across ranks so the broadcast must deliver rank 0’s parameters.
+After timing, every rank compares a SHA-256 digest of its complete trained
+parameters with rank 0’s digest and checks its full probe outputs against a
+functional forward pass. Step time uses the slowest rank’s training interval.
 
 ## Pipeline schedules
 The direct pipeline scripts keep their schedule and microbatch settings. Each

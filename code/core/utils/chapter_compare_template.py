@@ -9,7 +9,7 @@ All compare.py modules must:
 1. Import BenchmarkHarness, BaseBenchmark, BenchmarkMode, BenchmarkConfig
 2. Use discover_benchmarks() to find pairs
 3. Use load_benchmark() to instantiate benchmarks
-4. Run via harness.benchmark(benchmark_instance)
+4. Verify the timed runs before reporting comparative metrics
 5. Return standardized format: {"metrics": {...}}
 """
 
@@ -28,6 +28,8 @@ from core.utils.warning_filters import suppress_known_cuda_capability_warnings
 with suppress_known_cuda_capability_warnings(context="chapter_compare_template torch import"):
     import torch
 
+from core.benchmark.runtime_comparison import ExecutedRuntimeComparisonError
+from core.benchmark.verified_comparison import VerifiedComparisonError, compare_verified_benchmark_runs
 from core.benchmark.wrapper_utils import attach_benchmark_metadata
 from core.harness.benchmark_harness import (
     BaseBenchmark,
@@ -253,9 +255,8 @@ def create_standard_metrics(
         all_metrics['speedup'] = max(speedups)
         all_metrics['average_speedup'] = sum(speedups) / len(speedups)
     else:
-        # Default if no speedups found
-        all_metrics['speedup'] = 1.0
-        all_metrics['average_speedup'] = 1.0
+        all_metrics['speedup'] = None
+        all_metrics['average_speedup'] = None
     
     return all_metrics
 
@@ -381,7 +382,7 @@ def profile_template(
         mean_ms: Optional[float],
         timing_obj: Optional[Any],
         throughput_obj: Optional[Any],
-        speedup_value: float,
+        speedup_value: Optional[float],
         memory_obj: Optional[Any],
     ) -> Dict[str, str]:
         percentiles = getattr(timing_obj, "percentiles", None) if timing_obj else None
@@ -390,7 +391,7 @@ def profile_template(
             p99 = percentiles.get(99.0)
         median = getattr(timing_obj, "median_ms", None) if timing_obj else None
         mean_val = mean_ms if timing_obj else None
-        speedup_str = "-" if speedup_value <= 0 else f"{speedup_value:.2f}x"
+        speedup_str = "-" if speedup_value is None else f"{speedup_value:.2f}x"
         return {
             "Variant": label,
             "Mean(ms)": compact_ms(mean_val),
@@ -424,7 +425,7 @@ def profile_template(
             "metrics": {
                 'chapter': chapter,
                 'cuda_unavailable': True,
-                'speedup': 1.0,
+                'speedup': None,
                 'latency_s': 0.0,
                 'tokens_per_s': 0.0,
                 'requests_per_s': 0.0,
@@ -524,11 +525,8 @@ def profile_template(
             profile_mode=cli_args.profile,
             profile_type=cli_args.profile,
         )
-    
-    harness = BenchmarkHarness(
-        mode=BenchmarkMode.CUSTOM,
-        config=config
-    )
+    if config.seed is None:
+        config = replace(config, seed=42)
     
     all_metrics: Dict[str, Any] = {
         'chapter': chapter,
@@ -545,7 +543,12 @@ def profile_template(
             continue
         
         try:
-            baseline_result = harness.benchmark(baseline_benchmark)
+            baseline_run = BenchmarkHarness(
+                mode=BenchmarkMode.CUSTOM, config=config
+            ).benchmark_with_manifest(baseline_benchmark)
+            baseline_result = baseline_run.result
+            if baseline_result.errors:
+                raise RuntimeError(" ".join(baseline_result.errors))
             baseline_timing = baseline_result.timing
             baseline_time = baseline_timing.mean_ms if baseline_timing else 0.0
             baseline_throughput = getattr(baseline_result, "throughput", None)
@@ -557,7 +560,7 @@ def profile_template(
                     baseline_mean_for_row,
                     baseline_timing,
                     baseline_throughput,
-                    1.0,
+                    None,
                     baseline_result.memory,
                 )
             )
@@ -570,7 +573,7 @@ def profile_template(
                 logger.error(f"Baseline failed to run: {error_msg}")
             continue
         
-        best_speedup = 1.0
+        best_speedup = None
         best_optimized = None
         optimized_results = []
         
@@ -587,10 +590,23 @@ def profile_template(
                 continue
             
             try:
-                optimized_result = harness.benchmark(optimized_benchmark)
+                optimized_run = BenchmarkHarness(
+                    mode=BenchmarkMode.CUSTOM, config=config
+                ).benchmark_with_manifest(optimized_benchmark)
+                optimized_result = optimized_run.result
+                if optimized_result.errors:
+                    raise RuntimeError(" ".join(optimized_result.errors))
                 optimized_timing = optimized_result.timing
                 optimized_time = optimized_timing.mean_ms if optimized_timing else 0.0
-                speedup = baseline_time / optimized_time if optimized_time > 0 else 1.0
+                speedup = None
+                try:
+                    comparison = compare_verified_benchmark_runs(
+                        baseline_benchmark, optimized_benchmark, baseline_run, optimized_run
+                    )
+                except (VerifiedComparisonError, ExecutedRuntimeComparisonError) as exc:
+                    logger.warning(f"Comparison unavailable for {opt_name}. {exc}")
+                else:
+                    speedup = comparison["speedup"]
                 
                 optimized_throughput = getattr(optimized_result, "throughput", None)
                 record_throughput(f"{example_name}_{technique}", optimized_throughput, all_metrics)
@@ -602,7 +618,7 @@ def profile_template(
                     'technique': technique
                 })
                 
-                if speedup > best_speedup:
+                if speedup is not None and (best_speedup is None or speedup > best_speedup):
                     best_speedup = speedup
                     best_optimized = optimized_path
                 
@@ -649,7 +665,7 @@ def profile_template(
             summary_data.append({
                 'example': example_name,
                 'baseline': baseline_time,
-                'best_speedup': 1.0,
+                'best_speedup': None,
                 'best_name': None,
                 'num_optimizations': 0
             })
@@ -675,13 +691,13 @@ def profile_template(
     # Print snazzy summary
     if summary_data:
         print("\n" + "=" * 80)
-        print("📊 SUMMARY - Performance Improvements")
+        print("Summary of verified comparisons")
         print("=" * 80)
         
         # Sort by speedup (best first)
         def get_speedup(x: Dict[str, Any]) -> float:
-            val = x.get('best_speedup', 1.0)
-            return float(val) if isinstance(val, (int, float)) else 1.0
+            val = x.get('best_speedup')
+            return float(val) if isinstance(val, (int, float)) else 0.0
         
         summary_data.sort(key=get_speedup, reverse=True)
         
@@ -689,8 +705,7 @@ def profile_template(
             example_name = str(item.get('example', ''))
             baseline_val = item.get('baseline', 0.0)
             baseline = float(baseline_val) if isinstance(baseline_val, (int, float)) else 0.0
-            speedup_val = item.get('best_speedup', 1.0)
-            speedup = float(speedup_val) if isinstance(speedup_val, (int, float)) else 1.0
+            speedup = get_speedup(item)
             best_name_val = item.get('best_name')
             best_name = str(best_name_val) if best_name_val is not None else None
             num_opts_val = item.get('num_optimizations', 0)
@@ -723,6 +738,8 @@ def profile_template(
                 logger.info(f"     {bar}")
             elif num_opts == 0:
                 logger.warning(f"     ⚠️  No successful optimizations")
+            elif item['best_speedup'] is None:
+                logger.info("     No verified comparison")
             else:
                 logger.warning(f"     ⚠️  Optimization did not improve performance")
             

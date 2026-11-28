@@ -381,6 +381,11 @@ class BaselineVLLMV1IntegrationBenchmark(VerificationPayloadMixin, BaseBenchmark
     """Harness wrapper for the baseline vLLM integration."""
 
     allowed_benchmark_fn_antipatterns = ("sync",)
+    story_metadata = {
+        "timed_workload": "Repeat the same prompt batch after warmup",
+        "prefix_cache_enabled": False,
+        "cuda_graph_decode_enabled": False,
+    }
 
     def __init__(self):
         super().__init__()

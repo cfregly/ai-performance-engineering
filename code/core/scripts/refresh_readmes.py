@@ -2185,10 +2185,10 @@ ENTRIES["ch09"] = chapter_entry(
     validation=[
         "`python -m cli.aisp bench run --targets ch09:compute_bound ch09:memory_bound --profile minimal` reports `roofline.arithmetic_intensity` of about 1 FLOP/byte for both compute_bound arms, 0.125 for baseline_memory_bound and 16 for the fused optimized_memory_bound. Only the fused memory_bound arm crosses its ridge point, and only on B200 (`roofline.is_compute_bound` = 1).",
         "`python -m cli.aisp bench run --targets ch09:cublaslt_gemm --profile minimal` confirms the optimized path improving throughput over the baseline on the same device.",
-        "`python -m ch09.compare --examples fused_l2norm` confirms numerically identical outputs before and after fusion.",
+        "`python -m cli.aisp bench verify --targets ch09:fused_l2norm` checks the complete outputs against the pair's numerical contract.",
     ],
     notes=[
-        'The FP32 cuBLASLt pair performs 32 GEMMs with the same input matrices per batch and reports device time per matrix. The candidate selects a cuBLASLt algorithm before timing. Both arms retain the complete batch output for verification. ```bash python -m ch09.compare python -m cli.aisp bench list-targets --chapter ch09 python -m cli.aisp bench run --targets ch09 --profile minimal ``` - Override `--profile` or `--iterations` per workload when capturing Nsight traces. - Benchmark validity profile defaults to strict. Virtualization is warning-only; use `--validity-profile portable` for broader compatibility on hardware-limited environments. - Expectation baselines live next to each chapter in `expectations_{hardware_key}.json`; refresh with `--update-expectations` after validating new hardware. In portable mode, add `--allow-portable-expectations-update` to write expectation files explicitly.',
+        'The FP32 cuBLASLt pair performs 32 GEMMs with the same input matrices per batch and reports device time per matrix. The candidate selects a cuBLASLt algorithm before timing. Both arms retain the complete batch output for verification.',
         "`inline_ptx_example.cu` demonstrates how to wrap tcgen05 intrinsics safely with architecture guards.",
         "`requirements.txt` includes the shared source pins for PyTorch 2.14.1 and Triton 3.8.0. Current Linux x86-64 CPython 3.12 installs consume `requirements_torch2141_linux_x86_64.lock`.",
         "`optimized_cublaslt_gemm_fp4` is intentionally capability-gated: if cuBLASLt cannot provide the native block-scaled NVFP4 heuristic, the benchmark reports a clean skip instead of silently falling back to a different FP4 mode.",
@@ -3451,7 +3451,7 @@ ENTRIES["ch18"] = chapter_entry(
                 python -m cli.aisp bench run --targets ch18:rope_q_cache --profile deep_dive --single-gpu
                 ```
 
-                The vLLM V1 pair compares eager execution with decode graph replay and prefix caching using the same model, prompts, and precision."""
+                The vLLM V1 pair uses the same model, prompts, and precision for eager execution and decode graph replay with prefix caching. Both arms repeat the warmup prompts during measurement. The optimized arm measures serving after those prefixes have been warmed."""
             ),
         ),
         MarkdownSection(
@@ -7593,11 +7593,12 @@ ENTRIES["labs/train_distributed"] = lab_entry(
         MarkdownSection(
             'Symmetric-memory transport',
             (
-                'The two symmetric-memory selectors use two ranks. They train the same seeded\n'
-                'model with the same inputs, normalized squared loss, and optimizer updates.\n'
-                'Only the parameter broadcast transport changes. The result includes complete\n'
-                'outputs and compares them with an independent NCCL replay. Reported step time\n'
-                'uses the training interval of the slowest rank.'
+                'Both symmetric-memory selectors use two ranks. Each rank starts with the same\n'
+                'model and gets the same local data and regression target in both arms. Local\n'
+                'updates differ across ranks so the broadcast must deliver rank 0’s parameters.\n'
+                'After timing, every rank compares a SHA-256 digest of its complete trained\n'
+                'parameters with rank 0’s digest and checks its full probe outputs against a\n'
+                'functional forward pass. Step time uses the slowest rank’s training interval.'
             ),
         ),
         MarkdownSection(

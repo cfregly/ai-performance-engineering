@@ -175,6 +175,22 @@ def test_verify_pair_runs_real_ch05_jitter_in_a_live_lifecycle(tmp_path: Path) -
     assert result.passed
     assert result.reason is None
     assert not (result.details or {}).get("warnings")
+    assert result.details["input_checks"] == {
+        "fresh_seed_rerun_completed": True,
+        "jitter_exercised": True,
+    }
+
+
+def test_saved_golden_cannot_replace_a_baseline_from_this_session(tmp_path: Path) -> None:
+    runner = make_runner(tmp_path)
+    baseline = runner.verify_baseline(_PayloadClearingBenchmark())
+    assert baseline.passed
+    assert runner.cache.has(baseline.signature_hash)
+
+    new_runner = make_runner(tmp_path)
+    result = new_runner.verify_optimized(_PayloadClearingBenchmark())
+    assert not result.passed
+    assert "No matching baseline in this verification session" in result.details["error"]
 
 
 def test_live_jitter_cleans_up_once_after_perturbed_rerun_failure(tmp_path: Path) -> None:

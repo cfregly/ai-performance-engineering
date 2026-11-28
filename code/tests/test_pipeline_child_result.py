@@ -166,8 +166,9 @@ def test_pipeline_factories_retain_diagnostics_and_fail_closed_publicly(
         assert config.required_world_size == (1 if multigpu else None)
         unavailable_reason = benchmark.validate_result()
         assert unavailable_reason.startswith(
-            "SKIPPED: Pipeline speed comparison is unavailable for "
+            "Pipeline speed comparison is unavailable for "
         )
+        assert benchmark.comparison_unavailable_reason == unavailable_reason
         assert baseline_contract.profile in unavailable_reason
         assert "different FP32 optimizer trajectories" in unavailable_reason
         with pytest.raises(RuntimeError, match="Pipeline speed comparison is unavailable"):

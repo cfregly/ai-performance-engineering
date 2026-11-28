@@ -220,9 +220,10 @@ def _discover_nvidia_wheel_lib_dirs() -> List[str]:
 def _ensure_cuda_wheel_runtime_libs() -> None:
     """Ensure NVIDIA wheel runtime libs are available on LD_LIBRARY_PATH."""
     lib_dirs = _discover_nvidia_wheel_lib_dirs()
-    # Preserve discovered order when prepending.
-    for lib_dir in reversed(lib_dirs):
-        _prepend_if_missing("LD_LIBRARY_PATH", lib_dir)
+    current = _split_paths(os.environ.get("LD_LIBRARY_PATH", ""))
+    # Keep the active Python environment ahead of fallback wheel directories,
+    # even if the active paths were already set before startup.
+    os.environ["LD_LIBRARY_PATH"] = os.pathsep.join(dict.fromkeys([*lib_dirs, *current]))
 
 
 def _preload_cuda_wheel_runtime_libs() -> None:

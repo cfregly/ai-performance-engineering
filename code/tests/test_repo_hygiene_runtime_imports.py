@@ -40,6 +40,18 @@ TRACKED_ENV_KEYS = (
 )
 
 
+def test_active_wheel_paths_stay_ahead_of_system_wheel_paths(tmp_path, monkeypatch) -> None:
+    active = str(tmp_path / "venv" / "nvidia" / "cudnn" / "lib")
+    fallback = str(tmp_path / "system" / "nvidia" / "cudnn" / "lib")
+    toolkit = str(tmp_path / "toolkit" / "lib64")
+    monkeypatch.setenv("LD_LIBRARY_PATH", os.pathsep.join([toolkit, active]))
+    monkeypatch.setattr(core_env, "_discover_nvidia_wheel_lib_dirs", lambda: [active, fallback])
+
+    core_env._ensure_cuda_wheel_runtime_libs()
+
+    assert os.environ["LD_LIBRARY_PATH"].split(os.pathsep) == [active, fallback, toolkit]
+
+
 def test_env_defaults_do_not_preload_system_nccl_over_wheel_runtime(
     tmp_path: Path, monkeypatch
 ) -> None:

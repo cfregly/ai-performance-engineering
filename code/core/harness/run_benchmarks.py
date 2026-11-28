@@ -6484,6 +6484,24 @@ def _test_chapter_impl(
                 mark_progress(example_name)
                 continue
 
+            unavailable_reason = getattr(baseline_benchmark, "comparison_unavailable_reason", None)
+            if unavailable_reason:
+                result_entry["status"] = "comparison_unavailable"
+                result_entry["error"] = unavailable_reason
+                _append_benchmark_result(benchmark_results, result_entry)
+                logger.info("    %s", unavailable_reason)
+                emit_event(
+                    event_logger,
+                    logger,
+                    "example_skip",
+                    chapter=chapter_name,
+                    example=example_name,
+                    example_type=example_type,
+                    reason=unavailable_reason,
+                )
+                mark_progress(example_name)
+                continue
+
             try:
                 _reap_benchmark_process_leftovers(
                     f"phase_start:{chapter_name}:{example_name}:baseline_timing",
@@ -6564,7 +6582,11 @@ def _test_chapter_impl(
                         )
                     else:
                         logger.error(f"    Baseline FAILED: {error_message}")
-                        result_entry["status"] = "failed_error"
+                        result_entry["status"] = (
+                            "failed_verification"
+                            if "Native benchmark has no measured output capture" in error_message
+                            else "failed_error"
+                        )
                         result_entry["error"] = error_message
                         _append_benchmark_result(benchmark_results, result_entry)
                         failed_error += 1
@@ -6633,8 +6655,65 @@ def _test_chapter_impl(
                 if baseline_memory and baseline_memory.peak_mb:
                     result_entry['baseline_memory_mb'] = baseline_memory.peak_mb
                 
+                # Capture baseline verification artifacts from the timing run (no re-execution).
+                if verify_input or verify_output:
+                    if not VERIFICATION_AVAILABLE:
+                        result_entry["status"] = "failed_verification"
+                        result_entry["error"] = "Verification system unavailable; cannot validate benchmark correctness"
+                        _append_benchmark_result(benchmark_results, result_entry)
+                        failed_error += 1
+                        emit_event(
+                            event_logger,
+                            logger,
+                            "example_error",
+                            chapter=chapter_name,
+                            example=example_name,
+                            example_type=example_type,
+                            error=result_entry["error"],
+                        )
+                        mark_progress(example_name)
+                        _reset_parent_execution_state()
+                        continue
+                    try:
+                        if verify_input:
+                            baseline_signature = coerce_input_signature(_get_perf_signature(baseline_benchmark))
+                            baseline_equivalence = get_signature_equivalence_spec(baseline_benchmark)
+                        if verify_output:
+                            baseline_verify_output = _get_perf_output(baseline_benchmark)
+                            if getattr(baseline_benchmark, "capture_spec", None) is not None:
+                                if perf_compare_runner is None:
+                                    raise RuntimeError("Verification system unavailable for native capture")
+                                _, baseline_native_capture = perf_compare_runner.get_measured_native_capture(
+                                    baseline_benchmark,
+                                    baseline_verify_output,
+                                    baseline_timing.raw_times_ms,
+                                )
+                            baseline_verify_tolerance = _get_perf_tolerance(baseline_benchmark)
+                            baseline_verify_output_tolerances = _get_perf_output_tolerances(
+                                baseline_benchmark
+                            )
+                    except Exception as exc:
+                        logger.error("    ✗ BASELINE VERIFICATION SETUP FAILED: %s", exc)
+                        result_entry["status"] = "failed_verification"
+                        result_entry["error"] = f"Baseline verification artifacts missing: {exc}"
+                        _append_benchmark_result(benchmark_results, result_entry)
+                        failed_error += 1
+                        emit_event(
+                            event_logger,
+                            logger,
+                            "example_error",
+                            chapter=chapter_name,
+                            example=example_name,
+                            example_type=example_type,
+                            error=result_entry["error"],
+                        )
+                        mark_progress(example_name)
+                        _reset_parent_execution_state()
+                        continue
+
                 # Enhanced baseline metrics display with emojis and formatting
-                logger.info(f"    Baseline: {format_time_ms(baseline_time)} ms")
+                label = "Baseline measurement" if verify_output else "Unverified baseline measurement"
+                logger.info(f"    {label}: {format_time_ms(baseline_time)} ms")
                 if baseline_timing:
                     logger.info(f"      📊 Timing Stats: median={format_time_ms(baseline_timing.median_ms)}ms, "
                           f"min={format_time_ms(baseline_timing.min_ms)}ms, max={format_time_ms(baseline_timing.max_ms)}ms, "
@@ -6700,6 +6779,7 @@ def _test_chapter_impl(
                     example=example_name,
                     example_type=example_type,
                     time_ms=baseline_time,
+                    output_capture_available=baseline_verify_output is not None,
                     median_ms=baseline_timing.median_ms if baseline_timing else None,
                     min_ms=baseline_timing.min_ms if baseline_timing else None,
                     max_ms=baseline_timing.max_ms if baseline_timing else None,
@@ -6712,62 +6792,6 @@ def _test_chapter_impl(
                     gpu_metrics=baseline_gpu_metrics,
                     custom_metrics=baseline_custom_metrics,
                 )
-
-                # Capture baseline verification artifacts from the timing run (no re-execution).
-                if verify_input or verify_output:
-                    if not VERIFICATION_AVAILABLE:
-                        result_entry["status"] = "failed_verification"
-                        result_entry["error"] = "Verification system unavailable; cannot validate benchmark correctness"
-                        _append_benchmark_result(benchmark_results, result_entry)
-                        failed_error += 1
-                        emit_event(
-                            event_logger,
-                            logger,
-                            "example_error",
-                            chapter=chapter_name,
-                            example=example_name,
-                            example_type=example_type,
-                            error=result_entry["error"],
-                        )
-                        mark_progress(example_name)
-                        _reset_parent_execution_state()
-                        continue
-                    try:
-                        if verify_input:
-                            baseline_signature = coerce_input_signature(_get_perf_signature(baseline_benchmark))
-                            baseline_equivalence = get_signature_equivalence_spec(baseline_benchmark)
-                        if verify_output:
-                            baseline_verify_output = _get_perf_output(baseline_benchmark)
-                            if getattr(baseline_benchmark, "capture_spec", None) is not None:
-                                if perf_compare_runner is None:
-                                    raise RuntimeError("Verification system unavailable for native capture")
-                                _, baseline_native_capture = perf_compare_runner.get_measured_native_capture(
-                                    baseline_benchmark,
-                                    baseline_verify_output,
-                                    baseline_timing.raw_times_ms,
-                                )
-                            baseline_verify_tolerance = _get_perf_tolerance(baseline_benchmark)
-                            baseline_verify_output_tolerances = _get_perf_output_tolerances(
-                                baseline_benchmark
-                            )
-                    except Exception as exc:
-                        logger.error("    ✗ BASELINE VERIFICATION SETUP FAILED: %s", exc)
-                        result_entry["status"] = "failed_verification"
-                        result_entry["error"] = f"Baseline verification artifacts missing: {exc}"
-                        _append_benchmark_result(benchmark_results, result_entry)
-                        failed_error += 1
-                        emit_event(
-                            event_logger,
-                            logger,
-                            "example_error",
-                            chapter=chapter_name,
-                            example=example_name,
-                            example_type=example_type,
-                            error=result_entry["error"],
-                        )
-                        mark_progress(example_name)
-                        _reset_parent_execution_state()
-                        continue
 
                 # Profile baseline if profiling is enabled (nsys, ncu, PyTorch)
                 baseline_profile_paths: Dict[str, Optional[Path]] = {}
@@ -7399,7 +7423,11 @@ def _test_chapter_impl(
                             result_entry["optimizations"].append({
                                 "file": opt_name,
                                 "technique": technique,
-                                "status": "failed_error",
+                                "status": (
+                                    "failed_verification"
+                                    if "Native benchmark has no measured output capture" in error_message
+                                    else "failed_error"
+                                ),
                                 "error": error_message,
                             })
                             failed_error += 1
@@ -7556,6 +7584,10 @@ def _test_chapter_impl(
                                 "passed": False,
                                 "baseline_tolerance": baseline_verify_tolerance.to_dict(),
                                 "optimized_tolerance": optimized_verify_tolerance.to_dict(),
+                                "input_checks": {
+                                    "fresh_seed_rerun_completed": False,
+                                    "jitter_exercised": False,
+                                },
                             }
                             opt_result["verification"] = verification_receipt
                             if baseline_native_capture is not None or getattr(
@@ -10773,9 +10805,9 @@ def _test_chapter_impl(
                     )
 
     # Calculate summary statistics
-    avg_speedup = sum(speedups) / len(speedups) if speedups else 1.0
-    max_speedup = max(speedups) if speedups else 1.0
-    min_speedup = min(speedups) if speedups else 1.0
+    avg_speedup = sum(speedups) / len(speedups) if speedups else None
+    max_speedup = max(speedups) if speedups else None
+    min_speedup = min(speedups) if speedups else None
 
     # Final status counts must be derived from finalized benchmark entries.
     # Per-optimization counters can over/under-count failure classes.
@@ -10807,6 +10839,7 @@ def _test_chapter_impl(
         - failed_plain_final,
     )
     total_skipped = final_status_counts.get("skipped", 0)
+    comparison_unavailable = final_status_counts.get("comparison_unavailable", 0)
 
     logger.info("\n" + "-" * 80)
     logger.info(f"{chapter_name.upper()} SUMMARY")
@@ -10818,7 +10851,7 @@ def _test_chapter_impl(
         f"generic={failed_plain_final}, "
         f"other={failed_other_final}) | "
         f"Skipped: {total_skipped} (HW: {skipped_hw}, Dist: {skipped_distributed}) | "
-        f"Informational: {informational_skipped}"
+        f"Comparisons unavailable: {comparison_unavailable} | Informational: {informational_skipped}"
     )
     if speedups:
         logger.info(f"Speedups collected: {len(speedups)} | Avg: {avg_speedup:.2f}x | Best: {max_speedup:.2f}x | Worst: {min_speedup:.2f}x")
@@ -10845,6 +10878,7 @@ def _test_chapter_impl(
         skipped_hardware=skipped_hw,
         skipped_distributed=skipped_distributed,
         informational=informational_skipped,
+        comparison_unavailable=comparison_unavailable,
         average_speedup=avg_speedup,
         max_speedup=max_speedup,
         min_speedup=min_speedup,
@@ -10869,6 +10903,7 @@ def _test_chapter_impl(
             'skipped_hardware': skipped_hw,
             'skipped_distributed': skipped_distributed,
             'total_skipped': total_skipped,
+            'comparison_unavailable': comparison_unavailable,
             'total_speedups': len(speedups),
             'average_speedup': avg_speedup,
             'max_speedup': max_speedup,

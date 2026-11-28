@@ -343,7 +343,7 @@ class VerifyConfig:
     skip_workload_check: bool = False  # Skip workload invariant enforcement
     workload_tolerance: float = 0.01  # 1% tolerance for workload metrics
     verbose: bool = False
-    force_recache: bool = False  # Ignore existing cache
+    force_recache: bool = False  # Retained for callers. Baselines always run fresh.
 
 
 @dataclass(frozen=True)
@@ -471,15 +471,20 @@ class VerifyRunner:
         self,
         cache_dir: Optional[Union[Path, str]] = None,
         quarantine_manager: Optional[QuarantineManager] = None,
+        *,
+        persist_golden: bool | None = None,
     ):
         """Initialize the verification runner.
         
         Args:
-            cache_dir: Directory for golden output cache
+            cache_dir: Directory for optional saved baseline outputs
             quarantine_manager: Manager for quarantine records
+            persist_golden: Save outputs for inspection. Defaults to true only
+                when the caller provides a cache directory.
         """
         cache_path = Path(cache_dir) if isinstance(cache_dir, str) else cache_dir
         self.cache = GoldenOutputCache(cache_path)
+        self._persist_golden = (cache_dir is not None) if persist_golden is None else persist_golden
         self.quarantine = quarantine_manager or QuarantineManager()
         self._last_baseline_signature: Optional[InputSignature] = None
         self._last_baseline_cache_key: Optional[str] = None
@@ -1153,8 +1158,9 @@ class VerifyRunner:
                 if stream_auditor is not None:
                     for stream in declared_streams:
                         stream_auditor.record_stream_event(stream, operation="declared_stream")
-                if getattr(benchmark, "capture_spec", None) is not None:
-                    benchmark.prepare_timed_iteration()
+                prepare_timed_iteration = getattr(benchmark, "prepare_timed_iteration", None)
+                if callable(prepare_timed_iteration):
+                    prepare_timed_iteration()
                 benchmark.benchmark_fn()
                 # Allow benchmarks to set verification payload outside benchmark_fn().
                 capture_hook = getattr(benchmark, "capture_verification_payload", None)
@@ -1437,7 +1443,7 @@ class VerifyRunner:
             # We check if they're suspiciously identical when they shouldn't be
             
             if not fresh_outputs:
-                return True, None  # Can't check
+                return True, "Fresh-input check skipped because the rerun produced no output tensors."
             
             # Simple check: if outputs are bitwise identical with different seed,
             # that's suspicious for most algorithms (might be cached)
@@ -1499,10 +1505,7 @@ class VerifyRunner:
         # Select dimension to perturb
         jitter_dim = select_jitter_dimension(input_signature)
         if jitter_dim is None:
-            # No dimension to perturb (e.g., scalar inputs) - this is fine
-            # Benchmarks with scalar inputs are rare and still caught by
-            # output verification if they return hardcoded values
-            return True, None
+            return True, "Jitter check skipped because the signature declares no eligible input dimension."
         
         tensor_name, dim_idx = jitter_dim
         
@@ -1510,19 +1513,19 @@ class VerifyRunner:
         try:
             original_output = benchmark.get_verify_output()
             if original_output is None:
-                return True, None  # No output to verify
-        except (RuntimeError, NotImplementedError):
-            return True, None  # Benchmark doesn't support output verification
+                return True, "Jitter check skipped because the benchmark produced no output."
+        except (RuntimeError, NotImplementedError) as exc:
+            return True, f"Jitter check skipped because the output could not be read: {exc}"
         
         # Get the input tensor to perturb from declared verification inputs.
         try:
             verify_inputs = self._extract_inputs(benchmark)
-        except Exception:
-            return True, None  # Can't access verification inputs - skip check
+        except Exception as exc:
+            return True, f"Jitter check skipped because the verification inputs could not be read: {exc}"
 
         input_tensor = verify_inputs.get(tensor_name)
         if input_tensor is None or not isinstance(input_tensor, torch.Tensor):
-            return True, None  # Can't find input tensor - skip check
+            return True, f"Jitter check skipped because input '{tensor_name}' is unavailable."
         
         # Save original input
         original_input = input_tensor.clone()
@@ -1584,6 +1587,8 @@ class VerifyRunner:
                     noise = torch.randn_like(input_tensor) * 0.01
                     input_tensor.add_(noise)
                     perturbation_started = True
+                    if torch.equal(input_tensor, original_input):
+                        return True, f"Jitter check skipped because noise did not change '{tensor_name}'."
                 else:
                     if not bounds_declared:
                         return True, (
@@ -1641,6 +1646,9 @@ class VerifyRunner:
             # Refresh packed or cast buffers derived from the mutated input.
             if callable(refresh_inputs):
                 refresh_inputs()
+            prepare_timed_iteration = getattr(benchmark, "prepare_timed_iteration", None)
+            if callable(prepare_timed_iteration):
+                prepare_timed_iteration()
             benchmark.benchmark_fn()
 
             # Post-run payload refresh for benchmarks using capture_verification_payload().
@@ -1747,10 +1755,10 @@ class VerifyRunner:
         baseline: Any,
         config: Optional[VerifyConfig] = None,
     ) -> VerifyResult:
-        """Run verification on baseline benchmark and cache golden output.
+        """Run the baseline and hold its golden output for this verification session.
         
         This should be called first when establishing a new baseline.
-        The output is cached and used for subsequent optimized comparisons.
+        The live output is used for subsequent optimized comparisons.
         
         Args:
             baseline: The baseline benchmark instance
@@ -1852,7 +1860,7 @@ class VerifyRunner:
                     timestamp=datetime.now(),
                 )
 
-            # Create and cache golden output
+            # Hold the complete baseline for the optimized comparisons.
             golden = GoldenOutput(
                 signature_hash=sig_hash,
                 signature=signature.to_dict(),
@@ -1867,7 +1875,8 @@ class VerifyRunner:
                 native_capture_receipt=native_capture_receipt,
             )
             golden.checksum = golden.compute_checksum()
-            self.cache.put(golden)
+            if self._persist_golden:
+                self.cache.put(golden)
             self._last_baseline_golden = golden
 
             details: Optional[Dict[str, Any]] = None
@@ -1900,9 +1909,7 @@ class VerifyRunner:
         optimized: Any,
         config: Optional[VerifyConfig] = None,
     ) -> VerifyResult:
-        """Run verification on optimized benchmark against cached baseline.
-        
-        Compares optimized outputs against the cached golden baseline output.
+        """Compare optimized outputs with the baseline measured in this session.
         Also runs anti-hacking checks (fresh-input, jitter).
         
         Args:
@@ -1973,22 +1980,11 @@ class VerifyRunner:
                     details={"error": "Run the matching native baseline in this verification session first"},
                     timestamp=datetime.now(),
                 )
-            if self._last_baseline_golden is None and golden is None:
-                try:
-                    golden = self.cache.get(sig_hash)
-                except GoldenOutputCacheError as exc:
-                    return VerifyResult(
-                        passed=False,
-                        reason=QuarantineReason.GOLDEN_CACHE_INVALID.value,
-                        signature_hash=sig_hash,
-                        details={"error": str(exc)},
-                        timestamp=datetime.now(),
-                    )
             if golden is None:
                 details: Dict[str, Any] = {
                     "error": (
-                        f"No golden output cached for cache key {sig_hash}. "
-                        "Run verify_baseline for the corresponding baseline workload first."
+                        f"No matching baseline in this verification session for {sig_hash}. "
+                        "Run verify_baseline for the corresponding workload first."
                     ),
                     "optimized_cache_key": sig_hash,
                     "optimized_signature_hash": signature.hash(),
@@ -2109,7 +2105,7 @@ class VerifyRunner:
             baseline_tol = golden.tolerance
             if baseline_tol is None:
                 return VerifyResult.fail(
-                    "Baseline tolerance missing from cache. Re-run verify_baseline with force_recache=True."
+                    "Baseline tolerance is missing. Run verify_baseline again."
                 )
             if getattr(baseline_tol, "_cached_has_comparator", False) or baseline_tol.comparator_fn is not None:
                 return VerifyResult.fail(
@@ -2219,12 +2215,19 @@ class VerifyRunner:
             optimized_checksum = _checksum_output_tensors(outputs)
 
             advisory_warnings = [msg for msg in (fresh_msg, jitter_msg) if msg]
-            details = {"warnings": advisory_warnings} if advisory_warnings else None
+            details: Dict[str, Any] = {
+                "input_checks": {
+                    "fresh_seed_rerun_completed": (
+                        native_capture_receipt is None and not config.skip_fresh_input_check and fresh_msg is None
+                    ),
+                    "jitter_exercised": native_capture_receipt is None and not config.skip_jitter_check and jitter_msg is None,
+                }
+            }
+            if advisory_warnings:
+                details["warnings"] = advisory_warnings
             if evaluation_provenance is not None:
-                details = dict(details or {})
                 details["evaluation_provenance"] = evaluation_provenance.model_dump(mode="json")
             if native_capture_receipt is not None:
-                details = dict(details or {})
                 details["native_capture"] = {
                     "baseline": golden.native_capture_receipt,
                     "optimized": native_capture_receipt,

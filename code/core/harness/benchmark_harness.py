@@ -5921,13 +5921,10 @@ class BenchmarkHarness:
                 if end_event is not None:
                     end_event.record()
                 
-                # CRITICAL: Full device sync vs event sync (Triton/Locus best practice)
-                # event.synchronize() only waits for operations on the stream where the event was recorded.
-                # torch.cuda.synchronize() waits for ALL streams on ALL devices.
-                # This is critical for protecting against multi-stream timing exploits.
-                # See: Locus/KernelBench 2025 - 32.8% of RL kernels exploited stream timing loopholes.
+                # The event waits for its own stream. Device synchronization also
+                # waits for work issued on side streams of the selected device.
                 if getattr(config, 'full_device_sync', True):
-                    torch.cuda.synchronize()  # Wait for ALL streams (stream-safe)
+                    torch.cuda.synchronize(self.device)
                 else:
                     end_event.synchronize()  # Only wait for this event's stream (faster but less safe)
                 

@@ -22271,11 +22271,10 @@ def test_ch13_regional_compile_moves_verification_materialization_out_of_hot_loo
         "class OptimizedRegionalCompileBenchmark",
         maxsplit=1,
     )[0]
-    assert "attn_out.add_(residual)" in optimized_forward
-    assert "mlp_out = self.mlp(x)" in optimized_forward
-    assert "mlp_out.add_(residual)" in optimized_forward
-    assert "x = residual + attn_out" not in optimized_forward
-    assert "x = residual + self.mlp(x)" not in optimized_forward
+    assert "x = residual + attn_out" in optimized_forward
+    assert "x = residual + self.mlp(x)" in optimized_forward
+    assert "return x" in optimized_forward
+    assert ".add_(" not in optimized_forward
 
 
 def test_ch13_inference_precision_benchmarks_use_inference_mode() -> None:
@@ -24050,6 +24049,8 @@ def test_decode_warp_specialized_defers_full_state_capture_out_of_hot_path() -> 
     assert ".float()" not in finalize_section
     assert ".clone()" not in finalize_section
     assert "self._finalize_output()" in capture_section
+    assert capture_section.index("self._synchronize()") > capture_section.index("self._finalize_output()")
+    assert "self._synchronize()" not in hot_section
     assert '"prompt": prompt_source' in capture_section
     assert '"decode_seed_token": prompt_source[:, -1:]' in capture_section
     assert 'inputs["payload"] = payload_sources[prompt_index]' in capture_section
@@ -24063,6 +24064,9 @@ def test_decode_warp_specialized_defers_full_state_capture_out_of_hot_path() -> 
 
     for name in ("baseline_decode_warp_specialized.py", "optimized_decode_warp_specialized.py"):
         source = (REPO_ROOT / "labs" / "decode_optimization" / name).read_text(encoding="utf-8")
+        assert "def _verification_inputs" in source
+        assert '"prefill_state": self._prefilled_state' in source
+        assert '"decode_seed_token": self._prefilled_tokens' in source
         benchmark_section = source.split("def benchmark_fn", maxsplit=1)[1].split(
             "def teardown" if name.startswith("optimized") else "def get_benchmark",
             maxsplit=1,

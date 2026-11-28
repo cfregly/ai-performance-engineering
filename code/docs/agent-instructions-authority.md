@@ -1026,8 +1026,8 @@ tolerances to the captured results. For fixed-input binaries, the receipt
 records that Python input perturbation was unavailable. Each capture covers
 the output state at the end of a process invocation. A binary that averages
 several identical operations can report their count with
-`AISP_TIMED_REPEATS`. Legacy CUDA examples that still build a separate
-`-DVERIFY=1` executable provide checksum coverage.
+`AISP_TIMED_REPEATS`. Separate `-DVERIFY=1` executables provide checksum
+diagnostics. Comparative timing requires outputs from the measured executable.
 
 ### Verification Skip Attribute
 
@@ -1052,7 +1052,7 @@ All cop-outs (hash/zero/metrics-only) have been eliminated:
 | ch05-ch16 | ✅ Fixed | All cop-outs replaced with real outputs |
 | ch17-ch20 | ✅ Fixed | Nested harness refactored, simulations converted to tensor |
 
-**CUDA Binary benchmarks:** Use base class verification via `-DVERIFY=1` builds
+**CUDA Binary benchmarks:** Declare a complete capture of the measured inputs and outputs.
 **Simulations:** Metrics converted to tensors for deterministic verification
 **Config generation (4 files):** Only legitimate non-GPU benchmarks - use `verification_not_applicable_reason`
 

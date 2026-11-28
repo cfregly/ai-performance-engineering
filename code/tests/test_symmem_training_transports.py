@@ -75,6 +75,7 @@ def test_symmem_factories_select_only_the_transport(
     assert baseline._child_result_contract.output_names == (
         "probe_output",
         "first_hidden",
+        "parameter_digest",
     )
     assert baseline._child_result_contract.parameter_count == 269_222_400
     assert baseline._child_result_contract.output_tolerance == (0.0, 0.0)
@@ -160,11 +161,27 @@ def test_transport_variants_share_the_exact_momentum_update() -> None:
 def test_optimizer_transport_comparison_uses_normalized_bounded_loss() -> None:
     outputs = torch.tensor([[1.0, -2.0]], requires_grad=True)
 
-    loss = training._optimizer_training_loss(outputs)
+    loss = training._optimizer_training_loss(outputs, target=0.0)
     loss.backward()
 
     torch.testing.assert_close(loss, torch.tensor(2.5))
     torch.testing.assert_close(outputs.grad, torch.tensor([[1.0, -2.0]]))
+
+
+def test_rank_local_update_and_digest_detect_missing_parameter_delivery() -> None:
+    rank_zero = torch.nn.Linear(2, 1)
+    rank_one = torch.nn.Linear(2, 1)
+    rank_one.load_state_dict(rank_zero.state_dict())
+    inputs = torch.zeros(1, 2)
+    for rank, model in enumerate((rank_zero, rank_one)):
+        optimizer = training._MomentumOptimizer(list(model.parameters()), lr=0.01, world_size=2)
+        training._optimizer_training_loss(model(inputs), target=float(rank)).backward()
+        optimizer.step(rank)
+
+    reference = symmem_child_result._parameter_digest(rank_zero)
+    assert not torch.equal(symmem_child_result._parameter_digest(rank_one), reference)
+    rank_one.load_state_dict(rank_zero.state_dict())
+    assert torch.equal(symmem_child_result._parameter_digest(rank_one), reference)
 
 
 def test_symmem_child_reference_returns_full_exact_outputs() -> None:

@@ -129,7 +129,7 @@ def test_cuda_binary_checksum_cannot_supply_measured_outputs(monkeypatch) -> Non
 
     monkeypatch.setattr(benchmark, "run_verify", reject_checksum_build)
 
-    with pytest.raises(RuntimeError, match="^SKIPPED: Native benchmark has no measured output capture"):
+    with pytest.raises(RuntimeError, match="^Native benchmark has no measured output capture"):
         benchmark.get_verify_output()
 
 

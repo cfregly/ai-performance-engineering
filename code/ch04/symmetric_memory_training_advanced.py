@@ -606,7 +606,7 @@ class _MomentumOptimizer:
         self.momentum_buffers = [torch.zeros_like(param.data) for param in parameters]
 
     def step(self, rank: int) -> None:
-        """Apply the identical local mathematical update on every rank."""
+        """Apply the same update rule to each rank's local gradient."""
         if rank < 0 or rank >= self.world_size:
             raise ValueError(f"rank {rank} is outside world_size={self.world_size}")
         for param, momentum in zip(self.parameters, self.momentum_buffers):
@@ -621,10 +621,10 @@ class _MomentumOptimizer:
                 param.grad.zero_()
 
 
-def _optimizer_training_loss(outputs: torch.Tensor) -> torch.Tensor:
+def _optimizer_training_loss(outputs: torch.Tensor, target: float) -> torch.Tensor:
     """Use a normalized, bounded objective for the transport comparison."""
 
-    return outputs.float().square().mean()
+    return (outputs.float() - target).square().mean()
 
 
 class NCCLBroadcastOptimizer(_MomentumOptimizer):
@@ -706,8 +706,7 @@ def demo_custom_optimizer(
         require_symmetric_memory=transport == "symmetric-memory"
     )
 
-    # Both arms and every rank start with the same model and input stream. The
-    # optimizer update is shared; only parameter synchronization differs.
+    # Both transports start from the same model and apply the same update rule.
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
     torch.set_float32_matmul_precision("highest")
@@ -728,10 +727,11 @@ def demo_custom_optimizer(
     )
     optimizer = optimizer_type(list(model.parameters()), lr=0.01, world_size=world_size)
 
-    # A transport-independent generator keeps the model and per-rank training
-    # stream fixed even when one transport allocates additional CUDA objects.
+    # Each rank gets the same data and target in both arms. Different targets
+    # make local updates diverge even when early layers have small gradients.
     input_generator = torch.Generator(device=next(model.parameters()).device)
-    input_generator.manual_seed(seed)
+    input_generator.manual_seed(seed + rank)
+    target = rank / (world_size - 1)
 
     # Time the same complete training window on every rank. Result publication
     # and the max-rank reduction happen after this interval.
@@ -750,7 +750,7 @@ def demo_custom_optimizer(
         )
         final_training_input = inputs
         outputs = model(inputs)
-        loss = _optimizer_training_loss(outputs)
+        loss = _optimizer_training_loss(outputs, target)
         loss.backward()
         
         # Both transports use _MomentumOptimizer.step().

@@ -240,7 +240,6 @@ def benchmark_attention(
         raise RuntimeError("Timed attention loop did not produce an output")
 
     avg_time_ms = start.elapsed_time(end) / count
-    print(f"  Average time: {avg_time_ms:.2f} ms")
 
     used_compiled = True
     if isinstance(model, torch.nn.Module) and getattr(model, "_orig_mod", None) is None:

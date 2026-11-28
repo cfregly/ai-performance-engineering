@@ -54,7 +54,7 @@ python -m cli.aisp bench run --targets ch18:tensor_cores --profile deep_dive --s
 python -m cli.aisp bench run --targets ch18:rope_q_cache --profile deep_dive --single-gpu
 ```
 
-The vLLM V1 pair compares eager execution with decode graph replay and prefix caching using the same model, prompts, and precision.
+The vLLM V1 pair uses the same model, prompts, and precision for eager execution and decode graph replay with prefix caching. Both arms repeat the warmup prompts during measurement. The optimized arm measures serving after those prefixes have been warmed.
 
 ## Repro Commands
 ```bash

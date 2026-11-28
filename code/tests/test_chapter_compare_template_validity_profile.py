@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
+from core.utils import chapter_compare_template as compare
 from core.utils.chapter_compare_template import _parse_compare_cli_args
 
 
@@ -55,3 +58,41 @@ def test_parse_compare_cli_args_unknown_flag_fails_fast() -> None:
 def test_parse_compare_cli_args_help_exits() -> None:
     with pytest.raises(SystemExit):
         _parse_compare_cli_args(["--help"], argv0="compare.py")
+
+
+@pytest.mark.parametrize("verified", [False, True])
+def test_chapter_comparison_requires_a_verified_ratio(monkeypatch, tmp_path, verified) -> None:
+    baseline = tmp_path / "baseline_example.py"
+    optimized = tmp_path / "optimized_example_variant.py"
+    monkeypatch.setattr(compare.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(compare.torch.cuda, "init", lambda: None)
+    monkeypatch.setattr(compare.torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(compare.torch, "zeros", lambda *args, **kwargs: None)
+    monkeypatch.setattr(compare, "_parse_compare_cli_args", compare._CompareCliArgs)
+    monkeypatch.setattr(compare, "discover_benchmarks", lambda _: [(baseline, [optimized], "example")])
+    monkeypatch.setattr(compare, "load_benchmark", lambda path: path)
+
+    class Harness:
+        def __init__(self, *, mode, config):
+            assert config.seed == 42
+
+        def benchmark_with_manifest(self, path):
+            elapsed = 4.0 if path == baseline else 2.0
+            result = SimpleNamespace(errors=[], timing=SimpleNamespace(mean_ms=elapsed), memory=None)
+            return SimpleNamespace(result=result)
+
+    def verify_pair(actual_baseline, actual_optimized, baseline_run, optimized_run):
+        assert actual_baseline == baseline and actual_optimized == optimized
+        assert baseline_run.result.timing.mean_ms == 4.0
+        assert optimized_run.result.timing.mean_ms == 2.0
+        if not verified:
+            raise compare.VerifiedComparisonError("output_mismatch", "Measured output differs")
+        return {"speedup": 2.0}
+
+    monkeypatch.setattr(compare, "BenchmarkHarness", Harness)
+    monkeypatch.setattr(compare, "compare_verified_benchmark_runs", verify_pair)
+    metrics = compare.profile_template("ch09", tmp_path)["metrics"]
+    expected = 2.0 if verified else None
+    assert metrics["example_variant_optimized_time"] == 2.0
+    assert metrics["example_variant_speedup"] == expected
+    assert metrics["speedup"] == metrics["average_speedup"] == expected

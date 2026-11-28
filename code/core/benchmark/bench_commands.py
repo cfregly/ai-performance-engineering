@@ -2761,6 +2761,7 @@ if TYPER_AVAILABLE:
         verify_runner = VerifyRunner(
             cache_dir=cache_dir / "golden_outputs",
             quarantine_manager=quarantine_mgr,
+            persist_golden=False,
         )
 
         # Resolve targets (chapters + per-chapter example filters)
@@ -2775,6 +2776,7 @@ if TYPER_AVAILABLE:
         passed_count = 0
         failed_count = 0
         skipped_count = 0
+        unavailable_count = 0
 
         def _load_benchmark_module(path: Path):
             """Load a Python benchmark module by path."""
@@ -2931,6 +2933,23 @@ if TYPER_AVAILABLE:
                                 "reason": load_reason
                                 if load_skipped
                                 else f"Failed to load baseline benchmark: {e}",
+                            }
+                        )
+                    continue
+
+                unavailable_reason = getattr(baseline, "comparison_unavailable_reason", None)
+                if unavailable_reason:
+                    for optimized_path in selected_opts:
+                        pair_name = f"{base_example}/{optimized_path.stem.replace('optimized_', '')}"
+                        typer.echo(f"\n  {pair_name}")
+                        typer.echo(f"      {unavailable_reason}")
+                        unavailable_count += 1
+                        results.append(
+                            {
+                                "chapter": chapter_slug_name,
+                                "pair": pair_name,
+                                "status": "comparison_unavailable",
+                                "reason": unavailable_reason,
                             }
                         )
                     continue
@@ -3101,7 +3120,9 @@ if TYPER_AVAILABLE:
         typer.echo(f"  ✅ Passed:  {passed_count}")
         typer.echo(f"  ❌ Failed:  {failed_count}")
         typer.echo(f"  ⏭️  Skipped: {skipped_count}")
-        typer.echo(f"  📈 Total:   {passed_count + failed_count + skipped_count}")
+        if unavailable_count:
+            typer.echo(f"  Comparisons unavailable: {unavailable_count}")
+        typer.echo(f"  📈 Total:   {passed_count + failed_count + skipped_count + unavailable_count}")
 
         if failed_count > 0:
             typer.echo(f"\n  ⚠️  Phase: {phase.value}")
@@ -3120,6 +3141,7 @@ if TYPER_AVAILABLE:
                     "passed": passed_count,
                     "failed": failed_count,
                     "skipped": skipped_count,
+                    **({"comparison_unavailable": unavailable_count} if unavailable_count else {}),
                     "phase": phase.value,
                 },
                 "results": results,

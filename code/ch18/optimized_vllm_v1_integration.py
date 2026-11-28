@@ -310,7 +310,7 @@ class OptimizedVLLMV1Integration:
             serving_stack.vllm_version,
             serving_stack.flashinfer_version,
         )
-        logger.info("Optimized config: CUDA graphs, prefix caching, chunked prefill")
+        logger.info("Optimized config: CUDA Graph decode with warm prompt replay and chunked prefill")
 
         from ch18.vllm_v1_workload import _engine_prompts, _tokenized_requests
         from core.benchmark.verification import verification_input_seed
@@ -396,6 +396,11 @@ class OptimizedVLLMV1IntegrationBenchmark(VerificationPayloadMixin, BaseBenchmar
     """Benchmark wrapper for the optimized vLLM path."""
 
     allowed_benchmark_fn_antipatterns = ("sync",)
+    story_metadata = {
+        "timed_workload": "Repeat the same prompt batch after warmup",
+        "prefix_cache_enabled": True,
+        "cuda_graph_decode_enabled": True,
+    }
 
     def __init__(self):
         super().__init__()

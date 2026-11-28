@@ -98,10 +98,10 @@ python -m cli.aisp bench run --targets ch09 --profile minimal
 ## Validation Checklist
 - `python -m cli.aisp bench run --targets ch09:compute_bound ch09:memory_bound --profile minimal` reports `roofline.arithmetic_intensity` of about 1 FLOP/byte for both compute_bound arms, 0.125 for baseline_memory_bound and 16 for the fused optimized_memory_bound. Only the fused memory_bound arm crosses its ridge point, and only on B200 (`roofline.is_compute_bound` = 1).
 - `python -m cli.aisp bench run --targets ch09:cublaslt_gemm --profile minimal` confirms the optimized path improving throughput over the baseline on the same device.
-- `python -m ch09.compare --examples fused_l2norm` confirms numerically identical outputs before and after fusion.
+- `python -m cli.aisp bench verify --targets ch09:fused_l2norm` checks the complete outputs against the pair's numerical contract.
 
 ## Notes
-- The FP32 cuBLASLt pair performs 32 GEMMs with the same input matrices per batch and reports device time per matrix. The candidate selects a cuBLASLt algorithm before timing. Both arms retain the complete batch output for verification. ```bash python -m ch09.compare python -m cli.aisp bench list-targets --chapter ch09 python -m cli.aisp bench run --targets ch09 --profile minimal ``` - Override `--profile` or `--iterations` per workload when capturing Nsight traces. - Benchmark validity profile defaults to strict. Virtualization is warning-only; use `--validity-profile portable` for broader compatibility on hardware-limited environments. - Expectation baselines live next to each chapter in `expectations_{hardware_key}.json`; refresh with `--update-expectations` after validating new hardware. In portable mode, add `--allow-portable-expectations-update` to write expectation files explicitly.
+- The FP32 cuBLASLt pair performs 32 GEMMs with the same input matrices per batch and reports device time per matrix. The candidate selects a cuBLASLt algorithm before timing. Both arms retain the complete batch output for verification.
 - `inline_ptx_example.cu` demonstrates how to wrap tcgen05 intrinsics safely with architecture guards.
 - `requirements.txt` includes the shared source pins for PyTorch 2.14.1 and Triton 3.8.0. Current Linux x86-64 CPython 3.12 installs consume `requirements_torch2141_linux_x86_64.lock`.
 - `optimized_cublaslt_gemm_fp4` is intentionally capability-gated: if cuBLASLt cannot provide the native block-scaled NVFP4 heuristic, the benchmark reports a clean skip instead of silently falling back to a different FP4 mode.

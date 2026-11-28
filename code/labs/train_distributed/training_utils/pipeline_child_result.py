@@ -48,8 +48,8 @@ class NumericallyUnavailablePipelineBenchmark(TorchrunScriptBenchmark):
     ) -> None:
         diagnostic_child_result_contract.validate()
         self._diagnostic_child_result_contract = diagnostic_child_result_contract
-        self._comparison_unavailable_reason = (
-            "SKIPPED: Pipeline speed comparison is unavailable for "
+        self.comparison_unavailable_reason = (
+            "Pipeline speed comparison is unavailable for "
             f"{diagnostic_child_result_contract.profile}. At the audited factory "
             "workload, complete FP32 outputs are reproducible and each arm matches "
             "its monolithic microbatch oracle, but the baseline and optimized "
@@ -60,10 +60,10 @@ class NumericallyUnavailablePipelineBenchmark(TorchrunScriptBenchmark):
         super().__init__(child_result_contract=None, **kwargs)
 
     def _unsupported_child_verification(self) -> NoReturn:
-        raise RuntimeError(self._comparison_unavailable_reason)
+        raise RuntimeError(self.comparison_unavailable_reason)
 
     def validate_result(self) -> str:
-        return self._comparison_unavailable_reason
+        return self.comparison_unavailable_reason
 
 
 @dataclass
@@ -430,7 +430,6 @@ __all__ = [
     "PIPELINE_OUTPUT_TOLERANCE",
     "NumericallyUnavailablePipelineBenchmark",
     "PipelineChildResultContext",
-    "make_numerically_unavailable_pipeline_benchmark",
     "make_pipeline_child_result_contract",
     "pipeline_parameter_count",
     "prepare_pipeline_child_result",

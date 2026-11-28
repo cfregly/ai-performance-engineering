@@ -117,10 +117,17 @@ class OptimizedDataLoader:
         )
 
     def benchmark_throughput(self, num_batches: int = 100) -> dict[str, float | None]:
-        """Time loading and transfer, then verify every measured row and label."""
+        """Time loading and transfer with warm workers from the first requested row."""
         if num_batches <= 0 or len(self.dataset) == 0:
             raise ValueError("The throughput test requires batches and a nonempty dataset")
         cuda_available = torch.cuda.is_available()
+        # Start persistent loader workers before timing. The measured pass
+        # resets the iterator and checks the same requested rows in both arms.
+        warmup_data, warmup_labels = next(iter(self.loader))
+        if cuda_available:
+            warmup_data.cuda(non_blocking=self.pin_memory)
+            warmup_labels.cuda(non_blocking=self.pin_memory)
+            torch.cuda.synchronize()
         monitor = StorageIOMonitor()
         monitor.start_monitoring()
         outputs = []
@@ -156,7 +163,7 @@ class OptimizedDataLoader:
 
 def demonstrate_sequential_vs_random_access() -> None:
     """Measure the effect of row order on the same in-memory data."""
-    print("=== Sequential and Random Access to In-Memory Data ===")
+    print("=== In-memory Access Order With Warm Loader Workers ===")
     sequential = OptimizedDataset(size=1000, use_sequential_access=True)
     random = OptimizedDataset(use_sequential_access=False, source=sequential)
     rates = {}

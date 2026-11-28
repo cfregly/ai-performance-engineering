@@ -837,8 +837,8 @@ class CudaBinaryBenchmark(VerificationPayloadMixin, BaseBenchmark):
             )
         if getattr(self, "capture_spec", None) is None:
             raise RuntimeError(
-                "SKIPPED: Native benchmark has no measured output capture. "
-                "The separate checksum build provides diagnostics only."
+                "Native benchmark has no measured output capture. "
+                "The separate checksum build provides diagnostics."
             )
         if getattr(self, "_captured_outputs", None) is None:
             raise RuntimeError("Native output tensors have not been captured")
