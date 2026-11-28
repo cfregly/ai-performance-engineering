@@ -14995,18 +14995,10 @@ def test_ch14_forward_benchmarks_use_inference_mode() -> None:
         assert "output=torch.stack(self.output).float()" in capture_section
 
 
-def test_ch14_regional_triton_accumulates_residuals_in_place() -> None:
-    source = (REPO_ROOT / "ch14" / "optimized_regional_triton.py").read_text(encoding="utf-8")
-    forward_section = source.split("class TinyTransformerBlock", maxsplit=1)[1].split(
-        "class OptimizedRegionalTritonBenchmark",
-        maxsplit=1,
-    )[0]
+def test_ch14_regional_triton_uses_one_residual_implementation() -> None:
+    from ch14 import baseline_regional_triton, optimized_regional_triton
 
-    assert "attn_out.add_(residual)" in forward_section
-    assert "mlp_out = self.mlp(x)" in forward_section
-    assert "mlp_out.add_(residual)" in forward_section
-    assert "x = residual + attn_out" not in forward_section
-    assert "x = residual + self.mlp(x)" not in forward_section
+    assert baseline_regional_triton.TinyTransformerBlock is optimized_regional_triton.TinyTransformerBlock
 
 
 def test_ch14_compile_tools_use_inference_mode() -> None:

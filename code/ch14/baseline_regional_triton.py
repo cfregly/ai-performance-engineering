@@ -224,8 +224,8 @@ class BaselineRegionalTritonBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._payload_dtype = self._last_input.dtype
 
     def capture_verification_payload(self) -> None:
-        if self._verify_output_buffer is None:
-            raise RuntimeError("setup() must initialize the verification output buffer")
+        if self.model is None or self._verify_output_buffer is None:
+            raise RuntimeError("setup() must initialize the model and verification output buffer")
         scheduled = set(self.sequence_schedule)
         if not self._verify_all_shapes:
             if not self._measured_sequence_lengths:
@@ -253,6 +253,12 @@ class BaselineRegionalTritonBenchmark(VerificationPayloadMixin, BaseBenchmark):
 
         dtype = self._payload_dtype
         verify_inputs = {f"input_{seq_len}": self.inputs[seq_len] for seq_len in self.sequence_schedule}
+        # The regional arm wraps its MLP in a compiled module. Use the shared
+        # block's parameter order instead of compiler-dependent name prefixes.
+        verify_inputs.update(
+            (f"parameter_{index}", value.detach())
+            for index, value in enumerate(self.model.parameters())
+        )
         self._set_verification_payload(
             inputs=verify_inputs,
             output=self._verify_output_buffer,

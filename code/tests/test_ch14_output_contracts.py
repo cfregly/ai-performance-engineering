@@ -14,6 +14,7 @@ from ch14.baseline_sliding_window import BaselineSlidingWindowBenchmark, NaiveAt
 from ch14.optimized_graph_break_control_flow import OptimizedGraphBreakControlFlowBenchmark
 from ch14.optimized_regional_triton import OptimizedRegionalTritonBenchmark
 from ch14.optimized_sliding_window import OptimizedAttentionModule, OptimizedSlidingWindowBenchmark
+from core.benchmark.verification import hash_verification_inputs
 from core.benchmark.verify_runner import VerifyConfig, VerifyRunner
 
 
@@ -175,6 +176,7 @@ def _configure_regional_contract_control(benchmark_type):
         ).reshape(benchmark.batch_size, seq_len, benchmark.hidden)
         for seq_len in benchmark.sequence_schedule
     }
+    benchmark.model = torch.nn.Identity()
     benchmark._compiled_model = lambda value: value + 1
     benchmark._verify_output_buffer = torch.empty(
         benchmark.batch_size * sum(benchmark.sequence_schedule) * benchmark.hidden,
@@ -212,6 +214,38 @@ def test_regional_triton_setup_runs_three_passes_per_shape(
         assert setup_shapes == benchmark.sequence_schedule * 3
     finally:
         benchmark.teardown()
+
+
+def test_regional_triton_changes_compile_scope_for_the_same_block_and_weights(monkeypatch) -> None:
+    compiled = []
+
+    def record_compile(target, **options):
+        compiled.append((target, options))
+        return target
+
+    monkeypatch.setattr(torch, "compile", record_compile)
+    baseline, optimized = (_small_cpu_regional_triton(kind) for kind in REGIONAL_BENCHMARK_TYPES)
+    try:
+        with torch.random.fork_rng(devices=[]):
+            for benchmark in (baseline, optimized):
+                torch.manual_seed(42)
+                benchmark.setup()
+                for _ in benchmark.sequence_schedule:
+                    benchmark.prepare_timed_iteration()
+                    benchmark.benchmark_fn()
+                    benchmark.finalize_iteration_metrics()
+                benchmark.capture_verification_payload()
+        assert type(baseline.model) is type(optimized.model)
+        assert compiled[0][0] is baseline.model
+        assert compiled[1][0] is optimized.model.mlp
+        assert compiled[0][1] == compiled[1][1]
+        baseline_inputs = baseline.get_verify_inputs()
+        assert "parameter_0" in baseline_inputs
+        assert hash_verification_inputs(baseline_inputs) == hash_verification_inputs(optimized.get_verify_inputs())
+        torch.testing.assert_close(baseline.get_verify_output(), optimized.get_verify_output(), rtol=0, atol=0)
+    finally:
+        baseline.teardown()
+        optimized.teardown()
 
 
 @pytest.mark.parametrize("benchmark_type", REGIONAL_BENCHMARK_TYPES)

@@ -16,8 +16,8 @@ from typing import Dict, List, Optional
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
+from ch14.baseline_regional_triton import MLP as MLP, TinyTransformerBlock
 from core.utils import compile_utils as _compile_utils_patch  # noqa: F401
 from core.harness.benchmark_harness import (  # noqa: E402
     BaseBenchmark,
@@ -26,43 +26,6 @@ from core.harness.benchmark_harness import (  # noqa: E402
 )
 from core.benchmark.verification import verification_input_seed
 from core.benchmark.verification_mixin import VerificationPayloadMixin
-
-
-class MLP(nn.Module):
-    def __init__(self, hidden: int, mlp_hidden: int):
-        super().__init__()
-        self.fc1 = nn.Linear(hidden, mlp_hidden)
-        self.fc2 = nn.Linear(mlp_hidden, hidden)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = self.fc1(x)
-        x = F.gelu(x)
-        x = self.fc2(x)
-        return x
-
-
-class TinyTransformerBlock(nn.Module):
-    """Small block to stress compile churn across sequence buckets."""
-
-    def __init__(self, hidden: int = 1024, num_heads: int = 8, mlp_hidden: int = 4096):
-        super().__init__()
-        self.ln1 = nn.LayerNorm(hidden)
-        self.attn = nn.MultiheadAttention(embed_dim=hidden, num_heads=num_heads, batch_first=True)
-        self.ln2 = nn.LayerNorm(hidden)
-        self.mlp = MLP(hidden, mlp_hidden)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        residual = x
-        x = self.ln1(x)
-        attn_out, _ = self.attn(x, x, x, need_weights=False)
-        attn_out.add_(residual)
-        x = attn_out
-
-        residual = x
-        x = self.ln2(x)
-        mlp_out = self.mlp(x)
-        mlp_out.add_(residual)
-        return mlp_out
 
 
 class OptimizedRegionalTritonBenchmark(VerificationPayloadMixin, BaseBenchmark):
@@ -232,8 +195,8 @@ class OptimizedRegionalTritonBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._payload_dtype = self._last_input.dtype
 
     def capture_verification_payload(self) -> None:
-        if self._verify_output_buffer is None:
-            raise RuntimeError("setup() must initialize the verification output buffer")
+        if self.model is None or self._verify_output_buffer is None:
+            raise RuntimeError("setup() must initialize the model and verification output buffer")
         scheduled = set(self.sequence_schedule)
         if not self._verify_all_shapes:
             if not self._measured_sequence_lengths:
@@ -261,6 +224,12 @@ class OptimizedRegionalTritonBenchmark(VerificationPayloadMixin, BaseBenchmark):
 
         dtype = self._payload_dtype
         verify_inputs = {f"input_{seq_len}": self.inputs[seq_len] for seq_len in self.sequence_schedule}
+        # The regional arm wraps its MLP in a compiled module. Use the shared
+        # block's parameter order instead of compiler-dependent name prefixes.
+        verify_inputs.update(
+            (f"parameter_{index}", value.detach())
+            for index, value in enumerate(self.model.parameters())
+        )
         self._set_verification_payload(
             inputs=verify_inputs,
             output=self._verify_output_buffer,
