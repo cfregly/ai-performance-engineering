@@ -10060,9 +10060,15 @@ def test_ch18_dynamic_flex_attention_mask_avoids_scalar_tensor_allocation() -> N
     for timing_section in (benchmark_section, large_benchmark_section, native_benchmark_section):
         assert timing_section.count("torch.cuda.Event(enable_timing=True)") == 2
         assert "time.perf_counter()" not in timing_section
-    assert "window_sizes = self.window_sizes_tensor" in dynamic_section
-    assert "if window_sizes.device != q_idx.device:" in dynamic_section
-    assert "window_size = window_sizes[int(h)]" in dynamic_section
+    assert "distance = (q_idx - kv_idx).abs()" in dynamic_section
+    assert "first_group_end = self.num_heads // 4" in dynamic_section
+    assert "second_group_end = self.num_heads // 2" in dynamic_section
+    assert "third_group_end = 3 * self.num_heads // 4" in dynamic_section
+    assert "(distance <= self.base_window)" in dynamic_section
+    assert "(distance <= self.base_window * 2)" in dynamic_section
+    assert "(distance <= self.base_window * 4)" in dynamic_section
+    assert "| (h >= third_group_end)" in dynamic_section
+    assert "torch.take(" not in dynamic_section
     assert "torch.tensor(h" not in dynamic_section
     assert "device=x.device" in large_flex_section
     assert ".to(x.device)" not in large_flex_section
