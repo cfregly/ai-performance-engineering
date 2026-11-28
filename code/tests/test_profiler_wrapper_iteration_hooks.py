@@ -5,10 +5,13 @@ import json
 import os
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Callable
+from types import SimpleNamespace
+from typing import Any, Callable
 
 import pytest
+import torch
 
 from core.harness.benchmark_harness import BenchmarkConfig
 from core.profiling.profiler_wrapper import (
@@ -83,6 +86,44 @@ class HookBenchmark:
 
 def get_benchmark():
     return HookBenchmark()
+'''
+
+
+_EXPLICIT_CPU_BENCHMARK_SOURCE = r'''
+import torch
+
+from core.harness.benchmark_harness import BenchmarkConfig, BaseBenchmark
+
+
+EVENTS = []
+
+
+class ExplicitCpuBenchmark(BaseBenchmark):
+    allow_cpu = True
+
+    def get_config(self):
+        return BenchmarkConfig(device=torch.device("cpu"))
+
+    def setup(self):
+        EVENTS.append("setup")
+
+    def benchmark_fn(self):
+        EVENTS.append("benchmark")
+
+    def prepare_timed_iteration(self):
+        EVENTS.append("prepare")
+
+    def finalize_iteration_metrics(self):
+        EVENTS.append(
+            ("finalize", self._last_elapsed_ms, self._last_wall_elapsed_ms)
+        )
+
+    def teardown(self):
+        EVENTS.append("teardown")
+
+
+def get_benchmark():
+    return ExplicitCpuBenchmark()
 '''
 
 
@@ -199,6 +240,102 @@ def test_profile_wrappers_match_warmup_and_measured_hook_lifecycle(
     finalize_events = [event for event in events if event["event"] == "finalize"]
     assert [event["elapsed_ms"] for event in finalize_events] == [7.5] * measured_count
     assert all(event["wall_elapsed_ms"] > 0 for event in finalize_events)
+
+
+def test_explicit_cpu_torch_wrapper_ignores_available_cuda_host(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    benchmark_path = tmp_path / "explicit_cpu_benchmark.py"
+    benchmark_path.write_text(_EXPLICIT_CPU_BENCHMARK_SOURCE, encoding="utf-8")
+    trace_path = tmp_path / "trace.json"
+    wrapper = _render_torch(benchmark_path, trace_path)
+    scope: dict[str, Any] = {"__name__": "explicit_cpu_profile_wrapper"}
+    exec(compile(wrapper, str(tmp_path / "wrapper.py"), "exec"), scope)
+
+    profiler_kwargs: dict[str, object] = {}
+    cuda_profiler_requests: list[bool] = []
+
+    @contextmanager
+    def fake_profile(**kwargs: object):
+        profiler_kwargs.update(kwargs)
+        yield SimpleNamespace(
+            step=lambda: None,
+            export_chrome_trace=lambda _path: None,
+        )
+
+    @contextmanager
+    def fake_nvtx_range(*_args: object, **_kwargs: object):
+        yield
+
+    def unexpected_cuda_call(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("An explicitly CPU benchmark must not touch CUDA timing or sync")
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "Event", unexpected_cuda_call)
+    monkeypatch.setattr(torch.cuda, "synchronize", unexpected_cuda_call)
+    monkeypatch.setattr(torch.profiler, "profile", fake_profile)
+    scope["nvtx_range"] = fake_nvtx_range
+    scope["ramp_gpu_clocks"] = unexpected_cuda_call
+    scope["prepare_torch_cuda_profiler"] = lambda *, cuda_profile_requested: (
+        cuda_profiler_requests.append(cuda_profile_requested)
+    )
+
+    scope["_run_profile"]()
+
+    events = scope["_BENCHMARK_MODULE"].EVENTS
+    assert events[:4] == ["setup", "benchmark", "prepare", "benchmark"]
+    assert events[-1] == "teardown"
+    finalize = events[-2]
+    assert finalize[0] == "finalize"
+    assert finalize[1] == finalize[2]
+    assert finalize[1] > 0
+    assert cuda_profiler_requests == [False]
+    assert profiler_kwargs["activities"] == [torch.profiler.ProfilerActivity.CPU]
+
+
+def test_explicit_cpu_nsys_wrapper_keeps_capture_api_without_cuda_timing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    benchmark_path = tmp_path / "explicit_cpu_benchmark.py"
+    benchmark_path.write_text(_EXPLICIT_CPU_BENCHMARK_SOURCE, encoding="utf-8")
+    wrapper = _render_nsys(benchmark_path, tmp_path / "unused.json")
+    scope: dict[str, Any] = {"__name__": "explicit_cpu_nsys_wrapper"}
+    exec(compile(wrapper, str(tmp_path / "wrapper.py"), "exec"), scope)
+    capture_events: list[str] = []
+
+    class FakeCudart:
+        def cudaProfilerStart(self) -> int:
+            capture_events.append("profiler_start")
+            return 0
+
+        def cudaProfilerStop(self) -> int:
+            capture_events.append("profiler_stop")
+            return 0
+
+    @contextmanager
+    def fake_nvtx_range(*_args: object, **_kwargs: object):
+        yield
+
+    def unexpected_cuda_call(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("An explicitly CPU benchmark must not touch CUDA timing or sync")
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "Event", unexpected_cuda_call)
+    monkeypatch.setattr(torch.cuda, "synchronize", unexpected_cuda_call)
+    monkeypatch.setattr(torch.cuda, "cudart", lambda: FakeCudart())
+    monkeypatch.setattr(os, "_exit", lambda code: capture_events.append(f"exit:{code}"))
+    scope["nvtx_range"] = fake_nvtx_range
+    scope["ramp_gpu_clocks"] = unexpected_cuda_call
+
+    scope["_run_profile"]()
+
+    assert capture_events == ["profiler_start", "profiler_stop", "exit:0"]
+    events = scope["_BENCHMARK_MODULE"].EVENTS
+    assert events[:3] == ["setup", "benchmark", "benchmark"]
+    assert events.count("prepare") == 2
+    assert sum(event == "benchmark" for event in events) == 4
 
 
 def test_profile_hook_ranges_do_not_wrap_each_other_or_the_workload() -> None:

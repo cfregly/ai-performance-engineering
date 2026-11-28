@@ -60,9 +60,30 @@ def _validate_wrapper_loop_budget(
 
 
 _PROFILE_ITERATION_HELPER_SOURCE = r'''
+def _resolve_profile_device(benchmark):
+    """Prefer the benchmark-selected device before falling back to host capacity."""
+    _config = getattr(benchmark, "_config", None)
+    if _config is None:
+        _get_config = getattr(benchmark, "get_config", None)
+        if callable(_get_config):
+            _config = _get_config()
+    _configured_device = getattr(_config, "device", None)
+    if _configured_device is not None:
+        return torch.device(_configured_device)
+
+    try:
+        _selected_device = benchmark.device
+    except AttributeError:
+        _selected_device = None
+    if _selected_device is not None:
+        return torch.device(_selected_device)
+    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
 def _run_profile_iteration(
     benchmark,
     *,
+    profile_device,
     workload_range,
     start_event=None,
     end_event=None,
@@ -70,6 +91,7 @@ def _run_profile_iteration(
     """Mirror one harness measurement while keeping hooks outside timed work."""
     import time as _time
 
+    profile_device = torch.device(profile_device)
     _nvtx_enabled = torch.version.cuda is not None
     _prepare = getattr(benchmark, "prepare_timed_iteration", None)
     if callable(_prepare):
@@ -86,8 +108,8 @@ def _run_profile_iteration(
         _result = benchmark.benchmark_fn()
     if end_event is not None:
         end_event.record()
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
+    if profile_device.type == "cuda":
+        torch.cuda.synchronize(profile_device)
     _wall_elapsed_ms = (_time.perf_counter() - _wall_start) * 1000.0
     _elapsed_ms = (
         start_event.elapsed_time(end_event)
@@ -189,7 +211,9 @@ def _run_profile() -> None:
                 "apply_target_overrides hook, so the arguments would be ignored"
             )
         _apply_overrides(list(_target_override_argv))
+    _profile_device = _resolve_profile_device(benchmark)
     _profiling_config = BenchmarkConfig(
+        device=_profile_device,
         enable_profiling=True,
         enable_nvtx=True,
         nsys_nvtx_include={nvtx_includes!r},
@@ -205,19 +229,23 @@ def _run_profile() -> None:
     benchmark._config = ReadOnlyBenchmarkConfigView.from_config(_profiling_config)
     lock_ctx = (
         lock_gpu_clocks(
-            device=0,
+            device=_profile_device.index or 0,
             sm_clock_mhz=getattr(_profiling_config, "gpu_sm_clock_mhz", None),
             mem_clock_mhz=getattr(_profiling_config, "gpu_mem_clock_mhz", None),
         )
-        if getattr(_profiling_config, "lock_gpu_clocks", False)
+        if (
+            getattr(_profiling_config, "lock_gpu_clocks", False)
+            and _profile_device.type == "cuda"
+        )
         else nullcontext()
     )
     with lock_ctx:
         # Best-effort clock ramp before capture.
-        try:
-            ramp_gpu_clocks(device=0)
-        except Exception as exc:
-            print(f"[profile_warning] Failed to ramp GPU clocks before nsys capture: {{exc}}", file=sys.stderr)
+        if _profile_device.type == "cuda":
+            try:
+                ramp_gpu_clocks(device=_profile_device.index or 0)
+            except Exception as exc:
+                print(f"[profile_warning] Failed to ramp GPU clocks before nsys capture: {{exc}}", file=sys.stderr)
         benchmark.setup()
 
         # Warmup stays outside the measured NVTX range.
@@ -227,11 +255,11 @@ def _run_profile() -> None:
         # Profile the configured steady-state executions. Nsight Systems defers CUDA activity
         # buffer flushing until cudaProfilerStop(); calling it explicitly is
         # required before the successful hard exit below.
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
+        if _profile_device.type == "cuda":
+            torch.cuda.synchronize(_profile_device)
 
         _profile_cuda_timing = (
-            torch.cuda.is_available() and torch.version.cuda is not None
+            _profile_device.type == "cuda" and torch.version.cuda is not None
         )
         _profile_start_event = (
             torch.cuda.Event(enable_timing=True) if _profile_cuda_timing else None
@@ -256,6 +284,7 @@ def _run_profile() -> None:
             for _ in range({profiling_iterations}):
                 _run_profile_iteration(
                     benchmark,
+                    profile_device=_profile_device,
                     workload_range="compute_kernel:profile",
                     start_event=_profile_start_event,
                     end_event=_profile_end_event,
@@ -265,9 +294,9 @@ def _run_profile() -> None:
             raise
         finally:
             if _profiler_started and _cudart is not None:
-                if _profile_error is not None:
+                if _profile_error is not None and _profile_device.type == "cuda":
                     try:
-                        torch.cuda.synchronize()
+                        torch.cuda.synchronize(_profile_device)
                     except BaseException as exc:
                         print(
                             f"[profile_warning] CUDA synchronize failed while preserving "
@@ -361,7 +390,9 @@ def _run_profile() -> None:
                 "apply_target_overrides hook, so the arguments would be ignored"
             )
         _apply_overrides(list(_target_override_argv))
+    _profile_device = _resolve_profile_device(benchmark)
     _profiling_config = BenchmarkConfig(
+        device=_profile_device,
         enable_profiling=True,
         enable_nsys=True,
         enable_ncu=True,
@@ -381,29 +412,33 @@ def _run_profile() -> None:
     benchmark._config = ReadOnlyBenchmarkConfigView.from_config(_profiling_config)
     lock_ctx = (
         lock_gpu_clocks(
-            device=0,
+            device=_profile_device.index or 0,
             sm_clock_mhz=getattr(_profiling_config, "gpu_sm_clock_mhz", None),
             mem_clock_mhz=getattr(_profiling_config, "gpu_mem_clock_mhz", None),
         )
-        if getattr(_profiling_config, "lock_gpu_clocks", False)
+        if (
+            getattr(_profiling_config, "lock_gpu_clocks", False)
+            and _profile_device.type == "cuda"
+        )
         else nullcontext()
     )
     with lock_ctx:
-        try:
-            ramp_gpu_clocks(device=0)
-        except Exception as exc:
-            print(f"[profile_warning] Failed to ramp GPU clocks before ncu capture: {{exc}}", file=sys.stderr)
+        if _profile_device.type == "cuda":
+            try:
+                ramp_gpu_clocks(device=_profile_device.index or 0)
+            except Exception as exc:
+                print(f"[profile_warning] Failed to ramp GPU clocks before ncu capture: {{exc}}", file=sys.stderr)
         benchmark.setup()
 
         # Warmup (keep short; profiling is not a timing run)
         benchmark.benchmark_fn()
 
         # Profile execution
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
+        if _profile_device.type == "cuda":
+            torch.cuda.synchronize(_profile_device)
 
         _profile_cuda_timing = (
-            torch.cuda.is_available() and torch.version.cuda is not None
+            _profile_device.type == "cuda" and torch.version.cuda is not None
         )
         _profile_start_event = (
             torch.cuda.Event(enable_timing=True) if _profile_cuda_timing else None
@@ -413,6 +448,7 @@ def _run_profile() -> None:
         )
         _run_profile_iteration(
             benchmark,
+            profile_device=_profile_device,
             workload_range={profile_nvtx_label!r},
             start_event=_profile_start_event,
             end_event=_profile_end_event,
@@ -486,7 +522,9 @@ def _run_profile() -> None:
                 "apply_target_overrides hook, so the arguments would be ignored"
             )
         _apply_overrides(list(_target_override_argv))
+    _profile_device = _resolve_profile_device(benchmark)
     profiling_config = BenchmarkConfig(
+        device=_profile_device,
         enable_profiling=True,
         enable_nvtx=True,
         target_label=_target_label,
@@ -500,22 +538,25 @@ def _run_profile() -> None:
 
     lock_ctx = (
         lock_gpu_clocks(
-            device=0,
+            device=_profile_device.index or 0,
             sm_clock_mhz=getattr(profiling_config, "gpu_sm_clock_mhz", None),
             mem_clock_mhz=getattr(profiling_config, "gpu_mem_clock_mhz", None),
         )
-        if getattr(profiling_config, "lock_gpu_clocks", False) and torch.cuda.is_available()
+        if (
+            getattr(profiling_config, "lock_gpu_clocks", False)
+            and _profile_device.type == "cuda"
+        )
         else nullcontext()
     )
 
     with lock_ctx:
-        if torch.cuda.is_available():
-            ramp_gpu_clocks(device=0)
+        if _profile_device.type == "cuda":
+            ramp_gpu_clocks(device=_profile_device.index or 0)
         benchmark.setup()
         benchmark.benchmark_fn()
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
-        cuda_profile_requested = torch.cuda.is_available()
+        if _profile_device.type == "cuda":
+            torch.cuda.synchronize(_profile_device)
+        cuda_profile_requested = _profile_device.type == "cuda"
         activities = [torch.profiler.ProfilerActivity.CPU]
         if cuda_profile_requested:
             activities.append(torch.profiler.ProfilerActivity.CUDA)
@@ -541,6 +582,7 @@ def _run_profile() -> None:
         ) as prof:
             _run_profile_iteration(
                 benchmark,
+                profile_device=_profile_device,
                 workload_range="compute_kernel:profile",
                 start_event=_profile_start_event,
                 end_event=_profile_end_event,
@@ -634,7 +676,9 @@ if benchmark is None:
 
 # Attach profiling config so NVTX ranges are emitted in wrapper runs.
 from core.harness.benchmark_harness import BenchmarkConfig, ReadOnlyBenchmarkConfigView
+_profile_device = _resolve_profile_device(benchmark)
 _profiling_config = BenchmarkConfig(
+    device=_profile_device,
     enable_profiling={enable_profiling!r},
     enable_nvtx={enable_nvtx!r},
     nsys_nvtx_include={nvtx_includes!r},
@@ -664,11 +708,11 @@ try:
         benchmark.benchmark_fn()
     
     # Synchronize before profiling
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
+    if _profile_device.type == "cuda":
+        torch.cuda.synchronize(_profile_device)
 
     _profile_cuda_timing = (
-        torch.cuda.is_available() and torch.version.cuda is not None
+        _profile_device.type == "cuda" and torch.version.cuda is not None
     )
     _profile_start_event = (
         torch.cuda.Event(enable_timing=True) if _profile_cuda_timing else None
@@ -681,6 +725,7 @@ try:
     for _ in range({profiling_iterations}):
         _run_profile_iteration(
             benchmark,
+            profile_device=_profile_device,
             workload_range="compute_kernel:profile",
             start_event=_profile_start_event,
             end_event=_profile_end_event,
