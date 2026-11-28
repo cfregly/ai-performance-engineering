@@ -788,15 +788,26 @@ def _expand_mxfp8_scales(scales: torch.Tensor) -> torch.Tensor:
     )
 
 
+def _quantize_matrix_reference(matrix: torch.Tensor) -> QuantizedMatrix:
+    padded, _ = _compute_scale_blocks(matrix)
+    rows, padded_cols = padded.shape
+    blocks = padded.float().reshape(rows, padded_cols // _MXFP8_BLOCK_SIZE, _MXFP8_BLOCK_SIZE)
+    ratios = (blocks.abs().amax(dim=-1) / _MXFP8_E4M3_MAX).clamp_min(_MXFP8_E8M0_MIN)
+    mantissas, exponents = torch.frexp(ratios)
+    # An exact power of two needs the preceding binary exponent from frexp.
+    scale_exponents = exponents - (mantissas == 0.5).to(exponents.dtype)
+    scales = torch.ldexp(torch.ones_like(ratios), scale_exponents).to(torch.float8_e8m0fnu)
+    normalized = torch.ldexp(blocks, -scale_exponents.unsqueeze(-1)).clamp(
+        -_MXFP8_E4M3_MAX, _MXFP8_E4M3_MAX
+    )
+    quantized = normalized.to(torch.float8_e4m3fn).reshape(rows, padded_cols).contiguous()
+    return QuantizedMatrix(quantized=quantized, scales=scales.contiguous(), original_shape=tuple(matrix.shape))
+
+
 def quantize_mxfp8_reference(matrix: torch.Tensor, *, include_transpose: bool) -> QuantizedBundle:
-    forward = _quantize_matrix(matrix)
-    # Reference path pays the reshape tax explicitly to reflect the cost of
-    # materializing a tcgen05-style scale layout from a generic quantizer.
-    _ = _expand_mxfp8_scales(forward.scales)
-    transpose = None
-    if include_transpose:
-        transpose = _quantize_matrix(matrix.t().contiguous())
-        _ = _expand_mxfp8_scales(transpose.scales)
+    """Quantize finite activations using binary exponent decomposition."""
+    forward = _quantize_matrix_reference(matrix)
+    transpose = _quantize_matrix_reference(matrix.t().contiguous()) if include_transpose else None
     return QuantizedBundle(forward=forward, transpose=transpose)
 
 

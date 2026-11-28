@@ -3,6 +3,7 @@ from __future__ import annotations
 import inspect
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 import labs.moe_cuda_ptx.moe_cuda_ptx_common as moe_common
@@ -29,18 +30,64 @@ def test_mxfp8_pow2_scales_masks_zero_blocks_in_place() -> None:
 
 
 def test_mxfp8_scale_expansion_avoids_repeat_interleave() -> None:
-    quant_source = inspect.getsource(moe_common.quantize_mxfp8_reference)
     dequant_source = inspect.getsource(moe_common.dequantize_mxfp8)
     scales = torch.arange(6, dtype=torch.float32).view(2, 3)
 
-    assert "repeat_interleave" not in quant_source
     assert "repeat_interleave" not in dequant_source
-    assert "_expand_mxfp8_scales(forward.scales)" in quant_source
     assert "scales = _expand_mxfp8_scales(qmat.scales)" in dequant_source
     torch.testing.assert_close(
         moe_common._expand_mxfp8_scales(scales),
         scales.repeat_interleave(moe_common._MXFP8_BLOCK_SIZE, dim=1),
     )
+
+
+def test_mxfp8_reference_does_not_call_the_candidate_or_expand_scales(monkeypatch) -> None:
+    def unexpected_call(*_args, **_kwargs):
+        pytest.fail("Reference quantization must compute its own compact output")
+
+    monkeypatch.setattr(moe_common, "_quantize_matrix", unexpected_call)
+    monkeypatch.setattr(moe_common, "_expand_mxfp8_scales", unexpected_call)
+    matrix = torch.full((1, 32), 448.0, dtype=torch.bfloat16)
+    result = moe_common.quantize_mxfp8_reference(matrix, include_transpose=True)
+
+    assert torch.all(result.forward.scales.view(torch.uint8) == 127)
+    assert torch.all(result.forward.quantized.view(torch.uint8) == 126)
+    assert result.transpose is not None
+
+
+@pytest.mark.parametrize("include_transpose", [False, True])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_mxfp8_quantizers_produce_the_same_compact_bytes(include_transpose: bool, dtype: torch.dtype) -> None:
+    matrix = torch.zeros((35, 37), dtype=dtype)
+    matrix[0, 0] = -0.0
+    matrix[1, :3] = torch.tensor([448.0, -224.0, 0.25], dtype=matrix.dtype)
+    matrix[1, 32] = 450.0
+    matrix[2, 0] = 446.0
+    matrix[3, 0] = torch.finfo(matrix.dtype).tiny
+    matrix[4, 0] = -torch.finfo(matrix.dtype).max
+    matrix[-1, -1] = 8.0
+
+    reference = moe_common.quantize_mxfp8_reference(matrix, include_transpose=include_transpose)
+    candidate = moe_common.quantize_mxfp8_optimized(matrix, include_transpose=include_transpose)
+
+    assert reference.forward.scales.view(torch.uint8)[0, 0].item() == 0
+    assert reference.forward.scales.view(torch.uint8)[1, :].tolist() == [127, 128]
+    assert reference.forward.scales.view(torch.uint8)[2, 0].item() == 127
+    assert reference.forward.quantized.view(torch.uint8)[0, 0].item() == 128
+    for left, right, shape in (
+        (reference.forward, candidate.forward, matrix.shape),
+        (reference.transpose, candidate.transpose, matrix.T.shape),
+    ):
+        if left is None:
+            assert not include_transpose and right is None
+            continue
+        assert right is not None
+        assert left.original_shape == right.original_shape == shape
+        assert left.quantized.shape == (shape[0], 64)
+        assert left.scales.shape == (shape[0], 2)
+        torch.testing.assert_close(left.scales.view(torch.uint8), right.scales.view(torch.uint8))
+        torch.testing.assert_close(left.quantized.view(torch.uint8), right.quantized.view(torch.uint8))
+        assert torch.count_nonzero(left.quantized.view(torch.uint8)[:, shape[1]:]) == 0
 
 
 def test_run_layer_cuda_forward_skips_standalone_quantize_roundtrip(monkeypatch) -> None:
@@ -478,19 +525,14 @@ def test_moe_cuda_ptx_verifies_complete_gradients_from_actual_backward() -> None
     assert bench.get_verify_output()["up_gradient"][-1, -1, -1].item() != last_update
 
 
-def test_moe_cuda_ptx_quantization_binds_tokens_and_all_output_bytes() -> None:
-    bench = moe_common.MoECudaPtxBenchmark(target="moe_quant", backend="baseline", label="test")
+@pytest.mark.parametrize("backend", ["baseline", "cuda"])
+def test_moe_cuda_ptx_quantization_binds_tokens_and_all_output_bytes(backend: str) -> None:
+    bench = moe_common.MoECudaPtxBenchmark(target="moe_quant", backend=backend, label="test")
     bench.device = torch.device("cpu")
     bench.workload = moe_common.MoECudaPtxWorkload(
         num_tokens=32, hidden_dim=64, expert_ffn_dim=32, mode="fwd_bwd",
     )
-    bench.state = moe_common.build_state(bench.workload, bench.device)
-    bench.packed = moe_common.pack_topk_routes(
-        bench.state.x, bench.state.expert_indices, bench.state.expert_weights,
-        num_experts=bench.workload.num_experts,
-        counts_cpu=bench.state.route_counts_cpu,
-    )
-    bench._benchmark_impl = bench._select_benchmark_impl()
+    bench.setup()
     bench.benchmark_fn()
     bench.capture_verification_payload()
 

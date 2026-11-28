@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Optional
 
 import torch
@@ -100,7 +101,7 @@ class BlockScalingBenchmarkBase(VerificationPayloadMixin, BaseBenchmark):
             problem_metrics["block_scaling.mean_abs_error"] = self.verification_summary["mean_abs_error"]
         return problem_metrics
 
-    def get_story_metadata(self) -> Optional[dict[str, object]]:
+    def get_story_metadata(self) -> dict[str, object]:
         return {
             "block_scaling.path": self.benchmark_path,
             "block_scaling.mnkl": list(self.config.mnkl),
@@ -177,35 +178,28 @@ class OptimizedBlockScalingBenchmarkBase(BlockScalingBenchmarkBase):
 
     def __init__(self) -> None:
         super().__init__()
+        self._graph_requested = os.getenv("AISP_BLOCK_SCALING_DISABLE_GRAPH", "").strip().lower() not in {
+            "1", "true", "yes", "on",
+        }
         self._replay_graph: Optional[torch.cuda.CUDAGraph] = None
 
     def _post_setup(self) -> None:
         """Capture the compiled blockscaled launch in a CUDA graph for replay.
 
-        The CuTeDSL host invoke costs ~8us per call; inside the harness's
-        per-iteration timing frame (event bracket + full-device sync) that
-        host time is exposed on the GPU timeline. Replaying a pre-captured
-        graph (~2us launch) removes it. Inputs are static device buffers
-        (identical to the eager path), so every replay re-executes the full
-        GEMM on the same data. Verification reads the output produced by
-        the measured launch. Set
-        AISP_BLOCK_SCALING_DISABLE_GRAPH=1 to fall back to eager launches.
+        Each replay executes the full GEMM on the same device buffers as the
+        eager path. Verification reads the output from the measured launch.
+        Set AISP_BLOCK_SCALING_DISABLE_GRAPH=1 to select eager launches.
         """
-        import os as _os
-
-        if _os.getenv("AISP_BLOCK_SCALING_DISABLE_GRAPH", "").strip().lower() in {
-            "1", "true", "yes", "on",
-        }:
-            self._replay_graph = None
-            return
+        self._replay_graph = None
         problem = self._require_problem()
         if problem.compiled_gemm is None:
-            self._replay_graph = None
+            raise RuntimeError("Hardware blockscaled GEMM is not compiled")
+        if not self._graph_requested:
             return
         try:
+            capture_stream = torch.cuda.Stream()
             import cuda.bindings.driver as _cuda_drv
 
-            capture_stream = torch.cuda.Stream()
             with torch.cuda.stream(capture_stream):
                 problem.compiled_gemm(
                     problem.a_tensor,
@@ -229,12 +223,14 @@ class OptimizedBlockScalingBenchmarkBase(BlockScalingBenchmarkBase):
                 )
             torch.cuda.synchronize()
             self._replay_graph = graph
-        except Exception:
-            self._replay_graph = None
+        except Exception as exc:
+            raise RuntimeError("Block scaling CUDA graph capture failed") from exc
 
     def _run_problem(self, problem: BlockScalingProblem) -> None:
         if self._replay_graph is not None:
             self._replay_graph.replay()
+        elif self._graph_requested:
+            raise RuntimeError("Block scaling requires a captured CUDA graph for replay")
         else:
             problem.run_hardware()
 
@@ -255,6 +251,12 @@ class OptimizedBlockScalingBenchmarkBase(BlockScalingBenchmarkBase):
         metrics = super().get_custom_metrics() or {}
         metrics["block_scaling.graph_replay"] = float(self._replay_graph is not None)
         return metrics
+
+    def get_story_metadata(self) -> dict[str, object]:
+        return {
+            **super().get_story_metadata(),
+            "block_scaling.execution_mode": "cuda_graph" if self._graph_requested else "eager",
+        }
 
     def _build_verification_output(self, problem: BlockScalingProblem) -> torch.Tensor:
         self._synchronize()
