@@ -1,0 +1,352 @@
+from __future__ import annotations
+
+import inspect
+
+import pytest
+import torch
+
+import ch13.baseline_regional_compile as baseline_module
+import ch13.optimized_regional_compile as optimized_module
+from core.benchmark.verification import verification_input_seed
+
+
+def _small_benchmark(benchmark_type):
+    benchmark = benchmark_type()
+    benchmark.device = torch.device("cpu")
+    benchmark.hidden = 16
+    benchmark.num_heads = 4
+    benchmark.mlp_hidden = 32
+    benchmark.batch_size = 2
+    benchmark.sequence_schedule = [4, 8]
+    return benchmark
+
+
+def _setup_verification_benchmark(benchmark_type, seed: int):
+    benchmark = _small_benchmark(benchmark_type)
+    benchmark.sequence_schedule = [4, 8, 12, 16]
+    torch.manual_seed(seed)
+    token = verification_input_seed.set(seed)
+    try:
+        benchmark.setup()
+    finally:
+        verification_input_seed.reset(token)
+    return benchmark
+
+
+def _setup_normal_benchmark(benchmark_type, seed: int):
+    benchmark = _small_benchmark(benchmark_type)
+    benchmark.sequence_schedule = [4, 8, 12, 16]
+    torch.manual_seed(seed)
+    benchmark.setup()
+    return benchmark
+
+
+def _run_normal_iterations(benchmark, *, warmup: int, iterations: int) -> None:
+    for _ in range(warmup):
+        benchmark.benchmark_fn()
+    for _ in range(iterations):
+        benchmark.prepare_timed_iteration()
+        benchmark.benchmark_fn()
+        benchmark.finalize_iteration_metrics()
+
+
+def test_regional_compile_matches_compiler_flags_and_changes_only_scope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[object, dict[str, object]]] = []
+
+    def record_compile(target, **kwargs):
+        calls.append((target, kwargs))
+        return target
+
+    monkeypatch.setattr(torch, "compile", record_compile)
+    baseline = _small_benchmark(baseline_module.BaselineFullGraphCompileBenchmark)
+    optimized = _small_benchmark(optimized_module.OptimizedRegionalCompileBenchmark)
+    try:
+        baseline.setup()
+        optimized.setup()
+
+        expected_flags = {
+            "backend": "inductor",
+            "fullgraph": True,
+            "dynamic": False,
+            "mode": "default",
+        }
+        assert len(calls) == 2
+        assert calls[0][1] == expected_flags
+        assert calls[1][1] == expected_flags
+        assert isinstance(calls[0][0], baseline_module.TinyTransformerBlock)
+        assert inspect.ismethod(calls[1][0])
+        assert calls[1][0].__self__ is optimized.model.mlp
+    finally:
+        baseline.teardown()
+        optimized.teardown()
+
+
+def test_regional_compile_uses_identical_transformer_math() -> None:
+    baseline_forward = inspect.getsource(baseline_module.TinyTransformerBlock.forward)
+    optimized_forward = inspect.getsource(optimized_module.TinyTransformerBlock.forward)
+    for source in (baseline_forward, optimized_forward):
+        assert "x = residual + attn_out" in source
+        assert "x = residual + self.mlp(x)" in source
+        assert ".add_(" not in source
+
+    torch.manual_seed(20261128)
+    baseline = baseline_module.TinyTransformerBlock(
+        hidden=16,
+        num_heads=4,
+        mlp_hidden=32,
+    ).eval()
+    optimized = optimized_module.TinyTransformerBlock(
+        hidden=16,
+        num_heads=4,
+        mlp_hidden=32,
+    ).eval()
+    optimized.load_state_dict(baseline.state_dict())
+    inputs = torch.randn(2, 7, 16)
+
+    with torch.inference_mode():
+        expected = baseline(inputs)
+        actual = optimized(inputs)
+
+    torch.testing.assert_close(actual, expected, rtol=0.0, atol=0.0)
+
+
+@pytest.mark.parametrize(
+    "benchmark_type",
+    (
+        baseline_module.BaselineFullGraphCompileBenchmark,
+        optimized_module.OptimizedRegionalCompileBenchmark,
+    ),
+)
+def test_regional_compile_cycles_every_bucket_through_warmup_and_measurement(
+    benchmark_type,
+) -> None:
+    benchmark = benchmark_type()
+    config = benchmark.get_config()
+    assert config.warmup == 10
+    assert config.iterations == 8
+    assert config.adaptive_iterations is False
+
+    observed = [
+        benchmark._next_sequence_length()
+        for _ in range(config.warmup + config.iterations)
+    ]
+    assert observed[: config.warmup] == [
+        256,
+        512,
+        1024,
+        1536,
+        256,
+        512,
+        1024,
+        1536,
+        256,
+        512,
+    ]
+    assert observed[config.warmup :] == [
+        1024,
+        1536,
+        256,
+        512,
+        1024,
+        1536,
+        256,
+        512,
+    ]
+
+
+@pytest.mark.parametrize(
+    "benchmark_type",
+    (
+        baseline_module.BaselineFullGraphCompileBenchmark,
+        optimized_module.OptimizedRegionalCompileBenchmark,
+    ),
+)
+def test_regional_compile_verification_captures_every_sequence_bucket(
+    benchmark_type,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(torch, "compile", lambda target, **_kwargs: target)
+    benchmark = _setup_verification_benchmark(benchmark_type, seed=20261128)
+    try:
+        benchmark.benchmark_fn()
+        benchmark.capture_verification_payload()
+
+        assert benchmark._verify_sequence_lengths == [4, 8, 12, 16]
+        assert list(benchmark.get_verify_inputs()) == [
+            "input_4",
+            "input_8",
+            "input_12",
+            "input_16",
+        ]
+        expected = torch.cat(
+            [
+                benchmark._verify_outputs[seq_len].float().reshape(-1)
+                for seq_len in benchmark.sequence_schedule
+            ]
+        )
+        actual = benchmark.get_verify_output()
+        assert actual.numel() == (
+            benchmark.batch_size
+            * sum(benchmark.sequence_schedule)
+            * benchmark.hidden
+        )
+        torch.testing.assert_close(actual, expected, rtol=0.0, atol=0.0)
+
+        workload = benchmark.get_workload_metadata()
+        assert workload is not None
+        assert workload.requests_per_iteration == 4.0
+        assert workload.tokens_per_iteration == float(
+            benchmark.batch_size * sum(benchmark.sequence_schedule)
+        )
+    finally:
+        benchmark.teardown()
+
+
+@pytest.mark.parametrize(
+    "benchmark_type",
+    (
+        baseline_module.BaselineFullGraphCompileBenchmark,
+        optimized_module.OptimizedRegionalCompileBenchmark,
+    ),
+)
+def test_regional_compile_normal_capture_retains_every_measured_bucket(
+    benchmark_type,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(torch, "compile", lambda target, **_kwargs: target)
+    benchmark = _setup_normal_benchmark(benchmark_type, seed=20261128)
+    try:
+        _run_normal_iterations(benchmark, warmup=10, iterations=8)
+        assert benchmark._measured_sequence_lengths == [
+            12,
+            16,
+            4,
+            8,
+            12,
+            16,
+            4,
+            8,
+        ]
+        retained_outputs = dict(benchmark._verify_outputs)
+        benchmark.capture_verification_payload()
+
+        assert benchmark._verify_sequence_lengths == [4, 8, 12, 16]
+        assert list(benchmark.get_verify_inputs()) == [
+            "input_4",
+            "input_8",
+            "input_12",
+            "input_16",
+        ]
+        expected = torch.cat(
+            [
+                retained_outputs[seq_len].float().reshape(-1)
+                for seq_len in benchmark.sequence_schedule
+            ]
+        )
+        actual = benchmark.get_verify_output()
+        torch.testing.assert_close(actual, expected, rtol=0.0, atol=0.0)
+        assert actual.numel() == (
+            benchmark.batch_size
+            * sum(benchmark.sequence_schedule)
+            * benchmark.hidden
+        )
+
+        workload = benchmark.get_workload_metadata()
+        assert workload is not None
+        assert workload.requests_per_iteration == 1.0
+        assert workload.tokens_per_iteration == 20.0
+    finally:
+        benchmark.teardown()
+
+
+@pytest.mark.parametrize(
+    "benchmark_type",
+    (
+        baseline_module.BaselineFullGraphCompileBenchmark,
+        optimized_module.OptimizedRegionalCompileBenchmark,
+    ),
+)
+def test_regional_compile_normal_capture_reports_measured_override_subset(
+    benchmark_type,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(torch, "compile", lambda target, **_kwargs: target)
+    benchmark = _setup_normal_benchmark(benchmark_type, seed=20261128)
+    try:
+        _run_normal_iterations(benchmark, warmup=10, iterations=2)
+        assert benchmark._measured_sequence_lengths == [12, 16]
+        retained_outputs = dict(benchmark._verify_outputs)
+        benchmark.capture_verification_payload()
+
+        assert benchmark._verify_sequence_lengths == [12, 16]
+        assert list(benchmark.get_verify_inputs()) == ["input_12", "input_16"]
+        expected = torch.cat(
+            [retained_outputs[seq_len].float().reshape(-1) for seq_len in (12, 16)]
+        )
+        actual = benchmark.get_verify_output()
+        torch.testing.assert_close(actual, expected, rtol=0.0, atol=0.0)
+        assert actual.numel() == (
+            benchmark.batch_size * (12 + 16) * benchmark.hidden
+        )
+
+        workload = benchmark.get_workload_metadata()
+        assert workload is not None
+        assert workload.requests_per_iteration == 1.0
+        assert workload.tokens_per_iteration == 28.0
+    finally:
+        benchmark.teardown()
+
+
+def test_regional_compile_packed_output_detects_nonfirst_bucket_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(torch, "compile", lambda target, **_kwargs: target)
+    baseline = _setup_verification_benchmark(
+        baseline_module.BaselineFullGraphCompileBenchmark,
+        seed=20261128,
+    )
+    optimized = _setup_verification_benchmark(
+        optimized_module.OptimizedRegionalCompileBenchmark,
+        seed=20261128,
+    )
+    try:
+        assert optimized.model is not None
+        original_forward = optimized.model.forward
+
+        def forward_with_second_bucket_error(x: torch.Tensor) -> torch.Tensor:
+            output = original_forward(x)
+            if x.shape[1] == optimized.sequence_schedule[1]:
+                output = output + 1.0
+            return output
+
+        optimized.model.forward = forward_with_second_bucket_error
+        baseline.benchmark_fn()
+        baseline.capture_verification_payload()
+        optimized.benchmark_fn()
+        optimized.capture_verification_payload()
+
+        expected = baseline.get_verify_output()
+        actual = optimized.get_verify_output()
+        first_extent = baseline.batch_size * baseline.sequence_schedule[0] * baseline.hidden
+        second_extent = (
+            baseline.batch_size * baseline.sequence_schedule[1] * baseline.hidden
+        )
+        torch.testing.assert_close(
+            actual[:first_extent],
+            expected[:first_extent],
+            rtol=0.0,
+            atol=0.0,
+        )
+        assert not torch.allclose(
+            actual[first_extent : first_extent + second_extent],
+            expected[first_extent : first_extent + second_extent],
+            rtol=1e-2,
+            atol=5e-2,
+        )
+        with pytest.raises(AssertionError):
+            torch.testing.assert_close(actual, expected, rtol=1e-2, atol=5e-2)
+    finally:
+        baseline.teardown()
+        optimized.teardown()

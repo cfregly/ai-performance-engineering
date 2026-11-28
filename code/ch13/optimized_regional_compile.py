@@ -1,7 +1,8 @@
 """optimized_regional_compile.py - Regional torch.compile (MLP-only).
 
-Compiles only the MLP subgraph while keeping the BF16 workload identical to the
-whole-graph baseline. This isolates regional compilation as the primary change.
+Compiles only the MLP subgraph while keeping the BF16 workload, compiler flags,
+and Transformer math identical to the whole-graph baseline. This isolates
+regional compilation as the comparison variable.
 """
 
 from __future__ import annotations
@@ -53,12 +54,8 @@ class RegionalMLP(nn.Module):
             self._forward_impl,
             backend="inductor",
             fullgraph=True,
-            # GB300 fix (0.09x -> 1.10x): the original reduce-overhead cudagraph thrashed
-            # because this region's input is the eager attention output (a fresh tensor
-            # address each call) and the sequence length cycles, so the cudagraph has no
-            # stable input and re-records every call (11x regression). "default" drops the
-            # cudagraph; dynamic=False compiles a static MLP kernel per bucket (no
-            # dynamic-shape guard overhead), which clears the gate.
+            # Match the whole-block arm. Each fixed schedule bucket gets the
+            # same static compilation policy in both variants.
             dynamic=False,
             mode="default",
         )
@@ -87,14 +84,12 @@ class TinyTransformerBlock(nn.Module):
         residual = x
         x = self.ln1(x)
         attn_out, _ = self.attn(x, x, x, need_weights=False)
-        attn_out.add_(residual)
-        x = attn_out
+        x = residual + attn_out
 
         residual = x
         x = self.ln2(x)
-        mlp_out = self.mlp(x)
-        mlp_out.add_(residual)
-        return mlp_out
+        x = residual + self.mlp(x)
+        return x
 
 
 class OptimizedRegionalCompileBenchmark(VerificationPayloadMixin, BaseBenchmark):
@@ -112,12 +107,16 @@ class OptimizedRegionalCompileBenchmark(VerificationPayloadMixin, BaseBenchmark)
         self.batch_size = 16
         self.sequence_schedule: List[int] = [256, 512, 1024, 1536]
         self._step = 0
-        self._verify_fixed_shape = False
+        self._verify_all_shapes = False
 
         self.model: Optional[nn.Module] = None
         self.inputs: Dict[int, torch.Tensor] = {}
         self._verify_x: Optional[torch.Tensor] = None
         self._verify_output: Optional[torch.Tensor] = None
+        self._verify_outputs: Dict[int, torch.Tensor] = {}
+        self._verify_sequence_lengths: List[int] = []
+        self._measured_sequence_lengths: List[int] = []
+        self._measured_capture_started = False
         self._verify_output_buffer: Optional[torch.Tensor] = None
 
         tokens = self.batch_size * sum(self.sequence_schedule) / len(self.sequence_schedule)
@@ -133,12 +132,26 @@ class OptimizedRegionalCompileBenchmark(VerificationPayloadMixin, BaseBenchmark)
 
     def setup(self) -> None:
         self._step = 0
-        self._verify_fixed_shape = verification_input_seed.get() is not None
-        # Keep the live perturbation on the input shape already executed.
-        active_schedule = self.sequence_schedule[:1] if self._verify_fixed_shape else self.sequence_schedule
+        self._verify_all_shapes = verification_input_seed.get() is not None
+        self._verify_outputs.clear()
+        self._verify_sequence_lengths.clear()
+        self._measured_sequence_lengths.clear()
+        self._measured_capture_started = False
+        requests_per_iteration = (
+            float(len(self.sequence_schedule)) if self._verify_all_shapes else 1.0
+        )
+        tokens_per_iteration = (
+            float(self.batch_size * sum(self.sequence_schedule))
+            if self._verify_all_shapes
+            else float(
+                self.batch_size
+                * sum(self.sequence_schedule)
+                / len(self.sequence_schedule)
+            )
+        )
         self._workload = WorkloadMetadata(
-            requests_per_iteration=1.0,
-            tokens_per_iteration=float(self.batch_size * sum(active_schedule) / len(active_schedule)),
+            requests_per_iteration=requests_per_iteration,
+            tokens_per_iteration=tokens_per_iteration,
         )
         self.model = TinyTransformerBlock(
             hidden=self.hidden,
@@ -156,9 +169,7 @@ class OptimizedRegionalCompileBenchmark(VerificationPayloadMixin, BaseBenchmark)
                 dtype=torch.bfloat16,
             )
         self._verify_output_buffer = torch.empty(
-            self.batch_size,
-            max(self.sequence_schedule),
-            self.hidden,
+            self.batch_size * sum(self.sequence_schedule) * self.hidden,
             device=self.device,
             dtype=torch.float32,
         )
@@ -175,37 +186,110 @@ class OptimizedRegionalCompileBenchmark(VerificationPayloadMixin, BaseBenchmark)
 
     def _next_sequence_length(self) -> int:
         seq = self.sequence_schedule[self._step % len(self.sequence_schedule)]
-        if not self._verify_fixed_shape:
-            self._step += 1
+        self._step += 1
         return seq
+
+    def prepare_timed_iteration(self) -> None:
+        if self._verify_all_shapes or self._measured_capture_started:
+            return
+        self._verify_outputs.clear()
+        self._verify_sequence_lengths.clear()
+        self._measured_sequence_lengths.clear()
+        self._verify_x = None
+        self._verify_output = None
+        self._measured_capture_started = True
+
+    def finalize_iteration_metrics(self) -> None:
+        if self._verify_all_shapes:
+            return None
+        if self._step <= 0 or self.output is None:
+            raise RuntimeError("timed iteration must produce an output")
+        seq_len = self.sequence_schedule[(self._step - 1) % len(self.sequence_schedule)]
+        if seq_len not in self._verify_outputs:
+            self._verify_outputs[seq_len] = self.output
+        self._measured_sequence_lengths.append(seq_len)
+        self._verify_sequence_lengths = [
+            scheduled
+            for scheduled in self.sequence_schedule
+            if scheduled in self._verify_outputs
+        ]
+        return None
 
     def benchmark_fn(self) -> None:
         if self.model is None:
             raise RuntimeError("Model not initialized")
 
+        if self._verify_all_shapes:
+            self._verify_outputs.clear()
+            with torch.inference_mode(), self._nvtx_range("optimized_regional_compile"):
+                for seq_len in self.sequence_schedule:
+                    self.output = self.model(self.inputs[seq_len])
+                    self._verify_outputs[seq_len] = self.output
+            self._verify_sequence_lengths = list(self.sequence_schedule)
+            return
+
         seq_len = self._next_sequence_length()
         x = self.inputs[seq_len]
-
         with torch.inference_mode(), self._nvtx_range("optimized_regional_compile"):
             self.output = self.model(x)
         if self.output is None:
             raise RuntimeError("benchmark_fn() must produce output for verification")
-        # Match the output to the latest bucket, including after warmup.
         self._verify_x = x
         self._verify_output = self.output
 
     def capture_verification_payload(self) -> None:
-        if self._verify_x is None or self._verify_output is None or self._verify_output_buffer is None:
+        if self._verify_output_buffer is None:
             raise RuntimeError("benchmark_fn() must run before capture_verification_payload()")
-        x = self._verify_x
-        verify_output = self._verify_output_buffer[
-            : self._verify_output.shape[0],
-            : self._verify_output.shape[1],
-            :,
-        ]
-        verify_output.copy_(self._verify_output)
+        output_buffer = self._verify_output_buffer.reshape(-1)
+        if self._verify_all_shapes:
+            if self._verify_sequence_lengths != self.sequence_schedule:
+                raise RuntimeError("verification must execute every sequence bucket")
+            packed_sequence_lengths = self._verify_sequence_lengths
+        elif self._measured_sequence_lengths:
+            packed_sequence_lengths = [
+                seq_len
+                for seq_len in self.sequence_schedule
+                if seq_len in self._verify_outputs
+            ]
+            self._verify_sequence_lengths = packed_sequence_lengths
+            self._workload = WorkloadMetadata(
+                requests_per_iteration=1.0,
+                tokens_per_iteration=float(
+                    self.batch_size
+                    * sum(self._measured_sequence_lengths)
+                    / len(self._measured_sequence_lengths)
+                ),
+            )
+            self.register_workload_metadata(
+                requests_per_iteration=self._workload.requests_per_iteration,
+                tokens_per_iteration=self._workload.tokens_per_iteration,
+            )
+        else:
+            packed_sequence_lengths = []
+
+        if packed_sequence_lengths:
+            offset = 0
+            for seq_len in packed_sequence_lengths:
+                output = self._verify_outputs[seq_len]
+                next_offset = offset + output.numel()
+                output_buffer[offset:next_offset].copy_(output.reshape(-1))
+                offset = next_offset
+            verify_output = output_buffer[:offset]
+            verify_inputs = {
+                f"input_{seq_len}": self.inputs[seq_len]
+                for seq_len in packed_sequence_lengths
+            }
+        else:
+            if self._verify_x is not None and self._verify_output is not None:
+                x = self._verify_x
+                output = self._verify_output
+            else:
+                raise RuntimeError("benchmark_fn() must run before capture_verification_payload()")
+            verify_output = output_buffer[: output.numel()].view(output.shape)
+            verify_output.copy_(output)
+            verify_inputs = {"input": x}
         self._set_verification_payload(
-            inputs={"input": x},
+            inputs=verify_inputs,
             output=verify_output,
             batch_size=self.batch_size,
             precision_flags={
@@ -223,6 +307,10 @@ class OptimizedRegionalCompileBenchmark(VerificationPayloadMixin, BaseBenchmark)
         self.output = None
         self._verify_x = None
         self._verify_output = None
+        self._verify_outputs.clear()
+        self._verify_sequence_lengths.clear()
+        self._measured_sequence_lengths.clear()
+        self._measured_capture_started = False
         self._verify_output_buffer = None
         super().teardown()
 
