@@ -31,8 +31,9 @@ def test_legacy_speedup_only_exports_keep_missing_timings_blank(tmp_path: Path, 
     source = tmp_path / "benchmark_test_results.json"
     source.write_text(json.dumps({
         "results": [{"chapter": "ch01", "benchmarks": [
-            {"example": "legacy_cuda", "type": "cuda", "best_speedup": 1.5},
-            {"example": "with_baseline", "baseline_time_ms": 10.0, "best_speedup": 2.0},
+            {"example": "legacy_cuda", "type": "cuda", "best_speedup": 1.5, "comparison_verified": True},
+            {"example": "with_baseline", "baseline_time_ms": 10.0, "best_speedup": 2.0, "comparison_verified": True},
+            {"example": "unverified", "best_speedup": 70.0},
         ]}],
     }), encoding="utf-8")
     core = PerfCore(data_file=source, bench_root=tmp_path)
@@ -41,6 +42,7 @@ def test_legacy_speedup_only_exports_keep_missing_timings_blank(tmp_path: Path, 
     engine = engine_module.get_engine()
     for exported in (engine.export.csv(), engine.export.csv_detailed()):
         rows = {row["Benchmark"]: row for row in csv.DictReader(io.StringIO(exported))}
+        assert set(rows) == {"legacy_cuda", "with_baseline"}
         assert rows["legacy_cuda"]["Baseline Time (ms)"] == ""
         assert rows["legacy_cuda"]["Optimized Time (ms)"] == ""
         assert rows["legacy_cuda"]["Speedup"] == "1.50"
@@ -58,7 +60,7 @@ def test_compile_analysis_keeps_legacy_compile_speedup_without_inventing_compile
     source = tmp_path / "benchmark_test_results.json"
     source.write_text(json.dumps({
         "results": [{"chapter": "ch01", "benchmarks": [
-            {"example": "model_compile", "best_speedup": 1.5},
+            {"example": "model_compile", "best_speedup": 1.5, "comparison_verified": True},
         ]}],
     }), encoding="utf-8")
     core = PerfCore(data_file=source, bench_root=tmp_path)
@@ -90,7 +92,12 @@ def test_csv_and_html_exports_label_a_later_rejection(tmp_path: Path) -> None:
                 "status": outcome,
                 "baseline_time_ms": 20.0,
                 "best_speedup": 2.0,
-                "optimizations": [{"status": "succeeded", "speedup": 2.0, "time_ms": 10.0}],
+                "optimizations": [{
+                    "status": "succeeded" if outcome == "succeeded" else "failed_verification",
+                    "speedup": 2.0,
+                    "time_ms": 10.0,
+                    "comparison_verified": outcome == "succeeded",
+                }],
             }]}],
         }), encoding="utf-8")
 

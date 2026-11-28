@@ -36,18 +36,22 @@ def _write_results(path: Path, timestamp: str, run_id: str | None, rows: list[di
     }), encoding="utf-8")
 
 
+def _verified_optimization(speedup: float, time_ms: float) -> dict:
+    return {"status": "succeeded", "speedup": speedup, "time_ms": time_ms, "comparison_verified": True}
+
+
 def test_latest_qualified_measurement_is_selected_and_failures_stay_visible(tmp_path: Path) -> None:
     old = tmp_path / "artifacts" / "a" / "benchmark_test_results.json"
     new = tmp_path / "artifacts" / "b" / "benchmark_test_results.json"
     _write_results(old, "2026-01-01T00:00:00Z", "earlier", [
         {
             "example": "gemm", "status": "succeeded", "best_speedup": 8.0, "baseline_time_ms": 16.0,
-            "optimizations": [{"status": "succeeded", "time_ms": 2.0, "speedup": 8.0}],
+            "optimizations": [_verified_optimization(8.0, 2.0)],
         },
     ])
     legacy = tmp_path / "artifacts" / "legacy" / "benchmark_test_results.json"
     _write_results(legacy, "2026-01-01T00:00:00Z", None, [
-        {"example": "gemm", "type": "cuda", "best_speedup": 1.5},
+        {"example": "gemm", "type": "cuda", "best_speedup": 1.5, "comparison_verified": True},
     ])
     failure_statuses = [
         "failed_verification", "failed_profiler", "failed_expectation_invalid",
@@ -56,7 +60,7 @@ def test_latest_qualified_measurement_is_selected_and_failures_stay_visible(tmp_
     _write_results(new, "2026-01-02T00:00:00Z", "later", [
         {
             "example": "gemm", "status": "succeeded", "baseline_time_ms": 10.0, "best_speedup": 2.0,
-            "optimizations": [{"status": "succeeded", "time_ms": 5.0, "speedup": 2.0}],
+            "optimizations": [_verified_optimization(2.0, 5.0)],
         },
         *[
             {"example": "gemm", "status": status, "baseline_time_ms": 10.0, "best_speedup": 99.0}
@@ -80,13 +84,13 @@ def test_latest_qualified_measurement_is_selected_and_failures_stay_visible(tmp_
     ranking, diagnostics = output.read_text(encoding="utf-8").split("Run Diagnostics")
     assert "99.00x" not in ranking
     assert "Top Performers" in ranking
-    assert "99.00x" in diagnostics
+    assert "99.00x" not in diagnostics
     assert "failed_profiler" in diagnostics
 
 
 def test_explicit_variants_must_back_the_reported_speedup(tmp_path: Path) -> None:
     result = tmp_path / "benchmark_test_results.json"
-    measured = {"status": "succeeded", "speedup": 2.0, "time_ms": 5.0}
+    measured = _verified_optimization(2.0, 5.0)
     _write_results(result, "2026-01-02T00:00:00Z", "measured", [
         {
             "example": name,
@@ -97,7 +101,10 @@ def test_explicit_variants_must_back_the_reported_speedup(tmp_path: Path) -> Non
             "optimizations": optimizations,
         }
         for name, speedup, optimizations in [
-            ("rejected_variant", 99.0, [{**measured, "status": "failed_verification", "speedup": 99.0}]),
+            ("rejected_variant", 99.0, [{
+                **measured, "status": "failed_verification", "speedup": 99.0, "comparison_verified": False,
+            }]),
+            ("unverified_pair", 2.0, [{**measured, "comparison_verified": False}]),
             ("baseline_only", 1.0, []),
             ("invalid_variant_time", 1.0, [{**measured, "time_ms": 0.0, "speedup": 1.0}]),
             ("unsupported_best", 99.0, [measured]),
@@ -109,23 +116,26 @@ def test_explicit_variants_must_back_the_reported_speedup(tmp_path: Path) -> Non
     data = load_benchmark_data(data_file=result)
     assert [row["name"] for row in data["benchmarks"]] == ["measured_equal"]
     assert data["summary"]["max_speedup"] == 1.0
-    assert len(data["diagnostics"]) == 5
+    assert len(data["diagnostics"]) == 6
     assert all(row["status"] == "unqualified" for row in data["diagnostics"])
     assert all(row["optimized_time_ms"] is None for row in data["diagnostics"])
-    assert {row["name"]: row["speedup"] for row in data["diagnostics"]}["rejected_variant"] == 99.0
+    diagnostic_speedups = {row["name"]: row["speedup"] for row in data["diagnostics"]}
+    assert diagnostic_speedups["rejected_variant"] is None
+    assert diagnostic_speedups["unverified_pair"] is None
 
     output = generate_report(result, tmp_path / "report.html", format="html")
     ranking, diagnostics = output.read_text(encoding="utf-8").split("Run Diagnostics")
     assert "measured_equal" in ranking
     assert "99.00x" not in ranking
-    assert "No successful optimization with measured timings and speedup" in diagnostics
+    assert "No verified optimization with measured timings and speedup" in diagnostics
     assert "Recorded best speedup disagrees with the best successful optimization" in diagnostics
 
 
 def test_normalized_rows_are_filtered_at_analysis_and_report_boundaries(tmp_path: Path) -> None:
     rows = [
-        {"name": "legacy", "chapter": "ch01", "speedup": 2.0},
+        {"name": "legacy", "chapter": "ch01", "speedup": 2.0, "comparison_verified": True},
         {"name": "reject", "chapter": "ch01", "status": "failed_profiler", "speedup": 99.0},
+        {"name": "unverified", "chapter": "ch01", "status": "succeeded", "speedup": 70.0},
         {"name": "baseline_only", "chapter": "ch01", "status": "succeeded", "speedup": 1.0, "optimizations": []},
     ]
     analyzer = PerformanceAnalyzer(lambda: {"benchmarks": rows})
@@ -133,12 +143,15 @@ def test_normalized_rows_are_filtered_at_analysis_and_report_boundaries(tmp_path
     entries = analyzer.get_categorized_leaderboards()["leaderboards"]["speed"]["entries"]
     assert [row["name"] for row in entries] == ["ch01:legacy"]
     assert [row["name"] for row in analyzer.get_pareto_frontier()["all_points"]] == ["ch01:legacy"]
-    report = BenchmarkReport([BenchmarkData(**row) for row in rows[:2]])
+    report = BenchmarkReport([BenchmarkData(**row) for row in rows[:3]])
     assert report.summary()["avg_speedup"] == 2.0
 
     output = generate_report({"benchmarks": rows}, tmp_path / "report.html", format="html")
     ranking, diagnostics = output.read_text(encoding="utf-8").split("Run Diagnostics")
+    assert "legacy" in ranking.split("Top Performers", 1)[1]
     assert "99.00x" not in ranking
+    assert "unverified" not in ranking
+    assert "unverified" in diagnostics
     assert "99.00x" in diagnostics
 
 
@@ -166,7 +179,7 @@ def test_discovery_counts_latest_target_outcome_and_exposes_later_failure(tmp_pa
     alternate = tmp_path / "artifacts/c/benchmark_test_results.json"
     qualified = {
         "status": "succeeded", "baseline_time_ms": 10.0, "best_speedup": 2.0,
-        "optimizations": [{"status": "succeeded", "time_ms": 5.0, "speedup": 2.0}],
+        "optimizations": [_verified_optimization(2.0, 5.0)],
     }
     failed = {"status": "failed_verification", "best_speedup": 99.0}
     _write_results(old, "2026-01-01T00:00:00Z", "earlier", [
@@ -198,7 +211,7 @@ def test_modern_rows_require_status_and_variants(tmp_path: Path) -> None:
     _write_results(path, "2026-01-01T00:00:00Z", "modern", [
         {"example": "missing_variants", "status": "succeeded", "best_speedup": 99.0},
         {"example": "missing_status", "best_speedup": 2.0, "baseline_time_ms": 10.0,
-         "optimizations": [{"status": "succeeded", "time_ms": 5.0, "speedup": 2.0}]},
+         "optimizations": [_verified_optimization(2.0, 5.0)]},
     ])
     data = load_benchmark_data(data_file=path)
 
@@ -213,7 +226,7 @@ def test_scanned_malformed_rows_keep_valid_siblings_and_report_errors(tmp_path: 
     path = tmp_path / "benchmark_test_results.json"
     _write_results(path, "2026-01-01T00:00:00Z", None, [
         None,
-        {"example": "legacy", "best_speedup": 2.0},
+        {"example": "legacy", "best_speedup": 2.0, "comparison_verified": True},
         {"example": "broken", "best_speedup": "unknown"},
     ])
     with pytest.raises(ValueError, match="Invalid benchmark"):
@@ -231,13 +244,20 @@ def test_scanned_malformed_rows_keep_valid_siblings_and_report_errors(tmp_path: 
 def test_legacy_normalized_export_keeps_internally_consistent_pairs(tmp_path: Path) -> None:
     data = {"benchmarks": [{
         "name": "old_export", "status": "succeeded", "speedup": 2.0, "baseline_time_ms": 10.0,
-        "optimized_time_ms": 5.0, "optimizations": [{"time_ms": 5.0, "speedup": 2.0}],
+        "optimized_time_ms": 5.0,
+        "optimizations": [{
+            "time_ms": 5.0,
+            "speedup": 2.0,
+            "input_verification": {"passed": True},
+            "verification": {"passed": True},
+        }],
     }]}
     path = tmp_path / "old-export.json"
     path.write_text(json.dumps(data), encoding="utf-8")
     output = generate_report(path, tmp_path / "report.html", format="html")
 
-    assert "old_export" in output.read_text(encoding="utf-8").split("Top Performers")[1]
+    ranking = output.read_text(encoding="utf-8").split("Run Diagnostics", 1)[0]
+    assert "old_export" in ranking.split("Top Performers", 1)[1]
     assert BenchmarkData(
         name="incomplete", run_id="modern", speedup=2.0, baseline_time_ms=10.0
     ).qualified is False
@@ -254,7 +274,7 @@ def test_cli_triage_counts_failed_results_without_admitting_them(tmp_path: Path,
     if has_success:
         rows.append({
             "example": "qualified", "status": "succeeded", "baseline_time_ms": 10.0, "best_speedup": 2.0,
-            "optimizations": [{"status": "succeeded", "time_ms": 5.0, "speedup": 2.0}],
+            "optimizations": [_verified_optimization(2.0, 5.0)],
         })
     _write_results(path, "2026-01-01T00:00:00Z", "triage", rows)
 
@@ -275,7 +295,7 @@ def test_cli_triage_surfaces_discovered_ingest_errors_without_discarding_good_ro
 
     path = tmp_path / "benchmark_test_results.json"
     _write_results(path, "2026-01-01T00:00:00Z", None, [
-        {"example": "legacy", "best_speedup": 2.0},
+        {"example": "legacy", "best_speedup": 2.0, "comparison_verified": True},
         {"example": "broken", "best_speedup": "unknown"},
     ])
     monkeypatch.setattr(

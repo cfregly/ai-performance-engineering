@@ -22,6 +22,7 @@ from core.analysis.performance_analyzer import (
     measured_optimizations,
     read_benchmark_json,
 )
+from core.benchmark.expectations import has_verified_comparison
 
 # Try to import PDF libraries
 try:
@@ -90,6 +91,7 @@ class BenchmarkData:
     chapter_alignment: str = ""
     chapter_native_exemplar: Optional[bool] = None
     optimizations: Optional[List[dict]] = None
+    comparison_verified: bool = False
 
     @property
     def qualified(self) -> bool:
@@ -98,6 +100,7 @@ class BenchmarkData:
             "status": self.status,
             "speedup": self.speedup,
             "baseline_time_ms": self.baseline_time_ms,
+            "comparison_verified": self.comparison_verified,
         }
         if self.run_id:
             row["run_id"] = self.run_id
@@ -284,6 +287,7 @@ class ReportGenerator:
                 chapter_alignment=item.get("chapter_alignment", ""),
                 chapter_native_exemplar=item.get("chapter_native_exemplar"),
                 optimizations=item.get("optimizations"),
+                comparison_verified=has_verified_comparison(item),
             ))
 
         return benchmarks
