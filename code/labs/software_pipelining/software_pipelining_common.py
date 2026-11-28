@@ -8,6 +8,7 @@ from typing import Any, Optional
 
 import torch
 
+from core.benchmark.verification import resolve_verification_input_seed
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.benchmark.utils import scalar_tensor_to_float
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig
@@ -89,7 +90,6 @@ class TilePipelineBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._rhs: Optional[torch.Tensor] = None
         self._output: Optional[torch.Tensor] = None
         self._reference: Optional[torch.Tensor] = None
-        self._verify_output_buffer: Optional[torch.Tensor] = None
         self._config = BenchmarkConfig(
             iterations=20,
             warmup=5,
@@ -145,8 +145,8 @@ class TilePipelineBenchmark(VerificationPayloadMixin, BaseBenchmark):
         if self._runner is None:
             raise RuntimeError(f"SKIPPED: extension missing entrypoint {self._op_name}")
 
-        generator = torch.Generator(device=self.device.type)
-        generator.manual_seed(4242)
+        generator = torch.Generator(device=self.device)
+        generator.manual_seed(resolve_verification_input_seed(4242))
         self._lhs = torch.randn(
             self._workload.length,
             generator=generator,
@@ -164,11 +164,6 @@ class TilePipelineBenchmark(VerificationPayloadMixin, BaseBenchmark):
             self._rhs,
             self._workload.repeat_fmas,
         ).detach()
-        self._verify_output_buffer = torch.empty(
-            min(4096, self._workload.length),
-            device=self.device,
-            dtype=torch.float32,
-        )
         torch.cuda.synchronize(self.device)
 
     def benchmark_fn(self) -> None:
@@ -178,13 +173,11 @@ class TilePipelineBenchmark(VerificationPayloadMixin, BaseBenchmark):
             self._output = self._runner(self._lhs, self._rhs, self._workload.repeat_fmas)
 
     def capture_verification_payload(self) -> None:
-        if self._lhs is None or self._rhs is None or self._output is None or self._verify_output_buffer is None:
+        if self._lhs is None or self._rhs is None or self._output is None:
             raise RuntimeError("benchmark_fn() must run before capture_verification_payload()")
-        output_slice = self._output[: self._verify_output_buffer.shape[0]]
-        self._verify_output_buffer.copy_(output_slice)
         self._set_verification_payload(
             inputs={"lhs": self._lhs, "rhs": self._rhs},
-            output=self._verify_output_buffer,
+            output=self._output,
             batch_size=1,
             precision_flags={"fp16": False, "bf16": False, "fp8": False, "tf32": False},
             output_tolerance=(1e-4, 2e-4),
@@ -205,7 +198,6 @@ class TilePipelineBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._rhs = None
         self._output = None
         self._reference = None
-        self._verify_output_buffer = None
         super().teardown()
 
     def get_config(self) -> BenchmarkConfig:

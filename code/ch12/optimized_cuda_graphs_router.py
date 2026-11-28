@@ -26,7 +26,10 @@ class CUDAGraphRouterBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.N = 1 << 10  # Smaller buffers to match baseline
         self.iterations = 32000
         self._extension = None
-        self._workload = WorkloadMetadata(tokens_per_iteration=float(self.N * self.iterations))
+        self._workload = WorkloadMetadata(
+            requests_per_iteration=1.0,
+            tokens_per_iteration=float(self.N * self.iterations),
+        )
         self._verify_input: Optional[torch.Tensor] = None
         self._verify_output_buffer: Optional[torch.Tensor] = None
 
@@ -34,16 +37,11 @@ class CUDAGraphRouterBenchmark(VerificationPayloadMixin, BaseBenchmark):
         if not torch.cuda.is_available():
             raise RuntimeError("SKIPPED: CUDA required for graph capture")
         self._extension = load_cuda_graphs_extension()
-        self.data = torch.linspace(0.0, 1.0, self.N, dtype=torch.float32, device=self.device)
-        self._verify_input = self.data.detach().clone()
+        self._verify_input = torch.rand(self.N, dtype=torch.float32, device=self.device)
+        self.data = torch.empty_like(self._verify_input)
         self._verify_output_buffer = torch.empty_like(self.data)
-        # Capture and instantiate the graph on the buffer the timed loop replays. The
-        # extension caches the graph by data pointer, so this buffer must not be replaced.
-        # The extension launches on its own non-blocking stream, which does not wait for
-        # PyTorch's stream, so synchronize before the replay and after the restore.
-        torch.cuda.synchronize(self.device)
-        self._extension.graph_replay(self.data, self.iterations)
-        self.data.copy_(self._verify_input)
+        # Capture with the same input and output buffers used for each replay.
+        self._extension.graph_replay(self._verify_input, self.data, self.iterations)
         torch.cuda.synchronize(self.device)
 
     def benchmark_fn(self) -> None:
@@ -53,7 +51,7 @@ class CUDAGraphRouterBenchmark(VerificationPayloadMixin, BaseBenchmark):
         with torch.inference_mode(), self._nvtx_range("cuda_graphs_router"):
             # Flip route between iterations to emulate a conditional branch.
             self.route_flag ^= 1
-            self._extension.graph_replay(self.data, self.iterations)
+            self._extension.graph_replay(self._verify_input, self.data, self.iterations)
         if self.data is None:
             raise RuntimeError("benchmark_fn() must produce output for verification")
 
@@ -75,7 +73,7 @@ class CUDAGraphRouterBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 "fp8": False,
                 "tf32": torch.backends.cuda.matmul.allow_tf32 if torch.cuda.is_available() else False,
             },
-            output_tolerance=(0.1, 1.0),
+            output_tolerance=(0.0, 0.0),
         )
 
     def teardown(self) -> None:

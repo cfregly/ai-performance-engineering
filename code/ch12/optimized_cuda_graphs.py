@@ -37,22 +37,17 @@ class OptimizedCudaGraphsBenchmark(VerificationPayloadMixin, BaseBenchmark):
 
         self._extension = load_cuda_graphs_extension()
         
-        self.data = torch.linspace(0.0, 1.0, self.N, dtype=torch.float32, device=self.device)
-        self._verify_input = self.data.detach().clone()
+        self._verify_input = torch.rand(self.N, dtype=torch.float32, device=self.device)
+        self.data = torch.empty_like(self._verify_input)
         self._verify_output_buffer = torch.empty_like(self.data)
-        # Capture and instantiate the graph on the buffer the timed loop replays. The
-        # extension caches the graph by data pointer, so this buffer must not be replaced.
-        # The extension launches on its own non-blocking stream, which does not wait for
-        # PyTorch's stream, so synchronize before the replay and after the restore.
-        torch.cuda.synchronize(self.device)
-        self._extension.graph_replay(self.data, self.iterations)
-        self.data.copy_(self._verify_input)
+        # Capture with the same input and output buffers used for each replay.
+        self._extension.graph_replay(self._verify_input, self.data, self.iterations)
         torch.cuda.synchronize(self.device)
     
     def benchmark_fn(self) -> None:
         """Benchmark: CUDA graph replay."""
         with torch.inference_mode(), self._nvtx_range("cuda_graphs"):
-            self._extension.graph_replay(self.data, self.iterations)
+            self._extension.graph_replay(self._verify_input, self.data, self.iterations)
         if self.data is None or self._verify_input is None:
             raise RuntimeError("Data or verification input not initialized")
 
@@ -71,7 +66,7 @@ class OptimizedCudaGraphsBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 "fp8": False,
                 "tf32": torch.backends.cuda.matmul.allow_tf32,
             },
-            output_tolerance=(0.1, 1.0),
+            output_tolerance=(0.0, 0.0),
         )
     
     def teardown(self) -> None:

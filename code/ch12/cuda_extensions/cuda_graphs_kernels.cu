@@ -1,6 +1,8 @@
 // cuda_graphs_kernels.cu - CUDA kernels for CUDA graphs benchmarks
 // Can be loaded as PyTorch CUDA extension
 
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
 #include <torch/extension.h>
 #include <cuda_runtime.h>
 #include <cmath>
@@ -13,6 +15,7 @@ struct GraphCache {
     int64_t num_elements = -1;
     int iterations = -1;
     float* data_ptr = nullptr;
+    const float* input_ptr = nullptr;
 
     void reset() {
         if (exec != nullptr) {
@@ -27,6 +30,7 @@ struct GraphCache {
         num_elements = -1;
         iterations = -1;
         data_ptr = nullptr;
+        input_ptr = nullptr;
     }
 };
 
@@ -40,9 +44,9 @@ static GraphCache g_graph_cache;
                     cudaGetErrorString(_status));                              \
     } while (0)
 
-__global__ void kernel_a_kernel(float* data, int n) {
+__global__ void kernel_a_kernel(const float* input, float* data, int n) {
   int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx < n) data[idx] = data[idx] * 1.1f + 0.1f;
+  if (idx < n) data[idx] = input[idx] * 1.1f + 0.1f;
 }
 
 __global__ void kernel_b_kernel(float* data, int n) {
@@ -55,26 +59,29 @@ __global__ void kernel_c_kernel(float* data, int n) {
   if (idx < n) data[idx] = sinf(data[idx] * 0.1f);
 }
 
-void separate_kernel_launches(torch::Tensor data, int iterations) {
-    TORCH_CHECK(data.is_cuda(), "data must be CUDA tensor");
-    TORCH_CHECK(data.dtype() == torch::kFloat32, "data must be float32");
-    
-    // Ensure we're on the correct device
-    int device_id = data.device().index();
-    CHECK_CUDA(cudaSetDevice(device_id));
+static void validate_buffers(const torch::Tensor& input, const torch::Tensor& data) {
+    TORCH_CHECK(input.is_cuda() && data.device() == input.device(), "buffers must use the same CUDA device");
+    TORCH_CHECK(input.dtype() == torch::kFloat32 && data.dtype() == input.dtype(), "buffers must be float32");
+    TORCH_CHECK(input.dim() == 1 && data.sizes() == input.sizes(), "buffers must have matching vector shapes");
+    TORCH_CHECK(input.is_contiguous() && data.is_contiguous(), "buffers must be contiguous");
+    TORCH_CHECK(input.data_ptr() != data.data_ptr(), "input and output buffers must be distinct");
+}
+
+void separate_kernel_launches(torch::Tensor input, torch::Tensor data, int iterations) {
+    validate_buffers(input, data);
+    const c10::cuda::CUDAGuard guard(data.device());
     
     int n = data.size(0);
     int threads_per_block = 256;
     int num_blocks = (n + threads_per_block - 1) / threads_per_block;
     
-    // Use default stream (nullptr) - this is the legacy default stream
-    // PyTorch operations on default stream will be properly synchronized
-    cudaStream_t stream = nullptr;
+    const auto stream = at::cuda::getCurrentCUDAStream(data.get_device());
     
     {
         PROFILE_KERNEL_LAUNCH("separate_kernel_launches");
         for (int i = 0; i < iterations; ++i) {
-            kernel_a_kernel<<<num_blocks, threads_per_block, 0, stream>>>(data.data_ptr<float>(), n);
+            kernel_a_kernel<<<num_blocks, threads_per_block, 0, stream>>>(
+                input.data_ptr<float>(), data.data_ptr<float>(), n);
             kernel_b_kernel<<<num_blocks, threads_per_block, 0, stream>>>(data.data_ptr<float>(), n);
             kernel_c_kernel<<<num_blocks, threads_per_block, 0, stream>>>(data.data_ptr<float>(), n);
         }
@@ -83,24 +90,24 @@ void separate_kernel_launches(torch::Tensor data, int iterations) {
     // Note: No explicit synchronization here - PyTorch benchmark harness handles synchronization
 }
 
-void graph_replay(torch::Tensor data, int iterations) {
-    TORCH_CHECK(data.is_cuda(), "data must be CUDA tensor");
-    TORCH_CHECK(data.dtype() == torch::kFloat32, "data must be float32");
-    
-    // Ensure we're on the correct device
-    int device_id = data.device().index();
-    CHECK_CUDA(cudaSetDevice(device_id));
+void graph_replay(torch::Tensor input, torch::Tensor data, int iterations) {
+    validate_buffers(input, data);
+    const c10::cuda::CUDAGuard guard(data.device());
+    const int device_id = data.get_device();
+    const auto current_stream = at::cuda::getCurrentCUDAStream(device_id);
     
     int n = data.size(0);
     int threads_per_block = 256;
     int num_blocks = (n + threads_per_block - 1) / threads_per_block;
     float* const data_ptr = data.data_ptr<float>();
+    const float* const input_ptr = input.data_ptr<float>();
 
     bool needs_capture = (g_graph_cache.exec == nullptr) ||
                          (g_graph_cache.device != device_id) ||
                          (g_graph_cache.num_elements != n) ||
                          (g_graph_cache.iterations != iterations) ||
-                         (g_graph_cache.data_ptr != data_ptr);
+                         (g_graph_cache.data_ptr != data_ptr) ||
+                         (g_graph_cache.input_ptr != input_ptr);
 
     if (needs_capture) {
         // Reset any previous cached graph/stream
@@ -112,7 +119,7 @@ void graph_replay(torch::Tensor data, int iterations) {
         try {
             CHECK_CUDA(cudaStreamBeginCapture(g_graph_cache.stream, cudaStreamCaptureModeGlobal));
             for (int i = 0; i < iterations; ++i) {
-                kernel_a_kernel<<<num_blocks, threads_per_block, 0, g_graph_cache.stream>>>(data_ptr, n);
+                kernel_a_kernel<<<num_blocks, threads_per_block, 0, g_graph_cache.stream>>>(input_ptr, data_ptr, n);
                 kernel_b_kernel<<<num_blocks, threads_per_block, 0, g_graph_cache.stream>>>(data_ptr, n);
                 kernel_c_kernel<<<num_blocks, threads_per_block, 0, g_graph_cache.stream>>>(data_ptr, n);
             }
@@ -127,11 +134,13 @@ void graph_replay(torch::Tensor data, int iterations) {
             CHECK_CUDA(cudaGraphInstantiate(&g_graph_cache.exec, graph, nullptr, nullptr, 0));
 #endif
             CHECK_CUDA(cudaGraphUpload(g_graph_cache.exec, g_graph_cache.stream));
+            CHECK_CUDA(cudaStreamSynchronize(g_graph_cache.stream));
             CHECK_CUDA(cudaGraphDestroy(graph));
             g_graph_cache.device = device_id;
             g_graph_cache.num_elements = n;
             g_graph_cache.iterations = iterations;
             g_graph_cache.data_ptr = data_ptr;
+            g_graph_cache.input_ptr = input_ptr;
         } catch (...) {
             if (graph != nullptr) {
                 cudaGraphDestroy(graph);
@@ -147,9 +156,8 @@ void graph_replay(torch::Tensor data, int iterations) {
 
     {
         PROFILE_KERNEL_LAUNCH("graph_replay");
-        CHECK_CUDA(cudaGraphLaunch(g_graph_cache.exec, g_graph_cache.stream));
+        CHECK_CUDA(cudaGraphLaunch(g_graph_cache.exec, current_stream));
     }
-    CHECK_CUDA(cudaStreamSynchronize(g_graph_cache.stream));
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {

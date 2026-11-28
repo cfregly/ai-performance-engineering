@@ -18,20 +18,19 @@ from core.harness.benchmark_harness import (  # noqa: E402
 )
 
 
-def many_small_ops_regular(x: torch.Tensor, iterations: int = 100) -> torch.Tensor:
-    """Run many small operations WITHOUT CUDA graphs (many kernel launches).
-    
-    Each operation launches a separate kernel:
-    - x + 1.0 → kernel launch 1
-    - x * 0.99 → kernel launch 2
-    - torch.relu(x) → kernel launch 3
-    
-    Total: 3 * iterations kernel launches = high overhead!
-    """
+def many_small_ops_regular(
+    x: torch.Tensor, iterations: int = 100, *, out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Apply a bounded reflection with three launches per step."""
+    if iterations <= 0:
+        return x
+    if out is None:
+        out = torch.empty_like(x)
     for _ in range(iterations):
-        x = x + 1.0
-        x = x * 0.99
-        x = torch.relu(x)
+        torch.add(x, -1.0, out=out)
+        out.mul_(-1.0)
+        out.clamp_min_(0.0)
+        x = out
     return x
 
 
@@ -41,6 +40,7 @@ class BaselineKernelLaunchesBenchmark(VerificationPayloadMixin, BaseBenchmark):
     def __init__(self):
         super().__init__()
         self.x = None
+        self._work = None
         self.output = None
         self.size = (1024, 1024)
         self.iterations = 1000
@@ -58,13 +58,14 @@ class BaselineKernelLaunchesBenchmark(VerificationPayloadMixin, BaseBenchmark):
         # Use bfloat16 for GPU performance
         dtype = torch.bfloat16 if self.device.type == "cuda" and torch.cuda.is_bf16_supported() else torch.float32
         self.x = torch.randn(*self.size, device=self.device, dtype=dtype)
+        self._work = torch.empty_like(self.x)
         self._verify_input = self.x.detach()
         self._verify_output_buffer = torch.empty_like(self.x)
     
     def benchmark_fn(self) -> None:
         """Function to benchmark."""
         with torch.inference_mode(), self._nvtx_range("kernel_launches"):
-            self.output = many_small_ops_regular(self.x, self.iterations)
+            self.output = many_small_ops_regular(self.x, self.iterations, out=self._work)
         if self._verify_input is None:
             raise RuntimeError("Verification input not initialized")
         dtype = self._verify_input.dtype
@@ -93,6 +94,7 @@ class BaselineKernelLaunchesBenchmark(VerificationPayloadMixin, BaseBenchmark):
     def teardown(self) -> None:
         """Cleanup."""
         self.x = None
+        self._work = None
         self.output = None
         self._verify_input = None
         self._verify_output_buffer = None

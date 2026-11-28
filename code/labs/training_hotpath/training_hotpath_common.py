@@ -10,6 +10,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from core.benchmark.verification import resolve_verification_input_seed
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig, WorkloadMetadata
 from labs.training_hotpath.training_hotpath_extension import load_training_hotpath_extension
@@ -427,7 +428,7 @@ def build_padding_inputs(
     device: torch.device,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]:
     cpu_generator = torch.Generator()
-    cpu_generator.manual_seed(4242)
+    cpu_generator.manual_seed(resolve_verification_input_seed(4242))
     seq_lens_cpu = torch.randint(
         workload.min_num_tokens,
         workload.max_num_tokens + 1,
@@ -716,8 +717,7 @@ class PaddingAwareTransformerBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._refresh_workload_metadata()
 
     def _refresh_workload_metadata(self) -> None:
-        total = self.workload.batch_size * self.workload.max_num_tokens * self.workload.hidden_size
-        self._workload = WorkloadMetadata(requests_per_iteration=1.0, tokens_per_iteration=float(total))
+        self._workload = WorkloadMetadata(requests_per_iteration=float(self.workload.batch_size))
 
     def setup(self) -> None:
         if not torch.cuda.is_available():
@@ -740,6 +740,10 @@ class PaddingAwareTransformerBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._payload_parameter_count = sum(parameter.numel() for parameter in self.model.parameters())
         self.output = None
         total_tokens = self.workload.batch_size * self.workload.max_num_tokens
+        self._workload = WorkloadMetadata(
+            requests_per_iteration=float(self.workload.batch_size),
+            tokens_per_iteration=float(active_tokens),
+        )
         active_fraction = active_tokens / float(total_tokens)
         self._custom_metrics = {
             "padding_aware.enabled": 1.0 if self.optimized else 0.0,
@@ -772,10 +776,10 @@ class PaddingAwareTransformerBenchmark(VerificationPayloadMixin, BaseBenchmark):
             )
 
     def capture_verification_payload(self) -> None:
-        if self.output is None or self.inputs is None or self.seq_lens is None:
+        if self.output is None or self.inputs is None or self._active_mask is None:
             raise RuntimeError("benchmark_fn() must run before capture_verification_payload()")
         self._set_verification_payload(
-            inputs={"inputs": self.inputs, "seq_lens": self.seq_lens},
+            inputs={"inputs": self.inputs, "active_mask": self._active_mask},
             output=self.output,
             batch_size=self.workload.batch_size,
             parameter_count=self._payload_parameter_count,

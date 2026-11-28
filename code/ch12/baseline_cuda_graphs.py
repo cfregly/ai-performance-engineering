@@ -36,17 +36,16 @@ class BaselineCudaGraphsBenchmark(VerificationPayloadMixin, BaseBenchmark):
         """Setup: Initialize tensors and load CUDA extension."""
         self._extension = load_cuda_graphs_extension()
         
-        self.data = torch.linspace(0.0, 1.0, self.N, dtype=torch.float32, device=self.device)
+        self._verify_input = torch.rand(self.N, dtype=torch.float32, device=self.device)
+        self.data = torch.empty_like(self._verify_input)
         # Warm up kernel launches so compilation/init costs are excluded.
-        self._extension.separate_kernel_launches(self.data, 1)
-        self.data = torch.linspace(0.0, 1.0, self.N, dtype=torch.float32, device=self.device)
-        self._verify_input = self.data.detach().clone()
+        self._extension.separate_kernel_launches(self._verify_input, self.data, 1)
         self._verify_output_buffer = torch.empty_like(self.data)
     
     def benchmark_fn(self) -> None:
         """Benchmark: Separate kernel launches."""
         with torch.inference_mode(), self._nvtx_range("cuda_graphs"):
-            self._extension.separate_kernel_launches(self.data, self.iterations)
+            self._extension.separate_kernel_launches(self._verify_input, self.data, self.iterations)
         if self.data is None or self._verify_input is None:
             raise RuntimeError("Data or verification input not initialized")
 
@@ -65,7 +64,7 @@ class BaselineCudaGraphsBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 "fp8": False,
                 "tf32": torch.backends.cuda.matmul.allow_tf32,
             },
-            output_tolerance=(0.1, 1.0),
+            output_tolerance=(0.0, 0.0),
         )
     
     def teardown(self) -> None:

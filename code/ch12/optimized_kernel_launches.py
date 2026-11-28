@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import torch
 
+from ch12.baseline_kernel_launches import many_small_ops_regular
+
 from typing import Optional
 
 from core.benchmark.verification_mixin import VerificationPayloadMixin
@@ -41,26 +43,13 @@ class OptimizedKernelLaunchesBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.x_input = torch.randn(*self.size, device=self.device, dtype=dtype)
         self.work_a = torch.empty_like(self.x_input)
         
-        for _ in range(10):
-            x_warmup = self.x_input
-            for _ in range(self.iterations):
-                x_warmup = x_warmup + 1.0
-                x_warmup = x_warmup * 0.99
-                x_warmup = torch.relu(x_warmup)
+        many_small_ops_regular(self.x_input, self.iterations, out=self.work_a)
         
         self.graph = torch.cuda.CUDAGraph()
         with torch.inference_mode(), torch.cuda.graph(self.graph):
-            if self.work_a is None or self.x_input is None:
-                raise RuntimeError("CUDA graph buffers missing")
-            torch.add(self.x_input, 1.0, out=self.work_a)
-            torch.mul(self.work_a, 0.99, out=self.work_a)
-            torch.clamp_min(self.work_a, 0.0, out=self.work_a)
-            for _ in range(self.iterations - 1):
-                torch.add(self.work_a, 1.0, out=self.work_a)
-                torch.mul(self.work_a, 0.99, out=self.work_a)
-                torch.clamp_min(self.work_a, 0.0, out=self.work_a)
+            many_small_ops_regular(self.x_input, self.iterations, out=self.work_a)
         self.graph_output = self.work_a
-        self._verify_input = self.x_input.detach().clone()
+        self._verify_input = self.x_input.detach()
         self._verify_output_buffer = torch.empty_like(self.graph_output)
     
     def benchmark_fn(self) -> None:

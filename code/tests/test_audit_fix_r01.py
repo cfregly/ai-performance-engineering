@@ -214,11 +214,9 @@ def test_cuda_graphs_setup_captures_on_the_buffer_the_timed_loop_replays(relativ
 
     assert compact.count("self.data=") == 1
     order = [
-        "self.data=torch.linspace(",
-        "self._verify_input=self.data.detach().clone()",
-        "torch.cuda.synchronize(self.device)",
-        "self._extension.graph_replay(self.data,self.iterations)",
-        "self.data.copy_(self._verify_input)",
+        "self._verify_input=torch.rand(",
+        "self.data=torch.empty_like(self._verify_input)",
+        "self._extension.graph_replay(self._verify_input,self.data,self.iterations)",
         "torch.cuda.synchronize(self.device)",
     ]
     position = -1
@@ -235,9 +233,9 @@ class _RecordingGraphExtension:
     def __init__(self, events: list) -> None:
         self.events = events
 
-    def graph_replay(self, data, iterations: int) -> None:
-        self.events.append(("graph_replay", data.data_ptr(), iterations))
-        data.add_(1.0)
+    def graph_replay(self, source, data, iterations: int) -> None:
+        self.events.append(("graph_replay", source.data_ptr(), data.data_ptr(), iterations))
+        data.copy_(source).add_(1.0)
 
 
 def test_optimized_cuda_graphs_setup_replay_uses_the_timed_buffer(monkeypatch) -> None:
@@ -252,13 +250,15 @@ def test_optimized_cuda_graphs_setup_replay_uses_the_timed_buffer(monkeypatch) -
     bench.device = torch.device("cpu")
     bench.setup()
     try:
-        assert [event[0] for event in events] == ["synchronize", "graph_replay", "synchronize"]
-        setup_pointer = events[1][1]
-        assert setup_pointer == bench.data.data_ptr()
-        # The setup replay changed the buffer. setup() must restore the input.
-        torch.testing.assert_close(bench.data, bench._verify_input, rtol=0.0, atol=0.0)
+        assert [event[0] for event in events] == ["graph_replay", "synchronize"]
+        source_pointer, output_pointer = events[0][1:3]
+        assert source_pointer == bench._verify_input.data_ptr()
+        assert output_pointer == bench.data.data_ptr()
+        assert source_pointer != output_pointer
 
+        bench._verify_input.add_(0.5)
         bench.benchmark_fn()
-        assert events[-1] == ("graph_replay", setup_pointer, bench.iterations)
+        assert events[-1] == ("graph_replay", source_pointer, output_pointer, bench.iterations)
+        torch.testing.assert_close(bench.data, bench._verify_input + 1.0, rtol=0.0, atol=0.0)
     finally:
         bench.teardown()

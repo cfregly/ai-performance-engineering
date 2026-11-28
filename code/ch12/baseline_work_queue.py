@@ -39,14 +39,13 @@ class BaselineWorkQueueBenchmark(VerificationPayloadMixin, BaseBenchmark):
         # Load CUDA extension (will compile on first call)
         self._extension = load_work_queue_extension()
         
-        self.input_data = torch.linspace(0.0, 1.0, self.N, dtype=torch.float32, device=self.device)
+        self.input_data = torch.rand(self.N, dtype=torch.float32, device=self.device)
         self.output_data = torch.empty(self.N, dtype=torch.float32, device=self.device)
         torch.cuda.synchronize(self.device)
         self._extension.static_work_distribution(self.input_data, self.output_data, 1)
         torch.cuda.synchronize()
-        self.input_data = torch.linspace(0.0, 1.0, self.N, dtype=torch.float32, device=self.device)
         self.output_data = torch.empty(self.N, dtype=torch.float32, device=self.device)
-        self._verify_input = self.input_data.detach().clone()
+        self._verify_input = self.input_data.detach()
         self._verify_output_buffer = torch.empty_like(self.output_data)
         torch.cuda.synchronize()
     

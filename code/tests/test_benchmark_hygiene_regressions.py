@@ -22546,7 +22546,7 @@ def test_ch13_static_and_training_helpers_use_inference_mode() -> None:
         assert "torch.no_grad()" not in source
 
 
-def test_software_pipelining_samples_verification_output() -> None:
+def test_software_pipelining_captures_complete_verification_output() -> None:
     source = (
         REPO_ROOT / "labs" / "software_pipelining" / "software_pipelining_common.py"
     ).read_text(encoding="utf-8")
@@ -22558,20 +22558,10 @@ def test_software_pipelining_samples_verification_output() -> None:
         "def validate_result",
         maxsplit=1,
     )[0]
-    teardown_section = source.split("def teardown", maxsplit=1)[1].split(
-        "def get_config",
-        maxsplit=1,
-    )[0]
-
-    assert "self._verify_output_buffer: Optional[torch.Tensor] = None" in source
     assert "self._reference = reference_tile_pipeline(" in setup_section
     assert ").detach().clone()" not in setup_section
-    assert "self._verify_output_buffer = torch.empty(" in setup_section
-    assert "min(4096, self._workload.length)" in setup_section
-    assert "self._verify_output_buffer.copy_(output_slice)" in capture_section
-    assert "output=self._verify_output_buffer" in capture_section
+    assert "output=self._output," in capture_section
     assert "output=self._output.detach().clone()" not in capture_section
-    assert "self._verify_output_buffer = None" in teardown_section
 
 
 def test_ch13_optimized_fp8_perchannel_reuses_input_scale_buffer() -> None:

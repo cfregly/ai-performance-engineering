@@ -82,7 +82,8 @@ class ThresholdBenchmarkBase(VerificationPayloadMixin, BaseBenchmark):
         raise NotImplementedError
 
     def _generate_inputs(self) -> torch.Tensor:
-        return torch.randn(self.rows, device=self.device, dtype=torch.float32) * 0.25
+        # Exercise both active branches as well as the inactive branch.
+        return torch.randn(self.rows, device=self.device, dtype=torch.float32) * self.threshold
 
     def _validate_correctness(self) -> None:
         assert self.inputs is not None
