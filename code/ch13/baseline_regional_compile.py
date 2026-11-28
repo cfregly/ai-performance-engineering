@@ -166,6 +166,7 @@ class BaselineFullGraphCompileBenchmark(VerificationPayloadMixin, BaseBenchmark)
         return seq
 
     def prepare_timed_iteration(self) -> None:
+        self.output = None
         if self._verify_all_shapes or self._measured_capture_started:
             return
         self._verify_outputs.clear()
@@ -179,8 +180,7 @@ class BaselineFullGraphCompileBenchmark(VerificationPayloadMixin, BaseBenchmark)
         if self._step <= 0 or self.output is None:
             raise RuntimeError("timed iteration must produce an output")
         seq_len = self.sequence_schedule[(self._step - 1) % len(self.sequence_schedule)]
-        if seq_len not in self._verify_outputs:
-            self._verify_outputs[seq_len] = self.output
+        self._verify_outputs[seq_len] = self.output
         self._measured_sequence_lengths.append(seq_len)
         self._verify_sequence_lengths = [
             scheduled

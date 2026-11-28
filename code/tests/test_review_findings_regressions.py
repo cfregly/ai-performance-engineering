@@ -448,14 +448,26 @@ def test_ch14_cutlass_pair_is_renamed_to_explicit_cublas_vs_cutlass() -> None:
     assert "cublas_vs_cutlass" in INFORMATIONAL_BENCHMARKS["ch14"]
 
 
-def test_ch14_model_compile_pair_uses_reduced_precision_name_not_bf16_alias() -> None:
+def test_ch14_model_compile_pair_names_reduced_precision_and_requires_matching_dtype() -> None:
+    from ch14.baseline_model_compile_reduced_precision import (
+        BaselineModelCompileReducedPrecisionBenchmark,
+    )
+    from ch14.optimized_model_compile_reduced_precision import (
+        OptimizedModelCompileReducedPrecisionBenchmark,
+    )
+    from core.benchmark.verification import get_signature_equivalence_spec
+
     baseline_source = _read("ch14/baseline_model_compile_reduced_precision.py")
     optimized_source = _read("ch14/optimized_model_compile_reduced_precision.py")
 
-    assert "BaselineModelCompileReducedPrecisionBenchmark" in baseline_source
-    assert "OptimizedModelCompileReducedPrecisionBenchmark" in optimized_source
-    assert 'signature_equivalence_group = "ch14_model_compile_reduced_precision"' in baseline_source
+    assert "model_compile_reduced_precision_baseline" in baseline_source
     assert "model_compile_reduced_precision_optimized" in optimized_source
+    benchmarks = (
+        BaselineModelCompileReducedPrecisionBenchmark,
+        OptimizedModelCompileReducedPrecisionBenchmark,
+    )
+    for benchmark in benchmarks:
+        assert get_signature_equivalence_spec(benchmark) is None
 
 
 @pytest.mark.skipif(

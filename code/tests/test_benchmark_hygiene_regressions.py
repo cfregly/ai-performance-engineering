@@ -21841,7 +21841,10 @@ def test_dynamic_router_verification_payloads_reuse_summary_buffers() -> None:
         assert "numeric_metric_values(" in capture_section
         assert "numeric_metric_values(self._summary, self._metric_values)" in capture_section or "numeric_metric_values(metrics_dict, self._metric_values)" in capture_section
         assert "self.output = metric_row_buffer(self, metric_values)" in capture_section
-        assert "scalar_int_buffer(" in capture_section
+        if "topology_probe.py" in relative_path:
+            assert '"num_gpus": scalar_int_buffer(' in capture_section
+        else:
+            assert 'inputs={"prompt_token_ids": self._prompt_token_ids}' in capture_section
         assert "torch.tensor(metric_values" not in capture_section
         assert "torch.tensor([" not in capture_section
         assert "self._metric_output_buffer = None" in source
@@ -22258,7 +22261,6 @@ def test_ch13_regional_compile_moves_verification_materialization_out_of_hot_loo
             assert "self.compiled_model(x).detach()" not in benchmark_section
         else:
             assert "self.model(x).detach()" not in benchmark_section
-        assert "self._verify_output = self.output" in benchmark_section
         assert "self._verify_output_buffer: Optional[torch.Tensor] = None" in source
         assert "self._verify_output_buffer = torch.empty(" in source
         assert "min(128, max(self.sequence_schedule))" not in source

@@ -69,7 +69,7 @@ def test_pool_projection_fuses_bias_and_reuses_full_output_storage(with_bias):
         assert next_actual.data_ptr() == pointer
 
 
-def test_regional_pair_verifies_latest_bucket_and_every_output_token():
+def test_regional_pair_verifies_latest_measured_output_for_each_bucket():
     from ch13.baseline_regional_compile import (
         BaselineFullGraphCompileBenchmark,
         TinyTransformerBlock as FullBlock,
@@ -91,26 +91,35 @@ def test_regional_pair_verifies_latest_bucket_and_every_output_token():
     baseline.compiled_model = baseline.model
     optimized.model = RegionalBlock(hidden=16, num_heads=4, mlp_hidden=32).eval()
     optimized.model.load_state_dict(baseline.model.state_dict())
-    inputs = {seq: torch.randn(2, seq, 16) for seq in (4, 129)}
+    schedule = [4, 129]
+    inputs = {seq: torch.randn(2, seq, 16) for seq in schedule}
     for benchmark in (baseline, optimized):
         benchmark.device = torch.device("cpu")
         benchmark.batch_size = 2
-        benchmark.sequence_schedule = [4, 129]
+        benchmark.sequence_schedule = schedule
         benchmark.inputs = {seq: x.clone() for seq, x in inputs.items()}
-        benchmark._verify_output_buffer = torch.empty(2, 129, 16)
+        benchmark._verify_output_buffer = torch.empty(2 * sum(schedule) * 16)
         assert benchmark.get_config().adaptive_iterations is False
 
-    # Exercise the real model and benchmark/payload lifecycle at two bucket
-    # sizes. CUDA compilation and speed remain separate GPU validation gates.
-    for seq in (4, 129, 4, 129):
-        for benchmark in (baseline, optimized):
+    for benchmark in (baseline, optimized):
+        expected_outputs = {}
+        for seq in schedule * 2:
+            benchmark.prepare_timed_iteration()
+            assert benchmark.output is None
             benchmark.benchmark_fn()
-            benchmark.capture_verification_payload()
-            torch.testing.assert_close(benchmark.get_verify_inputs()["input"], inputs[seq])
-            actual = benchmark.get_verify_output()
-            assert actual.shape == (2, seq, 16)
-            torch.testing.assert_close(actual, benchmark.output)
-        torch.testing.assert_close(baseline.get_verify_output(), optimized.get_verify_output())
+            benchmark.finalize_iteration_metrics()
+            assert benchmark.output.shape == (2, seq, 16)
+            assert benchmark._verify_outputs[seq] is benchmark.output
+            expected_outputs[seq] = benchmark.output.reshape(-1)
+
+        benchmark.capture_verification_payload()
+        captured_inputs = benchmark.get_verify_inputs()
+        assert list(captured_inputs) == ["input_4", "input_129"]
+        for seq in schedule:
+            torch.testing.assert_close(captured_inputs[f"input_{seq}"], inputs[seq])
+        expected = torch.cat([expected_outputs[seq] for seq in schedule])
+        torch.testing.assert_close(benchmark.get_verify_output(), expected)
+    torch.testing.assert_close(baseline.get_verify_output(), optimized.get_verify_output())
 
 
 def test_te_pair_declares_only_precision_signature_equivalence():

@@ -6,6 +6,12 @@ from ch08.baseline_nvfp4_mlp import BaselineChapter8NVFP4MLPBenchmark
 from ch08.baseline_thresholdtma import BaselineThresholdTMABenchmark
 from ch08.baseline_tiling import BaselineTilingBenchmark
 from ch08.baseline_tiling_tcgen05 import BaselineTilingBenchmarkTCGen05
+from ch14.baseline_model_compile_reduced_precision import (
+    BaselineModelCompileReducedPrecisionBenchmark,
+)
+from ch14.optimized_model_compile_reduced_precision import (
+    OptimizedModelCompileReducedPrecisionBenchmark,
+)
 from core.benchmark.expectations import ExpectationEntry, RunProvenance
 from core.analysis.refresh_expectations_from_run import _expectation_example_key as refresh_expectation_example_key
 from core.benchmark.bench_commands import _expectation_example_key as bench_command_expectation_example_key
@@ -175,12 +181,15 @@ def test_small_effect_b200_examples_keep_explicit_local_speed_floors() -> None:
     assert launch_bounds_cuda.best_speedup > launch_bounds_cuda.minimum_required_speedup
 
 
-def test_model_compile_reduced_precision_b200_uses_explicit_local_floor() -> None:
+def test_model_compile_reduced_precision_b200_withholds_unverified_speed_results() -> None:
     payload = json.loads((REPO_ROOT / "ch14" / "expectations_b200.json").read_text(encoding="utf-8"))
-    entry = ExpectationEntry.from_dict(payload["examples"]["model_compile_reduced_precision"])
-
-    assert entry.minimum_required_speedup == 1.01
-    assert entry.best_speedup > entry.minimum_required_speedup
+    assert "model_compile_reduced_precision" not in payload["examples"]
+    benchmarks = (
+        BaselineModelCompileReducedPrecisionBenchmark,
+        OptimizedModelCompileReducedPrecisionBenchmark,
+    )
+    for benchmark in benchmarks:
+        assert "matched B200 logits" in benchmark.comparison_unavailable_reason
 
 
 def test_expectation_example_key_keeps_cuda_examples_with_cuda_suffix_stable() -> None:
