@@ -10,6 +10,11 @@ import torch.nn.functional as F
 
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig, WorkloadMetadata
+from ch17.memory_common import (
+    build_memory_verification_inputs,
+    poison_replay_outputs,
+    require_complete_replay_outputs,
+)
 
 BATCH_SIZE = 1024
 INPUT_DIM = 2048
@@ -105,9 +110,12 @@ class OptimizedMemoryBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.model = None
         self.batch_size = BATCH_SIZE
         self.input_dim = INPUT_DIM
+        self._device_batches: Optional[torch.Tensor] = None
+        self._device_batch_views: tuple[torch.Tensor, ...] = ()
         self.device_buffer: Optional[torch.Tensor] = None
         self.transform_buffer: Optional[torch.Tensor] = None
         self.graph: Optional[torch.cuda.CUDAGraph] = None
+        self.graphs: list[torch.cuda.CUDAGraph] = []
         self.graph_output: Optional[torch.Tensor] = None
         self._verify_output_buffer: Optional[torch.Tensor] = None
         self.repetitions = REPETITIONS
@@ -128,44 +136,77 @@ class OptimizedMemoryBenchmark(VerificationPayloadMixin, BaseBenchmark):
     def setup(self) -> None:
         self.model = BufferedGeluMlp(self.input_dim, HIDDEN_DIM).to(self.device, dtype=torch.float32).eval()
         self.model.cache_weight_views()
-        
+
+        host_corpus = torch.empty(
+            (self.repetitions, self.batch_size, self.input_dim),
+            device="cpu",
+            dtype=torch.uint8,
+        )
+        # Match the baseline's discrete 0..255 population before moving the
+        # common corpus to the device-resident optimized path.
+        host_corpus.random_(0, 256)
+        self._device_batches = host_corpus.to(self.device)
+        self._device_batch_views = tuple(self._device_batches.unbind(0))
+        self.input_jitter_bounds = {
+            f"raw_batch_{index:03d}": (0, 256)
+            for index in range(self.repetitions)
+        }
+
         self.device_buffer = torch.empty(
+            self.repetitions,
             self.batch_size,
             self.input_dim,
             device=self.device,
             dtype=torch.float32,
         )
-        self.transform_buffer = torch.empty_like(self.device_buffer)
-        self.graph_output = torch.empty_like(self.device_buffer)
+        self.transform_buffer = torch.empty(
+            self.batch_size,
+            self.input_dim,
+            device=self.device,
+            dtype=torch.float32,
+        )
+        self.graph_output = self.device_buffer
         self._verify_output_buffer = torch.empty_like(self.device_buffer)
         self._repetition_range = range(self.repetitions)
         self._synchronize()
 
         with torch.inference_mode():
-            _ = self.model(self.device_buffer)
-        self._synchronize()
-
-        self.graph = torch.cuda.CUDAGraph()
-        # Keep the float buffer on the same discrete 0..255 population as the
-        # baseline's uint8 staging path. random_(low, high) already emits
-        # integer-valued floats, so no extra floor kernel is needed.
-        self.device_buffer.random_(0, 256)
-        self._synchronize()
-        with torch.inference_mode(), torch.cuda.graph(self.graph):
-            self.transform_buffer.copy_(self.device_buffer)
+            self.transform_buffer.copy_(self._device_batch_views[0])
             self.transform_buffer.mul_(1.0 / 255.0)
             self.transform_buffer.add_(-0.5)
             self.transform_buffer.mul_(2.0)
             self.transform_buffer.tanh_()
-            self.model.forward_into(self.transform_buffer, self.graph_output)
+            _ = self.model(self.transform_buffer)
         self._synchronize()
+
+        self.graphs = []
+        for batch_index in self._repetition_range:
+            self.graph = torch.cuda.CUDAGraph()
+            self.graph_output = self.device_buffer[batch_index]
+            with torch.inference_mode(), torch.cuda.graph(self.graph):
+                self.transform_buffer.copy_(self._device_batch_views[batch_index])
+                self.transform_buffer.mul_(1.0 / 255.0)
+                self.transform_buffer.add_(-0.5)
+                self.transform_buffer.mul_(2.0)
+                self.transform_buffer.tanh_()
+                self.model.forward_into(self.transform_buffer, self.graph_output)
+            self.graphs.append(self.graph)
+        self._synchronize()
+        self.graph_output = self.device_buffer
         self.parameter_count = sum(p.numel() for p in self.model.parameters())
-    
+
+    def prepare_timed_iteration(self) -> None:
+        """Poison every graph destination outside the measured replay boundary."""
+        if self.graph_output is None:
+            raise RuntimeError("Optimized memory graph outputs are not initialized")
+        poison_replay_outputs(self.graph_output)
+        self._synchronize()
+
     def benchmark_fn(self) -> None:
         if (
             self.model is None
-            or self.device_buffer is None
-            or self.graph is None
+            or self._device_batches is None
+            or len(self.graphs) != self.repetitions
             or self.graph_output is None
         ):
             raise RuntimeError("Optimized memory benchmark not initialized")
@@ -173,33 +214,45 @@ class OptimizedMemoryBenchmark(VerificationPayloadMixin, BaseBenchmark):
         with self._nvtx_range("optimized_memory"):
             with torch.inference_mode():
                 for _ in self._repetition_range:
-                    # Make the discrete input population explicit on every replay.
-                    self.device_buffer.random_(0, 256)
-                    self.graph.replay()
+                    self.graphs[_].replay()
                 self.output = self.graph_output
-        if self.output is None or self.device_buffer is None:
+        if self.output is None or self._device_batches is None:
             raise RuntimeError("benchmark_fn() must produce output")
 
     def capture_verification_payload(self) -> None:
-        if self.device_buffer is None or self.output is None or self._verify_output_buffer is None:
+        if (
+            self.model is None
+            or self._device_batches is None
+            or self.output is None
+            or self._verify_output_buffer is None
+        ):
             raise RuntimeError("benchmark_fn() must run before capture_verification_payload()")
         self._verify_output_buffer.copy_(self.output)
+        require_complete_replay_outputs(self._verify_output_buffer, self.repetitions)
         self._set_verification_payload(
-            inputs={"input": self.device_buffer},
+            inputs=build_memory_verification_inputs(self._device_batch_views, self.model),
             output=self._verify_output_buffer,
             batch_size=self.batch_size,
             parameter_count=self.parameter_count,
-            precision_flags={"fp16": False, "bf16": False, "fp8": False, "tf32": torch.backends.cuda.matmul.allow_tf32},
-            output_tolerance=(0.1, 1.0),
+            precision_flags={
+                "fp16": False,
+                "bf16": False,
+                "fp8": False,
+                "tf32": torch.backends.cuda.matmul.allow_tf32,
+            },
+            output_tolerance=(1e-4, 1e-5),
         )
     
     def teardown(self) -> None:
         self.model = None
+        self._device_batches = None
+        self._device_batch_views = ()
         self.device_buffer = None
         self.transform_buffer = None
         self.graph_output = None
         self._verify_output_buffer = None
         self.graph = None
+        self.graphs = []
         super().teardown()
     
     def get_config(self) -> BenchmarkConfig:
