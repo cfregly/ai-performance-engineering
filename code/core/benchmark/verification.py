@@ -842,6 +842,7 @@ class QuarantineReason(Enum):
     
     # Output verification errors
     OUTPUT_MISMATCH = "output_mismatch"
+    GOLDEN_CACHE_INVALID = "golden_cache_invalid"
     
     # Anti-hacking check failures
     JITTER_FAIL = "jitter_fail"

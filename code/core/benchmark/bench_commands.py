@@ -3034,12 +3034,15 @@ if TYPER_AVAILABLE:
                         if result.passed:
                             quarantine_mgr.clear_quarantine(str(optimized_path))
                             typer.echo(f"      ✅ PASSED")
+                            for warning in (result.details or {}).get("warnings", ()):
+                                typer.echo(f"         {warning}")
                             passed_count += 1
                             results.append(
                                 {
                                     "chapter": chapter_slug_name,
                                     "pair": pair_name,
                                     "status": "passed",
+                                    **({"details": result.details} if result.details is not None else {}),
                                     **comparison_fields,
                                 }
                             )

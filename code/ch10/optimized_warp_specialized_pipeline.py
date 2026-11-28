@@ -28,6 +28,7 @@ class OptimizedWarpSpecializedPipelineBenchmark(CudaBinaryBenchmark):
             iterations=5,
             warmup=5,
             timeout_seconds=180,
+            time_regex=r"(?m)^optimized_warp_specialized_pipeline: [0-9]+ tiles, ([0-9.]+) ms",
             workload_params={
                 "TILE_SIZE": tile_size,
                 "tiles": tiles,

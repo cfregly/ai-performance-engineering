@@ -1014,10 +1014,20 @@ These benchmarks don't produce GPU tensors but MUST still verify their results:
 
 | Category | Solution | Example |
 |----------|----------|---------|
-| **CUDA Binary** | Use `CudaBinaryBenchmark` base class - builds with `-DVERIFY=1` and parses checksum | ch09/cublaslt_gemm |
+| **CUDA Binary** | Use `CudaBinaryBenchmark` with `NativeCaptureSpec` for complete input and output tensors from the timed performance build | ch06/launch_bounds_cuda |
 | **Simulations** | Convert metrics to tensor (e.g., `torch.tensor([p50, p95, tokens_s])`) | ch15/placement |
 | **CPU-only** | Convert output to tensor (e.g., decompressed bytes → tensor) | ch05/cpu_decompression |
 | **Nested Harness** | Surface output from inner benchmark to outer wrapper | ch18/speculative_decoding |
+
+For a native capture, write the declared tensors after reading the device
+timer. The harness checks the binary, raw timing samples, tensor metadata,
+and hashes. It compares the inputs exactly and applies the pair’s output
+tolerances to the captured results. For fixed-input binaries, the receipt
+records that Python input perturbation was unavailable. Each capture covers
+the output state at the end of a process invocation. A binary that averages
+several identical operations can report their count with
+`AISP_TIMED_REPEATS`. Legacy CUDA examples that still build a separate
+`-DVERIFY=1` executable provide checksum coverage.
 
 ### Verification Skip Attribute
 

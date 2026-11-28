@@ -5471,6 +5471,8 @@ class BenchmarkHarness:
         self, fn: Callable, config: BenchmarkConfig
     ) -> tuple[List[float], Dict[str, str]]:
         """Benchmark with profiling enabled."""
+        if getattr(getattr(fn, "__self__", None), "capture_spec", None) is not None:
+            raise RuntimeError("Native binaries require separate profiling and reported device timing")
         from core.harness.profiler_guard import assert_no_active_profiler
         assert_no_active_profiler()
         self._ensure_runtime_initialized()
@@ -5581,6 +5583,10 @@ class BenchmarkHarness:
             Tuple of (times_ms, inference_timing_data) where inference_timing_data is None
             or a dict with 'ttft_times_ms' and 'tpot_times_ms' keys
         """
+        if self.mode in (BenchmarkMode.TRITON, BenchmarkMode.PYTORCH) and getattr(
+            getattr(fn, "__self__", None), "capture_spec", None
+        ) is not None:
+            raise RuntimeError("Native binaries require custom mode to capture reported device times")
         if self.mode == BenchmarkMode.TRITON:
             times_ms = self._benchmark_triton(fn, config)
             return times_ms, None
@@ -5668,6 +5674,12 @@ class BenchmarkHarness:
         benchmark_obj = getattr(fn, "__self__", None)
         allowed_antipatterns = getattr(benchmark_obj, "allowed_benchmark_fn_antipatterns", ())
         use_reported_time = bool(getattr(benchmark_obj, "use_reported_time", False))
+        prepare_timed_iteration = getattr(benchmark_obj, "prepare_timed_iteration", None)
+        if getattr(benchmark_obj, "capture_spec", None) is not None and (
+            config.enable_cuda_graph
+            or os.environ.get("AISP_BENCH_TIMING_MODE", "").strip().lower() == "graphed"
+        ):
+            raise RuntimeError("Native subprocess timing cannot run inside a harness CUDA Graph")
         range_name = getattr(config, "name", None) or getattr(fn, "__name__", "benchmark_fn")
         
         # ===== VALIDITY PROTECTIONS (Pre-benchmark) =====
@@ -5826,7 +5838,6 @@ class BenchmarkHarness:
             min_total_duration_ms = getattr(config, 'min_total_duration_ms', 100.0)
             max_adaptive_iterations = getattr(config, 'max_adaptive_iterations', 10000)
             target_iterations = config.iterations  # Fixed iterations (or initial if adaptive)
-            prepare_final_iteration = getattr(benchmark_obj, "prepare_final_timed_iteration", None)
             if use_adaptive and max_adaptive_iterations < target_iterations:
                 raise ValueError("max_adaptive_iterations must be >= iterations for adaptive CUDA timing")
             total_duration_ms = 0.0
@@ -5856,6 +5867,8 @@ class BenchmarkHarness:
                 # Clear gradients (Triton best practice)
                 for tensor in grad_tensors:
                     tensor.grad = None
+                if prepare_timed_iteration is not None:
+                    prepare_timed_iteration()
                 
                 # Start wall clock timer for cross-validation
                 wall_start = time.perf_counter()
@@ -6054,9 +6067,7 @@ class BenchmarkHarness:
                             _run_single_iteration()
                     else:
                         # Fixed iterations mode (original behavior)
-                        for index in range(config.iterations):
-                            if index + 1 == config.iterations and callable(prepare_final_iteration):
-                                prepare_final_iteration()
+                        for _ in range(config.iterations):
                             _run_single_iteration()
             
             # Stream audit check - verify all streams are properly synchronized
@@ -6159,10 +6170,9 @@ class BenchmarkHarness:
                     warnings.warn(message, RuntimeWarning)
         else:
             # CPU: use high-resolution timer
-            prepare_final_iteration = getattr(benchmark_obj, "prepare_final_timed_iteration", None)
-            for index in range(config.iterations):
-                if index + 1 == config.iterations and callable(prepare_final_iteration):
-                    prepare_final_iteration()
+            for _ in range(config.iterations):
+                if prepare_timed_iteration is not None:
+                    prepare_timed_iteration()
                 start_time = time.perf_counter()
                 with self._nvtx_range(range_name):
                     result = fn()
@@ -6299,6 +6309,12 @@ class BenchmarkHarness:
             if benchmark_obj is not None:
                 setattr(benchmark_obj, "_aisp_graphed_timing_metrics", graphed_metrics)
 
+        if getattr(benchmark_obj, "capture_spec", None) is not None:
+            receipt = benchmark_obj.get_native_capture_receipt()
+            if receipt is not None and (timed_repeats := receipt.get("timed_repeats")) is not None:
+                times_ms = _ObservedTimings(
+                    times_ms, sample_scope="block_mean", iterations_per_sample=timed_repeats,
+                )
         return times_ms, inference_timing_data
 
     def _graphed_timing_supplement(

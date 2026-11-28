@@ -19,6 +19,7 @@ Verify Mode Support:
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import subprocess
@@ -33,7 +34,7 @@ import torch
 from core.benchmark.detect_sm import SM_MAP
 from core.benchmark.timing_parser import parse_kernel_time_ms
 from core.benchmark.tma_checks import require_tma_instructions
-from core.benchmark.verification import simple_signature, verification_input_seed
+from core.benchmark.verification import simple_signature
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.benchmark_harness import (
     BaseBenchmark,
@@ -292,7 +293,7 @@ class CudaBinaryBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._captured_outputs: Optional[dict[str, torch.Tensor]] = None
         self._native_capture_receipt: Optional[dict[str, object]] = None
         self._capture_next_invocation = False
-        self._capture_direct_verification_invocation = False
+        self._native_sample_times_ms: list[float] = []
     
     # ------------------------------------------------------------------ Helper API
     def _build_binary(self, verify_mode: bool = False, *, profile_mode: bool = False) -> Path:
@@ -323,6 +324,8 @@ class CudaBinaryBenchmark(VerificationPayloadMixin, BaseBenchmark):
             build_cmd.append("VERIFY=1")
         elif profile_mode:
             build_cmd.append("NVTX_ENABLED=1")
+        elif self.capture_spec is not None:
+            build_cmd.append("NVTX_ENABLED=0")
         
         try:
             completed = _run_subprocess_capture(
@@ -465,6 +468,7 @@ class CudaBinaryBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._captured_inputs = None
         self._captured_outputs = None
         self._native_capture_receipt = None
+        self._subprocess_native_capture_receipt = None
         if getattr(self, "_capture_tempdir", None) is not None:
             self._capture_tempdir.cleanup()
             self._capture_tempdir = None
@@ -482,6 +486,15 @@ class CudaBinaryBenchmark(VerificationPayloadMixin, BaseBenchmark):
         if capture_spec is None:
             raise RuntimeError("Native capture was requested without a capture_spec")
 
+        timed_repeats = self._workload_params.get("timed_iterations")
+        if timed_repeats is not None:
+            counts = re.findall(r"(?m)^AISP_TIMED_REPEATS: (\d+)$", stdout)
+            if len(counts) != 1 or int(counts[0]) != timed_repeats or timed_repeats < 1:
+                raise RuntimeError(
+                    f"Native timed repeat count differs from the declared workload: "
+                    f"reported={counts}, expected={timed_repeats}"
+                )
+
         declared: dict[tuple[str, str], NativeTensorCaptureSpec] = {}
         for role, specs in (("input", capture_spec.inputs), ("output", capture_spec.outputs)):
             for spec in specs:
@@ -496,6 +509,8 @@ class CudaBinaryBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 if "=" not in token:
                     raise RuntimeError(f"Malformed native capture record: {line!r}")
                 key, value = token.split("=", 1)
+                if key in fields:
+                    raise RuntimeError(f"Duplicate field in native capture record: {key!r}")
                 fields[key] = value
             role = fields.get("role", "")
             name = fields.get("name", "")
@@ -528,6 +543,7 @@ class CudaBinaryBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 "bytes": str(spec.byte_count),
                 "file": expected_file,
                 "phase": "post_timing",
+                "build": "perf",
             }
             for field_name, expected_value in expected_fields.items():
                 if fields.get(field_name) != expected_value:
@@ -576,10 +592,14 @@ class CudaBinaryBenchmark(VerificationPayloadMixin, BaseBenchmark):
             "binary_sha256": binary_sha256,
             "run_args": list(self.run_args),
             "reported_time_ms": float(time_ms),
+            "output_scope": "final_state_per_invocation",
+            "build_mode": "perf",
             "input_bytes": sum(spec.byte_count for spec in capture_spec.inputs),
             "output_bytes": sum(spec.byte_count for spec in capture_spec.outputs),
             "tensors": tensor_receipts,
         }
+        if timed_repeats is not None:
+            self._native_capture_receipt["timed_repeats"] = timed_repeats
 
     def _run_once(
         self,
@@ -656,42 +676,60 @@ class CudaBinaryBenchmark(VerificationPayloadMixin, BaseBenchmark):
         """Build the executable once before benchmarking."""
         self._clear_native_capture()
         self._capture_next_invocation = False
-        self._capture_direct_verification_invocation = bool(
-            getattr(self, "capture_spec", None) is not None
-            and verification_input_seed.get() is not None
-        )
+        self._native_sample_times_ms.clear()
         if self.requires_pipeline_api:
             supported, reason = pipeline_runtime_allowed()
             if not supported:
                 raise RuntimeError(f"SKIPPED: CUDA Pipeline API unavailable ({reason})")
         self._build_binary(verify_mode=False)
     
-    def prepare_final_timed_iteration(self) -> None:
-        """Capture the final sample from a fixed-count timing run."""
-        self._capture_next_invocation = getattr(self, "capture_spec", None) is not None
+    def prepare_timed_iteration(self) -> None:
+        """Request complete input and output capture on the next timed launch."""
+        self._capture_next_invocation = self.capture_spec is not None
 
     def benchmark_fn(self) -> None:
         """Launch the executable and record its runtime."""
-        capture = self._capture_direct_verification_invocation or self._capture_next_invocation
+        capture = self._capture_next_invocation
         self._capture_next_invocation = False
         self._last_result = None
-        if not capture and self._native_capture_receipt is not None:
+        if not capture:
+            if self._native_capture_receipt is not None:
+                self._clear_native_capture()
+            self._native_sample_times_ms.clear()
+            self._last_result = self._run_once()
+            return
+
+        previous = self._native_capture_receipt
+        try:
+            result = self._run_once(capture_provenance="measured_invocation")
+            receipt = self._native_capture_receipt
+            if receipt is None:
+                raise RuntimeError("Timed native launch did not produce a capture receipt")
+            if not math.isfinite(result.time_ms) or result.time_ms <= 0:
+                raise RuntimeError("Timed native launch did not report a finite positive device time")
+            if previous is not None and any(
+                previous[field] != receipt[field]
+                for field in ("binary_sha256", "run_args", "tensors")
+            ):
+                raise RuntimeError("Native binary, inputs, or outputs changed across timed samples")
+            self._native_sample_times_ms.append(result.time_ms)
+            receipt["measured_times_ms"] = list(self._native_sample_times_ms)
+            self._last_result = result
+        except Exception:
             self._clear_native_capture()
-        self._last_result = self._run_once(
-            capture_provenance="measured_invocation" if capture else None,
-        )
+            self._native_sample_times_ms.clear()
+            raise
 
     def capture_verification_payload(self) -> None:
-        """Capture native tensors without relabeling a replay as measured output."""
-        if (
-            getattr(self, "capture_spec", None) is None
-            or getattr(self, "_captured_outputs", None) is not None
-        ):
-            return
+        """Require the opted-in native capture to exist at the end of timing."""
+        if self.capture_spec is not None and not self._native_sample_times_ms:
+            raise RuntimeError("Native outputs must be captured during the timed invocations")
+
+    def replay_for_verification(self) -> None:
+        """Capture diagnostic tensors from a replay outside the reported timing."""
         if self._last_result is None:
             raise RuntimeError("benchmark_fn() must run before native output capture")
-        # A standalone caller can request a replay. It has no measured sample
-        # to attach, so the receipt labels it separately.
+        self._native_sample_times_ms.clear()
         self._run_once(capture_provenance="fresh_replay")
     
     def teardown(self) -> None:

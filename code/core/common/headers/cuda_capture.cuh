@@ -12,9 +12,19 @@
 #include <cstring>
 #include <string>
 
+#ifdef __CUDACC__
 #include <cuda_runtime_api.h>
+#endif
 
 namespace aisp_capture {
+
+#if defined(VERIFY)
+inline constexpr const char* build_mode = "verify";
+#elif defined(ENABLE_NVTX_PROFILING)
+inline constexpr const char* build_mode = "profile";
+#else
+inline constexpr const char* build_mode = "perf";
+#endif
 
 inline const char* capture_dir() {
     const char* value = std::getenv("AISP_CAPTURE_DIR");
@@ -86,11 +96,12 @@ inline void write_host_tensor(const char* role,
 
     std::printf(
         "AISP_CAPTURE_V1 role=%s name=%s dtype=%s shape=%s bytes=%zu "
-        "file=%s phase=post_timing\n",
-        role, name, dtype, shape, bytes, filename.c_str());
+        "file=%s phase=post_timing build=%s\n",
+        role, name, dtype, shape, bytes, filename.c_str(), build_mode);
     std::fflush(stdout);
 }
 
+#ifdef __CUDACC__
 inline void copy_device_tensor_to_host_and_write(const char* role,
                                                  const char* name,
                                                  const char* dtype,
@@ -114,5 +125,6 @@ inline void copy_device_tensor_to_host_and_write(const char* role,
     }
     write_host_tensor(role, name, dtype, shape, host_data, bytes);
 }
+#endif
 
 }  // namespace aisp_capture

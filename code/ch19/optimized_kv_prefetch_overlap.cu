@@ -2,6 +2,7 @@
 #include <cuda_runtime.h>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include "../core/common/headers/cuda_capture.cuh"
 #include "../core/common/headers/cuda_helpers.cuh"
 #include "../core/common/headers/cuda_verify.cuh"
@@ -41,6 +42,27 @@ void run_optimized(int iterations) {
         CUDA_CHECK(cudaEventCreateWithFlags(&done[i], cudaEventDisableTiming));
     }
 
+    auto submit = [&](int count) {
+        for (int it = 0; it < count; ++it) {
+            NVTX_RANGE("transfer_async:h2d");
+            const int stream_id = it % kStreams;
+            cudaStream_t st = compute_streams[stream_id];
+            float* device_slot = device_slots[stream_id];
+            const float* src = host_in + static_cast<size_t>(it) * elems_per_chunk;
+            float* dst = host_out + static_cast<size_t>(it) * elems_per_chunk;
+
+            CUDA_CHECK(cudaMemcpyAsync(device_slot, src, KV_BYTES, cudaMemcpyHostToDevice, st));
+            forward_kernel<<<(elems_per_chunk + 255) / 256, 256, 0, st>>>(device_slot, elems_per_chunk);
+            CUDA_CHECK_LAST_ERROR();
+            CUDA_CHECK(cudaMemcpyAsync(dst, device_slot, KV_BYTES, cudaMemcpyDeviceToHost, st));
+        }
+    };
+    submit(2);
+    for (auto stream : compute_streams) {
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+    std::memset(host_out, 0xff, elements * sizeof(float));
+
     cudaEvent_t start, stop;
     CUDA_CHECK(cudaEventCreate(&start));
     CUDA_CHECK(cudaEventCreate(&stop));
@@ -49,19 +71,7 @@ void run_optimized(int iterations) {
         CUDA_CHECK(cudaStreamWaitEvent(stream, start, 0));
     }
 
-    for (int it = 0; it < iterations; ++it) {
-        NVTX_RANGE("transfer_async:h2d");
-        const int stream_id = it % kStreams;
-        cudaStream_t st = compute_streams[stream_id];
-        float* device_slot = device_slots[stream_id];
-        const float* src = host_in + static_cast<size_t>(it) * elems_per_chunk;
-        float* dst = host_out + static_cast<size_t>(it) * elems_per_chunk;
-
-        CUDA_CHECK(cudaMemcpyAsync(device_slot, src, KV_BYTES, cudaMemcpyHostToDevice, st));
-        forward_kernel<<<(elems_per_chunk + 255) / 256, 256, 0, st>>>(device_slot, elems_per_chunk);
-        CUDA_CHECK_LAST_ERROR();
-        CUDA_CHECK(cudaMemcpyAsync(dst, device_slot, KV_BYTES, cudaMemcpyDeviceToHost, st));
-    }
+    submit(iterations);
 
     for (int i = 0; i < kStreams; ++i) {
         CUDA_CHECK(cudaEventRecord(done[i], compute_streams[i]));

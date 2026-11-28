@@ -29,6 +29,7 @@ class BaselineWarpSpecializedPipelineEnhancedBenchmark(CudaBinaryBenchmark):
             iterations=5,
             warmup=5,
             timeout_seconds=180,
+            time_regex=r"(?m)^Kernel time: ([0-9.]+) ms",
             workload_params={
                 "min_tile_size": 8,
                 "max_tile_size": 32,

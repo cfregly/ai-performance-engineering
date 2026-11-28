@@ -25,6 +25,7 @@ class BaselineCutlassGemmFp4PerchannelBenchmark(CudaBinaryBenchmark):
             iterations=1,
             warmup=5,
             timeout_seconds=180,
+            time_regex=r"(?m)^CUTLASS NVFP4 GEMM \(baseline, per\-channel\): ([0-9.eE+-]+) ms$",
             workload_params={
                 "kM": 4096,
                 "kN": 4096,

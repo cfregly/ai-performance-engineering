@@ -50,7 +50,7 @@ def test_conditional_graph_populates_cuda_owned_if_else_bodies_after_node_creati
     assert add_conditional < get_body < get_else_body < populate_body < populate_else_body
 
 
-def test_cuda_graph_cache_keys_capture_on_the_tensor_data_pointer() -> None:
+def test_cuda_graph_cache_keys_capture_on_both_tensor_pointers() -> None:
     text = source("ch12/cuda_extensions/cuda_graphs_kernels.cu")
     graph_replay = text.split("void graph_replay", 1)[1].split("PYBIND11_MODULE", 1)[0]
     compact = "".join(graph_replay.split())
@@ -59,9 +59,13 @@ def test_cuda_graph_cache_keys_capture_on_the_tensor_data_pointer() -> None:
         text.split("struct GraphCache", 1)[1].split("};", 1)[0].split()
     )
     assert "float*constdata_ptr=data.data_ptr<float>();" in compact
+    assert "constfloat*constinput_ptr=input.data_ptr<float>();" in compact
     assert "(g_graph_cache.data_ptr!=data_ptr)" in compact
-    assert compact.count(">(data_ptr,n);") == 3
+    assert "(g_graph_cache.input_ptr!=input_ptr)" in compact
+    assert compact.count(">(data_ptr,n);") == 2
+    assert ">(input_ptr,data_ptr,n);" in compact
     assert "g_graph_cache.data_ptr=data_ptr;" in compact
+    assert "g_graph_cache.input_ptr=input_ptr;" in compact
 
 
 @pytest.mark.parametrize(

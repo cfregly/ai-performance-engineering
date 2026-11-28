@@ -25,6 +25,7 @@ class OptimizedCublasGemmFp4PerchannelBenchmark(CudaBinaryBenchmark):
             iterations=1,
             warmup=5,
             timeout_seconds=180,
+            time_regex=r"(?m)^cuBLASLt NVFP4 GEMM \(optimized, per\-channel\): ([0-9.eE+-]+) ms$",
             workload_params={
                 "FP4_BLOCK_SIZE": 16,
                 "kM": 4096,

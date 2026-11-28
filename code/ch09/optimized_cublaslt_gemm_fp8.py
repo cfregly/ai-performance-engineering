@@ -25,6 +25,7 @@ class OptimizedCublasltGemmFp8Benchmark(CudaBinaryBenchmark):
             iterations=1,
             warmup=5,
             timeout_seconds=180,
+            time_regex=r"(?m)^cuBLASLt FP8 GEMM \(tensor cores\): ([0-9.eE+-]+) ms$",
             workload_params={
                 "M": 4096,
                 "N": 4096,

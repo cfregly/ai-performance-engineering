@@ -138,17 +138,21 @@ int main() {
     }
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaMemset(d_out, 0xff, N * sizeof(float)));
 
-    cudaEventRecord(start);
+    CUDA_CHECK(cudaEventRecord(start));
     for (int iter = 0; iter < kTimedKernelRepeats; ++iter) {
         kernel_with_lb<<<blocks, kThreads>>>(d_in, d_out, N);
     }
-    cudaEventRecord(stop);
-    cudaEventSynchronize(stop);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaEventRecord(stop));
+    CUDA_CHECK(cudaEventSynchronize(stop));
     float ms = 0.f;
-    cudaEventElapsedTime(&ms, start, stop);
+    CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
     CUDA_CHECK(cudaMemcpy(h_out, d_out, N * sizeof(float), cudaMemcpyDeviceToHost));
-    std::printf("Launch-bounds optimized kernel time: %.6f ms\n", ms / kTimedKernelRepeats);
+    std::printf("Launch-bounds optimized kernel time: %.6f ms (%d blocks x %d threads)\n",
+                ms / kTimedKernelRepeats, blocks, kThreads);
+    std::printf("AISP_TIMED_REPEATS: %d\n", kTimedKernelRepeats);
     std::printf("First output: %.4f\n", h_out[0]);
 
     if (aisp_capture::enabled()) {

@@ -27,6 +27,7 @@ class BaselineCutlassGemmFp4AllConceptsBenchmark(CudaBinaryBenchmark):
             iterations=1,
             warmup=5,
             timeout_seconds=180,
+            time_regex=r"(?m)^TIME_MS: ([0-9.eE+-]+)$",
             workload_params={
                 **leaderboard_shape_params(shapes),
                 "kIterations": 50,

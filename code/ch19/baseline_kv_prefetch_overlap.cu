@@ -2,6 +2,7 @@
 #include <cuda_runtime.h>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include "../core/common/headers/cuda_capture.cuh"
 #include "../core/common/headers/cuda_helpers.cuh"
 #include "../core/common/headers/cuda_verify.cuh"
@@ -32,20 +33,26 @@ void run_baseline(int iterations) {
     float* device_slot = nullptr;
     CUDA_CHECK(cudaMalloc(&device_slot, KV_BYTES));
 
+    auto submit = [&](int count) {
+        for (int it = 0; it < count; ++it) {
+            NVTX_RANGE("transfer_sync:h2d");
+            const float* src = host_in + it * elems_per_chunk;
+            float* dst = host_out + it * elems_per_chunk;
+            CUDA_CHECK(cudaMemcpy(device_slot, src, KV_BYTES, cudaMemcpyHostToDevice));
+            forward_kernel<<<(elems_per_chunk + 255) / 256, 256>>>(device_slot, elems_per_chunk);
+            CUDA_CHECK_LAST_ERROR();
+            CUDA_CHECK(cudaMemcpy(dst, device_slot, KV_BYTES, cudaMemcpyDeviceToHost));
+        }
+    };
+    submit(2);
+    std::memset(host_out, 0xff, elements * sizeof(float));
+
     cudaEvent_t start, stop;
     CUDA_CHECK(cudaEventCreate(&start));
     CUDA_CHECK(cudaEventCreate(&stop));
 
     CUDA_CHECK(cudaEventRecord(start));
-    for (int it = 0; it < iterations; ++it) {
-        NVTX_RANGE("transfer_sync:h2d");
-        const float* src = host_in + it * elems_per_chunk;
-        float* dst = host_out + it * elems_per_chunk;
-        CUDA_CHECK(cudaMemcpy(device_slot, src, KV_BYTES, cudaMemcpyHostToDevice));
-        forward_kernel<<<(elems_per_chunk + 255) / 256, 256>>>(device_slot, elems_per_chunk);
-        CUDA_CHECK_LAST_ERROR();
-        CUDA_CHECK(cudaMemcpy(dst, device_slot, KV_BYTES, cudaMemcpyDeviceToHost));
-    }
+    submit(iterations);
     CUDA_CHECK(cudaEventRecord(stop));
     CUDA_CHECK(cudaEventSynchronize(stop));
 

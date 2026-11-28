@@ -25,6 +25,7 @@ class BaselineCublasltGemmFp4Benchmark(CudaBinaryBenchmark):
             iterations=1,
             warmup=5,
             timeout_seconds=180,
+            time_regex=r"(?m)^Naive Tiled FP4 GEMM \(baseline\): ([0-9.eE+-]+) ms$",
             workload_params={
                 "M": 4096,
                 "N": 4096,

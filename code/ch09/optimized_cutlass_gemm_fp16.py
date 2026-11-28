@@ -25,6 +25,7 @@ class OptimizedCutlassGemmFp16Benchmark(CudaBinaryBenchmark):
             iterations=1,
             warmup=5,
             timeout_seconds=180,
+            time_regex=r"(?m)^CUTLASS FP16 Tensor Core GEMM \(optimized\): ([0-9.eE+-]+) ms$",
             workload_params={
                 "M": 2048,
                 "N": 2048,

@@ -16,11 +16,11 @@ VERIFY_TARGETS = $(addsuffix _verify$(TARGET_SUFFIX), $(BASE_TARGETS))
 all: $(TARGETS)
 	@echo "Built NVFP4 GEMM lab binaries for $(ARCH) ($(ARCH_NAME))"
 
-$(addsuffix $(TARGET_SUFFIX), $(BASE_TARGETS)): %$(TARGET_SUFFIX): %.cu $(CUDA_NVTX_DEPS)
+$(addsuffix $(TARGET_SUFFIX), $(BASE_TARGETS)): %$(TARGET_SUFFIX): %.cu ../../core/common/headers/cuda_capture.cuh $(CUDA_NVTX_DEPS)
 	@echo "Building $@..."
 	$(NVCC) $(NVCC_FLAGS) $(CUTLASS_INCLUDES) -lcuda -o $@ $< $(CUDA_NVTX_LDFLAGS)
 
-$(VERIFY_TARGETS): %_verify$(TARGET_SUFFIX): %.cu $(CUDA_NVTX_DEPS)
+$(VERIFY_TARGETS): %_verify$(TARGET_SUFFIX): %.cu ../../core/common/headers/cuda_capture.cuh $(CUDA_NVTX_DEPS)
 	@echo "Building $@ (verify)..."
 	$(NVCC) $(NVCC_FLAGS) -DVERIFY=1 $(CUTLASS_INCLUDES) -lcuda -o $@ $< $(CUDA_NVTX_LDFLAGS)
 

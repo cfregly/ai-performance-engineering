@@ -196,7 +196,7 @@ int main() {
     CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
     float avg_ms = ms / iterations;
 
-    printf("Register micro-tiled matmul (%dx%d outputs per thread): %.4f ms\n", TM, TN, avg_ms);
+    printf("Register micro-tiled matmul (%dx%d outputs per thread): %.6f ms\n", TM, TN, avg_ms);
 
 #ifdef VERIFY
     constexpr bool verify_requested = true;

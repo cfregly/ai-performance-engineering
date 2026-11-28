@@ -28,6 +28,7 @@ class BaselineNvfp4GemmBenchmark(CudaBinaryBenchmark):
             iterations=1,
             warmup=5,
             timeout_seconds=240,
+            time_regex=r"(?m)^TIME_MS: ([0-9.eE+-]+)$",
             workload_params={
                 "dtype": "nvfp4",
                 "shapes": "(128,7168,16384),(128,4096,7168),(128,7168,2048)",

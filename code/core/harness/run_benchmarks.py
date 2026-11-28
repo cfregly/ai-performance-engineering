@@ -6413,7 +6413,6 @@ def _test_chapter_impl(
             baseline_verify_output = None
             baseline_verify_tolerance = None
             baseline_verify_output_tolerances = None
-            baseline_native_inputs = None
             baseline_native_capture = None
         
             # Check if this is a distributed benchmark and we have only 1 GPU
@@ -6735,13 +6734,15 @@ def _test_chapter_impl(
                             baseline_signature = coerce_input_signature(_get_perf_signature(baseline_benchmark))
                             baseline_equivalence = get_signature_equivalence_spec(baseline_benchmark)
                         if verify_output:
+                            baseline_verify_output = _get_perf_output(baseline_benchmark)
                             if getattr(baseline_benchmark, "capture_spec", None) is not None:
                                 if perf_compare_runner is None:
                                     raise RuntimeError("Verification system unavailable for native capture")
-                                baseline_native_inputs, baseline_native_capture = (
-                                    perf_compare_runner.get_measured_native_capture(baseline_benchmark)
+                                _, baseline_native_capture = perf_compare_runner.get_measured_native_capture(
+                                    baseline_benchmark,
+                                    baseline_verify_output,
+                                    baseline_timing.raw_times_ms,
                                 )
-                            baseline_verify_output = _get_perf_output(baseline_benchmark)
                             baseline_verify_tolerance = _get_perf_tolerance(baseline_benchmark)
                             baseline_verify_output_tolerances = _get_perf_output_tolerances(
                                 baseline_benchmark
@@ -7559,15 +7560,19 @@ def _test_chapter_impl(
                             if baseline_native_capture is not None or getattr(
                                 optimized_benchmark, "capture_spec", None,
                             ) is not None:
-                                optimized_native_inputs, optimized_native_capture = (
-                                    perf_compare_runner.get_measured_native_capture(optimized_benchmark)
+                                _, optimized_native_capture = perf_compare_runner.get_measured_native_capture(
+                                    optimized_benchmark,
+                                    optimized_verify_output,
+                                    optimized_timing.raw_times_ms,
                                 )
                                 verification_receipt["native_capture"] = {
                                     "baseline": baseline_native_capture,
                                     "optimized": optimized_native_capture,
                                 }
-                                if baseline_native_inputs != optimized_native_inputs:
-                                    raise RuntimeError("Native benchmark arms captured different input tensors")
+                                perf_compare_runner.require_matching_native_inputs(
+                                    baseline_native_capture, optimized_native_capture,
+                                )
+                                verification_receipt["native_capture"]["input_hashes_match"] = True
                             effective_tolerance = resolve_global_output_tolerance(
                                 baseline_verify_tolerance, optimized_verify_tolerance,
                             )

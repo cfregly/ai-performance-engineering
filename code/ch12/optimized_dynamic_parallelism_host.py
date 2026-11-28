@@ -26,6 +26,7 @@ class OptimizedDynamicParallelismHostBenchmark(CudaBinaryBenchmark):
             iterations=5,
             warmup=5,
             timeout_seconds=180,
+            time_regex=r"(?m)^Dynamic optimized \(device launches\): ([0-9.]+) ms",
             workload_params={
                 "N": elements,
                 "timed_iterations": 10,

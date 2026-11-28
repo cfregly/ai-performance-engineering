@@ -19,6 +19,7 @@ import math
 import os
 import pickle
 import subprocess
+import tempfile
 import time
 import traceback
 import warnings
@@ -112,15 +113,14 @@ def _detect_git_cache_salt() -> str:
     return "nogit"
 
 
+def _hash_tensor(tensor: torch.Tensor) -> str:
+    cpu_bytes = tensor.detach().cpu().contiguous().reshape(-1).view(torch.uint8)
+    return hashlib.sha256(memoryview(cpu_bytes.numpy())).hexdigest()
+
+
 def _checksum_output_tensors(outputs: Mapping[str, torch.Tensor]) -> str:
     """Hash the raw bytes of each named output in a stable order."""
-    parts = []
-    for name in sorted(outputs):
-        # Flatten before reinterpreting bytes so rank-zero outputs are supported.
-        cpu_tensor = outputs[name].detach().cpu().contiguous().reshape(-1)
-        raw_bytes = cpu_tensor.view(torch.uint8).numpy().tobytes()
-        parts.append(hashlib.sha256(raw_bytes).hexdigest()[:16])
-    return "-".join(parts)
+    return "-".join(_hash_tensor(outputs[name])[:16] for name in sorted(outputs))
 
 
 @dataclass
@@ -145,6 +145,10 @@ class GoldenOutput:
     def compute_checksum(self) -> str:
         """Compute checksum of outputs for integrity verification."""
         return _checksum_output_tensors(self.outputs)
+
+
+class GoldenOutputCacheError(RuntimeError):
+    """Raised when a saved verification baseline cannot be read or validated."""
 
 
 class GoldenOutputCache:
@@ -187,12 +191,14 @@ class GoldenOutputCache:
             GoldenOutput if found, None otherwise
         """
         path = self._get_cache_path(signature_hash)
-        if not path.exists():
-            return None
-        
         try:
             with open(path, "rb") as f:
                 data = pickle.load(f)
+        except FileNotFoundError:
+            return None
+        except Exception as exc:
+            raise GoldenOutputCacheError(f"Could not read golden output {path}: {exc}") from exc
+        try:
             outputs: Dict[str, torch.Tensor] = {}
             raw_outputs = data["outputs"]
             if not isinstance(raw_outputs, dict):
@@ -215,7 +221,7 @@ class GoldenOutputCache:
             native_capture_receipt = data.get("native_capture_receipt")
             if native_capture_receipt is not None and not isinstance(native_capture_receipt, dict):
                 raise TypeError("Golden output cache native_capture_receipt must be a dictionary")
-            return GoldenOutput(
+            golden = GoldenOutput(
                 signature_hash=data["signature_hash"],
                 signature=data.get("signature"),
                 outputs=outputs,
@@ -231,8 +237,11 @@ class GoldenOutputCache:
                 native_input_hashes=native_input_hashes,
                 native_capture_receipt=native_capture_receipt,
             )
-        except Exception:
-            return None
+            if golden.signature_hash != signature_hash or golden.checksum != golden.compute_checksum():
+                raise ValueError("Golden output signature key or checksum does not match")
+            return golden
+        except Exception as exc:
+            raise GoldenOutputCacheError(f"Invalid golden output {path}: {exc}") from exc
     
     def put(self, golden: GoldenOutput) -> None:
         """Store a golden output in the cache.
@@ -256,8 +265,15 @@ class GoldenOutputCache:
             "native_input_hashes": golden.native_input_hashes,
             "native_capture_receipt": golden.native_capture_receipt,
         }
-        with open(path, "wb") as f:
-            pickle.dump(data, f)
+        temporary_path: Optional[Path] = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+                temporary_path = Path(f.name)
+                pickle.dump(data, f)
+            temporary_path.replace(path)
+        finally:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
     
     def invalidate(self, signature_hash: str) -> bool:
         """Invalidate (delete) a cached golden output.
@@ -468,11 +484,14 @@ class VerifyRunner:
         self._last_baseline_signature: Optional[InputSignature] = None
         self._last_baseline_cache_key: Optional[str] = None
         self._last_baseline_equivalence: Optional[SignatureEquivalenceSpec] = None
+        self._last_baseline_golden: Optional[GoldenOutput] = None
         self._last_evaluation_provenance: Optional[EvaluationProvenance] = None
 
+    @staticmethod
     def get_measured_native_capture(
-        self,
         benchmark: Any,
+        outputs: torch.Tensor | Mapping[str, torch.Tensor],
+        raw_times_ms: Optional[List[float]],
     ) -> tuple[Optional[Dict[str, str]], Optional[Dict[str, Any]]]:
         """Validate measured-invocation custody for an opted-in native binary."""
         capture_spec = getattr(benchmark, "capture_spec", None)
@@ -485,13 +504,18 @@ class VerifyRunner:
         receipt = getter()
         if not isinstance(receipt, dict):
             raise RuntimeError("Opted-in native benchmark did not produce a capture receipt")
-        if receipt.get("protocol") != "fresh_perf_full_output_v1":
+        if (
+            receipt.get("protocol") != "fresh_perf_full_output_v1"
+            or receipt.get("protocol_version") != capture_spec.protocol_version
+        ):
             raise RuntimeError(f"Unsupported native capture protocol: {receipt.get('protocol')!r}")
         if receipt.get("provenance") != "measured_invocation" or receipt.get("measured_invocation") is not True:
             raise RuntimeError(
                 "Verification requires full native outputs from the measured invocation. "
                 f"Received provenance={receipt.get('provenance')!r}"
             )
+        if receipt.get("build_mode") != "perf":
+            raise RuntimeError("Native verification requires the performance build")
         binary_digest = receipt.get("binary_sha256")
         if (
             not isinstance(binary_digest, str)
@@ -507,6 +531,12 @@ class VerifyRunner:
             or reported_time_ms <= 0
         ):
             raise RuntimeError("Native capture receipt has no positive measured invocation time")
+        if (
+            not raw_times_ms
+            or receipt.get("measured_times_ms") != raw_times_ms
+            or reported_time_ms != raw_times_ms[-1]
+        ):
+            raise RuntimeError("Native capture receipt does not match the reported timing samples")
 
         tensor_records = receipt.get("tensors")
         if not isinstance(tensor_records, list):
@@ -564,10 +594,41 @@ class VerifyRunner:
         if receipt.get("output_bytes") != role_bytes["output"]:
             raise RuntimeError("Native capture receipt output byte total does not match tensor records")
 
-        # The receipt is JSON-compatible. Round-tripping gives the golden cache
-        # an immutable snapshot before later freshness checks rerun the benchmark.
+        output_names = {spec.name for spec in capture_spec.outputs}
+        named_outputs = {"output": outputs} if isinstance(outputs, torch.Tensor) else dict(outputs)
+        if len(output_names) == 1 and set(named_outputs) == {"output"}:
+            named_outputs = {next(iter(output_names)): named_outputs["output"]}
+        if set(named_outputs) != output_names:
+            raise RuntimeError("Native verification outputs do not match the captured tensor names")
+        for spec in capture_spec.outputs:
+            tensor = named_outputs[spec.name]
+            if (
+                tensor.dtype != spec.torch_dtype
+                or tuple(tensor.shape) != spec.shape
+                or _hash_tensor(tensor) != records_by_key[("output", spec.name)]["sha256"]
+            ):
+                raise RuntimeError(f"Native verification output {spec.name!r} does not match its capture")
+
+        # Keep an independent snapshot for the baseline and for JSON reporting.
         receipt_snapshot = json.loads(json.dumps(receipt, sort_keys=True))
         return input_hashes, receipt_snapshot
+
+    @staticmethod
+    def require_matching_native_inputs(
+        baseline: Optional[Dict[str, Any]],
+        optimized: Optional[Dict[str, Any]],
+    ) -> None:
+        """Check equivalent tensor identities and bytes across validated receipts."""
+        if baseline is None and optimized is None:
+            return
+        if baseline is None or optimized is None:
+            raise RuntimeError("Native full-output capture is missing from one arm")
+        if baseline.get("timed_repeats") != optimized.get("timed_repeats"):
+            raise RuntimeError("Native arms report different timed repeat counts")
+        baseline_inputs = {tensor["name"]: tensor for tensor in baseline["tensors"] if tensor["role"] == "input"}
+        optimized_inputs = {tensor["name"]: tensor for tensor in optimized["tensors"] if tensor["role"] == "input"}
+        if baseline_inputs != optimized_inputs:
+            raise RuntimeError("The native input bytes do not match exactly or their tensor metadata differs")
     
     def _extract_output(self, benchmark: Any) -> Dict[str, torch.Tensor]:
         """Extract output tensor from benchmark using ONLY get_verify_output().
@@ -1092,6 +1153,8 @@ class VerifyRunner:
                 if stream_auditor is not None:
                     for stream in declared_streams:
                         stream_auditor.record_stream_event(stream, operation="declared_stream")
+                if getattr(benchmark, "capture_spec", None) is not None:
+                    benchmark.prepare_timed_iteration()
                 benchmark.benchmark_fn()
                 # Allow benchmarks to set verification payload outside benchmark_fn().
                 capture_hook = getattr(benchmark, "capture_verification_payload", None)
@@ -1684,6 +1747,10 @@ class VerifyRunner:
             VerifyResult with verification outcome
         """
         config = config or VerifyConfig()
+        self._last_baseline_golden = None
+        self._last_baseline_signature = None
+        self._last_baseline_cache_key = None
+        self._last_baseline_equivalence = None
         try:
             self._enforce_skip_policy(baseline)
         except RuntimeError as exc:
@@ -1712,7 +1779,7 @@ class VerifyRunner:
             )
             try:
                 native_input_hashes, native_capture_receipt = self.get_measured_native_capture(
-                    baseline
+                    baseline, outputs, [getattr(baseline, "last_time_ms", None)],
                 )
             except RuntimeError as exc:
                 return VerifyResult(
@@ -1776,7 +1843,7 @@ class VerifyRunner:
             golden = GoldenOutput(
                 signature_hash=sig_hash,
                 signature=signature.to_dict(),
-                outputs=outputs,
+                outputs={name: tensor.detach().cpu().contiguous() for name, tensor in outputs.items()},
                 workload_metrics=metrics,
                 checksum="",  # Will be computed
                 created_at=datetime.now(),
@@ -1788,6 +1855,7 @@ class VerifyRunner:
             )
             golden.checksum = golden.compute_checksum()
             self.cache.put(golden)
+            self._last_baseline_golden = golden
 
             details: Optional[Dict[str, Any]] = None
             if native_capture_receipt is not None:
@@ -1863,7 +1931,7 @@ class VerifyRunner:
             evaluation_provenance = self._last_evaluation_provenance
             try:
                 native_input_hashes, native_capture_receipt = self.get_measured_native_capture(
-                    optimized
+                    optimized, outputs, [getattr(optimized, "last_time_ms", None)],
                 )
             except RuntimeError as exc:
                 return VerifyResult(
@@ -1881,8 +1949,28 @@ class VerifyRunner:
             equivalence = get_signature_equivalence_spec(optimized)
             sig_hash = signature_cache_key(signature, equivalence=equivalence)
             
-            # Get golden output
-            golden = self.cache.get(sig_hash)
+            golden = self._last_baseline_golden
+            if golden is not None and (golden.signature_hash != sig_hash or golden.seed != config.seed):
+                golden = None
+            if native_capture_receipt is not None and golden is None:
+                return VerifyResult(
+                    passed=False,
+                    reason=QuarantineReason.SIGNATURE_MISMATCH.value,
+                    signature_hash=sig_hash,
+                    details={"error": "Run the matching native baseline in this verification session first"},
+                    timestamp=datetime.now(),
+                )
+            if self._last_baseline_golden is None and golden is None:
+                try:
+                    golden = self.cache.get(sig_hash)
+                except GoldenOutputCacheError as exc:
+                    return VerifyResult(
+                        passed=False,
+                        reason=QuarantineReason.GOLDEN_CACHE_INVALID.value,
+                        signature_hash=sig_hash,
+                        details={"error": str(exc)},
+                        timestamp=datetime.now(),
+                    )
             if golden is None:
                 details: Dict[str, Any] = {
                     "error": (
@@ -1967,31 +2055,15 @@ class VerifyRunner:
                     timestamp=datetime.now(),
                 )
 
-            if (golden.native_input_hashes is None) != (native_input_hashes is None):
-                return VerifyResult(
-                    passed=False,
-                    reason=QuarantineReason.CUDA_VERIFY_FAILED.value,
-                    signature_hash=sig_hash,
-                    details={
-                        "error": (
-                            "Native full-output custody is missing from one arm. "
-                            "Re-run the opted-in baseline to replace any legacy golden output."
-                        ),
-                        "baseline_has_native_capture": golden.native_input_hashes is not None,
-                        "optimized_has_native_capture": native_input_hashes is not None,
-                    },
-                    timestamp=datetime.now(),
-                )
-            if (
-                native_input_hashes is not None
-                and golden.native_input_hashes != native_input_hashes
-            ):
+            try:
+                self.require_matching_native_inputs(golden.native_capture_receipt, native_capture_receipt)
+            except RuntimeError as exc:
                 return VerifyResult(
                     passed=False,
                     reason=QuarantineReason.SIGNATURE_MISMATCH.value,
                     signature_hash=sig_hash,
                     details={
-                        "error": "Native baseline and optimized input bytes do not match exactly",
+                        "error": str(exc),
                         "baseline_native_input_hashes": golden.native_input_hashes,
                         "optimized_native_input_hashes": native_input_hashes,
                     },
@@ -2106,13 +2178,13 @@ class VerifyRunner:
                         workload_delta=deltas,
                     )
             
-            # Run anti-hacking checks
-            fresh_passed, fresh_msg = self._run_fresh_input_check(
-                optimized, outputs, config
-            )
-            jitter_passed, jitter_msg = self._run_live_jitter_check(
-                optimized, config
-            )
+            if native_capture_receipt is None:
+                fresh_passed, fresh_msg = self._run_fresh_input_check(optimized, outputs, config)
+                jitter_passed, jitter_msg = self._run_live_jitter_check(optimized, config)
+            else:
+                fresh_passed = jitter_passed = True
+                fresh_msg = "Fresh-input and jitter checks were skipped because the native inputs are fixed."
+                jitter_msg = None
             
             if not fresh_passed:
                 return VerifyResult(
@@ -2144,6 +2216,8 @@ class VerifyRunner:
                     "baseline": golden.native_capture_receipt,
                     "optimized": native_capture_receipt,
                     "input_hashes_match": True,
+                    "fresh_input_exercised": False,
+                    "jitter_exercised": False,
                 }
 
             return VerifyResult.success(

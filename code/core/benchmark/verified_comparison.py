@@ -261,7 +261,13 @@ def _output_names(output: torch.Tensor | dict[str, torch.Tensor]) -> set[str]:
     return {"output"} if isinstance(output, torch.Tensor) else set(output)
 
 
-def _compare_outputs(baseline: Any, optimized: Any) -> dict[str, Any]:
+def _compare_outputs(
+    baseline: Any,
+    optimized: Any,
+    *,
+    baseline_times_ms: list[float] | None = None,
+    optimized_times_ms: list[float] | None = None,
+) -> dict[str, Any]:
     baseline_tolerance = _require_tolerance(baseline, side="baseline")
     optimized_tolerance = _require_tolerance(optimized, side="optimized")
     try:
@@ -278,6 +284,16 @@ def _compare_outputs(baseline: Any, optimized: Any) -> dict[str, Any]:
 
     baseline_output = _require_captured_output(baseline, side="baseline")
     optimized_output = _require_captured_output(optimized, side="optimized")
+    try:
+        _, baseline_capture = VerifyRunner.get_measured_native_capture(
+            baseline, baseline_output, baseline_times_ms,
+        )
+        _, optimized_capture = VerifyRunner.get_measured_native_capture(
+            optimized, optimized_output, optimized_times_ms,
+        )
+        VerifyRunner.require_matching_native_inputs(baseline_capture, optimized_capture)
+    except RuntimeError as exc:
+        raise VerifiedComparisonError("native_capture_invalid", str(exc)) from exc
     baseline_output_tolerances = _require_output_tolerances(baseline, side="baseline")
     optimized_output_tolerances = _require_output_tolerances(optimized, side="optimized")
     try:
@@ -311,6 +327,12 @@ def _compare_outputs(baseline: Any, optimized: Any) -> dict[str, Any]:
             "output_tolerances": output_tolerances_to_dict(output_tolerances),
         }
     )
+    if baseline_capture is not None:
+        comparison_receipt["native_capture"] = {
+            "baseline": baseline_capture,
+            "optimized": optimized_capture,
+            "input_hashes_match": True,
+        }
     if output_tolerances is None:
         comparison_receipt["rtol"] = effective_tolerance.rtol
         comparison_receipt["atol"] = effective_tolerance.atol
@@ -363,7 +385,12 @@ def compare_verified_benchmark_runs(
         raise ExecutedRuntimeComparisonError(runtime_comparison)
 
     input_verification = _compare_signatures(baseline, optimized)
-    output_verification = _compare_outputs(baseline, optimized)
+    output_verification = _compare_outputs(
+        baseline,
+        optimized,
+        baseline_times_ms=baseline_run.result.timing.raw_times_ms,
+        optimized_times_ms=optimized_run.result.timing.raw_times_ms,
+    )
     speed_metrics = calculate_speed_metrics(
         baseline_run.result.timing.mean_ms,
         optimized_run.result.timing.mean_ms,

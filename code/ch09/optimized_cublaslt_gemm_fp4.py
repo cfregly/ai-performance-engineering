@@ -25,6 +25,7 @@ class OptimizedCublasltGemmFp4Benchmark(CudaBinaryBenchmark):
             iterations=1,
             warmup=5,
             timeout_seconds=180,
+            time_regex=r"(?m)^cuBLASLt NVFP4 GEMM \(tensor cores\): ([0-9.eE+-]+) ms$",
             workload_params={
                 "M": 4096,
                 "N": 4096,

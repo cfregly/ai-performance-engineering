@@ -73,10 +73,10 @@ int main() {
 
     for (int i = 0; i < warmup; ++i) {
         NVTX_RANGE("warmup");
-        CUDA_CHECK(cudaMemset(d_out, 0, elems * sizeof(float)));
         run_static(nullptr);
     }
     CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaMemset(d_out, 0xff, elems * sizeof(float)));
 
     cudaEvent_t start_evt, stop_evt;
     CUDA_CHECK(cudaEventCreate(&start_evt));
@@ -85,7 +85,6 @@ int main() {
     CUDA_CHECK(cudaEventRecord(start_evt));
     for (int iter = 0; iter < iters; ++iter) {
         NVTX_RANGE("iteration");
-        CUDA_CHECK(cudaMemset(d_out, 0, elems * sizeof(float)));
         run_static(nullptr);
     }
     CUDA_CHECK(cudaEventRecord(stop_evt));
@@ -93,7 +92,8 @@ int main() {
 
     float elapsed_ms = 0.0f;
     CUDA_CHECK(cudaEventElapsedTime(&elapsed_ms, start_evt, stop_evt));
-    std::printf("Uneven baseline (static partitions): %.3f ms\n", elapsed_ms / iters);
+    std::printf("Uneven baseline (static partitions): %.6f ms\n", elapsed_ms / iters);
+    std::printf("AISP_TIMED_REPEATS: %d\n", iters);
 
     CUDA_CHECK(cudaMemcpy(h_out.data(), d_out, elems * sizeof(float), cudaMemcpyDeviceToHost));
     if (aisp_capture::enabled()) {

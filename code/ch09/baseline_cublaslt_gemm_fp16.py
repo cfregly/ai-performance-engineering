@@ -25,6 +25,7 @@ class BaselineCublasltGemmFp16Benchmark(CudaBinaryBenchmark):
             iterations=1,
             warmup=5,
             timeout_seconds=180,
+            time_regex=r"(?m)^Naive FP16 GEMM \(baseline\): ([0-9.eE+-]+) ms$",
             workload_params={
                 "M": 2048,
                 "N": 2048,

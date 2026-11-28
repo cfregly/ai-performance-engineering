@@ -7,7 +7,7 @@ NVCC_FLAGS = $(CUDA_NVCC_ARCH_FLAGS) -lineinfo -Xptxas=-v $(CUDA_NVTX_CFLAGS)
 CXX20_NVCC_FLAGS = $(filter-out -std=%,$(NVCC_FLAGS)) -std=c++20
 SUFFIX = $(TARGET_SUFFIX)
 INCLUDES = -I..
-COMMON_HEADERS = ../core/common/headers/arch_detection.cuh ../core/common/headers/tma_helpers.cuh ../core/common/headers/tma_2d_layout.hpp
+COMMON_HEADERS = ../core/common/headers/arch_detection.cuh ../core/common/headers/tma_helpers.cuh ../core/common/headers/tma_2d_layout.hpp ../core/common/headers/cuda_capture.cuh
 
 # CUDA 13.0's bundled CCCL supports the multicast wrapper for SM100a but
 # omitted SM103a. The source carries NVIDIA's corrected SM103a PTX path.

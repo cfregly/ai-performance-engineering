@@ -79,7 +79,7 @@ int main() {
     CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
     float avg_ms = ms / iterations;
     
-    printf("Naive matmul (baseline): %.2f ms\n", avg_ms);
+    printf("Naive matmul (baseline): %.6f ms\n", avg_ms);
 
 #ifdef VERIFY
     constexpr bool verify_requested = true;

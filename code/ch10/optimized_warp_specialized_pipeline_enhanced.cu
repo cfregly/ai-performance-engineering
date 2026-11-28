@@ -192,7 +192,7 @@ void run_warp_specialized(int tiles,
   float elapsed_ms = 0.0f;
   CUDA_CHECK(cudaEventElapsedTime(&elapsed_ms, start, stop));
   float avg_ms = elapsed_ms / iterations;
-  std::printf("Kernel time: %.4f ms\n", avg_ms);
+  std::printf("Kernel time: %.6f ms\n", avg_ms);
   
   CUDA_CHECK(cudaEventDestroy(start));
   CUDA_CHECK(cudaEventDestroy(stop));

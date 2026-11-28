@@ -29,6 +29,7 @@ class OptimizedMicroTilingMatmulBenchmark(CudaBinaryBenchmark):
             iterations=1,
             warmup=5,
             timeout_seconds=120,
+            time_regex=r"(?m)^Register micro-tiled matmul \([0-9]+x[0-9]+ outputs per thread\): ([0-9.eE+-]+) ms$",
             workload_params={
                 "N": n,
                 "timed_iterations": timed_iterations,

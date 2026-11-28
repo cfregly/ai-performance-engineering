@@ -204,7 +204,7 @@ void run_optimized(int tiles) {
         checksum += v;
     }
 
-    printf("optimized_warp_specialized_pipeline: %d tiles, %.3f ms, checksum %.3f\n",
+    printf("optimized_warp_specialized_pipeline: %d tiles, %.6f ms, checksum %.3f\n",
            tiles, ms, checksum / h_C.size());
 
 #ifdef VERIFY

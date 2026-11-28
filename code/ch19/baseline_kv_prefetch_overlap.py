@@ -28,6 +28,7 @@ class BaselineKvPrefetchOverlapBenchmark(CudaBinaryBenchmark):
             iterations=5,
             warmup=5,
             timeout_seconds=180,
+            time_regex=r"(?m)^baseline_kv_prefetch_overlap: [0-9]+ chunks, ([0-9.]+) ms",
             workload_params={
                 "chunk_bytes": chunk_bytes,
                 "chunks": chunks,

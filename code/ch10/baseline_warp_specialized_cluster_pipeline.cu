@@ -347,6 +347,7 @@ int run_baseline(int num_tiles) {
     float ms = 0.0f;
     CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
     const float avg_ms = ms / BENCH_ITERS;
+    std::printf("AISP_TIMED_REPEATS: %d\n", BENCH_ITERS);
 
     CUDA_CHECK(cudaMemcpy(h_C.data(), d_C, bytes, cudaMemcpyDeviceToHost));
 
@@ -369,7 +370,7 @@ int run_baseline(int num_tiles) {
         checksum += value;
     }
 
-    std::printf("baseline_warp_specialized_cluster_pipeline: %d tiles, %.3f ms, checksum %.6f\n",
+    std::printf("baseline_warp_specialized_cluster_pipeline: %d tiles, %.6f ms, checksum %.6f\n",
                 num_tiles,
                 avg_ms,
                 checksum / h_C.size());

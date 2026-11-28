@@ -25,6 +25,7 @@ class OptimizedLaunchBoundsCudaBenchmark(CudaBinaryBenchmark):
             iterations=5,
             warmup=5,
             timeout_seconds=180,
+            time_regex=r"(?m)^Launch-bounds optimized kernel time: ([0-9.]+) ms",
             workload_params={
                 "N": elements,
                 "timed_iterations": 48,
