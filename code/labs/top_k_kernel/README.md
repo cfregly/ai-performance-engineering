@@ -119,9 +119,9 @@ bound sent `126,962` of `131,072` default-shape rows through dense refinement in
 the measured run. Reusing the required `K+1` ordering removed a duplicate
 Top-K operation. In a locked-clock, 20-sample interleaved diagnostic, the old
 repaired path measured `299.851 ms`, the shared `K+1` path measured
-`296.683 ms`, and the dense baseline measured `296.879 ms`. The shared result saved
-`3.168 ms` while preserving exact ordered indices. It remained at practical
-parity with the baseline.
+`296.683 ms`, and the dense baseline measured `296.879 ms`. The shared result
+saved `3.168 ms` while preserving exact ordered indices. It remained at
+practical parity with the baseline.
 
 The normal public CUDA target measured `311.729 ms` for the baseline and
 `300.282 ms` for the repaired path on one B200, a `1.038x` speedup. Verification
@@ -136,6 +136,10 @@ exact ordered indices and the complete probability, query-gradient, and
 key-gradient outputs. The largest numerical difference was `0.001953125` under
 the unchanged `rtol=1e-2, atol=1e-2` policy. This target also reported
 `failed_no_speedup` against the same `1.05x` requirement.
+
+The proof host reported virtualized execution. These receipts establish the
+repaired path's current acceptance behavior, but they are not publish-grade
+benchmark results.
 
 ## Notes
 - The optimized paths keep the reduced block-score interface explicit. This lab does **not** implement the full selected-attention `P @ V` stage yet; it isolates the grouped Top-K routing stage.
