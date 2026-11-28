@@ -111,6 +111,10 @@ int main() {
         }
     }
     CUDA_CHECK(cudaDeviceSynchronize());
+
+    if (aisp_capture::enabled()) {
+        CUDA_CHECK(cudaMemset(d_output, 0xff, N * sizeof(float)));
+    }
     
     // Benchmark - sequential execution on default stream
     NVTX_RANGE("benchmark");

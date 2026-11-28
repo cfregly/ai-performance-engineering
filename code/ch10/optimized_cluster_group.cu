@@ -234,6 +234,11 @@ int main() {
     CUDA_CHECK(cudaLaunchKernelExC(&config, (void*)cluster_dual_kernel, args));
     CUDA_CHECK(cudaDeviceSynchronize());
 
+    if (aisp_capture::enabled()) {
+        CUDA_CHECK(cudaMemset(d_sum, 0xff, result_bytes));
+        CUDA_CHECK(cudaMemset(d_sq, 0xff, result_bytes));
+    }
+
     cudaEvent_t start, stop;
     CUDA_CHECK(cudaEventCreate(&start));
     CUDA_CHECK(cudaEventCreate(&stop));
