@@ -358,6 +358,7 @@ def _compare_outputs(
     comparison_receipt = comparison.to_dict()
     comparison_receipt.update(
         {
+            "max_diff": comparison.max_diff,
             "baseline_tolerance": baseline_tolerance.to_dict(),
             "optimized_tolerance": optimized_tolerance.to_dict(),
             "output_tolerances": output_tolerances_to_dict(output_tolerances),

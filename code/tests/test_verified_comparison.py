@@ -122,6 +122,7 @@ def test_public_compare_benchmarks_returns_verified_real_cpu_results() -> None:
     assert comparison["input_verification"]["input_values_match"] is True
     assert set(comparison["input_verification"]["input_hashes"]) == {"input"}
     assert comparison["verification"]["passed"] is True
+    assert comparison["verification"]["max_diff"] is None
     assert comparison["speedup"] == pytest.approx(
         comparison["baseline"]["mean_ms"] / comparison["optimized"]["mean_ms"]
     )
