@@ -3905,7 +3905,7 @@ class BenchmarkHarness:
         if benchmark_module is None:
             benchmark_module = inspect.getmodule(benchmark.__class__)
         
-        if benchmark_module is None:
+        if benchmark_module is None and module_override is None:
             # Fallback to threading if we can't determine module
             return self._run_threaded_with_backend_policy(benchmark, config)
         
@@ -3943,7 +3943,7 @@ class BenchmarkHarness:
         for key, value in config.__dict__.items():
             if str(key).startswith("_") or key == "device":
                 continue
-            if value is None:
+            if value is None and key != "setup_timeout_seconds":
                 continue
             if key == "percentiles":
                 if not isinstance(value, list):

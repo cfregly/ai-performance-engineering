@@ -121,9 +121,10 @@ def load_benchmark(module_path: Path, timeout_seconds: int = 120) -> Optional[Ba
                     benchmark = module.get_benchmark()
                     if (
                         benchmark is not None
-                        and benchmark.__class__.__module__ != module.__name__
                         and not getattr(benchmark, "_module_file_override", None)
                     ):
+                        # Independent checkouts can load the same qualified module name.
+                        # Bind the subprocess to the factory selected by this call.
                         attach_benchmark_metadata(benchmark, str(module_path.resolve()))
                     result["benchmark"] = benchmark
                 else:

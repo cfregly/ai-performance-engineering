@@ -181,6 +181,10 @@ after a skip warning. Keep failure status tied to the worker exit and its
 structured result. Reproduce a missing operation after warmup when repeatedly
 writing the same buffer could hide lost work.
 
+For worker changes, check the selected factory path and merged run settings
+inside the actual child. Loading the same module name from two checkouts can
+expose stale module selection.
+
 Report these fields:
 
 - `Path`: exact hot path and invocation frequency.

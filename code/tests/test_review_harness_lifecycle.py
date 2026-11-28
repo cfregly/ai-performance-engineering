@@ -8,6 +8,7 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
+from textwrap import dedent
 import time
 
 import pytest
@@ -17,6 +18,7 @@ from core.benchmark.verify_runner import VerifyRunner
 from core.benchmark.cuda_binary_benchmark import _run_subprocess_capture
 from core.harness import benchmark_harness as harness_module
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig, BenchmarkHarness
+from core.utils.chapter_compare_template import load_benchmark
 
 
 class _CpuTransportBenchmark(BaseBenchmark):
@@ -182,6 +184,72 @@ def test_isolated_subprocess_removes_verify_output_tempfile(tmp_path, monkeypatc
 
     assert not result.errors, result.errors
     assert list(tmp_path.glob("aisp_verify_output_*.pt")) == []
+
+
+def _write_worker_probe(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(dedent("""
+        from pathlib import Path
+
+        import torch
+
+        from core.benchmark.verification_mixin import VerificationPayloadMixin
+        from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig
+
+        class WorkerProbe(VerificationPayloadMixin, BaseBenchmark):
+            allow_cpu = True
+
+            def setup(self):
+                self.values = torch.arange(1, 9, dtype=torch.float32)
+                Path(__file__).with_suffix(".setup").write_text(str(self._config.setup_timeout_seconds))
+
+            def benchmark_fn(self):
+                self.output = self.values.square()
+
+            def capture_verification_payload(self):
+                self._set_verification_payload(
+                    inputs={"values": self.values},
+                    output=self.output,
+                    batch_size=8,
+                    parameter_count=0,
+                )
+
+            def get_config(self):
+                return BenchmarkConfig(setup_timeout_seconds=120)
+
+        def get_benchmark():
+            return WorkerProbe()
+    """))
+
+
+def test_isolated_subprocess_loads_the_selected_factory_path_when_module_names_match(tmp_path):
+    # Independent checkouts can carry the same qualified module name.
+    harness, config = _cpu_harness()
+    for checkout in ("first", "second"):
+        root = tmp_path / checkout
+        (root / "core" / "common").mkdir(parents=True)
+        path = root / "ch01" / "worker_path_probe.py"
+        _write_worker_probe(path)
+        benchmark = load_benchmark(path)
+        assert benchmark is not None
+
+        result = harness._benchmark_with_subprocess(benchmark, config)
+
+        assert not result.errors, result.errors
+        assert path.with_suffix(".setup").is_file()
+
+
+def test_isolated_subprocess_transports_a_locked_no_limit_setup_setting(tmp_path):
+    path = tmp_path / "worker_setup_budget.py"
+    _write_worker_probe(path)
+    benchmark = load_benchmark(path)
+    assert benchmark is not None
+    harness, config = _cpu_harness(setup_timeout_seconds=None, locked_fields=["setup_timeout_seconds"])
+
+    result = harness._benchmark_with_subprocess(benchmark, config)
+
+    assert not result.errors, result.errors
+    assert path.with_suffix(".setup").read_text() == "None"
 
 
 def test_isolated_subprocess_preserves_a_skip_before_device_execution():
