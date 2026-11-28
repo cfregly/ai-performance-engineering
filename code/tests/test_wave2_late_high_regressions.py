@@ -29,14 +29,29 @@ def test_w2_019_kv_pool_verification_rejects_garbage_outputs(
 ) -> None:
     benchmark_type = getattr(importlib.import_module(module_name), class_name)
     benchmark = benchmark_type()
+    query_steps = torch.full((2, 1, 1, 4), 1.0)
+    key_steps = torch.full((2, 1, 1, 4), 2.0)
+    value_steps = torch.full((2, 1, 1, 4), 3.0)
     benchmark.model = torch.nn.Identity()
     benchmark.output = torch.ones(1, 4)
-    benchmark._verify_q = torch.ones(1, 4)
+    benchmark._query_steps = query_steps
+    benchmark._key_steps = key_steps
+    benchmark._value_steps = value_steps
+    benchmark._verify_q = query_steps
     benchmark._synchronize = lambda: None
 
     benchmark.capture_verification_payload()
+    verify_inputs = benchmark.get_verify_inputs()
     rtol, atol = benchmark.get_output_tolerance()
 
+    if module_name.endswith("_multigpu"):
+        assert set(verify_inputs) == {"q"}
+        assert verify_inputs["q"] is query_steps
+    else:
+        assert set(verify_inputs) == {"q", "k", "v"}
+        assert verify_inputs["q"] is query_steps
+        assert verify_inputs["k"] is key_steps
+        assert verify_inputs["v"] is value_steps
     assert (rtol, atol) == (1e-5, 1e-6)
     assert not torch.allclose(
         benchmark.output,
@@ -305,9 +320,9 @@ def test_w2_025_double_buffer_reuse_waits_for_compute(
             return self
 
     class FakeModel:
-        def forward_prepared(self, buffer):
-            log.append(("compute", buffer.name))
-            return buffer
+        def forward_prepared(self, buffer, output):
+            log.append(("compute", buffer.name, output.name))
+            return output
 
     copy_stream = FakeStream("copy")
     compute_stream = FakeStream("compute")
@@ -321,6 +336,13 @@ def test_w2_025_double_buffer_reuse_waits_for_compute(
     benchmark.buffers = buffers
     benchmark.buffer_a, benchmark.buffer_b = buffers
     benchmark.host_batches = ["batch-0", "batch-1", "batch-2", "batch-3"]
+    benchmark._output_batches = [
+        FakeBuffer("output-0"),
+        FakeBuffer("output-1"),
+        FakeBuffer("output-2"),
+        FakeBuffer("output-3"),
+    ]
+    benchmark._output_storage = benchmark._output_batches
     benchmark.model = FakeModel()
     benchmark.output = None
     benchmark._buffer_event_counts = (2, 2)
@@ -354,3 +376,9 @@ def test_w2_025_double_buffer_reuse_waits_for_compute(
     overwrite_slot_1 = log.index(("copy", "slot-1", "batch-3", True))
     assert wait_slot_0 < overwrite_slot_0
     assert wait_slot_1 < overwrite_slot_1
+    assert [entry for entry in log if entry[0] == "compute"] == [
+        ("compute", "slot-0", "output-0"),
+        ("compute", "slot-1", "output-1"),
+        ("compute", "slot-0", "output-2"),
+        ("compute", "slot-1", "output-3"),
+    ]

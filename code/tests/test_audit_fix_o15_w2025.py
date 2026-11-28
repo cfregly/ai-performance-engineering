@@ -7,7 +7,7 @@ slot 0 skipped the wait, the copy of batch 1 into slot 1 skipped it behind a
 ``batch_idx > 0`` guard, and neither side stream waited for the caller's
 stream. A back-to-back call could therefore overwrite a slot that the previous
 call's last microbatches were still reading, and the compute stream could
-overwrite the output while the caller was still reading it.
+overwrite the per-microbatch outputs while the caller was still reading them.
 
 The CPU tests run the real ``benchmark_fn`` with stream, event, buffer and
 model stand-ins that track happens-before with vector clocks. They flag any
@@ -101,10 +101,14 @@ class _FakeModel:
     def __init__(self, sim: _Simulator) -> None:
         self.sim = sim
 
-    def forward_prepared(self, buffer: _FakeBuffer) -> str:
+    def forward_prepared(
+        self,
+        buffer: _FakeBuffer,
+        output: _FakeBuffer,
+    ) -> _FakeBuffer:
         self.sim.access("read", buffer.name)
-        self.sim.access("write", "output")
-        return "output"
+        self.sim.access("write", output.name)
+        return output
 
 
 def _schedule(micro_batches: int) -> list[tuple[int, int, int | None, int | None]]:
@@ -150,6 +154,10 @@ def _simulated_benchmark(
     benchmark.buffers = buffers
     benchmark.buffer_a, benchmark.buffer_b = buffers
     benchmark.host_batches = [f"batch-{index}" for index in range(micro_batches)]
+    benchmark._output_batches = [
+        _FakeBuffer(sim, f"output-{index}") for index in range(micro_batches)
+    ]
+    benchmark._output_storage = benchmark._output_batches
     benchmark.model = _FakeModel(sim)
     benchmark.output = None
     benchmark._buffer_event_counts = (2, 2)
@@ -164,8 +172,10 @@ def _simulated_benchmark(
     return benchmark, sim
 
 
-def _caller_reads(sim: _Simulator) -> None:
-    for resource in ("output", "slot-0", "slot-1"):
+def _caller_reads(sim: _Simulator, micro_batches: int) -> None:
+    resources = [f"output-{index}" for index in range(micro_batches)]
+    resources.extend(("slot-0", "slot-1"))
+    for resource in resources:
         sim.access("read", resource, stream=sim.current_stream)
 
 
@@ -177,7 +187,7 @@ def test_back_to_back_calls_have_no_cross_stream_races(
 
     for _ in range(3):
         benchmark.benchmark_fn()
-        _caller_reads(sim)
+        _caller_reads(sim, micro_batches)
 
     assert sim.races() == []
 
@@ -237,12 +247,15 @@ def test_cuda_back_to_back_calls_read_the_intended_microbatch(
         original_forward = benchmark.model.forward_prepared
         seen: list[torch.Tensor] = []
 
-        def delayed_forward(buffer: torch.Tensor) -> torch.Tensor:
+        def delayed_forward(
+            buffer: torch.Tensor,
+            output: torch.Tensor,
+        ) -> torch.Tensor:
             # The delay keeps the compute stream behind the copy stream, so an
             # H2D that does not wait for this read overwrites the slot first.
             torch.cuda._sleep(_SLEEP_CYCLES)
             seen.append(buffer.clone())
-            return original_forward(buffer)
+            return original_forward(buffer, output)
 
         monkeypatch.setattr(benchmark.model, "forward_prepared", delayed_forward)
 
@@ -258,7 +271,12 @@ def test_cuda_back_to_back_calls_read_the_intended_microbatch(
                 "read a slot that a later H2D had already overwritten"
             )
         with torch.inference_mode():
-            reference = _reference_output(benchmark.model, benchmark.host_batches[-1])
+            reference = torch.stack(
+                [
+                    _reference_output(benchmark.model, host_batch)
+                    for host_batch in benchmark.host_batches
+                ]
+            )
         torch.testing.assert_close(benchmark.output, reference, rtol=1e-2, atol=1e-2)
     finally:
         benchmark.teardown()
@@ -283,8 +301,18 @@ def test_cuda_next_call_waits_for_caller_reads_of_the_output() -> None:
         torch.cuda.synchronize()
 
         with torch.inference_mode():
-            first_reference = _reference_output(benchmark.model, first_batches[-1])
-            second_reference = _reference_output(benchmark.model, benchmark.host_batches[-1])
+            first_reference = torch.stack(
+                [
+                    _reference_output(benchmark.model, host_batch)
+                    for host_batch in first_batches
+                ]
+            )
+            second_reference = torch.stack(
+                [
+                    _reference_output(benchmark.model, host_batch)
+                    for host_batch in benchmark.host_batches
+                ]
+            )
         torch.testing.assert_close(snapshot, first_reference, rtol=1e-2, atol=1e-2)
         torch.testing.assert_close(benchmark.output, second_reference, rtol=1e-2, atol=1e-2)
     finally:
