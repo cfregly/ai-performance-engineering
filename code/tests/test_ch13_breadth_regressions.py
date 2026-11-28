@@ -114,9 +114,12 @@ def test_regional_pair_verifies_latest_measured_output_for_each_bucket():
 
         benchmark.capture_verification_payload()
         captured_inputs = benchmark.get_verify_inputs()
-        assert list(captured_inputs) == ["input_4", "input_129"]
+        state = benchmark.model.state_dict()
+        assert captured_inputs.keys() == {"input_4", "input_129"} | {f"model.{name}" for name in state}
         for seq in schedule:
             torch.testing.assert_close(captured_inputs[f"input_{seq}"], inputs[seq])
+        for name, value in state.items():
+            torch.testing.assert_close(captured_inputs[f"model.{name}"], value)
         expected = torch.cat([expected_outputs[seq] for seq in schedule])
         torch.testing.assert_close(benchmark.get_verify_output(), expected)
     torch.testing.assert_close(baseline.get_verify_output(), optimized.get_verify_output())
