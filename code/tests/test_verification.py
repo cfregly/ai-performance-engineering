@@ -1058,10 +1058,14 @@ class TestVerifyRunner:
 
         assert result.passed is True
         assert result.details == {
+            "input_checks": {
+                "fresh_seed_rerun_completed": False,
+                "jitter_exercised": False,
+            },
             "warnings": [
                 "Fresh input check warning: deterministic-by-design",
                 "Jitter check skipped due to error: no mutable input tensor",
-            ]
+            ],
         }
 
     def test_timing_config_warns_when_get_config_raises(self):
