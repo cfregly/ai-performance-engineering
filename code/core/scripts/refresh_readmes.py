@@ -4739,9 +4739,11 @@ ENTRIES["labs/flashattention4"] = lab_entry(
                 `optimized_` identifies the candidate, not a measured speedup.
 
                 Use **two separate CUDA 13 / SM100 environments** with the repository harness
-                dependencies available. These experiments need CUTLASS DSL 4.6.2, whereas the
-                repository's default stack pins 4.5.2. Install one recipe per environment; installing
-                both in one environment replaces the first FA4 revision. From `code/`:
+                dependencies available. Each recipe pins CUTLASS DSL 4.6.2 and `quack-kernels`
+                0.6.4. The repository's default stack uses CUTLASS DSL 4.5.2, and Quack 0.6.5
+                requires DSL 4.7 or newer. Install one recipe per environment because the
+                recipes install different revisions of the same FA4 package. Run these
+                commands from `code/`.
 
                 ```bash
                 # In the dedicated decode environment:
