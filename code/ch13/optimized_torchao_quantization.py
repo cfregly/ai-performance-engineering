@@ -24,6 +24,10 @@ else:
 class OptimizedTorchAOQuantizationBenchmark(VerificationPayloadMixin, BaseBenchmark):
     """Optimized: torchao INT8 dynamic activation + INT8 weight quantization."""
 
+    comparison_unavailable_reason = (
+        "B200 full-output calibration is required because the former "
+        "FP32-to-TorchAO INT8 tolerance accepts an all-zero output."
+    )
     signature_equivalence_group = "ch13_torchao_quantization_precision"
     signature_equivalence_ignore_fields = ("precision_flags",)
 

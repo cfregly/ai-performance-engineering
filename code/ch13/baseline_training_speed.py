@@ -7,13 +7,22 @@ from typing import Optional
 import torch
 import torch.nn as nn
 
-from ch13.training_speed_common import TrainingSpeedConfig, TrainingSpeedModel, make_training_batch
+from ch13.training_speed_common import (
+    TRAINING_SPEED_COMPARISON_UNAVAILABLE_REASON,
+    TRAINING_SPEED_OUTPUT_TOLERANCE,
+    TrainingSpeedConfig,
+    TrainingSpeedModel,
+    capture_training_state,
+    make_training_batch,
+)
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig, WorkloadMetadata
 
 
 class BaselineTrainingSpeedBenchmark(VerificationPayloadMixin, BaseBenchmark):
     """Eager BF16-autocast training step with static shapes."""
+
+    comparison_unavailable_reason = TRAINING_SPEED_COMPARISON_UNAVAILABLE_REASON
 
     def __init__(self) -> None:
         super().__init__()
@@ -99,18 +108,20 @@ class BaselineTrainingSpeedBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 "fp8": False,
                 "tf32": torch.backends.cuda.matmul.allow_tf32 if torch.cuda.is_available() else False,
             },
-            output_tolerance=(0.2, 2.0),
+            output_tolerance=TRAINING_SPEED_OUTPUT_TOLERANCE,
         )
 
     def get_verify_output(self) -> dict[str, torch.Tensor]:
-        """Return the complete predictions and loss from the measured update."""
+        """Return predictions, loss, and the complete post-update training state."""
         predictions = super().get_verify_output()
-        if self.loss is None:
-            raise RuntimeError("benchmark_fn() must retain its measured loss")
-        return {
+        if self.loss is None or self.model is None or self.optimizer is None:
+            raise RuntimeError("benchmark_fn() must retain its measured training state")
+        output = {
             "predictions": predictions,
             "loss": self.loss.detach().clone(),
         }
+        output.update(capture_training_state(self.model, self.optimizer))
+        return output
 
     def teardown(self) -> None:
         self.model = None

@@ -69,9 +69,6 @@ class BaselineFullGraphCompileBenchmark(VerificationPayloadMixin, BaseBenchmark)
     Baseline: torch.compile over the entire block for each sequence bucket.
     """
 
-    signature_equivalence_group = "ch13_regional_compile_precision"
-    signature_equivalence_ignore_fields = ("precision_flags",)
-
     def __init__(self):
         super().__init__()
         # Larger workload to amortize compile overhead
@@ -313,8 +310,8 @@ class BaselineFullGraphCompileBenchmark(VerificationPayloadMixin, BaseBenchmark)
     def get_custom_metrics(self) -> Optional[dict]:
         from core.benchmark.metrics import compute_precision_metrics
         return compute_precision_metrics(
-            fp32_time_ms=getattr(self, '_last_elapsed_ms', None),
-            reduced_precision_time_ms=None,
+            fp32_time_ms=None,
+            reduced_precision_time_ms=getattr(self, '_last_elapsed_ms', None),
             precision_type="bf16",
         )
 

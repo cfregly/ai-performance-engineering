@@ -35,6 +35,10 @@ class SimpleModel(nn.Module):
 class OptimizedPrecisionMixedBenchmark(VerificationPayloadMixin, BaseBenchmark):
     """Mixed precision - uses autocast and torch.compile."""
 
+    comparison_unavailable_reason = (
+        "B200 full-output calibration is required because the former "
+        "FP32-to-BF16 training tolerance accepts an all-zero output."
+    )
     signature_equivalence_group = "ch13_precisionmixed_precision"
     signature_equivalence_ignore_fields = ("precision_flags",)
     

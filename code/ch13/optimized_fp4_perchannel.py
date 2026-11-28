@@ -97,6 +97,10 @@ class FP4PerChannelMLP(nn.Module):
 class OptimizedFP4PerChannelBenchmark(VerificationPayloadMixin, BaseBenchmark):
     """Optimized NVFP4 path with per-channel weight scaling."""
 
+    comparison_unavailable_reason = (
+        "B200 full-output calibration is required because the former FP4 "
+        "per-tensor versus per-channel tolerance accepts zero and sign-flipped outputs."
+    )
     signature_equivalence_group = "ch13_fp4_perchannel"
     signature_equivalence_ignore_fields = ("precision_flags",)
 

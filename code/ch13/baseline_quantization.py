@@ -14,6 +14,10 @@ from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig, Workl
 class BaselineQuantizationBenchmark(VerificationPayloadMixin, BaseBenchmark):
     """Baseline: FP32 precision without quantization (full precision)."""
 
+    comparison_unavailable_reason = (
+        "B200 full-output calibration is required because the former "
+        "FP32-to-INT8 tolerance accepts an all-zero output."
+    )
     signature_equivalence_group = "ch13_quantization_precision"
     signature_equivalence_ignore_fields = ("precision_flags",)
     

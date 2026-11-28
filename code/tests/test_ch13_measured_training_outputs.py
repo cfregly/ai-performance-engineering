@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import hashlib
 import inspect
 from contextlib import nullcontext
@@ -24,7 +25,12 @@ from ch13.optimized_training_standard import (
     CheckpointedTransformerModel,
     OptimizedTrainingBenchmark,
 )
-from ch13.training_speed_common import TrainingSpeedConfig
+from ch13.training_speed_common import (
+    TRAINING_SPEED_COMPARISON_UNAVAILABLE_REASON,
+    TRAINING_SPEED_OUTPUT_TOLERANCE,
+    TrainingSpeedConfig,
+    capture_training_state,
+)
 from core.benchmark.verify_runner import VerifyRunner
 
 TRAINING_BENCHMARK_TYPES = (
@@ -132,13 +138,19 @@ def test_training_capture_retains_complete_measured_predictions_loss_and_data(
             vocab_size=vocab_size,
         )
         prediction_dtype = torch.bfloat16
-        expected_tolerance = (0.2, 2.0)
+        expected_tolerance = TRAINING_SPEED_OUTPUT_TOLERANCE
+        benchmark.model = _CountingTokenModel(vocab_size)
+        benchmark.optimizer = torch.optim.SGD(benchmark.model.parameters(), lr=1e-2)
+        benchmark.parameter_count = sum(
+            parameter.numel() for parameter in benchmark.model.parameters()
+        )
     else:
         benchmark.batch_size = batch_size
         benchmark.seq_len = seq_len
         benchmark.vocab_size = vocab_size
         prediction_dtype = torch.float32
         expected_tolerance = (1e-5, 2e-5)
+        benchmark.parameter_count = 0
 
     benchmark.input_ids = torch.tensor([[0, 1, 2], [2, 3, 4]], dtype=torch.long)
     benchmark.targets = torch.tensor([[1, 2, 3], [3, 4, 0]], dtype=torch.long)
@@ -147,8 +159,6 @@ def test_training_capture_retains_complete_measured_predictions_loss_and_data(
         dtype=prediction_dtype,
     ).reshape(batch_size, seq_len, vocab_size)
     benchmark.loss = torch.tensor(1.75, dtype=torch.float32)
-    benchmark.parameter_count = 0
-
     benchmark.capture_verification_payload()
 
     verify_inputs = benchmark.get_verify_inputs()
@@ -159,7 +169,12 @@ def test_training_capture_retains_complete_measured_predictions_loss_and_data(
     assert torch.equal(verify_inputs["targets"], benchmark.targets)
 
     verify_output = benchmark.get_verify_output()
-    assert set(verify_output) == {"predictions", "loss"}
+    if isinstance(benchmark, BaselineTrainingSpeedBenchmark):
+        assert {"predictions", "loss", "model.weight"}.issubset(verify_output)
+        assert "optimizer.param_group.0.params" in verify_output
+        assert "optimizer.param_group.0.lr" in verify_output
+    else:
+        assert set(verify_output) == {"predictions", "loss"}
     assert verify_output["predictions"].shape == (batch_size, seq_len, vocab_size)
     assert verify_output["predictions"].dtype is prediction_dtype
     assert torch.equal(verify_output["predictions"], benchmark.output)
@@ -236,6 +251,126 @@ def test_training_speed_graph_publishes_replay_owned_output() -> None:
     assert "self.output = None" in source
 
 
+def test_training_speed_state_detects_a_dropped_optimizer_step() -> None:
+    torch.manual_seed(20261128)
+    updated_model = nn.Linear(4, 3)
+    stale_model = copy.deepcopy(updated_model)
+    updated_optimizer = torch.optim.SGD(
+        updated_model.parameters(),
+        lr=0.1,
+        momentum=0.9,
+    )
+    stale_optimizer = torch.optim.SGD(
+        stale_model.parameters(),
+        lr=0.1,
+        momentum=0.9,
+    )
+    inputs = torch.arange(8, dtype=torch.float32).reshape(2, 4) / 8
+    targets = torch.arange(6, dtype=torch.float32).reshape(2, 3) / 6
+
+    def forward_backward(
+        model: nn.Module,
+        optimizer: torch.optim.Optimizer,
+        *,
+        apply_update: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        optimizer.zero_grad(set_to_none=False)
+        predictions = model(inputs)
+        loss = torch.nn.functional.mse_loss(predictions, targets)
+        loss.backward()
+        if apply_update:
+            optimizer.step()
+        return predictions.detach().clone(), loss.detach().clone()
+
+    updated_predictions, updated_loss = forward_backward(
+        updated_model,
+        updated_optimizer,
+        apply_update=True,
+    )
+    stale_predictions, stale_loss = forward_backward(
+        stale_model,
+        stale_optimizer,
+        apply_update=False,
+    )
+    old_updated = {"predictions": updated_predictions, "loss": updated_loss}
+    old_stale = {"predictions": stale_predictions, "loss": stale_loss}
+    runner = VerifyRunner()
+
+    assert runner.compare_perf_outputs(
+        old_updated,
+        old_stale,
+        TRAINING_SPEED_OUTPUT_TOLERANCE,
+    ).passed
+
+    expected = dict(old_updated)
+    expected.update(capture_training_state(updated_model, updated_optimizer))
+    actual = dict(old_stale)
+    actual.update(capture_training_state(stale_model, stale_optimizer))
+
+    assert any(name.endswith("momentum_buffer") for name in expected)
+    assert not any(name.endswith("momentum_buffer") for name in actual)
+    assert not runner.compare_perf_outputs(
+        expected,
+        actual,
+        TRAINING_SPEED_OUTPUT_TOLERANCE,
+    ).passed
+    zeroed = {name: torch.zeros_like(value) for name, value in expected.items()}
+    assert not runner.compare_perf_outputs(
+        expected,
+        zeroed,
+        TRAINING_SPEED_OUTPUT_TOLERANCE,
+    ).passed
+
+
+def test_training_speed_comparison_is_quarantined_until_b200_state_calibration() -> None:
+    assert (
+        BaselineTrainingSpeedBenchmark.comparison_unavailable_reason
+        == TRAINING_SPEED_COMPARISON_UNAVAILABLE_REASON
+    )
+    assert (
+        OptimizedTrainingSpeedBenchmark.comparison_unavailable_reason
+        == TRAINING_SPEED_COMPARISON_UNAVAILABLE_REASON
+    )
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or "B200" not in torch.cuda.get_device_name(0),
+    reason="requires one B200 for eager-versus-CUDA-graph state calibration",
+)
+def test_training_speed_exact_full_state_b200_probe() -> None:
+    cfg = TrainingSpeedConfig(
+        hidden_dim=64,
+        num_layers=1,
+        num_heads=4,
+        seq_len=16,
+        batch_size=2,
+        vocab_size=128,
+    )
+    baseline = BaselineTrainingSpeedBenchmark()
+    optimized = OptimizedTrainingSpeedBenchmark()
+    baseline.cfg = cfg
+    optimized.cfg = cfg
+    try:
+        torch.manual_seed(20261128)
+        baseline.setup()
+        torch.manual_seed(20261128)
+        optimized.setup()
+        baseline.benchmark_fn()
+        optimized.benchmark_fn()
+        baseline.capture_verification_payload()
+        optimized.capture_verification_payload()
+
+        comparison = VerifyRunner().compare_perf_outputs(
+            baseline.get_verify_output(),
+            optimized.get_verify_output(),
+            TRAINING_SPEED_OUTPUT_TOLERANCE,
+        )
+        assert comparison.passed
+    finally:
+        baseline.teardown()
+        optimized.teardown()
+
+
 @pytest.mark.parametrize(
     "benchmark_type",
     [BaselineTrainingBenchmark, OptimizedTrainingBenchmark],
@@ -265,6 +400,8 @@ def test_standard_capture_reuses_the_actual_training_forward(benchmark_type) -> 
     assert benchmark.model.forward_calls == 1
     assert torch.equal(verify_output["predictions"], measured_predictions)
     assert torch.equal(verify_output["loss"], measured_loss)
+
+
 def test_eager_speed_capture_reuses_the_actual_training_forward(monkeypatch) -> None:
     benchmark = BaselineTrainingSpeedBenchmark()
     benchmark._device = torch.device("cpu")

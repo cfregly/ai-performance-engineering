@@ -95,9 +95,6 @@ class TinyTransformerBlock(nn.Module):
 class OptimizedRegionalCompileBenchmark(VerificationPayloadMixin, BaseBenchmark):
     """Optimized: compile only the MLP region, keep the rest eager."""
 
-    signature_equivalence_group = "ch13_regional_compile_precision"
-    signature_equivalence_ignore_fields = ("precision_flags",)
-
     def __init__(self):
         super().__init__()
         # Larger workload to amortize compile overhead and show benefits

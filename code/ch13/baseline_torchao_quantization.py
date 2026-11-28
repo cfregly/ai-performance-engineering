@@ -15,6 +15,10 @@ from core.utils.compile_utils import configure_tf32, restore_tf32
 class BaselineTorchAOQuantizationBenchmark(VerificationPayloadMixin, BaseBenchmark):
     """Baseline: FP32 inference for torchao quantization comparison."""
 
+    comparison_unavailable_reason = (
+        "B200 full-output calibration is required because the former "
+        "FP32-to-TorchAO INT8 tolerance accepts an all-zero output."
+    )
     signature_equivalence_group = "ch13_torchao_quantization_precision"
     signature_equivalence_ignore_fields = ("precision_flags",)
 

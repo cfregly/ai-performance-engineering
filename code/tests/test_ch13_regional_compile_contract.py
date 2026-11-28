@@ -83,6 +83,57 @@ def test_regional_compile_matches_compiler_flags_and_changes_only_scope(
         optimized.teardown()
 
 
+def test_regional_compile_reports_bf16_without_ignoring_precision_flags() -> None:
+    benchmark_types = (
+        baseline_module.BaselineFullGraphCompileBenchmark,
+        optimized_module.OptimizedRegionalCompileBenchmark,
+    )
+    for benchmark_type in benchmark_types:
+        assert "signature_equivalence_group" not in benchmark_type.__dict__
+        assert "signature_equivalence_ignore_fields" not in benchmark_type.__dict__
+        benchmark = benchmark_type()
+        benchmark._last_elapsed_ms = 1.25
+        assert benchmark.get_custom_metrics() == {
+            "precision.theoretical_storage_reduction_factor": 2.0,
+            "precision.reduced_ms": 1.25,
+        }
+
+
+def test_regional_compile_rejects_a_precision_signature_mismatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(torch, "compile", lambda target, **_kwargs: target)
+    baseline = _setup_verification_benchmark(
+        baseline_module.BaselineFullGraphCompileBenchmark,
+        seed=20261128,
+    )
+    optimized = _setup_verification_benchmark(
+        optimized_module.OptimizedRegionalCompileBenchmark,
+        seed=20261128,
+    )
+    try:
+        baseline.benchmark_fn()
+        optimized.benchmark_fn()
+        baseline.capture_verification_payload()
+        optimized.capture_verification_payload()
+        baseline_signature = baseline.get_input_signature()
+        optimized_signature = optimized.get_input_signature()
+
+        assert baseline_signature.matches(optimized_signature)
+        fp32_signature_data = optimized_signature.to_dict()
+        fp32_signature_data["precision_flags"] = {
+            "fp16": False,
+            "bf16": False,
+            "fp8": False,
+            "tf32": False,
+        }
+        fp32_signature = type(optimized_signature).from_dict(fp32_signature_data)
+        assert not baseline_signature.matches(fp32_signature)
+    finally:
+        baseline.teardown()
+        optimized.teardown()
+
+
 def test_regional_compile_uses_identical_transformer_math() -> None:
     baseline_forward = inspect.getsource(baseline_module.TinyTransformerBlock.forward)
     optimized_forward = inspect.getsource(optimized_module.TinyTransformerBlock.forward)

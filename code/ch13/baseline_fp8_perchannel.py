@@ -68,6 +68,11 @@ class FP8PerTensorLinear(nn.Module):
 class BaselineFP8PerChannelBenchmark(VerificationPayloadMixin, BaseBenchmark):
     """Baseline: Per-tensor FP8 quantization."""
 
+    comparison_unavailable_reason = (
+        "B200 full-output calibration is required because the former FP8 "
+        "per-tensor versus per-channel tolerance accepts an all-zero output."
+    )
+
     def __init__(self):
         super().__init__()
         self.model = None

@@ -120,6 +120,10 @@ class Int8MLP(nn.Module):
 class OptimizedQuantizationBenchmark(VerificationPayloadMixin, BaseBenchmark):
     """Optimized: INT8 quantization with dynamic activation and static weights."""
 
+    comparison_unavailable_reason = (
+        "B200 full-output calibration is required because the former "
+        "FP32-to-INT8 tolerance accepts an all-zero output."
+    )
     signature_equivalence_group = "ch13_quantization_precision"
     signature_equivalence_ignore_fields = ("precision_flags",)
     
