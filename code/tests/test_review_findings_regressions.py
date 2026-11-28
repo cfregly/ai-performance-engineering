@@ -1252,7 +1252,7 @@ def test_ch13_dataloader_default_uses_heavier_shared_preprocessing_workload() ->
         assert "self.preprocess_steps = 16" in source
 
 
-def test_parameterized_graph_verification_captures_the_executed_request() -> None:
+def test_parameterized_graph_verification_captures_outputs_from_measured_requests() -> None:
     source = _read("labs/parameterized_cuda_graphs/parameterized_cuda_graphs_common.py")
     setup_section = source.split("def setup", maxsplit=1)[1].split(
         "def _build_request_slots",
@@ -1289,7 +1289,9 @@ def test_parameterized_graph_verification_captures_the_executed_request() -> Non
     assert "self._synchronize()" in capture_section
     assert '"x": self.host_inputs[slot_idx]' in capture_section
     assert '"scale": self.host_scales[slot_idx]' in capture_section
-    assert "output=self.host_outputs[slot_idx]" in capture_section
+    assert "output = self.host_outputs[slot_idx]" in capture_section
+    assert "self._timed_slots != set(slots)" in capture_section
+    assert "output = torch.stack(self.host_outputs)" in capture_section
     assert "graph.replay()" not in capture_section
     assert "self._last_slot = None" in teardown_section
 

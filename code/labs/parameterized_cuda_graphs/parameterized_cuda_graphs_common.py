@@ -94,6 +94,7 @@ class ParameterizedGraphBenchmarkBase(VerificationPayloadMixin, BaseBenchmark):
         self.parameter_count: int = 0
         self._slot_cursor = 0
         self._last_slot: Optional[int] = None
+        self._timed_slots: set[int] = set()
         self._verify_fixed_slot = False
         self._last_graph: Optional[torch.cuda.CUDAGraph] = None
         self.register_workload_metadata(
@@ -115,6 +116,7 @@ class ParameterizedGraphBenchmarkBase(VerificationPayloadMixin, BaseBenchmark):
     def setup(self) -> None:
         self._slot_cursor = 0
         self._last_slot = None
+        self._timed_slots.clear()
         self._verify_fixed_slot = verification_input_seed.get() is not None
         self.capture_stream = torch.cuda.Stream()
         self.model = _ResidualScaleBlock(
@@ -225,17 +227,47 @@ class ParameterizedGraphBenchmarkBase(VerificationPayloadMixin, BaseBenchmark):
         self._last_slot = slot_idx
         return slot_idx
 
+    def prepare_timed_iteration(self) -> None:
+        self._synchronize()
+        slot_idx = self._slot_cursor % self.cfg.request_slots
+        with torch.inference_mode():
+            self.host_outputs[slot_idx].fill_(float("nan"))
+
+    def finalize_iteration_metrics(self) -> None:
+        if self._last_slot is None:
+            raise RuntimeError("Timed graph execution did not select a request slot")
+        self._synchronize()
+        if not torch.isfinite(self.host_outputs[self._last_slot]).all():
+            raise RuntimeError(f"Timed graph execution did not write all of slot {self._last_slot}")
+        self._timed_slots.add(self._last_slot)
+
     def capture_verification_payload(self) -> None:
         slot_idx = self._last_slot
-        if slot_idx is None:
+        if self.model is None or slot_idx is None:
             raise RuntimeError("No graph request executed")
         self._synchronize()
+        if self._verify_fixed_slot:
+            if not torch.isfinite(self.host_outputs[slot_idx]).all():
+                raise RuntimeError("Graph verification did not write the selected slot")
+            inputs = {"x": self.host_inputs[slot_idx], "scale": self.host_scales[slot_idx]}
+            output = self.host_outputs[slot_idx]
+        else:
+            slots = range(self.cfg.request_slots)
+            if self._timed_slots != set(slots):
+                raise RuntimeError("Timed graphs must measure every configured request slot")
+            inputs = {
+                key: tensor
+                for slot in slots
+                for key, tensor in (
+                    (f"x_{slot}", self.host_inputs[slot]),
+                    (f"scale_{slot}", self.host_scales[slot]),
+                )
+            }
+            output = torch.stack(self.host_outputs)
+        inputs.update({f"parameter.{name}": value.detach() for name, value in self.model.named_parameters()})
         self._set_verification_payload(
-            inputs={
-                "x": self.host_inputs[slot_idx],
-                "scale": self.host_scales[slot_idx],
-            },
-            output=self.host_outputs[slot_idx],
+            inputs=inputs,
+            output=output,
             batch_size=self.cfg.batch_size,
             parameter_count=self.parameter_count,
             precision_flags={
@@ -273,6 +305,8 @@ class ParameterizedGraphBenchmarkBase(VerificationPayloadMixin, BaseBenchmark):
         }
 
     def validate_result(self) -> Optional[str]:
+        if self._last_slot is None:
+            return "No graph request executed"
         if not torch.isfinite(self.host_outputs[self._last_slot]).all():
             return "Non-finite host output detected"
         return None
@@ -289,6 +323,7 @@ class ParameterizedGraphBenchmarkBase(VerificationPayloadMixin, BaseBenchmark):
         self.host_outputs = []
         self._slot_memcpy_bindings = []
         self._last_slot = None
+        self._timed_slots.clear()
         super().teardown()
 
 
