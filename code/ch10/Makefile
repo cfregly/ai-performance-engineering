@@ -126,6 +126,12 @@ optimized_dsmem_reduction_warp_specialized$(SUFFIX): optimized_dsmem_reduction_w
 optimized_dsmem_reduction_warp_specialized_verify$(SUFFIX): optimized_dsmem_reduction_warp_specialized.cu $(COMMON_HEADERS) $(CUDA_NVTX_DEPS)
 	$(NVCC) $(NVCC_FLAGS) -rdc=true -DVERIFY=1 $(INCLUDES) -o $@ $< $(CUDA_NVTX_LDFLAGS)
 
+SHARED_REDUCTION_INPUT_TARGETS := baseline_atomic_reduction optimized_atomic_reduction \
+	baseline_dsmem_reduction optimized_dsmem_reduction optimized_dsmem_reduction_v3 \
+	optimized_dsmem_reduction_cluster_atomic optimized_dsmem_reduction_warp_specialized
+$(addsuffix $(SUFFIX),$(SHARED_REDUCTION_INPUT_TARGETS)) \
+$(addsuffix _verify$(SUFFIX),$(SHARED_REDUCTION_INPUT_TARGETS)): cluster_group_common.cuh
+
 # Special rules for files needing C++20 or -lcuda
 baseline_flash_attn_tma_micro_pipeline$(SUFFIX): baseline_flash_attn_tma_micro_pipeline.cu $(COMMON_HEADERS) $(CUDA_NVTX_DEPS)
 	$(NVCC) $(CXX20_NVCC_FLAGS) $(INCLUDES) -o $@ $< $(CUDA_NVTX_LDFLAGS)

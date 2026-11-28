@@ -131,6 +131,7 @@ int main() {
     // Problem size
     const int N = 16 * 1024 * 1024;
     const int elements_per_group = ELEMENTS_PER_BLOCK * GROUPS_PER_OUTPUT;
+    static_assert(reduction_group_has_exact_fp32_accumulators(elements_per_group));
     const int num_groups = (N + elements_per_group - 1) / elements_per_group;
     const int num_blocks = num_groups * GROUPS_PER_OUTPUT;
     
@@ -191,10 +192,10 @@ int main() {
     aisp_capture::write_host_tensor(
         "output", "group_sums", "float32", "1024", h_output.data(),
         num_groups * sizeof(float));
-    float total = std::accumulate(h_output.begin(), h_output.end(), 0.0f);
+    const double total = std::accumulate(h_output.begin(), h_output.end(), 0.0);
     
     printf("  Sum: %.3f (expected: %.3f) - %s\n", total, expected_total,
-           (static_cast<double>(total) == expected_total) ? "PASS" : "FAIL");
+           (total == expected_total) ? "PASS" : "FAIL");
     printf("\nAdvantages over two-pass:\n");
     printf("  - Single kernel launch\n");
     printf("  - No intermediate global memory buffer\n");

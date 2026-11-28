@@ -87,7 +87,7 @@ python -m cli.aisp bench run --targets ch10 --profile minimal
 
 ## Notes
 - The native CUDA pairs capture every declared input and output tensor after device timing. The legacy `VERIFY_CHECKSUM` supports diagnostic runs. The harness requires measured output to admit timing comparisons.
-- The cluster-group reductions use centered dyadic float32 inputs, so the atomic and tree reductions produce stable, exact outputs.
+- The cluster-group reductions use positive, position-mixed multiples of 1/32. The group sums and sums of squares are exact in float32, and skipping any input lowers its group sum.
 - The four DSMEM reduction arms use the same 64M-element input, four-CTA cluster, 4096 elements per CTA, 4096-element output vector, five internal warmups, and 50 timed repeats.
 - `cufile_gds_example.py` verifies all bytes read into CUDA memory. Both readers use `O_DIRECT` on the same file. Set `TMPDIR` to select the mount.
 - `requirements_cufile.txt` lists the optional CUDA Python bindings. The demo reports a cuFile comparison only with compatibility I/O disabled on a GDS-capable mount.

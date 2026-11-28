@@ -178,6 +178,7 @@ int main() {
     const int N = 64 * 1024 * 1024;  // 64M elements
     const int CLUSTER_SIZE = 4;  // Match optimized for fair comparison
     const int elements_per_cluster = ELEMENTS_PER_BLOCK * CLUSTER_SIZE;
+    static_assert(reduction_group_has_exact_fp32_accumulators(elements_per_cluster));
     const int num_clusters = (N + elements_per_cluster - 1) / elements_per_cluster;
     const int num_blocks = num_clusters * CLUSTER_SIZE;
     
@@ -250,7 +251,7 @@ int main() {
     aisp_capture::write_host_tensor(
         "output", "cluster_sums", "float32", "4096", h_output.data(),
         num_clusters * sizeof(float));
-    float total = std::accumulate(h_output.begin(), h_output.end(), 0.0f);
+    const double total = std::accumulate(h_output.begin(), h_output.end(), 0.0);
     
     printf("  Sum: %.3f (expected: %.3f)\n", total, expected_total);
     printf("\nNote: Two-pass reduction requires global memory round-trip.\n");

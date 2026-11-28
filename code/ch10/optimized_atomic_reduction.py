@@ -80,7 +80,7 @@ class OptimizedAtomicReductionBenchmark(CudaBinaryBenchmark):
         ).to_dict()
 
     def get_output_tolerance(self) -> tuple[float, float]:
-        # The input uses multiples of 1/16 and all group sums are exact in float32.
+        # The input uses positive multiples of 1/32 and all group sums are exact in float32.
         return (0.0, 0.0)
 
 

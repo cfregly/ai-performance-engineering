@@ -286,6 +286,7 @@ int main(int argc, char** argv) {
     // Problem size
     const int N = 64 * 1024 * 1024;  // 64M elements (matches baseline for fair comparison)
     const int elements_per_cluster = ELEMENTS_PER_BLOCK * CLUSTER_SIZE;
+    static_assert(reduction_group_has_exact_fp32_accumulators(elements_per_cluster));
     const int num_clusters = (N + elements_per_cluster - 1) / elements_per_cluster;
     const int num_blocks = num_clusters * CLUSTER_SIZE;
     
@@ -348,8 +349,7 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaMemcpy(
             h_output.data(), d_output, num_clusters * sizeof(float),
             cudaMemcpyDeviceToHost));
-        const float total_standard =
-            std::accumulate(h_output.begin(), h_output.end(), 0.0f);
+        const double total_standard = std::accumulate(h_output.begin(), h_output.end(), 0.0);
 
         printf("  Time: %.9f ms\n", avg_standard);
         printf("  Sum: %.3f (expected: %.3f)\n", total_standard, expected_total);
@@ -412,7 +412,7 @@ int main(int argc, char** argv) {
     aisp_capture::write_host_tensor(
         "output", "cluster_sums", "float32", "4096", h_output.data(),
         num_clusters * sizeof(float));
-    float total_dsmem = std::accumulate(h_output.begin(), h_output.end(), 0.0f);
+    const double total_dsmem = std::accumulate(h_output.begin(), h_output.end(), 0.0);
     
     printf("  Sum: %.3f (expected: %.3f)\n", total_dsmem, expected_total);
 

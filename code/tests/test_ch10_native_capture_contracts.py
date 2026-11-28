@@ -191,9 +191,6 @@ def test_ch10_repaired_repeat_and_warmup_contracts_are_matched() -> None:
 
 
 def test_cluster_group_pairs_use_exact_dyadic_inputs_and_outputs() -> None:
-    source = (CH10_ROOT / "cluster_group_common.cuh").read_text(encoding="utf-8")
-    assert "static_cast<int>(i % 17) - 8" in source
-    assert "static_cast<float>(centered) * 0.0625f" in source
     cluster_pairs = (
         (BaselineClusterGroupBenchmark, OptimizedClusterGroupBenchmark),
         (BaselineClusterGroupNoDSMEMBenchmark, OptimizedClusterGroupNoDSMEMBenchmark),
