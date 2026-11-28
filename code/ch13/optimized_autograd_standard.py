@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import copy
 from typing import Optional
 
 import torch
 import torch.nn as nn
-import copy
 
+from ch13.autograd_standard_common import (
+    AutogradStandardStateBuffers,
+    allocate_autograd_standard_state,
+    autograd_standard_parameter_inputs,
+    capture_autograd_standard_update,
+    snapshot_autograd_standard_boundary,
+)
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig, WorkloadMetadata
 
@@ -45,7 +52,12 @@ class OptimizedAutogradCompiledBenchmark(VerificationPayloadMixin, BaseBenchmark
         self.static_input: Optional[torch.Tensor] = None
         self.static_target: Optional[torch.Tensor] = None
         self.output_buffer: Optional[torch.Tensor] = None
+        self.loss_buffer: Optional[torch.Tensor] = None
         self._verify_output_buffer: Optional[torch.Tensor] = None
+        self.loss: Optional[torch.Tensor] = None
+        self._training_state: Optional[AutogradStandardStateBuffers] = None
+        self._training_boundary_ready = False
+        self._measured_outputs: Optional[dict[str, torch.Tensor]] = None
         tokens = self.batch_size * self.hidden_dim
         self._workload = WorkloadMetadata(
             requests_per_iteration=1.0,
@@ -67,7 +79,9 @@ class OptimizedAutogradCompiledBenchmark(VerificationPayloadMixin, BaseBenchmark
         self.inputs = torch.randn(self.batch_size, self.hidden_dim, device=self.device, dtype=torch.float16)
         self.targets = torch.randn_like(self.inputs)
         self.output_buffer = torch.empty_like(self.inputs)
+        self.loss_buffer = torch.empty((), device=self.device, dtype=torch.float32)
         self._verify_output_buffer = torch.empty_like(self.inputs, dtype=torch.float32)
+        self._training_state = allocate_autograd_standard_state(self.model)
 
         saved_model_state = copy.deepcopy(self.model.state_dict())
         saved_opt_state = copy.deepcopy(self.optimizer.state_dict())
@@ -89,9 +103,31 @@ class OptimizedAutogradCompiledBenchmark(VerificationPayloadMixin, BaseBenchmark
             with torch.cuda.graph(self.graph, stream=self.capture_stream):
                 self._train_step(self.static_input, self.static_target, capture_output=True)
         self.capture_stream.synchronize()
-        # Restore model/optimizer to post-setup state so capture does not advance training
+        # Restore state so graph capture does not advance the measured training run.
         self.model.load_state_dict(saved_model_state)
         self.optimizer.load_state_dict(saved_opt_state)
+        self.loss = self.loss_buffer
+
+    def prepare_timed_iteration(self) -> None:
+        """Poison retained results and snapshot the state consumed by graph replay."""
+        if (
+            self.model is None
+            or self.output_buffer is None
+            or self.loss_buffer is None
+            or self.capture_stream is None
+            or self._training_state is None
+        ):
+            raise RuntimeError("setup() must initialize autograd-standard graph state")
+        current_stream = torch.cuda.current_stream(device=self.device)
+        self.capture_stream.wait_stream(current_stream)
+        with torch.no_grad(), torch.cuda.stream(self.capture_stream):
+            self.output_buffer.fill_(float("nan"))
+            self.loss_buffer.fill_(float("nan"))
+            snapshot_autograd_standard_boundary(self.model, self._training_state)
+        self.capture_stream.synchronize()
+        self.output = None
+        self._training_boundary_ready = True
+        self._measured_outputs = None
     
     def benchmark_fn(self) -> None:
         """Function to benchmark - compiled autograd."""
@@ -113,6 +149,7 @@ class OptimizedAutogradCompiledBenchmark(VerificationPayloadMixin, BaseBenchmark
                 self.graph.replay()
             current_stream.wait_stream(self.capture_stream)
             self.output = self.output_buffer
+            self.loss = self.loss_buffer
         if self.inputs is None or self.targets is None or self.output is None:
             raise RuntimeError("benchmark_fn() must produce output for verification")
 
@@ -120,18 +157,40 @@ class OptimizedAutogradCompiledBenchmark(VerificationPayloadMixin, BaseBenchmark
         if self.output is None or self._verify_output_buffer is None:
             raise RuntimeError("benchmark_fn() must run before capture_verification_payload()")
         self._verify_output_buffer.copy_(self.output)
+        verification_inputs = {"input": self.inputs, "targets": self.targets}
+        parameter_count = 0
+        if self.model is not None and self.optimizer is not None and self._training_state is not None:
+            if not self._training_boundary_ready or self.loss is None:
+                raise RuntimeError(
+                    "prepare_timed_iteration() and benchmark_fn() must run before verification capture"
+                )
+            verification_inputs.update(
+                autograd_standard_parameter_inputs(self._training_state)
+            )
+            self._measured_outputs = capture_autograd_standard_update(
+                self.model,
+                self.optimizer,
+                self._training_state,
+                predictions=self._verify_output_buffer,
+                loss=self.loss,
+            )
+            self._measured_outputs["predictions"] = self._verify_output_buffer
+            parameter_count = sum(parameter.numel() for parameter in self.model.parameters())
         self._set_verification_payload(
-            inputs={"input": self.inputs, "targets": self.targets},
+            inputs=verification_inputs,
             output=self._verify_output_buffer,
             batch_size=self.batch_size,
+            parameter_count=parameter_count,
             precision_flags={
                 "fp16": True,
                 "bf16": False,
                 "fp8": False,
                 "tf32": torch.backends.cuda.matmul.allow_tf32 if torch.cuda.is_available() else False,
             },
-            output_tolerance=(0.1, 1.0),
+            output_tolerance=(0.0, 0.0),
         )
+        if self._training_state is not None:
+            self._training_boundary_ready = False
 
     def _train_step(self, batch: torch.Tensor, target: torch.Tensor, capture_output: bool = False) -> None:
         assert self.model is not None and self.optimizer is not None and self.criterion is not None
@@ -142,6 +201,8 @@ class OptimizedAutogradCompiledBenchmark(VerificationPayloadMixin, BaseBenchmark
         if capture_output and self.output_buffer is not None:
             self.output_buffer.copy_(outputs)
         loss = self.criterion(outputs, target)
+        if capture_output and self.loss_buffer is not None:
+            self.loss_buffer.copy_(loss)
         loss.backward()
         self.optimizer.step()
 
@@ -157,8 +218,13 @@ class OptimizedAutogradCompiledBenchmark(VerificationPayloadMixin, BaseBenchmark
         self.static_target = None
         self.capture_stream = None
         self.output_buffer = None
+        self.loss_buffer = None
         self.output = None
+        self.loss = None
         self._verify_output_buffer = None
+        self._training_state = None
+        self._training_boundary_ready = False
+        self._measured_outputs = None
         super().teardown()
     
     def get_config(self) -> BenchmarkConfig:
@@ -197,6 +263,15 @@ class OptimizedAutogradCompiledBenchmark(VerificationPayloadMixin, BaseBenchmark
         if self.model is None:
             return "Model not initialized"
         return None
+
+    def get_verify_output(self) -> torch.Tensor | dict[str, torch.Tensor]:
+        """Return the measured logits, loss, gradients, and updated parameters."""
+        if self._measured_outputs is None:
+            return super().get_verify_output()
+        return {
+            name: tensor.detach().clone()
+            for name, tensor in self._measured_outputs.items()
+        }
 
 
 def get_benchmark() -> OptimizedAutogradCompiledBenchmark:
