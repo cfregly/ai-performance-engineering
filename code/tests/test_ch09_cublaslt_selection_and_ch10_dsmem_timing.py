@@ -8,22 +8,24 @@ from core.benchmark.timing_parser import parse_kernel_time_ms
 
 
 CODE_ROOT = Path(__file__).resolve().parents[1]
-CH09_ROOT = CODE_ROOT / "ch09"
 CH10_ROOT = CODE_ROOT / "ch10"
 
 
 @pytest.mark.parametrize(
     "source_name",
     (
-        "optimized_cublaslt_gemm_fp16.cu",
-        "optimized_cublaslt_gemm_fp8.cu",
-        "optimized_cublaslt_gemm_fp4.cu",
+        "ch09/optimized_cublaslt_gemm.cu",
+        "ch09/optimized_cublaslt_gemm_fp16.cu",
+        "ch09/optimized_cublaslt_gemm_fp8.cu",
+        "ch09/optimized_cublaslt_gemm_fp4.cu",
+        "ch09/optimized_cublas_gemm_fp4_perchannel.cu",
+        "ch19/optimized_fp4_hardware_kernel.cu",
     ),
 )
 def test_cublaslt_precision_benchmarks_use_a_stable_selection_policy(
     source_name: str,
 ) -> None:
-    source = (CH09_ROOT / source_name).read_text(encoding="utf-8")
+    source = (CODE_ROOT / source_name).read_text(encoding="utf-8")
 
     assert "constexpr int kRequestedAlgos = 1;" in source
     assert "using heuristic rank #0" in source
@@ -36,7 +38,7 @@ def test_cublaslt_precision_benchmarks_use_a_stable_selection_policy(
 
 
 def test_cublaslt_fp16_never_falls_back_to_a_different_library_path() -> None:
-    source = (CH09_ROOT / "optimized_cublaslt_gemm_fp16.cu").read_text(
+    source = (CODE_ROOT / "ch09/optimized_cublaslt_gemm_fp16.cu").read_text(
         encoding="utf-8"
     )
 

@@ -113,8 +113,8 @@ int main() {
         &workspace_bytes,
         sizeof(workspace_bytes)));
 
-    constexpr int kMaxAlgos = 8;
-    cublasLtMatmulHeuristicResult_t heuristics[kMaxAlgos]{};
+    constexpr int kRequestedAlgos = 1;
+    cublasLtMatmulHeuristicResult_t heuristics[kRequestedAlgos]{};
     int returnedResults = 0;
     CUBLASLT_CHECK(cublasLtMatmulAlgoGetHeuristic(
         ltHandle,
@@ -124,7 +124,7 @@ int main() {
         Cdesc,
         Cdesc,
         preference,
-        kMaxAlgos,
+        kRequestedAlgos,
         heuristics,
         &returnedResults));
     
@@ -143,37 +143,14 @@ int main() {
                                       &beta, d_C, Cdesc, d_C, Cdesc, algo, workspace, workspace_bytes, 0));
     };
 
-    // Select an algorithm outside the reported interval.
-    const cublasLtMatmulAlgo_t* bestAlgo = &heuristics[0].algo;
-    if (returnedResults > 1) {
-        cudaEvent_t ts, te;
-        CUDA_CHECK(cudaEventCreate(&ts));
-        CUDA_CHECK(cudaEventCreate(&te));
-        int bestIdx = 0;
-        float bestMs = 1e30f;
-        for (int a = 0; a < returnedResults; ++a) {
-            run_lt(&heuristics[a].algo);
-            CUDA_CHECK(cudaDeviceSynchronize());
-            CUDA_CHECK(cudaEventRecord(ts));
-            for (int w = 0; w < 3; ++w) run_lt(&heuristics[a].algo);
-            CUDA_CHECK(cudaEventRecord(te));
-            CUDA_CHECK(cudaEventSynchronize(te));
-            float ms = 0.0f;
-            CUDA_CHECK(cudaEventElapsedTime(&ms, ts, te));
-            if (ms < bestMs) { bestMs = ms; bestIdx = a; }
-        }
-        CUDA_CHECK(cudaEventDestroy(ts));
-        CUDA_CHECK(cudaEventDestroy(te));
-        bestAlgo = &heuristics[bestIdx].algo;
-        std::cout << "cuBLASLt GEMM: auto-tuned over " << returnedResults
-                  << " candidates, selected #" << bestIdx << std::endl;
-    }
+    const cublasLtMatmulAlgo_t* selectedAlgo = &heuristics[0].algo;
+    std::cout << "cuBLASLt FP32 batched GEMM: using heuristic rank #0" << std::endl;
 
     cudaEvent_t start, stop;
     CUDA_CHECK(cudaEventCreate(&start));
     CUDA_CHECK(cudaEventCreate(&stop));
 
-    run_lt(bestAlgo);
+    run_lt(selectedAlgo);
     CUDA_CHECK(cudaDeviceSynchronize());
     if (aisp_capture::enabled()) {
         CUDA_CHECK(cudaMemset(d_C, 0xff, size_C));
@@ -181,7 +158,7 @@ int main() {
     CUDA_CHECK(cudaEventRecord(start));
     for (int i = 0; i < iterations; ++i) {
         NVTX_RANGE("compute_math:ltmatmul");
-        run_lt(bestAlgo);
+        run_lt(selectedAlgo);
     }
     CUDA_CHECK(cudaEventRecord(stop));
     CUDA_CHECK(cudaEventSynchronize(stop));
