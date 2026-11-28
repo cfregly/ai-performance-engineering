@@ -151,28 +151,30 @@ def test_round3_dedupe_and_poison_terminal_states() -> None:
 
 
 def test_hybrid_pipeline_terminal_states_ordering_and_stage_failures() -> None:
+    # Yield to the event loop without waiting on a timer. This test exercises
+    # the injected stage failures while the CPU process pool starts.
     items = [
         {
             "id": "h0",
             "payload": "hello world",
-            "fetch_delay_ms": 5,
-            "write_delay_ms": 5,
+            "fetch_delay_ms": 0,
+            "write_delay_ms": 0,
             "fetch_fail": False,
             "write_fail": False,
         },
         {
             "id": "h1",
             "payload": "fetch fail",
-            "fetch_delay_ms": 5,
-            "write_delay_ms": 5,
+            "fetch_delay_ms": 0,
+            "write_delay_ms": 0,
             "fetch_fail": True,
             "write_fail": False,
         },
         {
             "id": "h2",
             "payload": "write fail",
-            "fetch_delay_ms": 5,
-            "write_delay_ms": 5,
+            "fetch_delay_ms": 0,
+            "write_delay_ms": 0,
             "fetch_fail": False,
             "write_fail": True,
         },
@@ -198,10 +200,10 @@ def test_hybrid_pipeline_terminal_states_ordering_and_stage_failures() -> None:
     assert results[0].error is None
 
     assert results[1].status == hybrid.FAILED_STAGE_A
-    assert results[1].error is not None
+    assert results[1].error == "RuntimeError: simulated stage A fetch failure"
 
     assert results[2].status == hybrid.FAILED_STAGE_C
-    assert results[2].error is not None
+    assert results[2].error == "RuntimeError: simulated stage C write failure"
 
     summary = hybrid.summarize(results)
     assert summary["total"] == 3
