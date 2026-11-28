@@ -656,7 +656,7 @@ def _rows_requiring_dense_rank_refinement(
     return (rank_gaps <= 2.0 * score_error_bound[..., None]).any(dim=-1)
 
 
-def _finalize_cuda_topk_with_dense_rank_refinement(
+def _finalize_topk_with_dense_rank_refinement(
     q: torch.Tensor,
     k: torch.Tensor,
     block_scores: torch.Tensor,
@@ -812,7 +812,12 @@ class TritonTopKSelectionFunction(torch.autograd.Function):
         q_group = _group_q(q_float, workload)
         block_k = _build_block_k(k_float, workload)
         block_scores = _run_triton_group_block_scores(q_group, block_k, workload)
-        probs, topk_indices = _finalize_topk_from_block_scores(block_scores, workload)
+        probs, topk_indices = _finalize_topk_with_dense_rank_refinement(
+            q,
+            k,
+            block_scores,
+            workload,
+        )
         ctx.save_for_backward(q_float, k_float, probs, topk_indices)
         ctx.workload = workload
         ctx.q_dtype = q.dtype
@@ -847,7 +852,7 @@ class CudaTopKSelectionFunction(torch.autograd.Function):
             workload,
             use_cutlass=True,
         )
-        probs, topk_indices = _finalize_cuda_topk_with_dense_rank_refinement(
+        probs, topk_indices = _finalize_topk_with_dense_rank_refinement(
             q,
             k,
             block_scores,

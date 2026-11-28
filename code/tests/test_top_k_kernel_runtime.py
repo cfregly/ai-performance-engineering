@@ -392,7 +392,7 @@ def test_dense_rank_refinement_repairs_order_and_selection_boundary() -> None:
     )
     assert not torch.equal(wrong_indices, expected_indices)
 
-    actual_probs, actual_indices = topk_common._finalize_cuda_topk_with_dense_rank_refinement(
+    actual_probs, actual_indices = topk_common._finalize_topk_with_dense_rank_refinement(
         q,
         k,
         reduced_scores,
@@ -454,10 +454,90 @@ def test_dense_rank_refinement_recovers_baseline_topk_tie_order() -> None:
     )
     expected_probs, expected_indices = topk_common.baseline_top_k_select(q, k, workload)
 
-    actual_probs, actual_indices = topk_common._finalize_cuda_topk_with_dense_rank_refinement(
+    actual_probs, actual_indices = topk_common._finalize_topk_with_dense_rank_refinement(
         q,
         k,
         reduced_scores,
+        workload,
+    )
+
+    assert torch.equal(actual_indices, expected_indices)
+    torch.testing.assert_close(actual_probs, expected_probs, rtol=0.0, atol=0.0)
+
+
+def test_triton_forward_refines_ambiguous_order_and_selection_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workload = TopKKernelWorkload(
+        batch_size=1,
+        heads=2,
+        kv_heads=1,
+        q_len=1,
+        compressed_k_len=4,
+        head_dim=8,
+        top_k=2,
+        selection_block_size=1,
+        mode="forward",
+        dtype=torch.float16,
+    )
+    generator = torch.Generator().manual_seed(20261128)
+    q = torch.randn(
+        workload.batch_size,
+        workload.heads,
+        workload.q_len,
+        workload.head_dim,
+        generator=generator,
+        dtype=torch.float16,
+    )
+    k = torch.randn(
+        workload.batch_size,
+        workload.kv_heads,
+        workload.compressed_k_len,
+        workload.head_dim,
+        generator=generator,
+        dtype=torch.float16,
+    )
+    expected_probs, expected_indices = topk_common.baseline_top_k_select(q, k, workload)
+    expected_order = expected_indices[0, 0, 0].tolist()
+    outsider = next(index for index in range(workload.num_blocks) if index not in expected_order)
+    triton_scores = torch.full(
+        (
+            workload.batch_size,
+            workload.kv_heads,
+            workload.q_len,
+            workload.num_blocks,
+        ),
+        -1.0,
+        dtype=torch.float32,
+    )
+    triton_scores[0, 0, 0, expected_order[0]] = 1.0
+    triton_scores[0, 0, 0, expected_order[1]] = 1.0 - 2.0e-6
+    triton_scores[0, 0, 0, outsider] = 1.0 - 1.0e-6
+    _wrong_probs, wrong_indices = topk_common._finalize_topk_from_block_scores(
+        triton_scores,
+        workload,
+    )
+    assert not torch.equal(wrong_indices, expected_indices)
+
+    def fake_triton_scores(
+        q_group: torch.Tensor,
+        block_k: torch.Tensor,
+        active_workload: TopKKernelWorkload,
+    ) -> torch.Tensor:
+        assert q_group.dtype == torch.float32
+        assert block_k.dtype == torch.float32
+        assert active_workload is workload
+        return triton_scores
+
+    monkeypatch.setattr(
+        topk_common,
+        "_run_triton_group_block_scores",
+        fake_triton_scores,
+    )
+
+    actual_probs, actual_indices = topk_common.TritonTopKSelectionFunction.apply(
+        q,
+        k,
         workload,
     )
 
@@ -480,7 +560,7 @@ def test_cuda_top_k_forward_scores_reduced_query_tiles(
         maxsplit=1,
     )[0]
     refinement_section = source.split(
-        "def _finalize_cuda_topk_with_dense_rank_refinement",
+        "def _finalize_topk_with_dense_rank_refinement",
         maxsplit=1,
     )[1].split("def _validate_cuda_backend_workload", maxsplit=1)[0]
 
