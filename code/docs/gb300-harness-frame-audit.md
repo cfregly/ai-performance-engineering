@@ -83,6 +83,11 @@ denominator for kernel-level claims there.
 
 ## 3. Opt-in graphed timing mode (implemented)
 
+Use ordinary frame timing for current verified comparisons. The graphed
+supplement is a separate diagnostic because its extra replays can change the
+output left by the measured frame calls. Timers that cannot invoke the
+per-iteration hooks require custom timing for benchmarks that use those hooks.
+
 `AISP_BENCH_TIMING_MODE=graphed` (knobs: `AISP_BENCH_GRAPHED_CAPTURE_ITERS`,
 default 50; `AISP_BENCH_GRAPHED_REPLAYS`, default 30). In
 `core/harness/benchmark_harness.py::_benchmark_custom`, **after** the default

@@ -58,6 +58,7 @@ from core.benchmark.evaluation_provenance import (
     finalize_evaluation as finalize_evaluation_provenance,
     start_evaluation,
 )
+from core.benchmark.skip_reason import extract_benchmark_skip_reason
 from core.benchmark.verification import (
     OutputToleranceMap,
     get_output_tolerances,
@@ -856,19 +857,6 @@ _VERIFY_OUTPUT_MAX_BYTES = 64 * 1024 * 1024
 """Maximum verify_output payload size (bytes) before spilling to file."""
 _RUNTIME_PROVENANCE_TIMEOUT_SECONDS = 15.0
 
-
-def _extract_skip_reason_from_messages(messages: Sequence[str]) -> Optional[str]:
-    """Return the SKIPPED reason embedded in harness error messages."""
-    for msg in messages:
-        upper = msg.upper()
-        if "SKIPPED" not in upper:
-            continue
-        if "SKIPPED:" in msg:
-            return msg.split("SKIPPED:", 1)[1].strip()
-        idx = upper.find("SKIPPED")
-        if idx != -1:
-            return msg[idx:].strip()
-    return None
 
 from core.profiling.gpu_memory_logger import (
     GpuMemoryLogger,
@@ -3081,7 +3069,7 @@ class BenchmarkHarness:
             if process.returncode != 0:
                 stdout_lines = stdout.splitlines() if stdout else []
                 stderr_lines = [line.strip() for line in (stderr or "").splitlines() if line.strip()]
-                skip_reason = _extract_skip_reason_from_messages([*stdout_lines, *stderr_lines])
+                skip_reason = extract_benchmark_skip_reason([*stdout_lines, *stderr_lines])
                 if skip_reason:
                     errors.append(f"SKIPPED: {skip_reason}")
                 else:
@@ -4416,7 +4404,7 @@ class BenchmarkHarness:
             if profiling_outputs:
                 error_details.append(f"Profiling artifacts collected: {list(profiling_outputs.keys())}")
 
-            skip_reason = _extract_skip_reason_from_messages(errors)
+            skip_reason = extract_benchmark_skip_reason(errors)
             if skip_reason:
                 skip_message = skip_reason if skip_reason.upper().startswith("SKIPPED") else f"SKIPPED: {skip_reason}"
                 if LOGGER_AVAILABLE:
@@ -5385,7 +5373,7 @@ class BenchmarkHarness:
             if profiling_outputs:
                 error_details.append(f"Profiling artifacts collected: {list(profiling_outputs.keys())}")
 
-            skip_reason = _extract_skip_reason_from_messages(errors)
+            skip_reason = extract_benchmark_skip_reason(errors)
             if skip_reason:
                 skip_message = skip_reason if skip_reason.upper().startswith("SKIPPED") else f"SKIPPED: {skip_reason}"
                 if LOGGER_AVAILABLE:
@@ -5543,6 +5531,13 @@ class BenchmarkHarness:
                     return {**result, **metrics}
         return result
 
+    @staticmethod
+    def _uses_timed_iteration_hooks(benchmark: Any) -> bool:
+        finalize = getattr(benchmark, "finalize_iteration_metrics", None)
+        return callable(getattr(benchmark, "prepare_timed_iteration", None)) or (
+            callable(finalize) and getattr(finalize, "__func__", None) is not BaseBenchmark.finalize_iteration_metrics
+        )
+
     def _benchmark_with_profiling(
         self, fn: Callable, config: BenchmarkConfig
     ) -> tuple[List[float], Dict[str, str]]:
@@ -5670,10 +5665,15 @@ class BenchmarkHarness:
             Tuple of (times_ms, inference_timing_data) where inference_timing_data is None
             or a dict with 'ttft_times_ms' and 'tpot_times_ms' keys
         """
-        if self.mode in (BenchmarkMode.TRITON, BenchmarkMode.PYTORCH) and getattr(
-            getattr(fn, "__self__", None), "capture_spec", None
-        ) is not None:
-            raise RuntimeError("Native binaries require custom mode to capture reported device times")
+        if self.mode in (BenchmarkMode.TRITON, BenchmarkMode.PYTORCH):
+            benchmark = getattr(fn, "__self__", None)
+            if getattr(benchmark, "capture_spec", None) is not None:
+                raise RuntimeError("Native binaries require custom mode to capture reported device times")
+            if self._uses_timed_iteration_hooks(benchmark):
+                raise RuntimeError(
+                    "This benchmark requires per-iteration preparation or finalization. "
+                    "Use custom timing for this benchmark."
+                )
         if self.mode == BenchmarkMode.TRITON:
             times_ms = self._benchmark_triton(fn, config)
             return times_ms, None
@@ -5747,6 +5747,26 @@ class BenchmarkHarness:
         """
         from core.harness.profiler_guard import assert_no_active_profiler
         assert_no_active_profiler()
+
+        benchmark_obj = getattr(fn, "__self__", None)
+        timing_mode = os.environ.get("AISP_BENCH_TIMING_MODE", "").strip().lower()
+        if timing_mode not in {"", "default", "graphed"}:
+            raise RuntimeError(
+                f"Unknown AISP_BENCH_TIMING_MODE='{timing_mode}'. Expected 'graphed' or 'default'."
+            )
+        if config.enable_cuda_graph or timing_mode == "graphed":
+            if getattr(benchmark_obj, "capture_spec", None) is not None:
+                raise RuntimeError("Native subprocess timing cannot run inside a harness CUDA Graph")
+            if self._uses_timed_iteration_hooks(benchmark_obj):
+                raise RuntimeError(
+                    "Harness CUDA Graph timing cannot run this benchmark's per-iteration hooks. "
+                    "Use its ordinary custom timing."
+                )
+        if timing_mode == "graphed" and config.capture_input_hashes:
+            raise RuntimeError(
+                "The graphed timing supplement replays the workload after frame measurement. "
+                "Use default timing for verified comparisons and run the supplement as a separate diagnostic."
+            )
         self._ensure_runtime_initialized()
         times_ms: List[float] = []
         inference_timing_data: Optional[Dict[str, List[float]]] = None
@@ -5758,15 +5778,9 @@ class BenchmarkHarness:
         config_snapshot = config.capture_config_snapshot() if getattr(config, 'enforce_config_immutability', True) else None
 
         # Some benchmarks (e.g., external CUDA binaries) report their own timing.
-        benchmark_obj = getattr(fn, "__self__", None)
         allowed_antipatterns = getattr(benchmark_obj, "allowed_benchmark_fn_antipatterns", ())
         use_reported_time = bool(getattr(benchmark_obj, "use_reported_time", False))
         prepare_timed_iteration = getattr(benchmark_obj, "prepare_timed_iteration", None)
-        if getattr(benchmark_obj, "capture_spec", None) is not None and (
-            config.enable_cuda_graph
-            or os.environ.get("AISP_BENCH_TIMING_MODE", "").strip().lower() == "graphed"
-        ):
-            raise RuntimeError("Native subprocess timing cannot run inside a harness CUDA Graph")
         range_name = getattr(config, "name", None) or getattr(fn, "__name__", "benchmark_fn")
         
         # ===== VALIDITY PROTECTIONS (Pre-benchmark) =====
@@ -6362,13 +6376,7 @@ class BenchmarkHarness:
         # supplement runs only after every default-path protection above has
         # completed. With the env var unset this block is a no-op and the default
         # timing path is bit-for-bit identical.
-        timing_mode_env = os.environ.get("AISP_BENCH_TIMING_MODE", "").strip().lower()
-        if timing_mode_env and timing_mode_env != "default":
-            if timing_mode_env != "graphed":
-                raise RuntimeError(
-                    f"Unknown AISP_BENCH_TIMING_MODE='{timing_mode_env}'. "
-                    "Expected 'graphed' (or unset/'default')."
-                )
+        if timing_mode == "graphed":
             if not is_cuda:
                 raise RuntimeError(
                     "AISP_BENCH_TIMING_MODE=graphed requires a CUDA device."
