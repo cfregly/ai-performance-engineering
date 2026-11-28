@@ -1,6 +1,6 @@
 """optimized_nvlink_topology_aware_multigpu.py
 
-Optimized NVLink benchmark that selects peer-accessible pairs and uses P2P copies.
+Optimized NVLink benchmark using P2P copies on matched peer routes.
 """
 
 from __future__ import annotations
@@ -12,7 +12,10 @@ import torch
 from core.benchmark.gpu_requirements import require_min_gpus
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig, WorkloadMetadata
 from core.benchmark.verification_mixin import VerificationPayloadMixin
-from ch04.transfer_verification import CompleteTransferVerificationMixin
+from ch04.transfer_verification import (
+    CompleteTransferVerificationMixin,
+    build_peer_cycle_pairs,
+)
 
 
 class OptimizedNvlinkTopologyAwareBenchmark(
@@ -44,27 +47,14 @@ class OptimizedNvlinkTopologyAwareBenchmark(
         for device_id in self.device_ids:
             torch.cuda.synchronize(device_id)
 
-    @staticmethod
-    def _build_peer_pairs(device_ids: List[int]) -> List[Tuple[int, int]]:
-        pairs: List[Tuple[int, int]] = []
-        for src_id in device_ids:
-            dst_id = None
-            for candidate in device_ids:
-                if candidate == src_id:
-                    continue
-                if torch.cuda.can_device_access_peer(src_id, candidate):
-                    dst_id = candidate
-                    break
-            if dst_id is None:
-                dst_id = device_ids[(device_ids.index(src_id) + 1) % len(device_ids)]
-            pairs.append((src_id, dst_id))
-        return pairs
-
     def setup(self) -> None:
         require_min_gpus(2, "optimized_nvlink_topology_aware_multigpu.py")
 
         self.device_ids = list(range(torch.cuda.device_count()))
-        self.pairs = self._build_peer_pairs(self.device_ids)
+        self.pairs = build_peer_cycle_pairs(
+            self.device_ids,
+            torch.cuda.can_device_access_peer,
+        )
 
         self.src = [
             torch.randn(self.numel, device=f"cuda:{src}", dtype=torch.float16)

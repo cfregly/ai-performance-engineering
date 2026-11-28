@@ -2,11 +2,47 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 import torch
 
 from core.benchmark.verification import InputSignature, PrecisionFlags, coerce_input_signature
+
+
+def build_peer_cycle_pairs(
+    device_ids: Sequence[int],
+    can_access_peer: Callable[[int, int], bool],
+) -> list[tuple[int, int]]:
+    """Build one deterministic peer-access cycle over every visible device."""
+    devices = tuple(int(device_id) for device_id in device_ids)
+    if len(devices) < 2:
+        raise ValueError("At least two devices are required for a transfer cycle")
+    if len(set(devices)) != len(devices):
+        raise ValueError("Transfer-cycle device IDs must be unique")
+
+    first = devices[0]
+
+    def find_cycle(path: tuple[int, ...], remaining: tuple[int, ...]) -> tuple[int, ...] | None:
+        if not remaining:
+            return path if can_access_peer(path[-1], first) else None
+        source = path[-1]
+        for destination in remaining:
+            if not can_access_peer(source, destination):
+                continue
+            next_remaining = tuple(device for device in remaining if device != destination)
+            cycle = find_cycle((*path, destination), next_remaining)
+            if cycle is not None:
+                return cycle
+        return None
+
+    cycle = find_cycle((first,), devices[1:])
+    if cycle is None:
+        raise RuntimeError(
+            "SKIPPED: topology-aware transfer requires one peer-access cycle "
+            "covering every visible GPU"
+        )
+    destinations = (*cycle[1:], cycle[0])
+    return list(zip(cycle, destinations, strict=True))
 
 
 class CompleteTransferVerificationMixin:
@@ -18,6 +54,19 @@ class CompleteTransferVerificationMixin:
     @staticmethod
     def _device_label(device: torch.device) -> str:
         return str(device).replace(":", "_")
+
+    @classmethod
+    def _transfer_name(
+        cls,
+        index: int,
+        source_device: torch.device,
+        destination_device: torch.device,
+    ) -> str:
+        return (
+            f"transfer_{index:03d}_"
+            f"{cls._device_label(source_device)}_to_"
+            f"{cls._device_label(destination_device)}"
+        )
 
     def _capture_complete_transfers(
         self,
@@ -41,11 +90,7 @@ class CompleteTransferVerificationMixin:
 
             source_device = source.device
             destination_device = destination.device
-            name = (
-                f"transfer_{index:03d}_"
-                f"{self._device_label(source_device)}_to_"
-                f"{self._device_label(destination_device)}"
-            )
+            name = self._transfer_name(index, source_device, destination_device)
             inputs[name] = source
             outputs[name] = destination
             if source_device.type == "cuda":

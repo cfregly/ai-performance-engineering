@@ -1,6 +1,6 @@
 """baseline_nvlink_topology_aware_multigpu.py
 
-Baseline NVLink benchmark that ignores topology: host-staged copies across far pairs.
+Baseline NVLink benchmark using host-staged copies on matched peer routes.
 """
 
 from __future__ import annotations
@@ -12,7 +12,10 @@ import torch
 from core.benchmark.gpu_requirements import require_min_gpus
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig, WorkloadMetadata
 from core.benchmark.verification_mixin import VerificationPayloadMixin
-from ch04.transfer_verification import CompleteTransferVerificationMixin
+from ch04.transfer_verification import (
+    CompleteTransferVerificationMixin,
+    build_peer_cycle_pairs,
+)
 
 
 class BaselineNvlinkTopologyAwareBenchmark(
@@ -20,7 +23,7 @@ class BaselineNvlinkTopologyAwareBenchmark(
     VerificationPayloadMixin,
     BaseBenchmark,
 ):
-    """Naive host-staged copies that ignore NVLink topology."""
+    """Host-staged copies over the same physical routes as the P2P arm."""
 
     multi_gpu_required = True
 
@@ -43,16 +46,14 @@ class BaselineNvlinkTopologyAwareBenchmark(
         for device_id in self.device_ids:
             torch.cuda.synchronize(device_id)
 
-    @staticmethod
-    def _build_far_pairs(device_ids: List[int]) -> List[Tuple[int, int]]:
-        reversed_ids = list(reversed(device_ids))
-        return list(zip(device_ids, reversed_ids))
-
     def setup(self) -> None:
         require_min_gpus(2, "baseline_nvlink_topology_aware_multigpu.py")
 
         self.device_ids = list(range(torch.cuda.device_count()))
-        self.pairs = self._build_far_pairs(self.device_ids)
+        self.pairs = build_peer_cycle_pairs(
+            self.device_ids,
+            torch.cuda.can_device_access_peer,
+        )
 
         self.src = [
             torch.randn(self.numel, device=f"cuda:{src}", dtype=torch.float16)
