@@ -264,6 +264,7 @@ def test_superseded_results_are_not_published_in_generated_readmes() -> None:
             "| `kv_transfer` | `1.224 ms` | `1.085 ms` | `1.13x` |",
             "| `kv_transfer_graphs` | `1.224 ms` | `0.315 ms` | `3.88x` |",
         ),
+        "labs/parameterized_cuda_graphs": ("9.74x",),
     }
     for slug, rows in retired_rows.items():
         markdown = _format_markdown(ENTRIES[slug])
@@ -278,6 +279,7 @@ def test_superseded_results_are_not_published_in_generated_readmes() -> None:
         "ch11": "the earlier native `warp_specialized_multistream` and `warp_specialized_two_pipelines_driver` expectations are retired",
         "ch18": "the earlier `vllm_decode_graphs` expectations are retired",
         "ch19": "The earlier `kv_prefetch_overlap_cuda` expectations are retired",
+        "labs/parameterized_cuda_graphs": "requires every configured slot to execute during timing",
     }
     for slug, status_note in status_notes.items():
         assert status_note in _format_markdown(ENTRIES[slug])

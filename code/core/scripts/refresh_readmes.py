@@ -7390,13 +7390,7 @@ ENTRIES["labs/parameterized_cuda_graphs"] = lab_entry(
             "Measured Delta",
             dedent(
                 """\
-                Representative local strict result from `artifacts/runs/20260320_parameterized_cuda_graphs_local/`:
-
-                | Target | Baseline | Optimized | Measured delta |
-                | --- | ---: | ---: | ---: |
-                | `parameterized_graph_launch` | `0.938 ms` | `0.096 ms` | `9.74x` |
-
-                This run was verification-clean and used harness clock locking, but the host was also flagged as virtualized. Treat it as solid local evidence for the parameterized replay technique, not as a publish-grade bare-metal number."""
+                The earlier local result is retired. It was collected on a virtualized B200, and verification covered only the last request slot. The benchmark now requires every configured slot to execute during timing and retains each slot's input, scale, and output for comparison. A current speedup requires a fresh run on bare-metal B200 hardware."""
             ),
         ),
         MarkdownSection(
@@ -7435,12 +7429,11 @@ ENTRIES["labs/parameterized_cuda_graphs"] = lab_entry(
     ],
     validation=[
         "`python -m cli.aisp bench list-targets --chapter labs/parameterized_cuda_graphs` should discover `parameterized_graph_launch`.",
-        "`python -m cli.aisp bench run --targets labs/parameterized_cuda_graphs:parameterized_graph_launch --profile none --single-gpu --gpu-sm-clock-mhz 1500` should keep the optimized path verification-clean and faster than the recapture baseline.",
+        "The benchmark run should verify that the recapture and replay paths agree for every configured request slot. Keep the timed iteration count at least as large as the slot count.",
         "The optimized path should report executable memcpy-node parameter updates while avoiding per-iteration graph recapture.",
     ],
     notes=[
         "This lab overlaps conceptually with `labs/persistent_decode` and `labs/decode_optimization`, but it is intentionally the narrower companion focused on executable-graph parameter mutation in PyTorch.",
-        "The current measured delta is backed by a local virtualized B200 run; replace the artifact when a canonical bare-metal run is collected.",
         "Optional local shape sweeps use `AISP_PARAMETERIZED_CUDA_GRAPHS_*` environment variables without changing the core fixed-shape benchmark contract.",
     ],
 )

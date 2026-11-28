@@ -162,12 +162,9 @@ def test_resolve_local_contract_from_expectation_keeps_non_speed_goal_without_th
     assert minimum_required_speedup is None
 
 
-def test_block_scaling_expectation_uses_explicit_local_floor_below_historical_best() -> None:
+def test_block_scaling_does_not_gate_against_the_retired_expectation() -> None:
     payload = json.loads((REPO_ROOT / "labs" / "block_scaling" / "expectations_b200.json").read_text(encoding="utf-8"))
-    entry = ExpectationEntry.from_dict(payload["examples"]["block_scaling"])
-
-    assert entry.minimum_required_speedup == 1.75
-    assert entry.best_speedup > entry.minimum_required_speedup
+    assert "block_scaling" not in payload["examples"]
 
 
 def test_small_effect_b200_examples_keep_explicit_local_speed_floors() -> None:
