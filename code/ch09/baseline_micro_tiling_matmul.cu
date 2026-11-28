@@ -80,6 +80,7 @@ int main() {
     float avg_ms = ms / iterations;
     
     printf("Naive matmul (baseline): %.6f ms\n", avg_ms);
+    printf("AISP_TIMED_REPEATS: %d\n", iterations);
 
 #ifdef VERIFY
     constexpr bool verify_requested = true;
