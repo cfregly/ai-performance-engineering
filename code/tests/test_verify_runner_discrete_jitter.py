@@ -93,6 +93,22 @@ def test_float_jitter_samples_a_declared_domain_for_a_threshold_workload(tmp_pat
     assert torch.equal(work.token_ids, original)
 
 
+def test_float_vector_jitter_changes_inputs_from_a_matching_setup_generator(tmp_path):
+    seed = 42
+    generator = torch.Generator().manual_seed(seed)
+    original = torch.empty(16).uniform_(0.0, 16.0, generator=generator)
+    work = _DiscreteWork(original.clone(), (0.0, 16.0))
+
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(seed)
+        passed, reason = _run_jitter(tmp_path, work)
+
+    assert passed, reason
+    assert len(work.observed_inputs) == 2
+    assert not torch.equal(work.observed_inputs[-1], original)
+    assert torch.equal(work.token_ids, original)
+
+
 def test_integer_jitter_uses_declared_domain_and_restores_exactly(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,

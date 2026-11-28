@@ -99,8 +99,9 @@ class OptimizedStorageCpuBenchmark(VerificationPayloadMixin, BaseBenchmark):
         )
 
     def get_verify_output(self) -> dict[str, torch.Tensor]:
+        data = super().get_verify_output()
         assert self._verify_output_buffer is not None
-        return {"data": super().get_verify_output(), "sum": self._verify_output_buffer.clone()}
+        return {"data": data, "sum": self._verify_output_buffer.clone()}
     
     def teardown(self) -> None:
         """Teardown: Clean up resources."""

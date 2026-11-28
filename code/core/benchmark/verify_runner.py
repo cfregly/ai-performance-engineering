@@ -1586,6 +1586,9 @@ class VerifyRunner:
                     if bool(((input_tensor < low) | (input_tensor >= high) | ~torch.isfinite(input_tensor)).any()):
                         return False, f"Jitter check failed: input '{tensor_name}' contains values outside [{low}, {high})"
                     replacement = torch.empty_like(input_tensor).uniform_(low, high)
+                    if torch.equal(replacement, original_input):
+                        # Setup may use a separate generator with the same seed.
+                        replacement.uniform_(low, high)
                     if bool(((replacement < low) | (replacement >= high) | ~torch.isfinite(replacement)).any()):
                         return False, f"Jitter check failed: resampling '{tensor_name}' left the declared range"
                     if torch.equal(replacement, original_input):

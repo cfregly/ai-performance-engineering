@@ -17990,17 +17990,13 @@ def test_ch13_context_parallel_ring_attention_caches_position_views() -> None:
     torch.testing.assert_close(first_mask, first_k > first_q)
 
 
-def test_ch13_optimized_training_accumulates_position_embeddings_in_place() -> None:
-    source = (REPO_ROOT / "ch13" / "optimized_training_standard.py").read_text(
-        encoding="utf-8"
-    )
-    forward_section = source.split("def forward", maxsplit=1)[1].split(
-        "# Apply transformer layers",
-        maxsplit=1,
-    )[0]
-
-    assert "x = self.embedding(input_ids)\n        x.add_(self.pos_embedding(pos_ids))" in forward_section
-    assert "self.embedding(input_ids) + self.pos_embedding(pos_ids)" not in forward_section
+def test_ch13_training_uses_the_same_position_embedding_update() -> None:
+    for variant in ("baseline", "optimized"):
+        source = (REPO_ROOT / "ch13" / f"{variant}_training_standard.py").read_text(
+            encoding="utf-8"
+        )
+        assert "x = self.embedding(input_ids) + self.pos_embedding(pos_ids)" in source
+        assert "x.add_(self.pos_embedding(pos_ids))" not in source
 
 
 def test_ch04_multi_node_transformer_reuses_position_id_buffer() -> None:
