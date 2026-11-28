@@ -1,7 +1,7 @@
 """labs.moe_cuda/optimized_kv_transfer_graphs.py - Deeper pipeline + CUDA graphs.
 
 This step layers three incremental changes on top of the baseline overlap demo:
-1) Increase pipeline depth and chunk count to feed more concurrent work to GB10's 48 SMs.
+1) Increase pipeline depth and chunk count to feed more concurrent work to B200-class GPUs.
 2) Keep GEMMs in bfloat16 and try torch.compile to shrink per-matmul launch overhead.
 3) Capture the steady-state pipeline into a CUDA graph so iterations replay with minimal
    CPU scheduling cost while preserving the dual-stream overlap pattern.

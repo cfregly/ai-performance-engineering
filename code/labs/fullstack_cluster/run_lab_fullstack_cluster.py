@@ -10,6 +10,19 @@ from core.benchmark.utils import scalar_tensor_to_float
 from labs.fullstack_cluster.capstone_extension import load_capstone_module
 
 
+def _format_benchmark_header(
+    device_name: str,
+    size: int,
+    iters: int,
+    baseline_iters: int,
+) -> str:
+    """Format the runner heading without rewriting the observed device name."""
+    return (
+        f"{device_name} benchmark @ {size}x{size} matmul "
+        f"(it={iters}, baseline_it={baseline_iters})"
+    )
+
+
 def _time_kernel(fn, iters: int, timeout_s: float, warmup: int = 5) -> float:
     """Return average runtime (ms) for fn across iters with a wall-clock timeout."""
     for _ in range(max(0, warmup)):
@@ -62,9 +75,11 @@ def run_benchmark(size: int, iters: int, baseline_iters: int,
         base_ms = float("nan")
         speedup = float("nan")
 
-    header = (
-        f"Blackwell GB10 benchmark @ {size}x{size} matmul "
-        f"(it={iters}, baseline_it={baseline_iters})"
+    header = _format_benchmark_header(
+        torch.cuda.get_device_name(device),
+        size,
+        iters,
+        baseline_iters,
     )
     print(header)
     print("-" * len(header))

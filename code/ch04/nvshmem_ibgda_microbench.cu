@@ -4,8 +4,8 @@
 // - Block put path stresses queue depth and batching.
 // - Scalar p path shows how many tiny messages per second IBGDA can sustain.
 //
-// Build (requires NVSHMEM with IBGDA support):
-//   make nvshmem_ibgda_microbench ARCH=sm_121   # via ch04/Makefile
+// Build from code/ (requires NVSHMEM with IBGDA support):
+//   make -C ch04 ARCH=sm_100 nvshmem_ibgda_microbench_sm100
 //   # or direct:
 //   nvcc -std=c++17 -O3 -arch=sm_90a -rdc=true \
 //     -I$NVSHMEM_HOME/include -L$NVSHMEM_HOME/lib -lnvshmem -lcudart \

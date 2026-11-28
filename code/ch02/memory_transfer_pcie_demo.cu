@@ -1,6 +1,7 @@
 // memory_transfer_pcie_demo.cu - Traditional PCIe-based CPU-GPU transfers (demo)
 // Demonstrates standard PCIe transfers without Grace-Blackwell optimizations
-// Compile: nvcc -O3 -std=c++17 -arch=sm_121 memory_transfer_pcie_demo.cu -o memory_transfer_pcie_demo_sm121
+// Build from code/:
+//   make -C ch02 ARCH=sm_100 memory_transfer_pcie_demo_sm100
 
 #include <cuda_runtime.h>
 #include <cstdio>

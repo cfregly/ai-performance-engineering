@@ -1,7 +1,6 @@
 // optimized_memory_transfer_multigpu.cu - direct GPU-to-GPU P2P transfers.
-// Compile: nvcc -O3 -std=c++17 -arch=sm_121
-// optimized_memory_transfer_multigpu.cu -o
-// optimized_memory_transfer_multigpu_sm121
+// Build from code/:
+//   make -C ch02 ARCH=sm_100 optimized_memory_transfer_multigpu_sm100
 
 #include <cuda_runtime.h>
 

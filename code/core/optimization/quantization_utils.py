@@ -134,7 +134,7 @@ def quantize_model_to_fp8(
     """Quantize a PyTorch model to FP8 or FP4 for CUDA.
     
     This is the proper way to do quantization on CUDA - using FP8/FP4
-    formats that are natively supported on GB10/H100+ GPUs.
+    formats used on B200/GB200-class GPUs and other CUDA devices with the required support.
     
     Args:
         model: PyTorch model to quantize

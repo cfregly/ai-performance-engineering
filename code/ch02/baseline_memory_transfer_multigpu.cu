@@ -1,7 +1,6 @@
 // baseline_memory_transfer_multigpu.cu - GPU-to-GPU transfer via host staging.
-// Compile: nvcc -O3 -std=c++17 -arch=sm_121
-// baseline_memory_transfer_multigpu.cu -o
-// baseline_memory_transfer_multigpu_sm121
+// Build from code/:
+//   make -C ch02 ARCH=sm_100 baseline_memory_transfer_multigpu_sm100
 
 #include <cuda_runtime.h>
 
