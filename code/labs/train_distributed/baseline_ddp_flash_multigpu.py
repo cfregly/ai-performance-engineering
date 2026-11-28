@@ -19,6 +19,12 @@ def parse_args():
     parser.add_argument("--batch-size", type=int, default=8, help="Per-rank batch size.")
     parser.add_argument("--max-length", type=int, default=1024, help="Pad sequences to a fixed length.")
     parser.add_argument("--learning-rate", type=float, default=2e-4, help="AdamW learning rate.")
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Shared RNG seed. Direct pairs default to 1337; the harness keeps its seed.",
+    )
     return parser.parse_args()
 
 
@@ -33,7 +39,9 @@ def main():
         build_text_model,
         build_tokenizer,
         get_dataset,
+        initialize_comparison_seed,
         make_causal_lm_labels,
+        set_seed,
     )
 
     args = parse_args()
@@ -49,6 +57,7 @@ def main():
 
     rank = dist.get_rank() if dist.is_initialized() else 0
     is_main = rank == 0
+    active_seed = initialize_comparison_seed(args.seed)
 
     tokenizer = build_tokenizer()
     dataset = get_dataset(tokenizer=tokenizer)["train"]
@@ -62,6 +71,7 @@ def main():
         num_workers=2,
         prefetch_factor=2,
         max_length=args.max_length,
+        seed=active_seed,
     )
 
     model = build_text_model()
@@ -78,7 +88,13 @@ def main():
             bucket_cap_mb=1,
         )
 
-    optimizer = torch.optim.AdamW(ddp_model.parameters(), lr=args.learning_rate)
+    optimizer = torch.optim.AdamW(
+        ddp_model.parameters(),
+        lr=args.learning_rate,
+        betas=(0.9, 0.95),
+        weight_decay=0.1,
+    )
+    set_seed(active_seed)
 
     num_steps = min(args.steps, len(dataloader))
     start = perf_counter()

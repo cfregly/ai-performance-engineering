@@ -114,6 +114,27 @@ def set_seed(seed: int = 1337) -> None:
     torch.cuda.manual_seed_all(seed)
 
 
+def initialize_comparison_seed(
+    requested_seed: int | None,
+    *,
+    direct_fallback: int = 1337,
+) -> int:
+    """Select one seed for direct pairs without overriding a harness seed."""
+
+    from labs.train_distributed.training_utils.child_result import (
+        child_result_requested,
+    )
+
+    if requested_seed is not None:
+        active_seed = int(requested_seed)
+    elif child_result_requested():
+        active_seed = int(torch.initial_seed())
+    else:
+        active_seed = int(direct_fallback)
+    set_seed(active_seed)
+    return active_seed
+
+
 def configure_training_matmul_policy() -> None:
     """Enable the shared matmul policy used by the DDP demos."""
     torch.backends.cuda.matmul.allow_tf32 = True
@@ -341,8 +362,17 @@ def build_dataloader(
     pin_memory: bool = True,
     distributed: bool = False,
     max_length: int | None = None,
+    seed: int | None = None,
 ):
-    sampler = DistributedSampler(dataset, shuffle=shuffle) if distributed else None
+    if seed is not None and (isinstance(seed, bool) or not isinstance(seed, int)):
+        raise TypeError("DataLoader seed must be an integer or None")
+    sampler = None
+    if distributed:
+        sampler_kwargs = {"shuffle": shuffle}
+        if seed is not None:
+            sampler_kwargs["seed"] = seed
+        sampler = DistributedSampler(dataset, **sampler_kwargs)
+    generator = None if seed is None else torch.Generator().manual_seed(seed)
     return DataLoader(
         dataset,
         batch_size=batch_size,
@@ -353,6 +383,7 @@ def build_dataloader(
         pin_memory=pin_memory,
         prefetch_factor=prefetch_factor,
         persistent_workers=num_workers > 0,
+        generator=generator,
         collate_fn=make_collate_fn(tokenizer, max_length=max_length),
     )
 

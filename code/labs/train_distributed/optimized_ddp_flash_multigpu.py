@@ -25,7 +25,9 @@ from labs.train_distributed.training_utils.utils import (
     build_text_model_flash,
     build_tokenizer,
     get_dataset,
+    initialize_comparison_seed,
     make_causal_lm_labels,
+    set_seed,
 )
 
 
@@ -36,6 +38,12 @@ def parse_args():
     parser.add_argument("--grad-accum", type=int, default=1, help="Gradient accumulation steps.")
     parser.add_argument("--max-length", type=int, default=1024, help="Pad sequences to a fixed length.")
     parser.add_argument("--learning-rate", type=float, default=2e-4, help="AdamW learning rate.")
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Shared RNG seed. Direct pairs default to 1337; the harness keeps its seed.",
+    )
     parser.add_argument("--compile", action="store_true", help="Enable torch.compile on the model.")
     return parser.parse_args()
 
@@ -77,6 +85,7 @@ def main():
     rank = dist.get_rank()
     world_size = dist.get_world_size()
     is_main = rank == 0
+    active_seed = initialize_comparison_seed(args.seed)
 
     tokenizer = build_tokenizer()
     dataset = get_dataset(tokenizer=tokenizer)["train"]
@@ -92,6 +101,7 @@ def main():
         prefetch_factor=2,
         pin_memory=True,
         max_length=args.max_length,
+        seed=active_seed,
     )
 
     model = build_text_model_flash()
@@ -110,6 +120,7 @@ def main():
         ddp_model = torch.compile(ddp_model, mode="reduce-overhead")
 
     optimizer = _maybe_fused_adamw(ddp_model.parameters(), args.learning_rate)
+    set_seed(active_seed)
     num_steps = min(args.steps, len(dataloader))
     accumulation_plan = build_gradient_accumulation_plan(num_steps, args.grad_accum)
     total_tokens = 0

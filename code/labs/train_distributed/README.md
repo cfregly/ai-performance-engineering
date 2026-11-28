@@ -58,6 +58,16 @@ with this transport. Its short-run ratio is 0.929x, so it is a correctness
 integration check, not a new speedup claim. The synchronous path remains the
 default. See the [retained result](../../../docs/reviews/2026-09-08-b200-remaining-followthrough.md#ddp-public-integration-bounded-full-output-transport).
 
+The DDP FlashAttention and gradient-compression direct pairs use one explicit
+model, dataset, sampler, and training seed. Direct execution defaults to 1337.
+An opted-in child-result launch keeps the harness seed instead. The fallback
+corpus and sample order are therefore repeatable across paired entrypoints.
+The DDP FlashAttention baseline also uses the candidate's AdamW betas and
+weight decay. Its optimizer remains unfused, while the candidate retains the
+fused implementation. These controls remove unrelated input and optimizer
+hyperparameter changes. They do not provide a child-result contract by
+themselves.
+
 For this target, the harness maps `--iterations 3` to child `--steps 3`; the
 fixed `--grad-accum 1` therefore performs three optimizer updates per rank. Run
 the public integration check with:

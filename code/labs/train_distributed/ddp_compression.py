@@ -18,6 +18,12 @@ def parse_args():
     parser.add_argument("--batch-size", type=int, default=8, help="Per-rank batch size.")
     parser.add_argument("--learning-rate", type=float, default=2e-4, help="AdamW learning rate.")
     parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Shared RNG seed. Direct pairs default to 1337; the harness keeps its seed.",
+    )
+    parser.add_argument(
         "--compression",
         choices=["none", "int8", "powersgd"],
         default="none",
@@ -144,11 +150,10 @@ def main():
         build_text_model,
         build_tokenizer,
         get_dataset,
+        initialize_comparison_seed,
         make_causal_lm_labels,
+        set_seed,
     )
-
-    expected_torch_seed = torch.initial_seed()
-    expected_cuda_seed = torch.cuda.initial_seed() if torch.cuda.is_available() else None
 
     args = parse_args()
     local_rank = resolve_local_rank()
@@ -167,6 +172,7 @@ def main():
 
     rank = dist.get_rank() if dist.is_initialized() else 0
     is_main = rank == 0
+    active_seed = initialize_comparison_seed(args.seed)
 
     class _SyntheticCausalLM(torch.nn.Module):
         def __init__(self, vocab_size: int = 32000, hidden_size: int = 1024):
@@ -189,9 +195,17 @@ def main():
         seq_len: int = 128,
         vocab_size: int = 32000,
         distributed: bool = False,
+        seed: int = 1337,
     ) -> torch.utils.data.DataLoader:
         sample_count = max(batch_size * max(steps, 1) * 2, batch_size * 64)
-        input_ids = torch.randint(0, vocab_size, (sample_count, seq_len), dtype=torch.int64)
+        corpus_generator = torch.Generator().manual_seed(seed)
+        input_ids = torch.randint(
+            0,
+            vocab_size,
+            (sample_count, seq_len),
+            dtype=torch.int64,
+            generator=corpus_generator,
+        )
         attention_mask = torch.ones((sample_count, seq_len), dtype=torch.int64)
 
         class _SyntheticDataset(torch.utils.data.Dataset):
@@ -206,7 +220,11 @@ def main():
 
         dataset = _SyntheticDataset()
         sampler = (
-            torch.utils.data.distributed.DistributedSampler(dataset, shuffle=True)
+            torch.utils.data.distributed.DistributedSampler(
+                dataset,
+                shuffle=True,
+                seed=seed,
+            )
             if distributed
             else None
         )
@@ -218,6 +236,7 @@ def main():
             drop_last=True,
             num_workers=0,
             pin_memory=True,
+            generator=torch.Generator().manual_seed(seed),
         )
 
     distributed = dist.is_initialized() and dist.get_world_size() > 1
@@ -234,6 +253,7 @@ def main():
             distributed=distributed,
             num_workers=2,
             prefetch_factor=2,
+            seed=active_seed,
         )
         model = build_text_model()
     except Exception as exc:
@@ -247,6 +267,7 @@ def main():
             batch_size=args.batch_size,
             steps=args.steps,
             distributed=distributed,
+            seed=active_seed,
         )
         model = _SyntheticCausalLM()
 
@@ -354,10 +375,14 @@ def main():
                 use_error_feedback=not args.powersgd_disable_error_feedback,
                 warm_start=not args.powersgd_disable_warm_start,
                 batch_tensors_with_same_shape=args.powersgd_batch_same_shape,
+                random_seed=active_seed,
             )
             ddp_model.register_comm_hook(state, powerSGD.powerSGD_hook)
 
     optimizer = torch.optim.AdamW(ddp_model.parameters(), lr=args.learning_rate)
+    # Setup differs across compression modes. Reset the training RNG after setup
+    # so paired ranks start stochastic model operations from the same stream.
+    set_seed(active_seed)
 
     num_steps = min(args.steps, len(dataloader))
     start = perf_counter()
@@ -411,12 +436,6 @@ def main():
 
     if dist.is_initialized():
         dist.destroy_process_group()
-
-    if args.compression == "powersgd":
-        torch.manual_seed(expected_torch_seed)
-        if expected_cuda_seed is not None and torch.cuda.is_available():
-            torch.cuda.manual_seed_all(expected_cuda_seed)
-
 
 if __name__ == "__main__":
     main()
