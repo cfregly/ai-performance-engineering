@@ -12,6 +12,7 @@ from typing import Any, Optional
 
 import torch
 
+from core.benchmark.verification import resolve_verification_input_seed
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig, WorkloadMetadata
 from core.optimization.symmetric_memory_patch import symmetric_memory_available
@@ -257,7 +258,7 @@ class TierHandoffBenchmark(VerificationPayloadMixin, BaseBenchmark):
 
         block_elems = self.workload.block_elements
         generator = torch.Generator(device=self.device)
-        generator.manual_seed(self.workload.seed)
+        generator.manual_seed(resolve_verification_input_seed(self.workload.seed))
         self.src = torch.randn(
             self.workload.total_blocks,
             block_elems,

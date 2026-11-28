@@ -7,7 +7,7 @@ from typing import Dict, Optional
 
 import torch
 
-from core.benchmark.verification import InputSignature, PrecisionFlags
+from core.benchmark.verification import InputSignature, PrecisionFlags, resolve_verification_input_seed
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig
 
@@ -73,7 +73,7 @@ class EosEarlyExitBenchmark(VerificationPayloadMixin, BaseBenchmark):
 
     def setup(self) -> None:
         g = torch.Generator(device="cpu")
-        g.manual_seed(18018)
+        g.manual_seed(resolve_verification_input_seed(18018))
         cfg = self.cfg
         self.embedding_weight = torch.randn(
             cfg.vocab_size,

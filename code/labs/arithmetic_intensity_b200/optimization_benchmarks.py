@@ -6,6 +6,7 @@ from typing import Any
 
 import torch
 
+from core.benchmark.verification import resolve_verification_input_seed
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig
 from labs.arithmetic_intensity_b200.ceiling_extension import load_ceiling_extension
@@ -90,7 +91,7 @@ class Bf16GemmBenchmarkBase(VerificationPayloadMixin, BaseBenchmark):
             self._bf16_policy_context.__enter__()
             _require_b200(self.device)
             generator = torch.Generator(device=self.device)
-            generator.manual_seed(GEMM_SEED)
+            generator.manual_seed(resolve_verification_input_seed(GEMM_SEED))
             scale = GEMM_SIZE**-0.25
             self.a = torch.randn(
                 (GEMM_SIZE, GEMM_SIZE),
@@ -313,7 +314,7 @@ class NativeCopyBenchmarkBase(VerificationPayloadMixin, BaseBenchmark):
     def setup(self) -> None:
         _require_b200(self.device)
         generator = torch.Generator(device=self.device)
-        generator.manual_seed(COPY_SEED)
+        generator.manual_seed(resolve_verification_input_seed(COPY_SEED))
         self.source = torch.randint(
             0,
             256,

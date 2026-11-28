@@ -11,6 +11,7 @@ import torch.nn as nn
 import torch.nn.functional as F  # noqa: N812
 
 from core.benchmark.triton_compat import ensure_triton_compat
+from core.benchmark.verification import resolve_verification_input_seed
 
 try:
     import triton
@@ -198,7 +199,7 @@ def build_inputs(workload: SequenceRankingWorkload, device: torch.device) -> Ran
     """Create a deterministic synthetic clickstream batch."""
 
     generator = torch.Generator(device="cpu")
-    generator.manual_seed(workload.seed)
+    generator.manual_seed(resolve_verification_input_seed(workload.seed))
 
     lengths = torch.randint(
         low=workload.min_history_len,

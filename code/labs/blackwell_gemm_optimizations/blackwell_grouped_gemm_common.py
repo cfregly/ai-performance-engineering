@@ -10,6 +10,7 @@ from typing import Optional
 
 import torch
 
+from core.benchmark.verification import resolve_verification_input_seed
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.benchmark.utils import scalar_tensor_to_float
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig, WorkloadMetadata
@@ -191,7 +192,7 @@ def build_state(
 ) -> GroupedGemmState:
     workload.validate()
     generator = torch.Generator(device="cpu")
-    generator.manual_seed(20260319)
+    generator.manual_seed(resolve_verification_input_seed(20260319))
 
     x = torch.randn(
         workload.num_tokens,

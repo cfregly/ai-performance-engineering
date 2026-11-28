@@ -7,7 +7,7 @@ from typing import Dict, Optional
 
 import torch
 
-from core.benchmark.verification import InputSignature, PrecisionFlags
+from core.benchmark.verification import InputSignature, PrecisionFlags, resolve_verification_input_seed
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig, WorkloadMetadata
 
@@ -57,7 +57,7 @@ class GreedySamplerBenchmark(VerificationPayloadMixin, BaseBenchmark):
     def setup(self) -> None:
         cfg = self.cfg
         g = torch.Generator(device="cpu")
-        g.manual_seed(15037)
+        g.manual_seed(resolve_verification_input_seed(15037))
         self.logits = torch.randn(
             cfg.batch_size,
             cfg.vocab_size,

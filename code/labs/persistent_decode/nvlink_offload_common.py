@@ -7,6 +7,7 @@ from typing import Optional
 
 import torch
 
+from core.benchmark.verification import verification_input_seed
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig
 
@@ -42,8 +43,7 @@ class NvlinkOffloadBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._next_chunk_idx: int = 0
         self._chunk_count: int = 0
         self._chunk_views: list[tuple[torch.Tensor, torch.Tensor]] = []
-        self._output_view: Optional[torch.Tensor] = None
-        self._verify_output_buffer: Optional[torch.Tensor] = None
+        self._verify_fixed_chunk = False
         self._bytes_per_iteration: float = 0.0
         self.output: Optional[torch.Tensor] = None
         self.register_workload_metadata(requests_per_iteration=1.0)
@@ -59,6 +59,11 @@ class NvlinkOffloadBenchmark(VerificationPayloadMixin, BaseBenchmark):
         )
 
         self.cpu_cache = torch.zeros(shape, dtype=self.cfg.dtype, pin_memory=self.cfg.use_pinned)
+        seed = verification_input_seed.get()
+        self._verify_fixed_chunk = seed is not None
+        if seed is not None:
+            generator = torch.Generator(device="cpu").manual_seed(seed)
+            self.cpu_cache.normal_(generator=generator)
         self.gpu_cache = torch.zeros(shape, dtype=self.cfg.dtype, device=self.device)
         self.copy_stream = torch.cuda.Stream() if self.cfg.use_copy_stream else None
         self._next_chunk_idx = 0
@@ -77,12 +82,6 @@ class NvlinkOffloadBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 )
             )
         self._chunk_count = len(self._chunk_views)
-        self._output_view = self.gpu_cache[
-            ...,
-            : min(1, self.cfg.max_seq_len),
-            : min(8, self.cfg.head_dim),
-        ]
-        self._verify_output_buffer = torch.empty_like(self._output_view, dtype=torch.float32)
 
         elements_per_chunk = (
             self.cfg.num_layers
@@ -98,7 +97,7 @@ class NvlinkOffloadBenchmark(VerificationPayloadMixin, BaseBenchmark):
 
     def benchmark_fn(self) -> None:
         assert self.cpu_cache is not None and self.gpu_cache is not None
-        if not self._chunk_views or not self._chunk_count or self._output_view is None:
+        if not self._chunk_views or not self._chunk_count:
             raise RuntimeError("Offload chunk views not initialized")
 
         cpu_slice, gpu_slice = self._chunk_views[self._next_chunk_idx]
@@ -122,20 +121,24 @@ class NvlinkOffloadBenchmark(VerificationPayloadMixin, BaseBenchmark):
         else:
             cpu_slice.copy_(gpu_slice, non_blocking=self.cfg.non_blocking)
 
-        # Capture a representative slice for verification (GPU slice to avoid host sync patterns)
-        self.output = self._output_view
-        self._next_chunk_idx = (self._next_chunk_idx + 1) % self._chunk_count
-        self.next_start = self._next_chunk_idx * self.cfg.chunk_tokens
-        if self.output is None:
-            raise RuntimeError("benchmark_fn() did not produce output")
+        self.output = gpu_slice
+        # Verification repeats the same chunk so changed output reflects a changed input.
+        if not self._verify_fixed_chunk:
+            self._next_chunk_idx = (self._next_chunk_idx + 1) % self._chunk_count
+            self.next_start = self._next_chunk_idx * self.cfg.chunk_tokens
 
     def capture_verification_payload(self) -> None:
-        if self.output is None or self._verify_output_buffer is None:
+        if self.output is None:
             raise RuntimeError("benchmark_fn() must run before capture_verification_payload()")
-        self._verify_output_buffer.copy_(self.output)
+        last_index = 0 if self._verify_fixed_chunk else (self._next_chunk_idx - 1) % self._chunk_count
+        cpu_slice, _ = self._chunk_views[last_index]
+        # Wait for the round trip before validating the host destination.
+        torch.cuda.current_stream(self.device).synchronize()
+        if not torch.equal(cpu_slice, self.output.cpu()):
+            raise RuntimeError("Round-trip KV copy produced different host and device values")
         self._set_verification_payload(
-            inputs={"gpu_cache": self.gpu_cache.detach()},
-            output=self._verify_output_buffer,
+            inputs={"cpu_slice": cpu_slice},
+            output=self.output,
             batch_size=self.cfg.batch_size,
             parameter_count=0,
             precision_flags={
@@ -153,8 +156,7 @@ class NvlinkOffloadBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._next_chunk_idx = 0
         self._chunk_count = 0
         self._chunk_views = []
-        self._output_view = None
-        self._verify_output_buffer = None
+        self._verify_fixed_chunk = False
         self.output = None
         super().teardown()
 

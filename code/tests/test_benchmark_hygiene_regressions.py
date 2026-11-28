@@ -4391,10 +4391,10 @@ def test_ch06_quantization_ilp_reuses_output_buffers() -> None:
 
 def test_ch06_ilp_wrappers_reuse_verification_output_buffers() -> None:
     targets = (
-        ("baseline_elementwise_ilp.py", "self._verify_output_buffer = torch.empty_like(self._output_view0)"),
-        ("optimized_elementwise_ilp.py", "self._verify_output_buffer = torch.empty_like(self._output_view0)"),
-        ("baseline_attention_ilp.py", "self._verify_output_buffer = torch.empty_like(self._output_view0)"),
-        ("optimized_attention_ilp.py", "self._verify_output_buffer = torch.empty_like(self._output_view0)"),
+        ("baseline_elementwise_ilp.py", "self._verify_output_buffer = torch.empty_like(self._buf0)"),
+        ("optimized_elementwise_ilp.py", "self._verify_output_buffer = torch.empty_like(self._buf0)"),
+        ("baseline_attention_ilp.py", "self._verify_output_buffer = torch.empty_like(self._buf0)"),
+        ("optimized_attention_ilp.py", "self._verify_output_buffer = torch.empty_like(self._buf0)"),
     )
 
     for filename, allocation in targets:
@@ -12550,14 +12550,10 @@ def test_nvlink_offload_copies_directly_between_preallocated_buffers() -> None:
 
     assert "self._chunk_views: list[tuple[torch.Tensor, torch.Tensor]] = []" in source
     assert "self._chunk_count: int = 0" in source
-    assert "self._output_view: Optional[torch.Tensor] = None" in source
-    assert "self._verify_output_buffer: Optional[torch.Tensor] = None" in source
     assert "for start in range(0, self.cfg.max_seq_len, self.cfg.chunk_tokens):" in setup_section
     assert "self.cpu_cache[..., start:end, :]" in setup_section
     assert "self.gpu_cache[..., :slice_len, :]" in setup_section
     assert "self._chunk_count = len(self._chunk_views)" in setup_section
-    assert "self._output_view = self.gpu_cache[" in setup_section
-    assert "self._verify_output_buffer = torch.empty_like(self._output_view, dtype=torch.float32)" in setup_section
     assert "cpu_slice, gpu_slice = self._chunk_views[self._next_chunk_idx]" in benchmark_section
     assert "copy_stream = self.copy_stream" in benchmark_section
     assert "current_stream = torch.cuda.current_stream() if copy_stream is not None else None" in benchmark_section
@@ -12569,19 +12565,17 @@ def test_nvlink_offload_copies_directly_between_preallocated_buffers() -> None:
     assert "gpu_slice.copy_(cpu_slice, non_blocking=self.cfg.non_blocking)" in benchmark_section
     assert "gpu_slice.mul_(1.0001)" in benchmark_section
     assert "cpu_slice.copy_(gpu_slice, non_blocking=self.cfg.non_blocking)" in benchmark_section
-    assert "self.output = self._output_view" in benchmark_section
+    assert "self.output = gpu_slice" in benchmark_section
     assert "self._next_chunk_idx = (self._next_chunk_idx + 1) % self._chunk_count" in benchmark_section
     assert "len(self._chunk_views)" not in benchmark_section
     assert "self.cpu_cache[..., start:end, :]" not in benchmark_section
     assert "self.gpu_cache[..., :slice_len, :]" not in benchmark_section
     assert "target.copy_(" not in benchmark_section
-    assert "self._verify_output_buffer.copy_(self.output)" in source
-    assert "output=self._verify_output_buffer" in source
+    assert 'inputs={"cpu_slice": cpu_slice}' in source
+    assert "output=self.output" in source
     assert "self.output.float().clone()" not in source
     assert "self._chunk_views = []" in teardown_section
     assert "self._chunk_count = 0" in teardown_section
-    assert "self._output_view = None" in teardown_section
-    assert "self._verify_output_buffer = None" in teardown_section
 
 
 def test_cache_aware_disagg_reuses_request_events_and_defers_output_stack() -> None:

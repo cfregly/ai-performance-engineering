@@ -9,7 +9,7 @@ from typing import Callable, Optional
 
 import torch
 
-from core.benchmark.verification import InputSignature, PrecisionFlags
+from core.benchmark.verification import InputSignature, PrecisionFlags, resolve_verification_input_seed
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig, WorkloadMetadata
 from labs.memory_bandwidth_patterns.bandwidth_patterns_extension import (
@@ -88,6 +88,9 @@ def apply_workload_overrides(config: BandwidthLabConfig, argv: list[str]) -> Ban
 def build_source_matrix(config: BandwidthLabConfig, device: torch.device) -> torch.Tensor:
     values = torch.arange(config.numel, device=device, dtype=torch.float32)
     values = values.remainder_(1024.0)
+    offset = resolve_verification_input_seed(0) % 1024
+    if offset:
+        values.add_(offset).remainder_(1024.0)
     return values.view(config.rows, config.cols).contiguous()
 
 

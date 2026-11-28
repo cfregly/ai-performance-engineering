@@ -190,6 +190,15 @@ class MoEExperts(nn.Module):
             setattr(self, name, cached)
         return cached[:numel].view(shape)
 
+    def prepare_graph_workspace(self, token_count: int, top_k: int) -> None:
+        """Allocate persistent expert scratch outside the compiled forward."""
+        self._bmm_workspace(
+            "_graph_padded_tokens",
+            (self.num_experts, token_count * top_k, self.hidden_size),
+            device=self.w1_stacked.device,
+            dtype=self.w1_stacked.dtype,
+        )
+
     def _naive_output_like(self, x: torch.Tensor) -> torch.Tensor:
         if torch.is_grad_enabled() and x.requires_grad:
             return torch.empty_like(x)

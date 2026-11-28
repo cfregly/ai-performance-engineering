@@ -80,6 +80,11 @@ class _InvalidReportedTimingBenchmark(_CpuTransportBenchmark):
         self.last_time_ms = math.nan
 
 
+class _UnavailableBenchmark(_CpuTransportBenchmark):
+    def setup(self) -> None:
+        raise RuntimeError("SKIPPED: required launcher is unavailable")
+
+
 def _cpu_harness(**overrides) -> tuple[BenchmarkHarness, BenchmarkConfig]:
     config = BenchmarkConfig(
         device=torch.device("cpu"),
@@ -137,6 +142,15 @@ def test_isolated_subprocess_removes_verify_output_tempfile(tmp_path, monkeypatc
 
     assert not result.errors, result.errors
     assert list(tmp_path.glob("aisp_verify_output_*.pt")) == []
+
+
+def test_isolated_subprocess_preserves_a_skip_before_device_execution():
+    harness, config = _cpu_harness()
+
+    result = harness._benchmark_with_subprocess(_UnavailableBenchmark(), config)
+
+    assert any("SKIPPED: required launcher is unavailable" in error for error in result.errors), result.errors
+    assert not any("does not match the dispatched benchmark device" in error for error in result.errors)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="process-group lifecycle requires POSIX")

@@ -80,6 +80,7 @@ python -m cli.aisp bench run --targets ch06 --profile minimal
 - `make -C ch06 b200` builds `baseline_add_cuda_sm100` and the optimized vectorized binary for inspection with Nsight Compute.
 - `python optimized_autotuning.py --search` converges to the same schedule as the curated preset and logs the score table under `artifacts/`.
 - `python -m ch06.compare` confirms the chapter baseline/optimized pairs stay runnable through the harness after ILP and launch-bound refactors.
+- The elementwise and attention ILP pairs repeat the same input on each launch. Both variants run the same per-element arithmetic and launch count, and verification checks the full output. Feeding each result into the next launch would drive the square chain to a constant at FP32 precision.
 
 ## Notes
 - `arch_config.py` forces SM-specific compile flags (e.g., disabling pipelines on unsupported GPUs) so targets fail gracefully on older hardware.

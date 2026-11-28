@@ -9,6 +9,7 @@ from typing import Optional
 import numpy as np
 import torch
 
+from core.benchmark.verification import resolve_verification_input_seed, verification_input_seed
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig, WorkloadMetadata
 
@@ -38,12 +39,15 @@ class BaselineStorageCpuBenchmark(VerificationPayloadMixin, BaseBenchmark):
     
     def setup(self) -> None:
         """Setup: materialize a deterministic tensor to on-disk storage."""
-        self._host_template = np.random.default_rng(42).standard_normal(self.size, dtype=np.float32)
+        seed = resolve_verification_input_seed(42)
+        self._host_template = np.random.default_rng(seed).standard_normal(self.size, dtype=np.float32)
         
         f = tempfile.NamedTemporaryFile(suffix=".npy", delete=False)
         self.filepath = f.name
         f.close()
         np.save(self.filepath, self._host_template)
+        if verification_input_seed.get() is not None:
+            self._host_template = np.load(self.filepath, mmap_mode="r+")
         self._device_buffer = torch.empty(self.size, device=self.device, dtype=torch.float32)
         self._output_buffer = torch.empty(1, device=self.device, dtype=torch.float32)
         self._verify_output_buffer = torch.empty_like(self._output_buffer)
@@ -62,11 +66,11 @@ class BaselineStorageCpuBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.output = self._output_buffer
 
     def capture_verification_payload(self) -> None:
-        if self.output is None or self._verify_output_buffer is None:
+        if self._host_template is None or self.output is None or self._verify_output_buffer is None:
             raise RuntimeError("benchmark_fn() must run before capture_verification_payload()")
         self._verify_output_buffer.copy_(self.output)
         self._set_verification_payload(
-            inputs={"data": self.data},
+            inputs={"data": torch.from_numpy(self._host_template)},
             output=self._verify_output_buffer,
             batch_size=self.data.shape[0],
             parameter_count=0,

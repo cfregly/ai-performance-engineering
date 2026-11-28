@@ -1,6 +1,8 @@
 // ilp_kernels.cu - CUDA kernels for Instruction-Level Parallelism benchmarks
 // Can be loaded as PyTorch CUDA extension
 
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
 #include <torch/extension.h>
 #include <cuda_runtime.h>
 #include "profiling_helpers.cuh"
@@ -96,8 +98,8 @@ void sequential_ops(torch::Tensor output, torch::Tensor input) {
     int threads_per_block = 256;
     int num_blocks = (N + threads_per_block - 1) / threads_per_block;
     
-    // Use default stream (nullptr)
-    cudaStream_t stream = nullptr;
+    const c10::cuda::CUDAGuard guard(input.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(input.get_device()).stream();
     
     {
         PROFILE_KERNEL_LAUNCH("sequential_ops");
@@ -123,8 +125,8 @@ void independent_ops(torch::Tensor output, torch::Tensor input) {
     // Each thread processes 4 elements.
     int num_blocks = ((N + 3) / 4 + threads_per_block - 1) / threads_per_block;
     
-    // Use default stream (nullptr)
-    cudaStream_t stream = nullptr;
+    const c10::cuda::CUDAGuard guard(input.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(input.get_device()).stream();
     
     {
         PROFILE_KERNEL_LAUNCH("independent_ops");
@@ -149,8 +151,8 @@ void unrolled_ilp(torch::Tensor output, torch::Tensor input) {
     int threads_per_block = 256;
     int num_blocks = ((N + 3) / 4 + threads_per_block - 1) / threads_per_block;
     
-    // Use default stream (nullptr)
-    cudaStream_t stream = nullptr;
+    const c10::cuda::CUDAGuard guard(input.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(input.get_device()).stream();
     
     {
         PROFILE_KERNEL_LAUNCH("unrolled_ilp");

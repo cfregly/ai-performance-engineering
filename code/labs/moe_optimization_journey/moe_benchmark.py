@@ -156,6 +156,10 @@ class MoEJourneyBenchmark(VerificationPayloadMixin, BaseBenchmark):
         # sm_103 + Triton >= 3.6, where max-autotune emits an unloadable tcgen05
         # kernel (LLVM ERROR: Cannot select intrinsic %llvm.nvvm.tcgen05.wait.st).
         if self.opts.use_compile:
+            for block in self.model.blocks:
+                block.moe.experts.prepare_graph_workspace(
+                    self.BATCH_SIZE * self.SEQ_LEN, self.NUM_EXPERTS_PER_TOK,
+                )
             _compile_mode = get_optimal_compile_mode("max-autotune")
             print(f"\n  Compiling with mode='{_compile_mode}'...")
             self.compiled_model = torch.compile(self.model, mode=_compile_mode)
@@ -177,16 +181,21 @@ class MoEJourneyBenchmark(VerificationPayloadMixin, BaseBenchmark):
         print(f"\n  Warmup ({self.WARMUP + 2} iterations)...")
         for i in range(self.WARMUP + 2):
             with torch.inference_mode():
-                _ = self.compiled_model(self.input_ids)
+                self._forward()
             if i == 0 and self.opts.use_compile:
                 print("    First run (compile): done")
         self._synchronize()
         print("  Ready")
 
+    def _forward(self) -> torch.Tensor:
+        if self.opts is not None and self.opts.use_compile:
+            torch.compiler.cudagraph_mark_step_begin()
+        return self.compiled_model(self.input_ids)
+
     def benchmark_fn(self) -> None:
         with self._nvtx_range(f"level{self.LEVEL}"):
             with torch.inference_mode():
-                logits = self.compiled_model(self.input_ids)
+                logits = self._forward()
         self.output = logits
         if self.input_ids is None or self.output is None:
             raise RuntimeError("benchmark_fn() did not produce output")

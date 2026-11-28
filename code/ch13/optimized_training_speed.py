@@ -44,6 +44,7 @@ class OptimizedTrainingSpeedBenchmark(BaselineTrainingSpeedBenchmark):
         self.static_target_flat = self.static_target.view(-1)
         self.graph = torch.cuda.CUDAGraph()
         self.capture_stream = torch.cuda.Stream()
+        self.capture_stream.wait_stream(torch.cuda.current_stream(device=self.device))
 
         def _captured_step() -> None:
             self._train_step(self.static_input, self.static_target_flat)
@@ -69,11 +70,14 @@ class OptimizedTrainingSpeedBenchmark(BaselineTrainingSpeedBenchmark):
         ):
             raise RuntimeError("CUDA graph not initialized")
 
-        with self._nvtx_range("optimized_training_speed"):
+        current_stream = torch.cuda.current_stream(device=self.device)
+        self.capture_stream.wait_stream(current_stream)
+        with self._nvtx_range("training_speed"):
             with torch.cuda.stream(self.capture_stream):
                 self.static_input.copy_(self.input_ids)
                 self.static_target.copy_(self.targets)
                 self.graph.replay()
+            current_stream.wait_stream(self.capture_stream)
             self.output = None
 
     def teardown(self) -> None:

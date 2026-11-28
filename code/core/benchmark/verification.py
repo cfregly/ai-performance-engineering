@@ -1057,6 +1057,12 @@ class VerifyResult:
 verification_input_seed: ContextVar[int | None] = ContextVar("verification_input_seed", default=None)
 
 
+def resolve_verification_input_seed(default: int) -> int:
+    """Use the verification seed when exercising a workload with a local generator."""
+    seed = verification_input_seed.get()
+    return default if seed is None else seed
+
+
 def set_deterministic_seeds(seed: int = 42) -> Dict[str, int]:
     """Set all RNG seeds for deterministic verification.
     

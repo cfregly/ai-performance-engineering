@@ -6,6 +6,7 @@ from typing import Optional
 
 import torch
 
+from core.benchmark.verification import resolve_verification_input_seed
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig, WorkloadMetadata
 from ch06.cuda_extensions import load_launch_bounds_extension
@@ -34,13 +35,17 @@ class BaselineLaunchBoundsBenchmark(VerificationPayloadMixin, BaseBenchmark):
         """Initialize tensors and load CUDA extension."""
         self._extension = load_launch_bounds_extension()
         
-        self.input_data = torch.linspace(0.0, 1.0, self.N, dtype=torch.float32, device=self.device)
+        initial = torch.linspace(0.0, 1.0, self.N, dtype=torch.float32, device=self.device)
+        shift = resolve_verification_input_seed(0) % self.N
+        if shift:
+            initial = initial.roll(shift)
+        self.input_data = initial
         self.output_data = torch.empty(self.N, dtype=torch.float32, device=self.device)
         self._synchronize()
         # Warmup to trigger compilation and setup costs outside timing.
         self._extension.launch_bounds_baseline(self.input_data, self.output_data, 8)
         self._synchronize()
-        self.input_data = torch.linspace(0.0, 1.0, self.N, dtype=torch.float32, device=self.device)
+        self.input_data = initial.clone()
         self.output_data = torch.empty(self.N, dtype=torch.float32, device=self.device)
         self._synchronize()
     

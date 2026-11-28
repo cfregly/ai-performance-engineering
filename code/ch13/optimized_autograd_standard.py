@@ -84,6 +84,7 @@ class OptimizedAutogradCompiledBenchmark(VerificationPayloadMixin, BaseBenchmark
         self.static_target = self.targets.clone()
         self.graph = torch.cuda.CUDAGraph()
         self.capture_stream = torch.cuda.Stream()
+        self.capture_stream.wait_stream(torch.cuda.current_stream(device=self.device))
         with torch.cuda.stream(self.capture_stream):
             with torch.cuda.graph(self.graph, stream=self.capture_stream):
                 self._train_step(self.static_input, self.static_target, capture_output=True)
@@ -103,11 +104,14 @@ class OptimizedAutogradCompiledBenchmark(VerificationPayloadMixin, BaseBenchmark
         if self.output_buffer is None:
             raise RuntimeError("Output buffer not initialized")
 
+        current_stream = torch.cuda.current_stream(device=self.device)
+        self.capture_stream.wait_stream(current_stream)
         with self._nvtx_range("autograd_standard"):
             with torch.cuda.stream(self.capture_stream):
                 self.static_input.copy_(self.inputs)
                 self.static_target.copy_(self.targets)
                 self.graph.replay()
+            current_stream.wait_stream(self.capture_stream)
             self.output = self.output_buffer
         if self.inputs is None or self.targets is None or self.output is None:
             raise RuntimeError("benchmark_fn() must produce output for verification")

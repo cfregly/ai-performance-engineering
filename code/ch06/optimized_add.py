@@ -6,6 +6,7 @@ from typing import Optional
 
 import torch
 
+from core.benchmark.verification import resolve_verification_input_seed
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig, WorkloadMetadata
 
@@ -29,6 +30,9 @@ class OptimizedAddParallelBenchmark(VerificationPayloadMixin, BaseBenchmark):
     def setup(self) -> None:
         """Setup: Initialize tensors (excluded from timing)."""
         self.A = torch.arange(self.N, dtype=torch.float32, device=self.device)
+        shift = resolve_verification_input_seed(0) % self.N
+        if shift:
+            self.A = self.A.roll(shift)
         self.B = 2 * self.A
         self.C = torch.empty_like(self.A)
     

@@ -24,10 +24,9 @@ class OptimizedElementwiseILPBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.input: Optional[torch.Tensor] = None
         self._buf0: Optional[torch.Tensor] = None
         self._buf1: Optional[torch.Tensor] = None
-        self._output_view0: Optional[torch.Tensor] = None
-        self._output_view1: Optional[torch.Tensor] = None
         self.output: Optional[torch.Tensor] = None
         self._verify_output_buffer: Optional[torch.Tensor] = None
+        self.input_jitter_bounds = {"input": (-0.5, 0.5)}
         self.N = 50_000_000
         self._extension = None
         self.repeats = 10  # Same as baseline for fair comparison
@@ -43,12 +42,10 @@ class OptimizedElementwiseILPBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._extension = load_ilp_extension()
         
         # Keep magnitudes small so the dependent square chain remains finite.
-        self.input = torch.randn(self.N, device=self.device, dtype=torch.float32) * 0.1
+        self.input = torch.randn(self.N, device=self.device, dtype=torch.float32).mul_(0.1).clamp_(-0.49, 0.49)
         self._buf0 = torch.empty(self.N, device=self.device, dtype=torch.float32)
         self._buf1 = torch.empty(self.N, device=self.device, dtype=torch.float32)
-        self._output_view0 = self._buf0[:1024]
-        self._output_view1 = self._buf1[:1024]
-        self._verify_output_buffer = torch.empty_like(self._output_view0)
+        self._verify_output_buffer = torch.empty_like(self._buf0)
         self._synchronize()
     
     def benchmark_fn(self) -> None:
@@ -57,7 +54,6 @@ class OptimizedElementwiseILPBenchmark(VerificationPayloadMixin, BaseBenchmark):
         Same iteration count as baseline for fair comparison and output verification.
         """
         assert self._extension is not None and self.input is not None and self._buf0 is not None and self._buf1 is not None
-        assert self._output_view0 is not None and self._output_view1 is not None
         with torch.inference_mode(), self._nvtx_range("elementwise_ilp_optimized"):
             src: torch.Tensor = self.input
             buf0: torch.Tensor = self._buf0
@@ -65,9 +61,9 @@ class OptimizedElementwiseILPBenchmark(VerificationPayloadMixin, BaseBenchmark):
             dst: torch.Tensor = buf0
             for _ in self._repeat_range:
                 self._extension.unrolled_ilp(dst, src)
-                src, dst = dst, (buf1 if dst is buf0 else buf0)
+                dst = buf1 if dst is buf0 else buf0
 
-        self.output = self._output_view0 if src is buf0 else self._output_view1
+        self.output = buf1 if dst is buf0 else buf0
         if self.output is None:
             raise RuntimeError("benchmark_fn() must produce output for verification")
 
@@ -88,8 +84,6 @@ class OptimizedElementwiseILPBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.input = None
         self._buf0 = None
         self._buf1 = None
-        self._output_view0 = None
-        self._output_view1 = None
         self.output = None
         self._verify_output_buffer = None
         torch.cuda.empty_cache()
@@ -122,8 +116,8 @@ class OptimizedElementwiseILPBenchmark(VerificationPayloadMixin, BaseBenchmark):
             return "Output tensor not initialized"
         if self.input is None:
             return "Input tensor not initialized"
-        if self.output.shape[0] != 1024:
-            return f"Output shape mismatch: expected 1024, got {self.output.shape[0]}"
+        if self.input is None or self.output.shape != self.input.shape:
+            return f"Unexpected output shape: {tuple(self.output.shape)}"
         if not torch.isfinite(self.output).all():
             return "Output contains non-finite values"
         return None

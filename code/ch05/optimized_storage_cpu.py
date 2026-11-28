@@ -9,6 +9,7 @@ from typing import Optional
 import numpy as np
 import torch
 
+from core.benchmark.verification import resolve_verification_input_seed, verification_input_seed
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig, WorkloadMetadata
 
@@ -29,6 +30,7 @@ class OptimizedStorageCpuBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._verify_output_buffer: Optional[torch.Tensor] = None
         self._host_buffer_view: Optional[np.ndarray] = None
         self._mapped_array: Optional[np.ndarray] = None
+        self._verify_input: Optional[torch.Tensor] = None
         self.size_mb = 64  # Smaller for faster benchmark
         self.size = self.size_mb * 1024 * 1024 // 4  # float32 elements
         bytes_per_iter = self.size * 4
@@ -40,13 +42,19 @@ class OptimizedStorageCpuBenchmark(VerificationPayloadMixin, BaseBenchmark):
     
     def setup(self) -> None:
         """Setup: materialize a tensor once and prepare reusable staging buffers."""
-        host_template = np.random.default_rng(42).standard_normal(self.size, dtype=np.float32)
+        seed = resolve_verification_input_seed(42)
+        host_template = np.random.default_rng(seed).standard_normal(self.size, dtype=np.float32)
         
         f = tempfile.NamedTemporaryFile(suffix=".npy", delete=False)
         self.filepath = f.name
         f.close()
         np.save(self.filepath, host_template)
-        self._mapped_array = np.load(self.filepath, mmap_mode="r")
+        if verification_input_seed.get() is not None:
+            self._mapped_array = np.load(self.filepath, mmap_mode="r+")
+            self._verify_input = torch.from_numpy(self._mapped_array)
+        else:
+            self._mapped_array = np.load(self.filepath, mmap_mode="r")
+            self._verify_input = torch.from_numpy(host_template)
         self.host_buffer = torch.empty(self.size, device="cpu", dtype=torch.float32, pin_memory=True)
         self._host_buffer_view = self.host_buffer.numpy()
         self.device_buffer = torch.empty(self.size, device=self.device, dtype=torch.float32)
@@ -70,11 +78,11 @@ class OptimizedStorageCpuBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.output = self._output_buffer
 
     def capture_verification_payload(self) -> None:
-        if self.output is None or self._verify_output_buffer is None:
+        if self._verify_input is None or self.output is None or self._verify_output_buffer is None:
             raise RuntimeError("benchmark_fn() must run before capture_verification_payload()")
         self._verify_output_buffer.copy_(self.output)
         self._set_verification_payload(
-            inputs={"data": self.data},
+            inputs={"data": self._verify_input},
             output=self._verify_output_buffer,
             batch_size=self.data.shape[0],
             parameter_count=0,
@@ -90,6 +98,7 @@ class OptimizedStorageCpuBenchmark(VerificationPayloadMixin, BaseBenchmark):
     def teardown(self) -> None:
         """Teardown: Clean up resources."""
         self._mapped_array = None
+        self._verify_input = None
         if self.filepath and os.path.exists(self.filepath):
             os.unlink(self.filepath)
         self.data = None

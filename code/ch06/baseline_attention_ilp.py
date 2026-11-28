@@ -27,10 +27,9 @@ class BaselineAttentionILPBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.attention_terms: Optional[torch.Tensor] = None
         self._buf0: Optional[torch.Tensor] = None
         self._buf1: Optional[torch.Tensor] = None
-        self._output_view0: Optional[torch.Tensor] = None
-        self._output_view1: Optional[torch.Tensor] = None
         self.output: Optional[torch.Tensor] = None
         self._verify_output_buffer: Optional[torch.Tensor] = None
+        self.input_jitter_bounds = {"attention_terms": (-0.5, 0.5)}
         self.workload = WORKLOAD
         self.batch = self.workload.attention_batch
         self.embed_dim = self.workload.attention_embed_dim
@@ -57,14 +56,11 @@ class BaselineAttentionILPBenchmark(VerificationPayloadMixin, BaseBenchmark):
             dtype=torch.float32,
         )
         key = torch.randn_like(query)
-        # Keep magnitudes in the same stable range as the GEMM ILP pair so the
-        # repeated square chain measures ILP rather than overflow behavior.
-        self.attention_terms = (query * key * 0.1).contiguous().reshape(-1)
+        # Keep the square chain finite for the full input domain.
+        self.attention_terms = (query * key * 0.1).clamp_(-0.49, 0.49).contiguous().reshape(-1)
         self._buf0 = torch.empty_like(self.attention_terms)
         self._buf1 = torch.empty_like(self.attention_terms)
-        self._output_view0 = self._buf0[:4096]
-        self._output_view1 = self._buf1[:4096]
-        self._verify_output_buffer = torch.empty_like(self._output_view0)
+        self._verify_output_buffer = torch.empty_like(self._buf0)
         self.output = None
         self._synchronize()
 
@@ -73,7 +69,6 @@ class BaselineAttentionILPBenchmark(VerificationPayloadMixin, BaseBenchmark):
         assert self._extension is not None
         assert self.attention_terms is not None
         assert self._buf0 is not None and self._buf1 is not None
-        assert self._output_view0 is not None and self._output_view1 is not None
         with torch.inference_mode(), self._nvtx_range("baseline_attention_ilp"):
             src: torch.Tensor = self.attention_terms
             buf0: torch.Tensor = self._buf0
@@ -81,8 +76,8 @@ class BaselineAttentionILPBenchmark(VerificationPayloadMixin, BaseBenchmark):
             dst: torch.Tensor = buf0
             for _ in self._repeat_range:
                 self._extension.sequential_ops(dst, src)
-                src, dst = dst, (buf1 if dst is buf0 else buf0)
-        self.output = self._output_view0 if src is buf0 else self._output_view1
+                dst = buf1 if dst is buf0 else buf0
+        self.output = buf1 if dst is buf0 else buf0
 
     def capture_verification_payload(self) -> None:
         if self.output is None or self._verify_output_buffer is None:
@@ -102,8 +97,6 @@ class BaselineAttentionILPBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.attention_terms = None
         self._buf0 = None
         self._buf1 = None
-        self._output_view0 = None
-        self._output_view1 = None
         self.output = None
         self._verify_output_buffer = None
         torch.cuda.empty_cache()
@@ -141,8 +134,8 @@ class BaselineAttentionILPBenchmark(VerificationPayloadMixin, BaseBenchmark):
     def validate_result(self) -> Optional[str]:
         if self.output is None:
             return "Output tensor not initialized"
-        if self.output.shape[0] != 4096:
-            return f"Output shape mismatch: expected 4096, got {self.output.shape[0]}"
+        if self.attention_terms is None or self.output.shape != self.attention_terms.shape:
+            return f"Unexpected output shape: {tuple(self.output.shape)}"
         if not torch.isfinite(self.output).all():
             return "Output contains non-finite values"
         return None

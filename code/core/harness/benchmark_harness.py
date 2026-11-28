@@ -4107,7 +4107,10 @@ class BenchmarkHarness:
                             raise ValueError("Runtime provenance PID does not match the launched benchmark worker")
                     if benchmark_result is not None:
                         child_device = benchmark_result.device
-                        if child_device is None or torch.device(child_device) != torch.device(input_data["device"]):
+                        # Early setup failures can exit before there is a device to attest.
+                        if (result_success or child_device is not None) and (
+                            child_device is None or torch.device(child_device) != torch.device(input_data["device"])
+                        ):
                             raise ValueError("Executed child device does not match the dispatched benchmark device")
                     if result_success and benchmark_result is not None:
                         # Deserialize Pydantic BenchmarkResult from JSON
