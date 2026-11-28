@@ -147,10 +147,8 @@ def test_isolated_subprocess_removes_verify_output_tempfile(tmp_path, monkeypatc
 def test_isolated_subprocess_preserves_a_skip_before_device_execution():
     harness, config = _cpu_harness()
 
-    result = harness._benchmark_with_subprocess(_UnavailableBenchmark(), config)
-
-    assert any("SKIPPED: required launcher is unavailable" in error for error in result.errors), result.errors
-    assert not any("does not match the dispatched benchmark device" in error for error in result.errors)
+    with pytest.raises(RuntimeError, match="^SKIPPED: required launcher is unavailable$"):
+        harness._benchmark_with_subprocess(_UnavailableBenchmark(), config)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="process-group lifecycle requires POSIX")
