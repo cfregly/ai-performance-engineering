@@ -108,10 +108,6 @@ class GPUDirectStorageDemo:
         )):
             raise GDSUnavailable("The effective cuFile configuration allows CPU compatibility I/O")
 
-    def _require_direct_gds(self) -> None:
-        """Backward-compatible alias for the public capability check."""
-        self.require_direct_gds()
-
     @contextmanager
     def _file_handle(self, fd: int):
         descriptor = cufile.Descr()
@@ -222,7 +218,7 @@ class GPUDirectStorageDemo:
         destination = Path(filepath)
         size = data.numel() * data.element_size()
         with torch.cuda.device(data.device):
-            self._require_direct_gds()
+            self.require_direct_gds()
             with tempfile.TemporaryDirectory(dir=destination.parent) as workdir:
                 temporary = Path(workdir) / "write.bin"
                 fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_DIRECT, 0o600)

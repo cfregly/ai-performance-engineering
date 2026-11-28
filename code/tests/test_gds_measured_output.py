@@ -44,7 +44,7 @@ def test_compatibility_io_cannot_supply_the_direct_result(monkeypatch):
 
     try:
         with pytest.raises(storage.GDSUnavailable, match="CPU compatibility I/O"):
-            demo._require_direct_gds()
+            demo.require_direct_gds()
     finally:
         demo.cleanup()
     assert calls == ["open", "close"]
