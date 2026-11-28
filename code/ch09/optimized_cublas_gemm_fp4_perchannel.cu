@@ -3,6 +3,7 @@
 // Optimized uses a larger workspace budget to unlock faster algorithms.
 
 #include <cublasLt.h>
+#include "../core/common/headers/cublaslt_heuristic.cuh"
 #include <cuda_fp16.h>
 #include <cuda_fp4.h>
 #include <cuda_fp8.h>
@@ -236,13 +237,14 @@ int main() {
     constexpr int kRequestedAlgos = 1;
     cublasLtMatmulHeuristicResult_t heuristicResults[kRequestedAlgos]{};
     int returnedResults = 0;
-    CUBLASLT_CHECK(cublasLtMatmulAlgoGetHeuristic(
+    const auto heuristicStatus = cublasLtMatmulAlgoGetHeuristic(
         ltHandle, matmulDesc, layoutA, layoutB, layoutC, layoutC,
-        preference, kRequestedAlgos, heuristicResults, &returnedResults));
-    if (returnedResults == 0) {
-        std::cerr << "SKIPPED: No cuBLASLt NVFP4 algorithm for this device and layout" << std::endl;
-        return 3;
+        preference, kRequestedAlgos, heuristicResults, &returnedResults);
+    if (const int result = aisp::check_rank_zero_heuristic(heuristicStatus, returnedResults, heuristicResults[0],
+                                                         "per-channel NVFP4 GEMM"); result != 0) {
+        return result;
     }
+
 
     void* d_workspace = nullptr;
     if (kWorkspaceBytes > 0) {

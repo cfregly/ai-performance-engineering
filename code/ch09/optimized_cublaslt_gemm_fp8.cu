@@ -10,6 +10,7 @@
 
 #include <cuda_runtime.h>
 #include <cublasLt.h>
+#include "../core/common/headers/cublaslt_heuristic.cuh"
 #include <cuda_fp8.h>
 #include <cuda_fp16.h>
 
@@ -152,14 +153,13 @@ int main() {
     constexpr int kRequestedAlgos = 1;
     cublasLtMatmulHeuristicResult_t heuristicResults[kRequestedAlgos] = {};
     int returnedResults = 0;
-    CUBLASLT_CHECK(cublasLtMatmulAlgoGetHeuristic(ltHandle, matmulDesc, layoutA, layoutB, layoutC, layoutC,
-                                                   preference, kRequestedAlgos, heuristicResults, &returnedResults));
-    if (returnedResults == 0) {
-        std::cerr << "SKIPPED: No cuBLASLt FP8 batched GEMM algorithm for this "
-                     "device and layout"
-                  << std::endl;
-        return 3;
+    const auto heuristicStatus = cublasLtMatmulAlgoGetHeuristic(ltHandle, matmulDesc, layoutA, layoutB, layoutC, layoutC,
+                                                   preference, kRequestedAlgos, heuristicResults, &returnedResults);
+    if (const int result = aisp::check_rank_zero_heuristic(heuristicStatus, returnedResults, heuristicResults[0],
+                                                         "FP8 batched GEMM"); result != 0) {
+        return result;
     }
+
 
     // One batched matmul over all kBatchCount matrices (col-major: operand A = d_B, operand B = d_A;
     // cuBLASLt strides both operands and C per batch). Fills the GPU vs the old per-batch loop.

@@ -13,6 +13,7 @@
 //   3. Stream-based pipelining for overlap
 
 #include <cublasLt.h>
+#include "../core/common/headers/cublaslt_heuristic.cuh"
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -142,7 +143,7 @@ int main() {
     constexpr int kRequestedAlgos = 1;
     cublasLtMatmulHeuristicResult_t heuristics[kRequestedAlgos]{};
     int returnedResults = 0;
-    CUBLASLT_CHECK(cublasLtMatmulAlgoGetHeuristic(
+    const auto heuristicStatus = cublasLtMatmulAlgoGetHeuristic(
         ltHandle,
         operationDesc,
         Adesc,
@@ -152,14 +153,13 @@ int main() {
         preference,
         kRequestedAlgos,
         heuristics,
-        &returnedResults));
-
-    if (returnedResults == 0) {
-        std::cerr << "SKIPPED: No cuBLASLt FP16 batched GEMM algorithm for this "
-                     "device and layout"
-                  << std::endl;
-        return 3;
+        &returnedResults);
+    if (const int result = aisp::check_rank_zero_heuristic(heuristicStatus, returnedResults, heuristics[0],
+                                                         "FP16 batched GEMM"); result != 0) {
+        return result;
     }
+
+
 
     void* workspace = nullptr;
     CUDA_CHECK(cudaMalloc(&workspace, workspace_bytes));

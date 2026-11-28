@@ -1,4 +1,6 @@
 from pathlib import Path
+import shutil
+import subprocess
 
 import pytest
 
@@ -30,11 +32,51 @@ def test_cublaslt_precision_benchmarks_use_a_stable_selection_policy(
     assert "constexpr int kRequestedAlgos = 1;" in source
     assert "using heuristic rank #0" in source
     assert "[0].algo" in source
-    assert "SKIPPED:" in source
-    assert "return 3;" in source
+    assert source.index("aisp::check_rank_zero_heuristic(") < source.index("[0].algo")
     assert "bestIdx" not in source
     assert "bestMs" not in source
     assert "auto-tuned" not in source
+
+
+def test_cublaslt_heuristic_distinguishes_unavailable_results_from_errors(tmp_path):
+    compiler = shutil.which("c++")
+    if compiler is None:
+        pytest.skip("C++ compiler required for the heuristic guard control")
+    (tmp_path / "cublasLt.h").write_text(
+        "enum cublasStatus_t { CUBLAS_STATUS_SUCCESS, CUBLAS_STATUS_NOT_SUPPORTED, CUBLAS_STATUS_INTERNAL_ERROR };\n"
+        "struct cublasLtMatmulHeuristicResult_t { cublasStatus_t state; };\n",
+        encoding="utf-8",
+    )
+    probe = tmp_path / "probe.cpp"
+    probe.write_text(
+        """
+        #include "cublaslt_heuristic.cuh"
+        #include <cassert>
+        int main() {
+            using aisp::check_rank_zero_heuristic;
+            const auto ok = CUBLAS_STATUS_SUCCESS;
+            const auto unavailable = CUBLAS_STATUS_NOT_SUPPORTED;
+            const auto fault = CUBLAS_STATUS_INTERNAL_ERROR;
+            assert(check_rank_zero_heuristic(ok, 1, {ok}, "FP4") == 0);
+            assert(check_rank_zero_heuristic(ok, 0, {fault}, "FP4") == 3);
+            assert(check_rank_zero_heuristic(unavailable, 0, {ok}, "FP4") == 3);
+            assert(check_rank_zero_heuristic(ok, 1, {unavailable}, "FP4") == 3);
+            assert(check_rank_zero_heuristic(ok, 1, {fault}, "FP4") == 1);
+            assert(check_rank_zero_heuristic(fault, 0, {ok}, "FP4") == 1);
+        }
+        """,
+        encoding="utf-8",
+    )
+    executable = tmp_path / "probe"
+    subprocess.run(
+        [compiler, "-std=c++17", "-I", str(tmp_path), "-I", str(CODE_ROOT / "core/common/headers"),
+         str(probe), "-o", str(executable)],
+        check=True,
+    )
+    result = subprocess.run([str(executable)], check=True, capture_output=True, text=True)
+    assert result.stderr.count("SKIPPED:") == 3
+    assert "algorithm failed validation" in result.stderr
+    assert "heuristic query failed" in result.stderr
 
 
 def test_cublaslt_fp16_never_falls_back_to_a_different_library_path() -> None:

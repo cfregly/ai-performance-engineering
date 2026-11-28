@@ -1,6 +1,7 @@
 // optimized_cublaslt_gemm.cu -- Optimized GEMM using cuBLASLt tensor cores.
 
 #include <cublasLt.h>
+#include "../core/common/headers/cublaslt_heuristic.cuh"
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
 
@@ -116,7 +117,7 @@ int main() {
     constexpr int kRequestedAlgos = 1;
     cublasLtMatmulHeuristicResult_t heuristics[kRequestedAlgos]{};
     int returnedResults = 0;
-    CUBLASLT_CHECK(cublasLtMatmulAlgoGetHeuristic(
+    const auto heuristicStatus = cublasLtMatmulAlgoGetHeuristic(
         ltHandle,
         operationDesc,
         Adesc,
@@ -126,7 +127,11 @@ int main() {
         preference,
         kRequestedAlgos,
         heuristics,
-        &returnedResults));
+        &returnedResults);
+    if (const int result = aisp::check_rank_zero_heuristic(heuristicStatus, returnedResults, heuristics[0],
+                                                         "FP32 batched GEMM"); result != 0) {
+        return result;
+    }
     
     void* workspace = nullptr;
     CUDA_CHECK(cudaMalloc(&workspace, workspace_bytes));
@@ -134,10 +139,7 @@ int main() {
     const float alpha = 1.0f;
     const float beta = 0.0f;
 
-    if (returnedResults == 0) {
-        std::fprintf(stderr, "SKIPPED: No cuBLASLt FP32 batched GEMM algorithm for this device and layout\n");
-        return 3;
-    }
+
     auto run_lt = [&](const cublasLtMatmulAlgo_t* algo) {
         CUBLASLT_CHECK(cublasLtMatmul(ltHandle, operationDesc, &alpha, d_A, Adesc, d_B, Bdesc,
                                       &beta, d_C, Cdesc, d_C, Cdesc, algo, workspace, workspace_bytes, 0));

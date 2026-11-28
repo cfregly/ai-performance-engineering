@@ -125,3 +125,6 @@ clean:
 	rm -f nsys_profile_* ncu_profile_* hta_profile_* perf.data_* comprehensive_*
 
 $(addsuffix $(SUFFIX),$(FP32_GEMM_TARGETS)) $(addsuffix _verify$(SUFFIX),$(FP32_GEMM_TARGETS)): fp32_gemm_workload.cuh
+
+CUBLASLT_HEURISTIC_TARGETS = optimized_cublaslt_gemm optimized_cublaslt_gemm_fp16 optimized_cublaslt_gemm_fp8 optimized_cublaslt_gemm_fp4 optimized_cublas_gemm_fp4_perchannel
+$(addsuffix $(SUFFIX),$(CUBLASLT_HEURISTIC_TARGETS)) $(addsuffix _verify$(SUFFIX),$(CUBLASLT_HEURISTIC_TARGETS)): ../core/common/headers/cublaslt_heuristic.cuh

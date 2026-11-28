@@ -10,6 +10,7 @@
 
 #include <cuda_runtime.h>
 #include <cublasLt.h>
+#include "../core/common/headers/cublaslt_heuristic.cuh"
 #include <cuda_fp4.h>
 #include <cuda_fp8.h>
 #include <cuda_fp16.h>
@@ -230,13 +231,14 @@ int main(int argc, char** argv) {
     constexpr int kRequestedAlgos = 1;
     cublasLtMatmulHeuristicResult_t heuristicResults[kRequestedAlgos]{};
     int returnedResults = 0;
-    CUBLASLT_CHECK(cublasLtMatmulAlgoGetHeuristic(
+    const auto heuristicStatus = cublasLtMatmulAlgoGetHeuristic(
         ltHandle, matmulDesc, layoutA, layoutB, layoutC, layoutC,
-        preference, kRequestedAlgos, heuristicResults, &returnedResults));
-    if (returnedResults == 0) {
-        std::cerr << "SKIPPED: No cuBLASLt NVFP4 algorithm for this device and layout" << std::endl;
-        return 3;
+        preference, kRequestedAlgos, heuristicResults, &returnedResults);
+    if (const int result = aisp::check_rank_zero_heuristic(heuristicStatus, returnedResults, heuristicResults[0],
+                                                         "NVFP4 GEMM"); result != 0) {
+        return result;
     }
+
 
     const cublasLtMatmulAlgo_t* selectedAlgo = &heuristicResults[0].algo;
     std::cout << "cuBLASLt NVFP4 GEMM: using heuristic rank #0" << std::endl;

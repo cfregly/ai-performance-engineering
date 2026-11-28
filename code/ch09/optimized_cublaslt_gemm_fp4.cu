@@ -21,6 +21,7 @@
 
 #include <cuda_runtime.h>
 #include <cublasLt.h>
+#include "../core/common/headers/cublaslt_heuristic.cuh"
 #include <cuda_fp4.h>
 #include <cuda_fp8.h>
 #include <cuda_fp16.h>
@@ -256,13 +257,12 @@ int main() {
     cublasStatus_t heuristicStatus = cublasLtMatmulAlgoGetHeuristic(
         ltHandle, matmulDesc, layoutA, layoutB, layoutC, layoutC,
         preference, kRequestedAlgos, heuristicResults, &returnedResults);
-
-    if (heuristicStatus != CUBLAS_STATUS_SUCCESS || returnedResults == 0) {
-        std::cerr << "SKIPPED: cuBLASLt NVFP4 algorithm unavailable on this driver/toolchain." << std::endl;
-        std::cerr << "Diagnostic heuristic status=" << heuristicStatus
-                  << ", returned_results=" << returnedResults << "." << std::endl;
-        return 3;
+    if (const int result = aisp::check_rank_zero_heuristic(heuristicStatus, returnedResults, heuristicResults[0],
+                                                         "NVFP4 batched GEMM"); result != 0) {
+        return result;
     }
+
+
 
     // One batched matmul over all kBatchCount matrices with a chosen algo. cuBLASLt strides the
     // operands, C, AND the per-batch block-scale pointers (set once above); d_A/d_B/d_C and the
