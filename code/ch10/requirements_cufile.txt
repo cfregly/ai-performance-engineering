@@ -23,19 +23,14 @@ numpy>=1.24.0
 # 2. Install Python packages:
 #    pip install -r requirements_cufile.txt
 # 
-# 3. Verify GDS is enabled:
-#    - Check /etc/cufile.json exists
-#    - Run: cufile_sample_00 (from CUDA samples)
+# 3. Verify GDS with gdscheck -p.
+#    Use TMPDIR to select a GDS-capable mount for the benchmark.
+#    Disable allow_compat_mode and force_compat_mode for a direct comparison.
 # 
 # 4. Hardware requirements:
 #    - NVIDIA B200/B300 GPU (or A100/H100 with GDS support)
 #    - NVMe SSD on supported PCIe configuration
 #    - GDS-capable system (see NVIDIA GDS documentation)
 # 
-# Fallback behavior:
-# ==================
-# If GDS is not available, the example will:
-# - Use traditional CPU-mediated path
-# - Display simulated GDS performance characteristics
-# - Serve as educational comparison
+# Without direct GDS, the script reports the verified host-staged read only.
 

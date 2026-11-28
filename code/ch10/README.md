@@ -82,14 +82,14 @@ python -m cli.aisp bench run --targets ch10 --profile minimal
 - Cluster-enabled kernels fail fast on hardware without DSMEM support, while DSMEM-free variants still execute-use this to confirm cluster capability flags.
 - `python -m cli.aisp bench run --targets ch10:flash_attention --profile minimal` produces fewer kernel launches and higher achieved FLOP/s than the baseline script.
 - `python -m ch10.analyze_scaling` reports illustrative stored GEMM latencies and throughput scaling.
-- `python -m ch10.cufile_gds_example` runs the CUDA memory pipeline and GDS demo, highlighting launch amortization and IO overlap.
+- `make -C ch10 test` runs the device memory pipeline. `make -C ch10 test-gds` runs the storage read demo.
 
 ## Notes
 - The native CUDA pairs capture every declared input and output tensor after device timing. The legacy `VERIFY_CHECKSUM` supports diagnostic runs. The harness requires measured output to admit timing comparisons.
 - The cluster-group reductions use centered dyadic float32 inputs, so the atomic and tree reductions produce stable, exact outputs.
 - The four DSMEM reduction arms use the same 64M-element input, four-CTA cluster, 4096 elements per CTA, 4096-element output vector, five internal warmups, and 50 timed repeats.
-- `cufile_gds_example.py` demonstrates integrating GPUDirect Storage into tensor-core pipelines for IO-heavy training loops.
-- `requirements_cufile.txt` holds the optional `cufile` wheel; install it only on hosts with GPUDirect Storage enabled.
+- `cufile_gds_example.py` verifies all bytes read into CUDA memory. Both readers use `O_DIRECT` on the same file. Set `TMPDIR` to select the mount.
+- `requirements_cufile.txt` lists the optional CUDA Python bindings. The demo reports a cuFile comparison only with compatibility I/O disabled on a GDS-capable mount.
 - The CUTLASS-style warp-specialization pair provides a reference implementation aligned with `sm100_mma_array_warpspecialized` for performance comparison.
 
 ## Related fast.cu experiments

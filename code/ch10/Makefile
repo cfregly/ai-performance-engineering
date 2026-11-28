@@ -174,7 +174,7 @@ test: all
 
 test-gds:
 	@echo "=== Testing GPUDirect Storage (Python) ==="
-	python3 cufile_gds_example.py
+	$(PYTHON) cufile_gds_example.py
 
 profile-nsys: all
 	@for exe in $(TARGETS); do nsys profile --force-overwrite=true -t cuda,nvtx -o nsys_$$exe ./$$exe 2>/dev/null || true; done
