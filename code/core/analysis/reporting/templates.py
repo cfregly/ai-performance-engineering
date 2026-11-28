@@ -47,7 +47,7 @@ class BenchmarkReport:
     
     def summary(self) -> Dict[str, Any]:
         """Get summary statistics."""
-        total = len(self.benchmarks)
+        total = sum(b.status != "superseded" for b in self.benchmarks)
         speedups = [b.speedup for b in self.benchmarks if b.qualified]
         
         return {

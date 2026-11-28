@@ -337,7 +337,7 @@ Benchmark execution, history tracking, and result comparison.
 | `compare_runs(baseline, candidate)` | Show deltas for qualified results and list rejected results in the CLI diagnostics | `aisp bench compare-runs` | `benchmark_compare_runs` |
 | `speed_test()` | Quick speed tests (diagnostic) | `aisp benchmark speed` | `hw_speed` |
 
-In `benchmark_export`, CSV and Markdown retain the last qualified measurement and identify any newer rejected attempt in the diagnostic column. CSV encodes the diagnostic as JSON. Markdown shows its status, run ID, and timestamp.
+In `benchmark_export`, CSV and Markdown label superseded measurements as historical and identify the newer rejected attempt in the diagnostic column. CSV encodes the diagnostic as JSON. Markdown shows its status, run ID, and timestamp. The result counts current measurements and historical rows separately.
 
 **Explore workflow:** `aisp bench explore` / `benchmark_explore` copies a `baseline_*.py` (or a `baseline_*.cu` with auto-generated wrapper), runs minimal profiling with LLM patch variants, compares utilization deltas, and triggers deep_dive when minimal results are inconclusive.
 

@@ -224,6 +224,7 @@ class BenchmarkExportResult(ToolResultBase):
     output: str
     format: str
     benchmarks_written: int
+    historical_rows_written: int
 
 
 class JobStatusResult(ToolResultBase):
@@ -5618,8 +5619,8 @@ def tool_benchmark_report(params: Dict[str, Any]) -> Dict[str, Any]:
     "benchmark_export",
     "Tags: export, csv, markdown, json, data, share, spreadsheet. "
     "Export benchmark results to CSV/Markdown/JSON format for further analysis. "
-    "CSV and Markdown identify any newer rejected attempt alongside the retained qualified measurement. "
-    "Returns: {output, format, benchmarks_written, success}. "
+    "CSV and Markdown label superseded measurements as historical and identify each newer rejected attempt. "
+    "Returns: {output, format, benchmarks_written, historical_rows_written, success}. "
     "USE when: Importing results into spreadsheets, documentation, or other tools. "
     'Example: "Export benchmarks to CSV" or "Convert results to markdown table". '
     "REQUIRES: Run run_benchmarks first to generate benchmark_test_results.json. ⚡ FAST (~2s). WORKFLOW: run_benchmarks → benchmark_export. NOT FOR: Reports (use benchmark_report).",
@@ -5678,6 +5679,8 @@ def tool_benchmark_export(params: Dict[str, Any]) -> BenchmarkExportResult:
             raise
         return make_error(f"Failed to load benchmark data: {exc}", include_context, context_level)
     benchmarks = data.get("benchmarks", [])
+    superseded = data.get("superseded_benchmarks", [])
+    export_rows = [("current", row) for row in benchmarks] + [("historical", row) for row in superseded]
     output_path = Path(output) if output else Path(f"benchmark_export.{fmt}")
     _ensure_dir(output_path)
 
@@ -5686,10 +5689,10 @@ def tool_benchmark_export(params: Dict[str, Any]) -> BenchmarkExportResult:
             output_path.write_text(json.dumps(data, indent=2))
         elif fmt == "markdown":
             lines = [
-                "| Benchmark | Speedup | Baseline (ms) | Type | Newer diagnostic |",
-                "|---|---|---|---|---|",
+                "| Benchmark | Speedup | Baseline (ms) | Type | Newer diagnostic | Evidence scope |",
+                "|---|---|---|---|---|---|",
             ]
-            for b in benchmarks:
+            for scope, b in export_rows:
                 baseline = b.get("baseline_time_ms")
                 baseline_label = f"{baseline:.3f}" if baseline is not None else "N/A"
                 newer = b.get("newer_diagnostic") or {}
@@ -5701,7 +5704,7 @@ def tool_benchmark_export(params: Dict[str, Any]) -> BenchmarkExportResult:
                 newer_label = " ".join(newer_label.split()).replace("|", "\\|")
                 lines.append(
                     f"| {b.get('chapter')}:{b.get('name')} | {b.get('speedup', 0):.2f}x | "
-                    f"{baseline_label} | {b.get('type', 'python')} | {newer_label} |"
+                    f"{baseline_label} | {b.get('type', 'python')} | {newer_label} | {scope} |"
                 )
             output_path.write_text("\n".join(lines))
         else:  # csv
@@ -5709,8 +5712,10 @@ def tool_benchmark_export(params: Dict[str, Any]) -> BenchmarkExportResult:
 
             with output_path.open("w", newline="") as f:
                 writer = csv.writer(f)
-                writer.writerow(["benchmark", "speedup", "baseline_ms", "type", "newer_diagnostic"])
-                for b in benchmarks:
+                writer.writerow(
+                    ["benchmark", "speedup", "baseline_ms", "type", "newer_diagnostic", "evidence_scope"]
+                )
+                for scope, b in export_rows:
                     baseline = b.get("baseline_time_ms")
                     newer = b.get("newer_diagnostic")
                     writer.writerow(
@@ -5720,6 +5725,7 @@ def tool_benchmark_export(params: Dict[str, Any]) -> BenchmarkExportResult:
                             f"{baseline:.3f}" if baseline is not None else "",
                             b.get("type", "python"),
                             json.dumps(newer) if newer else "",
+                            scope,
                         ]
                     )
     except OSError as exc:
@@ -5734,6 +5740,7 @@ def tool_benchmark_export(params: Dict[str, Any]) -> BenchmarkExportResult:
         "output": str(output_path),
         "format": fmt,
         "benchmarks_written": len(benchmarks),
+        "historical_rows_written": len(superseded),
         "success": True,
     }
     return attach_context_if_requested(result, include_context, context_level)

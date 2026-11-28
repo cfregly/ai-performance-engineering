@@ -14,12 +14,12 @@ from typing import Any
 import pytest
 
 import core.cluster
-from core.benchmark.expectations import COMPARISON_VERIFICATION_VERSION
 from core.analysis import performance_analyzer
 from core.api import handlers
 from core.api.redaction import redact_sensitive_data
 from mcp import mcp_server
 from mcp.mcp_client import RobustMCPClient
+from tests.comparison_fixtures import comparison_receipts, comparison_summary
 
 
 def _call_registered_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -49,8 +49,7 @@ def _benchmark_row(
             "status": "succeeded" if comparison_verified else "failed_verification",
             "time_ms": 10.0 / speedup,
             "speedup": speedup,
-            "comparison_verified": comparison_verified,
-            "comparison_verification_version": COMPARISON_VERIFICATION_VERSION if comparison_verified else None,
+            **(comparison_receipts() if comparison_verified else {}),
         }],
     }
 
@@ -315,11 +314,11 @@ def test_malformed_benchmark_export_keeps_public_diagnostic(
 @pytest.mark.parametrize(
     ("format_name", "expected_row"),
     [
-        ("csv", "ch_test:legacy_case,1.20,,python"),
-        ("markdown", "| ch_test:legacy_case | 1.20x | N/A | python |"),
+        ("csv", "ch_test:legacy_case,1.20,12.000,python"),
+        ("markdown", "| ch_test:legacy_case | 1.20x | 12.000 | python |"),
     ],
 )
-def test_mcp_exports_legacy_speedup_with_unavailable_baseline(
+def test_mcp_exports_legacy_speedup_with_verified_timings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, format_name: str, expected_row: str
 ) -> None:
     monkeypatch.setattr(mcp_server, "_context_snapshot", lambda: {})
@@ -334,10 +333,13 @@ def test_mcp_exports_legacy_speedup_with_unavailable_baseline(
                             {
                                 "example": "legacy_case",
                                 "best_speedup": 1.2,
-                                "comparison_verified": True,
-                                "comparison_verification_version": COMPARISON_VERIFICATION_VERSION,
-                                "input_verification": {"passed": True, "input_values_match": True},
-                                "verification": {"passed": True},
+                                "baseline_time_ms": 12.0,
+                                **comparison_summary(1.2, 10.0),
+                            },
+                            {
+                                "example": "missing_baseline",
+                                "best_speedup": 1.2,
+                                **comparison_summary(1.2, 10.0),
                             },
                             {"example": "unverified_legacy", "best_speedup": 70.0},
                         ],
@@ -355,17 +357,18 @@ def test_mcp_exports_legacy_speedup_with_unavailable_baseline(
     content = output.read_text(encoding="utf-8")
     assert expected_row in content
     assert "unverified_legacy" not in content
+    assert "missing_baseline" not in content
 
     triage = _call_registered_tool("benchmark_triage", {"data_file": str(data)})
     assert triage["isError"] is False
     payload = json.loads(triage["content"][0]["text"])["result"]
     (improvement,) = payload["improvements"]
     assert improvement["benchmark"] == "ch_test:legacy_case"
-    assert improvement["baseline_ms"] is None
+    assert improvement["baseline_ms"] == 12.0
     assert not any(item["tool"] == "profile_nsys" for item in payload["recommended_tools"])
 
 
-def test_mcp_text_exports_show_newer_rejected_attempt(
+def test_mcp_exports_keep_superseded_measurements_in_history(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(mcp_server, "_context_snapshot", lambda: {})
@@ -385,9 +388,13 @@ def test_mcp_text_exports_show_newer_rejected_attempt(
         "benchmark_export", {"format": "csv", "output": str(csv_path)}
     )
     assert exported_csv["isError"] is False
+    csv_result = json.loads(exported_csv["content"][0]["text"])["result"]
+    assert csv_result["benchmarks_written"] == 0
+    assert csv_result["historical_rows_written"] == 1
     with csv_path.open(newline="", encoding="utf-8") as stream:
         (row,) = csv.DictReader(stream)
     assert row["speedup"] == "1.20"
+    assert row["evidence_scope"] == "historical"
     diagnostic = json.loads(row["newer_diagnostic"])
     assert diagnostic["status"] == "failed_verification"
     assert diagnostic["run_id"] == "later"
@@ -401,8 +408,19 @@ def test_mcp_text_exports_show_newer_rejected_attempt(
     markdown = md_path.read_text(encoding="utf-8")
     assert "Newer diagnostic" in markdown
     assert "1.20x" in markdown
-    assert "failed_verification · later · 2026-03-02T00:00:00Z" in markdown
+    assert "| failed_verification · later · 2026-03-02T00:00:00Z | historical |" in markdown
     assert "99.00x" not in markdown
+
+    json_path = tmp_path / "export.json"
+    exported_json = _call_registered_tool(
+        "benchmark_export", {"format": "json", "output": str(json_path)}
+    )
+    assert exported_json["isError"] is False
+    payload = json.loads(json_path.read_text(encoding="utf-8"))
+    assert payload["benchmarks"] == []
+    (historical,) = payload["superseded_benchmarks"]
+    assert historical["speedup"] == 1.2
+    assert historical["newer_diagnostic"] == diagnostic
 
 
 @pytest.mark.parametrize("include_context", [False, True])

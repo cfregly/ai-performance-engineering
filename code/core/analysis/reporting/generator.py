@@ -233,15 +233,16 @@ class ReportGenerator:
         benchmarks = []
         rows = data.get("benchmarks")
         diagnostics = data.get("diagnostics", [])
+        superseded = data.get("superseded_benchmarks", [])
         ingest_errors = data.get("ingest_errors", [])
         if not isinstance(ingest_errors, list) or any(
             not isinstance(item, dict) or not isinstance(item.get("error"), str) for item in ingest_errors
         ):
             raise ValueError("Expected error records in report input 'ingest_errors'")
-        if not isinstance(rows, list) or not isinstance(diagnostics, list):
-            raise ValueError("Expected 'benchmarks' and optional 'diagnostics' lists in report input")
+        if not all(isinstance(group, list) for group in (rows, diagnostics, superseded)):
+            raise ValueError("Expected lists for benchmarks, diagnostics, and superseded measurements")
 
-        for index, item in enumerate(rows + diagnostics):
+        for index, item in enumerate(rows + diagnostics + superseded):
             if not isinstance(item, dict) or not isinstance(item.get("name"), str):
                 raise ValueError(f"Invalid benchmark at report row {index}")
             for key in ("baseline_time_ms", "optimized_time_ms", "speedup"):
@@ -255,7 +256,10 @@ class ReportGenerator:
                 raise ValueError(f"Invalid status or chapter for report row {item['name']}")
             if not isinstance(techniques, list) or any(not isinstance(technique, str) for technique in techniques):
                 raise ValueError(f"Expected techniques list for report row {item['name']}")
-            if has_success_status(status) and (
+            newer = item.get("newer_diagnostic")
+            if index >= len(rows) + len(diagnostics) or newer:
+                status = "superseded"
+            elif has_success_status(status) and (
                 index >= len(rows) or not is_qualified_benchmark(item)
             ):
                 status = "unqualified"
@@ -269,7 +273,6 @@ class ReportGenerator:
             ]
             if item.get("measurement_source") == "legacy_speedup_only":
                 notes.append("Historical speedup. Optimized timing unavailable.")
-            newer = item.get("newer_diagnostic")
             if isinstance(newer, dict) and newer.get("status"):
                 source = newer.get("run_id") or newer.get("source_file") or "unknown source"
                 timestamp = newer.get("source_timestamp") or "unknown time"
@@ -303,7 +306,7 @@ class ReportGenerator:
     ) -> str:
         """Generate HTML content for the report."""
         
-        total = len(benchmarks)
+        total = sum(b.status != "superseded" for b in benchmarks)
         qualified, diagnostics, avg_speedup, best_speedup, successful = _report_summary(benchmarks)
 
         chapters: Dict[str, List[BenchmarkData]] = {}
@@ -672,7 +675,7 @@ class ReportGenerator:
         ))
         
         # Summary stats
-        total = len(benchmarks)
+        total = sum(b.status != "superseded" for b in benchmarks)
         qualified, diagnostics, avg_speedup, best_speedup, successful = _report_summary(benchmarks)
         
         summary_data = [

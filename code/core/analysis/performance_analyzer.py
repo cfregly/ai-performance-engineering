@@ -121,6 +121,8 @@ def _recorded_speedup(bench: dict) -> Any:
 
 
 def _benchmark_rejection_reason(bench: dict, measured: List[dict]) -> Optional[str]:
+    if bench.get("newer_diagnostic"):
+        return "A newer result superseded this measurement"
     current = requires_variant_evidence(bench)
     if current and "status" not in bench:
         return "Current benchmark result is missing its final status"
@@ -333,7 +335,7 @@ def _source_timestamp(data: dict, path: Path) -> tuple[float, str]:
 
 
 def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[List[Path]] = None) -> dict:
-    """Select each target's latest qualified result and retain rejected rows separately."""
+    """Select current results and retain superseded measurements and rejected rows separately."""
     if data_file is not None:
         paths = [Path(data_file)]
     else:
@@ -389,24 +391,33 @@ def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[
         latest = max(latest, timestamp)
 
     latest_outcomes = {key: row for key, (_, row) in selected.items()}
+    superseded_benchmarks = []
     for key, (timestamp, rejected) in latest_rejected.items():
         qualified = selected.get(key)
         if qualified is None:
             latest_outcomes[key] = rejected
         elif timestamp > qualified[0]:
             latest_outcomes[key] = rejected
-            qualified[1]["newer_diagnostic"] = {
-                name: rejected[name] for name in ("status", "error", "run_id", "source_file", "source_timestamp")
-            }
+            superseded_benchmarks.append({
+                **qualified[1],
+                "newer_diagnostic": {
+                    name: rejected[name] for name in ("status", "error", "run_id", "source_file", "source_timestamp")
+                },
+            })
 
     outcomes = list(latest_outcomes.values())
-    benchmarks = sorted((row for _, row in selected.values()), key=lambda row: row["speedup"], reverse=True)
+    benchmarks = sorted(
+        (row for row in outcomes if is_qualified_benchmark(row)),
+        key=lambda row: row["speedup"],
+        reverse=True,
+    )
     speedups = [row["speedup"] for row in benchmarks]
     memory = [row for row in benchmarks if row["optimization_goal"] == "memory"]
     failed_regression = sum(row["status"] == "failed_regression" for row in outcomes)
     return {
         "timestamp": latest[1] or time.strftime("%Y-%m-%d %H:%M:%S"),
         "benchmarks": benchmarks,
+        "superseded_benchmarks": superseded_benchmarks,
         "diagnostics": diagnostics,
         "latest_outcomes": outcomes,
         "ingest_errors": ingest_errors,
@@ -417,7 +428,7 @@ def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[
             "avg_speedup": sum(speedups) / len(speedups) if speedups else 0,
             "max_speedup": max(speedups, default=0),
             "min_speedup": min(speedups, default=0),
-            "successful": sum(is_qualified_benchmark(row) for row in outcomes),
+            "successful": len(benchmarks),
             "failed": sum(row["status"].startswith("failed") for row in outcomes) - failed_regression,
             "failed_regression": failed_regression,
             "skipped": sum(row["status"].startswith("skipped") for row in outcomes),

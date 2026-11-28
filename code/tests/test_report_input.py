@@ -182,7 +182,16 @@ def test_malformed_input_is_explicit_and_discovered_scan_retains_error(tmp_path:
     assert data["ingest_errors"][0]["source_file"] == str(data_file)
 
 
-def test_discovery_counts_latest_target_outcome_and_exposes_later_failure(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("latest_result", "latest_status"),
+    [
+        ({"status": "failed_verification", "best_speedup": 99.0}, "failed_verification"),
+        ({"status": "succeeded", "best_speedup": 99.0, "optimizations": []}, "unqualified"),
+    ],
+)
+def test_discovery_keeps_superseded_measurements_out_of_current_results(
+    tmp_path: Path, latest_result: dict, latest_status: str
+) -> None:
     old = tmp_path / "artifacts/a/benchmark_test_results.json"
     new = tmp_path / "artifacts/b/benchmark_test_results.json"
     alternate = tmp_path / "artifacts/c/benchmark_test_results.json"
@@ -192,27 +201,57 @@ def test_discovery_counts_latest_target_outcome_and_exposes_later_failure(tmp_pa
     }
     failed = {"status": "failed_verification", "best_speedup": 99.0}
     _write_results(old, "2026-01-01T00:00:00Z", "earlier", [
-        {"example": "broke", **qualified}, {"example": "fixed", **failed},
+        {
+            "example": "broke", **qualified, "best_speedup": 8.0,
+            "optimizations": [_verified_optimization(8.0, 1.25)],
+        },
+        {"example": "fixed", **failed},
+        {
+            "example": "old_only", **qualified, "best_speedup": 1.5,
+            "optimizations": [_verified_optimization(1.5, 10.0 / 1.5)],
+        },
     ])
     _write_results(new, "2026-01-02T00:00:00Z", "later", [
         {"example": "broke", **failed}, {"example": "fixed", **qualified},
     ])
-    _write_results(alternate, "2026-01-03T00:00:00Z", "latest", [{"example": "broke", **failed}])
+    _write_results(alternate, "2026-01-03T00:00:00Z", "latest", [{"example": "broke", **latest_result}])
 
     data = load_benchmark_data(bench_roots=[tmp_path])
 
-    assert data["summary"]["total_benchmarks"] == 2
-    assert data["summary"]["successful"] == 1
-    assert data["summary"]["failed"] == 1
+    assert data["summary"]["total_benchmarks"] == 3
+    assert data["summary"]["successful"] == 2
+    assert data["summary"]["failed"] == int(latest_status == "failed_verification")
     assert data["summary"]["qualified"] == 2
+    assert data["summary"]["max_speedup"] == 2.0
+    assert data["summary"]["avg_speedup"] == 1.75
     assert len(data["diagnostics"]) == 3
     by_target = {row["name"]: row for row in data["benchmarks"]}
-    assert by_target["broke"]["run_id"] == "earlier"
-    assert by_target["broke"]["newer_diagnostic"]["run_id"] == "latest"
+    assert set(by_target) == {"fixed", "old_only"}
+    assert by_target["old_only"]["run_id"] == "earlier"
     assert "newer_diagnostic" not in by_target["fixed"]
+    historical, = data["superseded_benchmarks"]
+    assert historical["name"] == "broke"
+    assert historical["run_id"] == "earlier"
+    assert historical["speedup"] == 8.0
+    assert historical["newer_diagnostic"]["run_id"] == "latest"
+    assert historical["newer_diagnostic"]["status"] == latest_status
+    leaderboard = PerformanceAnalyzer(lambda: data).get_categorized_leaderboards()
+    assert [entry["name"] for entry in leaderboard["leaderboards"]["speed"]["entries"]] == [
+        "ch01:fixed", "ch01:old_only",
+    ]
 
-    output = generate_report(data, tmp_path / "report.html", format="html")
-    assert "Newer result failed_verification from latest" in output.read_text(encoding="utf-8")
+    for name, report_input in (
+        ("current", data),
+        ("legacy-export", {**data, "benchmarks": [*data["benchmarks"], historical], "superseded_benchmarks": []}),
+    ):
+        output = generate_report(report_input, tmp_path / f"{name}.html", format="html")
+        ranking, diagnostics = output.read_text(encoding="utf-8").split("Run Diagnostics")
+        assert "broke" not in ranking
+        assert "8.0x" not in ranking and "8.00x" not in ranking
+        assert "1.75x" in ranking
+        assert "old_only" in ranking
+        assert "<td>superseded</td><td>8.00x</td>" in diagnostics
+        assert f"Newer result {latest_status} from latest" in diagnostics
 
 
 def test_modern_rows_require_status_and_variants(tmp_path: Path) -> None:
