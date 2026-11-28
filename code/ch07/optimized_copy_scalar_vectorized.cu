@@ -12,6 +12,7 @@
 #include <cstdio>
 
 #include "../core/common/headers/cuda_verify.cuh"
+#include "native_memory_workload.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
 #define CUDA_CHECK(call)                                                       \
@@ -85,6 +86,9 @@ int main() {
     
     // Benchmark
     const int iterations = 20;
+    if (aisp_capture::enabled()) {
+        CUDA_CHECK(cudaMemset(d_out, 0xff, bytes));
+    }
     CUDA_CHECK(cudaEventRecord(start));
     for (int i = 0; i < iterations; ++i) {
         NVTX_RANGE("compute_kernel:copyVectorized");
@@ -107,7 +111,14 @@ int main() {
     printf("Results:\n");
     printf("  Time: %.3f ms\n", ms);
     printf("  Bandwidth: %.1f GB/s\n", bandwidth_gb);
-    printf("TIME_MS: %.6f\n", ms);
+    printf("TIME_MS: %.9f\n", ms);
+
+    std::printf("AISP_TIMED_REPEATS: %d\n", iterations);
+    if (aisp_capture::enabled()) {
+        const std::string capture_shape = std::to_string(NUM_FLOATS);
+        aisp_capture::write_host_tensor("input", "x", "float32", capture_shape.c_str(), h_data, bytes);
+        memory_workload::capture_vector("output", "y", d_out, NUM_FLOATS);
+    }
 
 #ifdef VERIFY
     float* h_verify = new float[NUM_FLOATS];

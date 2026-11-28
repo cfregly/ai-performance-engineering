@@ -5,6 +5,7 @@
 #include <stdlib.h>
 
 #include "../core/common/headers/cuda_verify.cuh"
+#include "native_memory_workload.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
 #define CUDA_CHECK(call) \
@@ -38,7 +39,7 @@ int main() {
     CUDA_CHECK(cudaMalloc(&d_src, n * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_dst, n * sizeof(float)));
     
-    CUDA_CHECK(cudaMemset(d_src, 1, n * sizeof(float)));
+    CUDA_CHECK(memory_workload::initialize(d_src, target_bytes / sizeof(float), 0x85ebca6b));
     
     cudaEvent_t start, stop;
     CUDA_CHECK(cudaEventCreate(&start));
@@ -48,6 +49,9 @@ int main() {
     const int block_size = 256;
     const int grid_size = static_cast<int>((n + block_size - 1) / block_size);
     const int launch_blocks = grid_size > 4096 ? 4096 : grid_size;
+    if (aisp_capture::enabled()) {
+        CUDA_CHECK(cudaMemset(d_dst, 0xff, target_bytes));
+    }
     CUDA_CHECK(cudaEventRecord(start));
     for (int i = 0; i < iterations; i++) {
         NVTX_RANGE("compute_kernel:baseline_copy");
@@ -59,11 +63,14 @@ int main() {
     float elapsed_ms;
     CUDA_CHECK(cudaEventElapsedTime(&elapsed_ms, start, stop));
     double bytes_transferred = 2.0 * n * sizeof(float) * iterations;
-    double bandwidth_gbs = (bytes_transferred / elapsed_ms) / 1e6;
-    double bandwidth_tbs = bandwidth_gbs / 1024.0;
+    double bandwidth_tbs = (bytes_transferred / elapsed_ms) / 1e9;
     
     printf("Baseline copy: %.2f ms, %.2f TB/s\n", elapsed_ms / iterations, bandwidth_tbs);
-    printf("TIME_MS: %.6f\n", elapsed_ms / iterations);
+    printf("TIME_MS: %.9f\n", elapsed_ms / iterations);
+
+    std::printf("AISP_TIMED_REPEATS: %d\n", iterations);
+    memory_workload::capture_vector("input", "x", d_src, target_bytes / sizeof(float));
+    memory_workload::capture_vector("output", "y", d_dst, target_bytes / sizeof(float));
 
 #ifdef VERIFY
     float* h_verify = static_cast<float*>(malloc(n * sizeof(float)));

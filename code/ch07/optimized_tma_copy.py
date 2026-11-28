@@ -11,8 +11,8 @@ the elements 1 and 64 places later in the tile, and writes the tile back with
 a TMA store. Before timing, the binary checks a non-square shape with partial
 tiles. After timing, it checks its full output exactly against the same CPU
 reference as the baseline and exits nonzero on any mismatch. It prints
-`TIME_MS` for the average of its 20 timed launches. In a VERIFY build, it
-prints a checksum of the full timed output.
+`TIME_MS` for the average of its 20 timed launches and supplies the full
+measured output to the harness.
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ from pathlib import Path
 
 import torch
 
-from ch07.baseline_tma_copy import TMA_COPY_BYTES_PER_ITERATION, TMA_COPY_WORKLOAD
+from ch07.baseline_tma_copy import TMA_COPY_BYTES_PER_ITERATION, TMA_COPY_CAPTURE, TMA_COPY_WORKLOAD
 from core.harness.benchmark_harness import BaseBenchmark
 from core.benchmark.cuda_binary_benchmark import CudaBinaryBenchmark
 from core.harness.hardware_capabilities import ensure_tma_box_supported
@@ -41,6 +41,7 @@ class OptimizedTMACopyBenchmark(CudaBinaryBenchmark):
             warmup=5,
             timeout_seconds=120,
             workload_params=dict(TMA_COPY_WORKLOAD),
+            capture_spec=TMA_COPY_CAPTURE,
             time_regex=r"TIME_MS:\s*([0-9.]+)",
         )
         self.register_workload_metadata(
@@ -60,6 +61,10 @@ class OptimizedTMACopyBenchmark(CudaBinaryBenchmark):
             "copy.tensor_map_2d_runtime_candidate": 1.0 if cuda_major >= 13 else 0.0,
             "copy.tensor_map_2d_required": 1.0,
         }
+
+    def get_output_tolerance(self) -> tuple[float, float]:
+        return (0.0, 0.0)
+
 
 def get_benchmark() -> BaseBenchmark:
     """Factory for discover_benchmarks()."""

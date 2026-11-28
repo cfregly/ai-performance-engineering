@@ -6,7 +6,11 @@ from typing import Optional
 from pathlib import Path
 
 from core.harness.benchmark_harness import BaseBenchmark
-from core.benchmark.cuda_binary_benchmark import CudaBinaryBenchmark
+from core.benchmark.cuda_binary_benchmark import (
+    CudaBinaryBenchmark,
+    NativeCaptureSpec,
+    NativeTensorCaptureSpec,
+)
 
 
 class OptimizedCopyVectorizedBenchmark(CudaBinaryBenchmark):
@@ -22,16 +26,28 @@ class OptimizedCopyVectorizedBenchmark(CudaBinaryBenchmark):
             iterations=3,
             warmup=5,
             timeout_seconds=120,
+            time_regex=r"(?m)^TIME_MS: ([0-9.]+)$",
             workload_params={
                 "N": num_floats,
                 "dtype": "float32",
+                "timed_iterations": 20,
             },
+            capture_spec=NativeCaptureSpec(
+                inputs=(
+                    NativeTensorCaptureSpec("x", "float32", (num_floats,)),
+                ),
+                outputs=(NativeTensorCaptureSpec("y", "float32", (num_floats,)),),
+            ),
         )
         self.register_workload_metadata(bytes_per_iteration=float(num_floats * 8))
 
     def get_custom_metrics(self) -> Optional[dict]:
         """Return memory access metrics."""
         return None
+
+    def get_output_tolerance(self) -> tuple[float, float]:
+        return (0.0, 0.0)
+
 
 def get_benchmark() -> OptimizedCopyVectorizedBenchmark:
     """Factory for discover_benchmarks()."""

@@ -8,6 +8,7 @@
 
 #include "../core/common/headers/cuda_helpers.cuh"
 #include "../core/common/headers/cuda_verify.cuh"
+#include "../core/common/headers/cuda_capture.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
 constexpr int N = 1 << 20;
@@ -29,7 +30,7 @@ __global__ void lookupOptimized(const float* __restrict__ paths,
 }
 
 __host__ int advance_lcg(int idx) {
-  return (idx * 1664525 + 1013904223) & (N - 1);
+  return (static_cast<unsigned>(idx) * 1664525u + 1013904223u) & (N - 1);
 }
 
 int main() {
@@ -68,6 +69,9 @@ int main() {
   CUDA_CHECK(cudaEventCreate(&start));
   CUDA_CHECK(cudaEventCreate(&stop));
 
+  if (aisp_capture::enabled()) {
+      CUDA_CHECK(cudaMemset(d_out, 0xff, N * sizeof(float)));
+  }
   CUDA_CHECK(cudaEventRecord(start));
   for (int iter = 0; iter < ITERATIONS; ++iter) {
       NVTX_RANGE("compute_kernel:lookupOptimized");
@@ -82,8 +86,16 @@ int main() {
 
   CUDA_CHECK(cudaMemcpy(h_out, d_out, N * sizeof(float), cudaMemcpyDeviceToHost));
   printf("Lookup (layout-optimized): %.4f ms\n", avg_ms);
-  printf("TIME_MS: %.4f\n", avg_ms);
+  printf("TIME_MS: %.9f\n", avg_ms);
   printf("out[0]=%.1f\n", h_out[0]);
+  std::printf("AISP_TIMED_REPEATS: %d\n", ITERATIONS);
+  if (aisp_capture::enabled()) {
+      const std::string shape = std::to_string(N);
+      aisp_capture::write_host_tensor("input", "table", "float32", shape.c_str(), h_table, N * sizeof(float));
+      aisp_capture::write_host_tensor("input", "indices", "int32", shape.c_str(), h_indices, N * sizeof(int));
+      aisp_capture::write_host_tensor("output", "sums", "float32", shape.c_str(), h_out, N * sizeof(float));
+  }
+
 #ifdef VERIFY
   float checksum = 0.0f;
   VERIFY_CHECKSUM(h_out, N, &checksum);

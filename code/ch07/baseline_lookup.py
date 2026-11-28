@@ -5,7 +5,11 @@ from typing import Optional
 
 from pathlib import Path
 
-from core.benchmark.cuda_binary_benchmark import CudaBinaryBenchmark
+from core.benchmark.cuda_binary_benchmark import (
+    CudaBinaryBenchmark,
+    NativeCaptureSpec,
+    NativeTensorCaptureSpec,
+)
 
 
 class BaselineLookupBenchmark(CudaBinaryBenchmark):
@@ -28,9 +32,16 @@ class BaselineLookupBenchmark(CudaBinaryBenchmark):
             workload_params={
                 "N": n_elems,
                 "random_steps": random_steps,
-                "iterations": iterations,
+                "timed_iterations": iterations,
                 "dtype": "float32",
             },
+            capture_spec=NativeCaptureSpec(
+                inputs=(
+                    NativeTensorCaptureSpec("table", "float32", (n_elems,)),
+                    NativeTensorCaptureSpec("indices", "int32", (n_elems,)),
+                ),
+                outputs=(NativeTensorCaptureSpec("sums", "float32", (n_elems,)),),
+            ),
         )
         self.register_workload_metadata(
             bytes_per_iteration=float(n_elems * bytes_per_element),
@@ -43,6 +54,10 @@ class BaselineLookupBenchmark(CudaBinaryBenchmark):
             "layout_pretransposed": 0.0,
             "pointer_chase_in_kernel": 1.0,
         }
+
+    def get_output_tolerance(self) -> tuple[float, float]:
+        return (0.0, 0.0)
+
 
 def get_benchmark() -> BaselineLookupBenchmark:
     """Factory for discover_benchmarks()."""

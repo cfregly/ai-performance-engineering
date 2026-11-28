@@ -8,6 +8,7 @@
 
 #include "../core/common/headers/cuda_helpers.cuh"
 #include "../core/common/headers/cuda_verify.cuh"
+#include "../core/common/headers/cuda_capture.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
 constexpr int N = 1 << 23;           // 32 MB footprint
@@ -23,7 +24,7 @@ __global__ void uncoalesced_copy(const float* __restrict__ in,
   const int stride = gridDim.x * blockDim.x;
 
   for (int i = tid; i < n; i += stride) {
-    const int idx = (i * PERMUTE_MULT) & mask;
+    const int idx = (static_cast<unsigned>(i) * PERMUTE_MULT) & mask;
     out[idx] = in[idx];
   }
 }
@@ -71,6 +72,9 @@ int main() {
   CUDA_CHECK(cudaEventCreate(&start));
   CUDA_CHECK(cudaEventCreate(&stop));
 
+  if (aisp_capture::enabled()) {
+      CUDA_CHECK(cudaMemset(d_dst, 0xff, N * sizeof(float)));
+  }
   CUDA_CHECK(cudaEventRecord(start));
   for (int iter = 0; iter < REPEAT; ++iter) {
       NVTX_RANGE("compute_kernel:uncoalesced_copy");
@@ -84,11 +88,18 @@ int main() {
   CUDA_CHECK(cudaEventElapsedTime(&total_ms, start, stop));
   const float avg_ms = total_ms / static_cast<float>(REPEAT);
   std::printf("Uncoalesced copy (baseline): %.3f ms\n", avg_ms);
-  std::printf("TIME_MS: %.6f\n", avg_ms);
+  std::printf("TIME_MS: %.9f\n", avg_ms);
 
   CUDA_CHECK(cudaMemcpy(h_dst.data(), d_dst, N * sizeof(float), cudaMemcpyDeviceToHost));
   std::printf("Output checksum: %.6f\n", checksum(h_dst));
   std::printf("Max abs diff vs src: %.6e\n", max_abs_diff(h_src, h_dst));
+  std::printf("AISP_TIMED_REPEATS: %d\n", REPEAT);
+  if (aisp_capture::enabled()) {
+      const std::string capture_shape = std::to_string(N);
+      aisp_capture::write_host_tensor("input", "x", "float32", capture_shape.c_str(), h_src.data(), N * sizeof(float));
+      aisp_capture::write_host_tensor("output", "y", "float32", capture_shape.c_str(), h_dst.data(), N * sizeof(float));
+  }
+
 #ifdef VERIFY
   float verify_checksum = 0.0f;
   VERIFY_CHECKSUM(h_dst.data(), N, &verify_checksum);

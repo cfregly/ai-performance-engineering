@@ -17,6 +17,7 @@
 
 #include "../core/common/headers/tma_helpers.cuh"
 #include "../core/common/headers/cuda_verify.cuh"
+#include "../core/common/headers/cuda_capture.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
 #if CUDART_VERSION < 13000
@@ -190,12 +191,12 @@ int main() {
 
     if (!tma_capable) {
     std::printf(
-        "❌  TMA unavailable (sm=%d, stride16=%s, size16=%s, tensor map encode=%s).\n",
+        "SKIPPED: TMA unavailable (sm=%d, stride16=%s, size16=%s, tensor map encode=%s).\n",
         sm_version,
         stride_aligned_16 ? "ok" : "no",
         tile_bytes_aligned_16 ? "ok" : "no",
         encode ? "ok" : "missing");
-        return 1;
+        return 3;
     }
 
     // Warmup
@@ -207,6 +208,9 @@ int main() {
     check_cuda(cudaEventCreate(&start), "event create start");
     check_cuda(cudaEventCreate(&stop), "event create stop");
 
+    if (aisp_capture::enabled()) {
+        check_cuda(cudaMemset(d_dst, 0xff, bytes), "mark timed output");
+    }
     check_cuda(cudaEventRecord(start), "event record start");
     for (int iter = 0; iter < ITERATIONS; ++iter) {
         NVTX_RANGE("compute_kernel");
@@ -221,8 +225,7 @@ int main() {
     check_cuda(cudaEventElapsedTime(&total_ms, start, stop), "elapsed time");
     const float avg_ms = total_ms / static_cast<float>(ITERATIONS);
 
-    const char* path_label = tma_capable ? "TMA" : "fallback-manual";
-    std::printf("TMA 2D bulk tensor copy: %.3f ms (path: %s)\n", avg_ms, path_label);
+    std::printf("TMA 2D bulk tensor copy: %.3f ms (path: TMA)\n", avg_ms);
 
     // Compare the full nonuniform tensor so transposes and partial copies fail.
     std::vector<float> h_dst(width * height);
@@ -240,6 +243,14 @@ int main() {
         }
     }
     std::printf("Output checksum: %.6f\n", checksum(h_dst));
+    std::printf("TIME_MS: %.9f\n", avg_ms);
+    std::printf("AISP_TIMED_REPEATS: %d\n", ITERATIONS);
+    if (aisp_capture::enabled()) {
+        const std::string shape = aisp_capture::shape_2d(height, width);
+        aisp_capture::write_host_tensor("input", "x", "float32", shape.c_str(), h_src.data(), bytes);
+        aisp_capture::write_host_tensor("output", "y", "float32", shape.c_str(), h_dst.data(), bytes);
+    }
+
 #ifdef VERIFY
     float verify_checksum = 0.0f;
     VERIFY_CHECKSUM(h_dst.data(), static_cast<int>(h_dst.size()), &verify_checksum);

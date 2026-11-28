@@ -7,6 +7,7 @@
 
 #include "../core/common/headers/cuda_helpers.cuh"
 #include "../core/common/headers/cuda_verify.cuh"
+#include "native_memory_workload.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
 // CUDA 13 + Blackwell: 32-byte aligned type for 256-bit loads
@@ -40,7 +41,7 @@ int main() {
     Float8 *d_src, *d_dst;
     CUDA_CHECK(cudaMalloc(&d_src, size_bytes));
     CUDA_CHECK(cudaMalloc(&d_dst, size_bytes));
-    CUDA_CHECK(cudaMemset(d_src, 1, size_bytes));
+    CUDA_CHECK(memory_workload::initialize(d_src, size_bytes / sizeof(float), 0x85ebca6b));
     
     cudaEvent_t start, stop;
     CUDA_CHECK(cudaEventCreate(&start));
@@ -55,6 +56,9 @@ int main() {
     const int blocks = num_sms * 32;
 
     const int iterations = 100;
+    if (aisp_capture::enabled()) {
+        CUDA_CHECK(cudaMemset(d_dst, 0xff, size_bytes));
+    }
     CUDA_CHECK(cudaEventRecord(start));
     for (int i = 0; i < iterations; i++) {
         NVTX_RANGE("compute_kernel:hbm_copy");
@@ -70,7 +74,11 @@ int main() {
     double bw_tbs = (size_bytes * 2 / (avg_ms / 1000.0)) / 1e12;
     
     printf("HBM (Float8, 256-byte bursts): %.2f ms, %.2f TB/s\n", avg_ms, bw_tbs);
-    printf("TIME_MS: %.6f\n", avg_ms);
+    printf("TIME_MS: %.9f\n", avg_ms);
+
+    std::printf("AISP_TIMED_REPEATS: %d\n", iterations);
+    memory_workload::capture_vector("input", "x", d_src, size_bytes / sizeof(float));
+    memory_workload::capture_vector("output", "y", d_dst, size_bytes / sizeof(float));
 
 #ifdef VERIFY
     float* h_verify = static_cast<float*>(std::malloc(size_bytes));

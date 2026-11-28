@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "../core/common/headers/cuda_verify.cuh"
+#include "../core/common/headers/cuda_capture.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
 #define CUDA_CHECK(call)                                                     \
@@ -160,6 +161,9 @@ int main() {
     CUDA_CHECK(cudaEventCreate(&stop));
 
     constexpr int kIterations = 20;
+    if (aisp_capture::enabled()) {
+        CUDA_CHECK(cudaMemset(d_mat_dst, 0xff, matrix_bytes));
+    }
     CUDA_CHECK(cudaEventRecord(start));
     for (int iter = 0; iter < kIterations; ++iter) {
         NVTX_RANGE("compute_kernel:scalar_tiled_neighbor_kernel");
@@ -207,7 +211,14 @@ int main() {
 
     std::printf("Scalar tiled-neighbor transform (%dx%d, tile=%dx%d): %.3f ms\n",
                 M, N, kTile2D_M, kTile2D_N, avg_ms);
-    std::printf("TIME_MS: %.6f\n", avg_ms);
+    std::printf("TIME_MS: %.9f\n", avg_ms);
+    std::printf("AISP_TIMED_REPEATS: %d\n", kIterations);
+    if (aisp_capture::enabled()) {
+        const std::string shape = aisp_capture::shape_2d(M, N);
+        aisp_capture::write_host_tensor("input", "x", "float32", shape.c_str(), h_matrix.data(), matrix_bytes);
+        aisp_capture::write_host_tensor("output", "y", "float32", shape.c_str(), h_matrix_out.data(), matrix_bytes);
+    }
+
 #ifdef VERIFY
     float verify_checksum = 0.0f;
     VERIFY_CHECKSUM(h_matrix_out.data(), M * N, &verify_checksum);

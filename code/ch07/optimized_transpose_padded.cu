@@ -8,6 +8,7 @@
 
 #include "../core/common/headers/cuda_helpers.cuh"
 #include "../core/common/headers/cuda_verify.cuh"
+#include "../core/common/headers/cuda_capture.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
 constexpr int WIDTH = 4096;
@@ -76,6 +77,9 @@ int main() {
   CUDA_CHECK(cudaEventCreate(&start));
   CUDA_CHECK(cudaEventCreate(&stop));
 
+  if (aisp_capture::enabled()) {
+      CUDA_CHECK(cudaMemset(d_out, 0xff, bytes));
+  }
   CUDA_CHECK(cudaEventRecord(start));
   for (int i = 0; i < REPEAT; ++i) {
       NVTX_RANGE("compute_kernel:transpose_padded");
@@ -89,10 +93,17 @@ int main() {
   CUDA_CHECK(cudaEventElapsedTime(&total_ms, start, stop));
   const float avg_ms = total_ms / static_cast<float>(REPEAT);
   std::printf("Transpose (padded, optimized): %.3f ms\n", avg_ms);
-  std::printf("TIME_MS: %.6f\n", avg_ms);
+  std::printf("TIME_MS: %.9f\n", avg_ms);
 
   CUDA_CHECK(cudaMemcpy(h_out.data(), d_out, bytes, cudaMemcpyDeviceToHost));
   std::printf("Output checksum: %.6f\n", checksum(h_out));
+  std::printf("AISP_TIMED_REPEATS: %d\n", REPEAT);
+  if (aisp_capture::enabled()) {
+      const std::string capture_shape = aisp_capture::shape_2d(WIDTH, WIDTH);
+      aisp_capture::write_host_tensor("input", "x", "float32", capture_shape.c_str(), h_in.data(), bytes);
+      aisp_capture::write_host_tensor("output", "y", "float32", capture_shape.c_str(), h_out.data(), bytes);
+  }
+
 #ifdef VERIFY
   float verify_checksum = 0.0f;
   VERIFY_CHECKSUM(h_out.data(), static_cast<int>(h_out.size()), &verify_checksum);

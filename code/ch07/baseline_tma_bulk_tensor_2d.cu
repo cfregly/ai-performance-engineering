@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "../core/common/headers/cuda_verify.cuh"
+#include "../core/common/headers/cuda_capture.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
 #define CUDA_CHECK(call)                                                     \
@@ -107,6 +108,9 @@ int main() {
     CUDA_CHECK(cudaEventCreate(&start));
     CUDA_CHECK(cudaEventCreate(&stop));
 
+    if (aisp_capture::enabled()) {
+        CUDA_CHECK(cudaMemset(d_dst, 0xff, bytes));
+    }
     CUDA_CHECK(cudaEventRecord(start));
     for (int iter = 0; iter < ITERATIONS; ++iter) {
         NVTX_RANGE("compute_kernel:baseline_bulk_copy_kernel");
@@ -120,6 +124,15 @@ int main() {
     CUDA_CHECK(cudaEventElapsedTime(&total_ms, start, stop));
     const float avg_ms = total_ms / static_cast<float>(ITERATIONS);
     std::printf("Baseline 2D tensor copy: %.3f ms\n", avg_ms);
+    std::printf("TIME_MS: %.9f\n", avg_ms);
+    std::printf("AISP_TIMED_REPEATS: %d\n", ITERATIONS);
+    if (aisp_capture::enabled()) {
+        const std::string shape = aisp_capture::shape_2d(height, width);
+        aisp_capture::write_host_tensor("input", "x", "float32", shape.c_str(), h_src.data(), bytes);
+        std::vector<float> result(width * height);
+        aisp_capture::copy_device_tensor_to_host_and_write("output", "y", "float32", shape.c_str(), result.data(), d_dst, bytes);
+    }
+
 #ifdef VERIFY
     std::vector<float> h_verify(width * height);
     CUDA_CHECK(cudaMemcpy(h_verify.data(), d_dst, bytes, cudaMemcpyDeviceToHost));

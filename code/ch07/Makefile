@@ -22,7 +22,7 @@ $(TARGETS): %$(SUFFIX): %.cu $(CUDA_NVTX_DEPS)
 	@echo "Compiling $@..."
 	$(NVCC) $(NVCC_FLAGS) -o $@ $< -lcuda $(CUDA_NVTX_LDFLAGS)
 
-# Verify binaries build with -DVERIFY=1 for harness checksum parsing
+# Build separate executables for checksum diagnostics.
 $(VERIFY_TARGETS): %_verify$(SUFFIX): %.cu $(CUDA_NVTX_DEPS)
 	@echo "Compiling verify binary $@..."
 	$(NVCC) $(NVCC_FLAGS) -DVERIFY=1 -o $@ $< -lcuda $(CUDA_NVTX_LDFLAGS)
@@ -30,6 +30,20 @@ $(VERIFY_TARGETS): %_verify$(SUFFIX): %.cu $(CUDA_NVTX_DEPS)
 TMA_COPY_TARGETS = async_prefetch_2d_demo optimized_tma_bulk_tensor_2d optimized_tma_copy
 TMA_HEADERS = ../core/common/headers/arch_detection.cuh ../core/common/headers/tma_helpers.cuh ../core/common/headers/tma_2d_layout.hpp
 $(addsuffix $(SUFFIX),$(TMA_COPY_TARGETS)) $(addsuffix _verify$(SUFFIX),$(TMA_COPY_TARGETS)): $(TMA_HEADERS)
+
+CAPTURE_TARGETS = baseline_copy_scalar optimized_copy_scalar_vectorized \
+	baseline_copy_uncoalesced optimized_copy_uncoalesced_coalesced \
+	baseline_float4_vector optimized_float4_vector baseline_hbm_copy optimized_hbm_copy \
+	baseline_hbm_peak optimized_hbm_peak baseline_lookup optimized_lookup \
+	baseline_matmul optimized_matmul_tiled baseline_memory_access optimized_memory_access \
+	baseline_tma_bulk_tensor_2d optimized_tma_bulk_tensor_2d baseline_tma_copy optimized_tma_copy \
+	baseline_transpose optimized_transpose_padded
+$(addsuffix $(SUFFIX),$(CAPTURE_TARGETS)) $(addsuffix _verify$(SUFFIX),$(CAPTURE_TARGETS)): ../core/common/headers/cuda_capture.cuh
+
+MEMORY_WORKLOAD_TARGETS = baseline_copy_scalar optimized_copy_scalar_vectorized \
+	baseline_float4_vector optimized_float4_vector baseline_hbm_copy optimized_hbm_copy \
+	baseline_hbm_peak optimized_hbm_peak
+$(addsuffix $(SUFFIX),$(MEMORY_WORKLOAD_TARGETS)) $(addsuffix _verify$(SUFFIX),$(MEMORY_WORKLOAD_TARGETS)): native_memory_workload.cuh
 
 compare: clean
 	@echo "========================================"

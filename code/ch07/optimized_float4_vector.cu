@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "../core/common/headers/cuda_verify.cuh"
+#include "native_memory_workload.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
 #define CUDA_CHECK(call)                                                       \
@@ -109,9 +110,8 @@ int main() {
     CUDA_CHECK(cudaMalloc(&d_c, bytes));
     
     // Initialize
-    std::vector<float> h_data(N, 1.0f);
-    CUDA_CHECK(cudaMemcpy(d_a, h_data.data(), bytes, cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_b, h_data.data(), bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(memory_workload::initialize(d_a, N, 0x85ebca6b));
+    CUDA_CHECK(memory_workload::initialize(d_b, N, 0xc2b2ae35));
     
     cudaEvent_t start, stop;
     CUDA_CHECK(cudaEventCreate(&start));
@@ -140,6 +140,9 @@ int main() {
     CUDA_CHECK(cudaDeviceSynchronize());
     
     // Benchmark
+    if (aisp_capture::enabled()) {
+        CUDA_CHECK(cudaMemset(d_c, 0xff, bytes));
+    }
     CUDA_CHECK(cudaEventRecord(start));
     for (int i = 0; i < iterations; ++i) {
         NVTX_RANGE("compute_kernel:optimized_vector_add_float4");
@@ -162,6 +165,7 @@ int main() {
     
     printf("Results:\n");
     printf("  Time per iteration: %.3f ms\n", ms);
+    printf("TIME_MS: %.9f\n", ms);
     printf("  Effective bandwidth: %.1f GB/s\n", bandwidth_gb);
     printf("  HBM utilization: %.1f%% (peak ~8000 GB/s)\n", 
            100.0f * bandwidth_gb / 8000.0f);
@@ -170,6 +174,11 @@ int main() {
     printf("  float4 loads saturate HBM bandwidth.\n");
     printf("  4x fewer instructions than scalar → higher throughput.\n");
     printf("  Wider loads (float8) don't help further - HBM is the bottleneck.\n");
+
+    std::printf("AISP_TIMED_REPEATS: %d\n", iterations);
+    memory_workload::capture_vector("input", "A", d_a, N);
+    memory_workload::capture_vector("input", "B", d_b, N);
+    memory_workload::capture_vector("output", "C", d_c, N);
 
 #ifdef VERIFY
     std::vector<float> h_verify(N);

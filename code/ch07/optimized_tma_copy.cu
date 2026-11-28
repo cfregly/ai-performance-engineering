@@ -33,6 +33,7 @@
 #include <vector>
 
 #include "../core/common/headers/cuda_verify.cuh"
+#include "../core/common/headers/cuda_capture.cuh"
 #include "../core/common/headers/tma_helpers.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
@@ -470,6 +471,9 @@ bool benchmark_tma_2d(cudaDeviceProp& prop) {
     CUDA_CHECK(cudaEventCreate(&stop2d));
     
     constexpr int kIterations2D = 20;
+    if (aisp_capture::enabled()) {
+        CUDA_CHECK(cudaMemset(d_mat_dst, 0xff, matrix_bytes));
+    }
     CUDA_CHECK(cudaEventRecord(start2d));
     for (int iter = 0; iter < kIterations2D; ++iter) {
         {
@@ -520,7 +524,14 @@ bool benchmark_tma_2d(cudaDeviceProp& prop) {
                 M, N, kTile2D_M, kTile2D_N, avg_tma2d_ms);
     std::printf("  Effective requested read-plus-write bandwidth: %.1f GB/s\n",
                 bandwidth_gbps);
-    std::printf("TIME_MS: %.6f\n", avg_tma2d_ms);
+    std::printf("TIME_MS: %.9f\n", avg_tma2d_ms);
+    std::printf("AISP_TIMED_REPEATS: %d\n", kIterations2D);
+    if (aisp_capture::enabled()) {
+        const std::string shape = aisp_capture::shape_2d(M, N);
+        aisp_capture::write_host_tensor("input", "x", "float32", shape.c_str(), h_matrix.data(), matrix_bytes);
+        aisp_capture::write_host_tensor("output", "y", "float32", shape.c_str(), h_matrix_out.data(), matrix_bytes);
+    }
+
 #ifdef VERIFY
     float verify_checksum = 0.0f;
     VERIFY_CHECKSUM(h_matrix_out.data(), M * N, &verify_checksum);

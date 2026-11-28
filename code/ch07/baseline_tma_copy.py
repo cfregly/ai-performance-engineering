@@ -9,9 +9,8 @@ tile into shared memory with one descriptor-backed TMA load.
 
 Each binary checks its full output exactly against the same CPU reference and
 exits nonzero on any mismatch. Each prints `TIME_MS` for the average of its 20
-timed launches. In a VERIFY build, each prints a checksum of the full timed
-output for the harness to compare. The pair runs only on hosts with real TMA
-support.
+timed launches and supplies the full measured output to the harness. The pair
+requires a host with TMA support.
 """
 
 from __future__ import annotations
@@ -19,7 +18,11 @@ from typing import Optional
 
 from pathlib import Path
 
-from core.benchmark.cuda_binary_benchmark import CudaBinaryBenchmark
+from core.benchmark.cuda_binary_benchmark import (
+    CudaBinaryBenchmark,
+    NativeCaptureSpec,
+    NativeTensorCaptureSpec,
+)
 from core.harness.hardware_capabilities import ensure_tma_box_supported
 
 # The shape both CUDA binaries hard-code. test_audit_fix_o13_w2011.py checks
@@ -33,12 +36,17 @@ TMA_COPY_WORKLOAD = {
     "lookahead": 64,
     "source_reads_per_output": 3,
     "dtype": "float32",
+    "timed_iterations": 20,
 }
 # Bytes count compulsory traffic, one 4-byte read and one 4-byte write per
 # element. The two neighbor taps reread elements of the same tile, so they are
 # not counted. The optimized binary's bandwidth line uses the same
 # 2 * matrix_bytes.
 TMA_COPY_BYTES_PER_ITERATION = float(TMA_COPY_WORKLOAD["N"] * 2 * 4)
+TMA_COPY_CAPTURE = NativeCaptureSpec(
+    inputs=(NativeTensorCaptureSpec("x", "float32", (TMA_COPY_WORKLOAD["rows"], TMA_COPY_WORKLOAD["cols"])),),
+    outputs=(NativeTensorCaptureSpec("y", "float32", (TMA_COPY_WORKLOAD["rows"], TMA_COPY_WORKLOAD["cols"])),),
+)
 
 
 class BaselineTMACopyBenchmark(CudaBinaryBenchmark):
@@ -54,6 +62,7 @@ class BaselineTMACopyBenchmark(CudaBinaryBenchmark):
             warmup=5,
             timeout_seconds=120,
             workload_params=dict(TMA_COPY_WORKLOAD),
+            capture_spec=TMA_COPY_CAPTURE,
             time_regex=r"TIME_MS:\s*([0-9.]+)",
         )
         self.register_workload_metadata(
@@ -70,6 +79,10 @@ class BaselineTMACopyBenchmark(CudaBinaryBenchmark):
             "copy.tensor_map_2d_requested": 0.0,
             "copy.tensor_map_2d_runtime_candidate": 0.0,
         }
+
+    def get_output_tolerance(self) -> tuple[float, float]:
+        return (0.0, 0.0)
+
 
 def get_benchmark() -> BaselineTMACopyBenchmark:
     """Factory for discover_benchmarks()."""

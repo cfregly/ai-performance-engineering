@@ -5,7 +5,11 @@ from typing import Optional
 
 from pathlib import Path
 
-from core.benchmark.cuda_binary_benchmark import CudaBinaryBenchmark
+from core.benchmark.cuda_binary_benchmark import (
+    CudaBinaryBenchmark,
+    NativeCaptureSpec,
+    NativeTensorCaptureSpec,
+)
 
 
 class BaselineMatmulCudaBenchmark(CudaBinaryBenchmark):
@@ -28,7 +32,15 @@ class BaselineMatmulCudaBenchmark(CudaBinaryBenchmark):
             workload_params={
                 "N": n,
                 "dtype": "float32",
+                "timed_iterations": 20,
             },
+            capture_spec=NativeCaptureSpec(
+                inputs=(
+                    NativeTensorCaptureSpec("A", "float32", (n, n)),
+                    NativeTensorCaptureSpec("B", "float32", (n, n)),
+                ),
+                outputs=(NativeTensorCaptureSpec("C", "float32", (n, n)),),
+            ),
         )
         self.register_workload_metadata(
             bytes_per_iteration=float(bytes_a + bytes_b + bytes_c),
@@ -37,6 +49,10 @@ class BaselineMatmulCudaBenchmark(CudaBinaryBenchmark):
     def get_custom_metrics(self) -> Optional[dict]:
         """Return memory access metrics."""
         return None
+
+    def get_output_tolerance(self) -> tuple[float, float]:
+        return (0.0, 0.0)
+
 
 def get_benchmark() -> BaselineMatmulCudaBenchmark:
     return BaselineMatmulCudaBenchmark()

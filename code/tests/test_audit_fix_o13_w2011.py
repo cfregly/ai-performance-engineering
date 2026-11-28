@@ -229,7 +229,7 @@ def test_binary_checks_its_full_timed_output_exactly_before_printing_its_time(so
     timed_end = section.index("CUDA_CHECK(cudaEventSynchronize(stop")
     check = section.index("for (std::size_t idx = 0; idx < h_matrix_out.size(); ++idx) {")
     failure = section.index("if (!copy_ok) {")
-    time_line = section.index('std::printf("TIME_MS: %.6f\\n"')
+    time_line = section.index('std::printf("TIME_MS: %.9f\\n"')
     assert timed_end < check < failure < time_line
     assert "tiled_neighbor_reference_at(h_matrix, M, N, idx)" in section[check:failure]
     assert "h_matrix_out[idx] != expected" in section[check:failure]
@@ -238,7 +238,7 @@ def test_binary_checks_its_full_timed_output_exactly_before_printing_its_time(so
 
 
 @pytest.mark.parametrize("source", [BASELINE_CUDA, OPTIMIZED_CUDA], ids=ARM_IDS)
-def test_binary_prints_one_time_ms_line_and_checksums_the_timed_output(source: str) -> None:
+def test_binary_prints_one_time_ms_line_and_captures_the_timed_output(source: str) -> None:
     section = _timed_section(source)
     code = strip_c_comments(source)
     assert code.count("TIME_MS") == 1
@@ -246,16 +246,20 @@ def test_binary_prints_one_time_ms_line_and_checksums_the_timed_output(source: s
     verify_block = section.split("#ifdef VERIFY", 1)[1].split("#endif", 1)[0]
     assert "VERIFY_CHECKSUM(h_matrix_out.data(), M * N, &verify_checksum);" in verify_block
     assert "VERIFY_PRINT_CHECKSUM(verify_checksum);" in verify_block
-    assert section.index("if (!copy_ok) {") < section.index("#ifdef VERIFY")
+    capture = section.index('aisp_capture::write_host_tensor("output", "y"')
+    assert section.index("if (!copy_ok) {") < capture < section.index("#ifdef VERIFY")
+    assert "h_matrix_out.data(), matrix_bytes" in section[capture:section.index("#ifdef VERIFY")]
 
 
-def test_optimized_wrapper_uses_the_inherited_timing_and_checksum_paths() -> None:
-    # The binary now checksums the timed output, so no override is needed.
+def test_tma_wrappers_use_the_inherited_measured_capture_path() -> None:
     for name in ("benchmark_fn", "get_verify_output"):
         assert name not in OptimizedTMACopyBenchmark.__dict__, name
         assert name not in BaselineTMACopyBenchmark.__dict__, name
     for benchmark_type in ARMS:
-        assert benchmark_type().time_regex == r"TIME_MS:\s*([0-9.]+)"
+        benchmark = benchmark_type()
+        assert benchmark.time_regex == r"TIME_MS:\s*([0-9.]+)"
+        assert benchmark.capture_spec.inputs[0].shape == (4096, 4096)
+        assert benchmark.capture_spec.outputs[0].shape == (4096, 4096)
 
 
 # ---------------------------------------------------------------------------
@@ -510,7 +514,7 @@ def test_wrapper_records_the_time_ms_value_of_its_binary(
     benchmark = _run_wrapper_on_stdout(tmp_path, benchmark_type, lines)
 
     # TIME_MS carries 6 decimals. The descriptive line rounds to 3.
-    assert benchmark.last_time_ms == pytest.approx(round(STUB_TIME_MS, 6))
+    assert benchmark.last_time_ms == pytest.approx(round(STUB_TIME_MS, 9))
     assert benchmark.last_time_ms != pytest.approx(round(STUB_TIME_MS, 3))
 
 

@@ -6,6 +6,7 @@
 
 #include "../core/common/headers/cuda_helpers.cuh"
 #include "../core/common/headers/cuda_verify.cuh"
+#include "native_memory_workload.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
 // Baseline: Scalar copy (very inefficient)
@@ -30,7 +31,7 @@ int main() {
     CUDA_CHECK(cudaMalloc(&d_dst, size_bytes));
     
     // Initialize
-    CUDA_CHECK(cudaMemset(d_src, 1, size_bytes));
+    CUDA_CHECK(memory_workload::initialize(d_src, size_bytes / sizeof(float), 0x85ebca6b));
     
     // Benchmark
     cudaEvent_t start, stop;
@@ -40,6 +41,9 @@ int main() {
     const int iterations = 100;
     const int threads = 256;
     const int blocks = static_cast<int>((n_floats + threads - 1) / threads);
+    if (aisp_capture::enabled()) {
+        CUDA_CHECK(cudaMemset(d_dst, 0xff, size_bytes));
+    }
     CUDA_CHECK(cudaEventRecord(start));
     for (int i = 0; i < iterations; i++) {
         NVTX_RANGE("compute_kernel:scalar_copy_kernel");
@@ -55,7 +59,11 @@ int main() {
     double bw = (size_bytes * 2 / (avg_ms / 1000.0)) / 1e9;
     
     printf("Scalar copy (baseline): %.2f ms, %.2f GB/s\n", avg_ms, bw);
-    printf("TIME_MS: %.6f\n", avg_ms);
+    printf("TIME_MS: %.9f\n", avg_ms);
+
+    std::printf("AISP_TIMED_REPEATS: %d\n", iterations);
+    memory_workload::capture_vector("input", "x", d_src, size_bytes / sizeof(float));
+    memory_workload::capture_vector("output", "y", d_dst, size_bytes / sizeof(float));
 
 #ifdef VERIFY
     float* h_verify = static_cast<float*>(std::malloc(size_bytes));

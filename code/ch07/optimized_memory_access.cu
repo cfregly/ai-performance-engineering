@@ -8,6 +8,7 @@
 
 #include "../core/common/headers/cuda_helpers.cuh"
 #include "../core/common/headers/cuda_verify.cuh"
+#include "../core/common/headers/cuda_capture.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
 // CUDA 13 + Blackwell: 32-byte aligned type for 256-bit loads
@@ -109,6 +110,9 @@ int main() {
   CUDA_CHECK(cudaEventCreate(&start));
   CUDA_CHECK(cudaEventCreate(&stop));
 
+  if (aisp_capture::enabled()) {
+      CUDA_CHECK(cudaMemset(d_dst, 0xff, N * sizeof(float)));
+  }
   CUDA_CHECK(cudaEventRecord(start));
   for (int iter = 0; iter < REPEAT; ++iter) {
       NVTX_RANGE("compute_kernel:coalesced_copy");
@@ -125,10 +129,17 @@ int main() {
   CUDA_CHECK(cudaEventElapsedTime(&total_ms, start, stop));
   const float avg_ms = total_ms / static_cast<float>(REPEAT);
   std::printf("Coalesced copy (Float8, 256-bit): %.3f ms\n", avg_ms);
-  std::printf("TIME_MS: %.6f\n", avg_ms);
+  std::printf("TIME_MS: %.9f\n", avg_ms);
 
   CUDA_CHECK(cudaMemcpy(h_dst.data(), d_dst, N * sizeof(float), cudaMemcpyDeviceToHost));
   std::printf("Checksum: %.6f, Max diff: %.6e\n", checksum(h_dst), max_abs_diff(h_src, h_dst));
+  std::printf("AISP_TIMED_REPEATS: %d\n", REPEAT);
+  if (aisp_capture::enabled()) {
+      const std::string capture_shape = std::to_string(N);
+      aisp_capture::write_host_tensor("input", "x", "float32", capture_shape.c_str(), h_src.data(), N * sizeof(float));
+      aisp_capture::write_host_tensor("output", "y", "float32", capture_shape.c_str(), h_dst.data(), N * sizeof(float));
+  }
+
 #ifdef VERIFY
   float verify_checksum = 0.0f;
   VERIFY_CHECKSUM(h_dst.data(), N, &verify_checksum);

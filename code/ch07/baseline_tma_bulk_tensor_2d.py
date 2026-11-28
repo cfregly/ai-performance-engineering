@@ -5,7 +5,11 @@ from typing import Optional
 
 from pathlib import Path
 
-from core.benchmark.cuda_binary_benchmark import CudaBinaryBenchmark
+from core.benchmark.cuda_binary_benchmark import (
+    CudaBinaryBenchmark,
+    NativeCaptureSpec,
+    NativeTensorCaptureSpec,
+)
 
 
 class BaselineTMABulkTensor2D(CudaBinaryBenchmark):
@@ -25,19 +29,29 @@ class BaselineTMABulkTensor2D(CudaBinaryBenchmark):
             iterations=3,
             warmup=5,
             timeout_seconds=120,
+            time_regex=r"(?m)^TIME_MS: ([0-9.]+)$",
             workload_params={
                 "width": width,
                 "height": height,
                 "tile_m": tile_m,
                 "tile_n": tile_n,
                 "dtype": "float32",
+                "timed_iterations": 10,
             },
+            capture_spec=NativeCaptureSpec(
+                inputs=(NativeTensorCaptureSpec("x", "float32", (height, width)),),
+                outputs=(NativeTensorCaptureSpec("y", "float32", (height, width)),),
+            ),
         )
         self.register_workload_metadata(bytes_per_iteration=float(bytes_per_matrix * 2))
 
     def get_custom_metrics(self) -> Optional[dict]:
         """Return memory access metrics."""
         return None
+
+    def get_output_tolerance(self) -> tuple[float, float]:
+        return (0.0, 0.0)
+
 
 def get_benchmark() -> BaselineTMABulkTensor2D:
     """Factory for discover_benchmarks()."""
