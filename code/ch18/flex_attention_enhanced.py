@@ -397,7 +397,7 @@ def main():
         "time": baseline_time,
         "compiled": False,
         "check": baseline_check,
-        "work": "dense causal mask",
+        "work": "dense attention with its built-in causal mask",
     }
     
     # Test 1: Sliding Window + Causal
@@ -427,7 +427,7 @@ def main():
         "time": time1,
         "compiled": model1_compiled_ok and used_compiled1,
         "check": check1,
-        "work": "causal window of 1,024 tokens",
+        "work": "build a block mask, then apply a causal window of 1,024 tokens",
     }
     
     # Test 2: Local + Global Sparse
@@ -457,7 +457,10 @@ def main():
         "time": time2,
         "compiled": model2_compiled_ok and used_compiled2,
         "check": check2,
-        "work": "causal local window of 512 plus every 64th key",
+        "work": (
+            "build a block mask, then apply a causal local window of 512 "
+            "plus every 64th key"
+        ),
     }
     
     # Test 3: Dynamic per-head windows
@@ -471,7 +474,10 @@ def main():
             "time": None,
             "compiled": False,
             "check": None,
-            "work": "per-head causal windows of 256, 512, 1,024, and full context",
+            "work": (
+                "build a block mask, then apply per-head causal windows of "
+                "256, 512, 1,024, and full context"
+            ),
         }
     else:
         model3 = DynamicSlidingWindowAttention(num_heads=num_heads, base_window=256).cuda().eval()
@@ -504,7 +510,10 @@ def main():
             "time": time3,
             "compiled": model3_compiled_ok and used_compiled3,
             "check": check3,
-            "work": "per-head causal windows of 256, 512, 1,024, and full context",
+            "work": (
+                "build a block mask, then apply per-head causal windows of "
+                "256, 512, 1,024, and full context"
+            ),
         }
     
     # Results summary
@@ -512,7 +521,7 @@ def main():
     print("RESULTS SUMMARY")
     print("=" * 80)
     
-    print("Each row reports latency and logical query-key work for a different mask.")
+    print("Each row reports CUDA-event latency for its complete timed attention call.")
 
     for name, entry in results.items():
         time_ms = entry.get("time")
@@ -526,7 +535,7 @@ def main():
             allowed_fraction = float(check["allowed_fraction"]) if isinstance(check, dict) else 0.0
             print(
                 f"{name:30s}: {time_ms:6.2f} ms{note} | "
-                f"logical allowed pairs {100 * allowed_fraction:6.2f}% | work: {work}"
+                f"logical allowed pairs {100 * allowed_fraction:6.2f}% | timed work: {work}"
             )
     
     # Run-scope reminder
@@ -536,6 +545,7 @@ def main():
     print(f"  Device: {device_name} (SM {major}.{minor})")
     print("  Placement: Q, K, V, masks, and outputs are CUDA-resident")
     print("  Timing: CUDA events around repeated attention calls")
+    print("  Custom-mask calls rebuild their BlockMask before FlexAttention inside that span.")
     print("  Compilation, reference construction, and checks run outside the timed loop.")
     
     print("\n" + "=" * 80)

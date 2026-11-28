@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -461,6 +462,124 @@ def test_dense_rank_refinement_recovers_baseline_topk_tie_order() -> None:
         workload,
     )
 
+    assert torch.equal(actual_indices, expected_indices)
+    torch.testing.assert_close(actual_probs, expected_probs, rtol=0.0, atol=0.0)
+
+
+def _duplicate_block_tie_case(
+    *,
+    ambiguous_rows: int,
+    q_len: int,
+) -> tuple[TopKKernelWorkload, torch.Tensor, torch.Tensor, torch.Tensor]:
+    workload = TopKKernelWorkload(
+        batch_size=1,
+        heads=1,
+        kv_heads=1,
+        q_len=q_len,
+        compressed_k_len=4,
+        head_dim=1,
+        top_k=1,
+        selection_block_size=1,
+        mode="forward",
+        dtype=torch.float16,
+    )
+    q = -torch.ones((1, 1, q_len, 1), dtype=torch.float16)
+    q[:, :, :ambiguous_rows] = 1.0
+    # Blocks zero and one are intentionally identical. Positive queries put
+    # them at the selection boundary, while negative queries have strict ranks.
+    k = torch.tensor([1.0, 1.0, -1.0, -2.0], dtype=torch.float16).view(1, 1, 4, 1)
+    block_scores = q.float() * k.view(1, 1, 1, 4).float()
+    return workload, q, k, block_scores
+
+
+@pytest.mark.parametrize("ambiguous_rows", (1, 7, 64, 1000))
+def test_dense_rank_refinement_matches_full_dense_duplicate_block_ties(
+    ambiguous_rows: int,
+) -> None:
+    workload, q, k, block_scores = _duplicate_block_tie_case(
+        ambiguous_rows=ambiguous_rows,
+        q_len=1001,
+    )
+    expected_probs, expected_indices = topk_common.baseline_top_k_select(q, k, workload)
+
+    actual_probs, actual_indices = topk_common._finalize_topk_with_dense_rank_refinement(
+        q,
+        k,
+        block_scores,
+        workload,
+    )
+
+    assert torch.equal(actual_indices, expected_indices)
+    torch.testing.assert_close(actual_probs, expected_probs, rtol=0.0, atol=0.0)
+
+
+@CUDA_REQUIRED
+@pytest.mark.parametrize("ambiguous_rows", (1, 7, 64, 1000))
+def test_cuda_dense_rank_refinement_matches_full_dense_duplicate_block_ties(
+    ambiguous_rows: int,
+) -> None:
+    workload, q, k, block_scores = _duplicate_block_tie_case(
+        ambiguous_rows=ambiguous_rows,
+        q_len=1001,
+    )
+    q = q.cuda()
+    k = k.cuda()
+    block_scores = block_scores.cuda()
+    expected_probs, expected_indices = topk_common.baseline_top_k_select(q, k, workload)
+
+    actual_probs, actual_indices = topk_common._finalize_topk_with_dense_rank_refinement(
+        q,
+        k,
+        block_scores,
+        workload,
+    )
+
+    assert torch.equal(actual_indices, expected_indices)
+    torch.testing.assert_close(actual_probs, expected_probs, rtol=0.0, atol=0.0)
+
+
+def test_dense_rank_refinement_does_not_depend_on_ambiguous_subbatch_shape(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workload, q, k, block_scores = _duplicate_block_tie_case(
+        ambiguous_rows=7,
+        q_len=64,
+    )
+    real_dense_select = topk_common.baseline_top_k_select
+    expected_probs, expected_indices = real_dense_select(q, k, workload)
+    observed_shapes: list[tuple[torch.Size, int]] = []
+
+    def shape_sensitive_dense_select(
+        active_q: torch.Tensor,
+        active_k: torch.Tensor,
+        active_workload: TopKKernelWorkload,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        probs, indices = real_dense_select(active_q, active_k, active_workload)
+        observed_shapes.append((active_q.shape, active_workload.q_len))
+        if active_workload.q_len != workload.q_len:
+            indices = indices.clone()
+            indices[..., 0] = torch.where(indices[..., 0] == 0, 1, 0)
+        return probs, indices
+
+    subset_workload = replace(workload, q_len=7)
+    _subset_probs, subset_indices = shape_sensitive_dense_select(
+        q[:, :, :7].contiguous(),
+        k,
+        subset_workload,
+    )
+    assert not torch.equal(subset_indices, expected_indices[:, :, :7])
+    observed_shapes.clear()
+
+    monkeypatch.setattr(topk_common, "baseline_top_k_select", shape_sensitive_dense_select)
+
+    actual_probs, actual_indices = topk_common._finalize_topk_with_dense_rank_refinement(
+        q,
+        k,
+        block_scores,
+        workload,
+    )
+
+    assert observed_shapes == [(torch.Size((1, 1, workload.q_len, 1)), workload.q_len)]
     assert torch.equal(actual_indices, expected_indices)
     torch.testing.assert_close(actual_probs, expected_probs, rtol=0.0, atol=0.0)
 

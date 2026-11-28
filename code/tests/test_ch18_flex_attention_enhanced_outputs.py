@@ -7,6 +7,7 @@ import torch
 import torch.nn.functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
+import ch18.flex_attention_enhanced as flex_demo
 from ch18.flex_attention_enhanced import (
     DynamicSlidingWindowAttention,
     LocalGlobalAttention,
@@ -110,6 +111,49 @@ def test_full_output_check_validates_every_element_against_math_sdpa() -> None:
         )
 
 
+@pytest.mark.parametrize(
+    "model",
+    (
+        SlidingWindowCausalAttention(window_size=2),
+        LocalGlobalAttention(local_window=1, global_stride=3),
+        DynamicSlidingWindowAttention(num_heads=4, base_window=1),
+    ),
+)
+def test_custom_attention_forward_rebuilds_its_block_mask(
+    model: torch.nn.Module,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[int, int, int, int, torch.device]] = []
+    sentinel = object()
+
+    def fake_create_block_mask(
+        mask_fn,
+        batch_size: int,
+        num_heads: int,
+        query_len: int,
+        key_len: int,
+        *,
+        device: torch.device,
+    ) -> object:
+        assert mask_fn is model.mask_fn
+        calls.append((batch_size, num_heads, query_len, key_len, device))
+        return sentinel
+
+    def fake_flex_attention(query, key, value, *, block_mask):
+        assert block_mask is sentinel
+        return query
+
+    monkeypatch.setattr(flex_demo, "create_block_mask", fake_create_block_mask)
+    monkeypatch.setattr(flex_demo, "flex_attention", fake_flex_attention)
+    query = torch.zeros((1, 4, 5, 2), dtype=torch.float32)
+
+    model(query, query, query)
+    model(query, query, query)
+
+    expected_call = (1, 4, 5, 5, query.device)
+    assert calls == [expected_call, expected_call]
+
+
 def test_benchmark_retains_timed_output_and_reports_distinct_work() -> None:
     source = (REPO_ROOT / "ch18" / "flex_attention_enhanced.py").read_text(
         encoding="utf-8"
@@ -134,6 +178,15 @@ def test_benchmark_retains_timed_output_and_reports_distinct_work() -> None:
     assert "(h < first_group_end) & (distance <= self.base_window)" in source
     assert "(h >= third_group_end)" in source
     assert "CUDA device {device_index}: {device_name}" in source
-    assert "Each row reports latency and logical query-key work for a different mask." in source
+    assert (
+        "Each row reports CUDA-event latency for its complete timed attention call."
+        in source
+    )
+    assert source.count('"build a block mask, then apply') == 4
+    assert (
+        "Custom-mask calls rebuild their BlockMask before FlexAttention inside that span."
+        in source
+    )
+    assert "| timed work: {work}" in source
     assert "Speedup vs baseline" not in source
     assert "NVLink-C2C" not in source

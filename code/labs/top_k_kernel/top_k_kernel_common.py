@@ -688,10 +688,14 @@ def _finalize_topk_with_dense_rank_refinement(
                 continue
             head_start = kv_idx * workload.gqa_size
             head_end = head_start + workload.gqa_size
-            q_rows = q[
+            # Keep the dense fallback's query dimension independent of how many
+            # rows the reduced scorer marked ambiguous. Exact ties can otherwise
+            # select a different GEMM or reduction kernel from the full dense
+            # baseline and change its ordered torch.topk result.
+            q_group = q[
                 batch_idx : batch_idx + 1,
                 head_start:head_end,
-                row_indices,
+                :,
                 :,
             ].contiguous()
             k_group = k[
@@ -705,15 +709,19 @@ def _finalize_topk_with_dense_rank_refinement(
                 batch_size=1,
                 heads=workload.gqa_size,
                 kv_heads=1,
-                q_len=int(row_indices.numel()),
+                q_len=workload.q_len,
             )
             refined_probs, refined_indices = baseline_top_k_select(
-                q_rows,
+                q_group,
                 k_group,
                 refined_workload,
             )
-            probs[batch_idx, kv_idx, row_indices] = refined_probs[0, 0]
-            topk_indices[batch_idx, kv_idx, row_indices] = refined_indices[0, 0]
+            probs[batch_idx, kv_idx, row_indices] = refined_probs[0, 0, row_indices]
+            topk_indices[batch_idx, kv_idx, row_indices] = refined_indices[
+                0,
+                0,
+                row_indices,
+            ]
 
     return probs, topk_indices
 
