@@ -17,7 +17,12 @@ from labs.train_distributed.pipeline import (
     resolve_n_stages,
     parse_device_ids,
 )
-from labs.train_distributed.training_utils.torchrun_harness import TorchrunScriptBenchmark
+from labs.train_distributed.training_utils.pipeline_child_result import (
+    make_pipeline_child_result_contract,
+    make_numerically_unavailable_pipeline_benchmark,
+    prepare_pipeline_child_result,
+    publish_pipeline_child_result,
+)
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Optimized DualPipe schedule.")
@@ -46,7 +51,7 @@ def main():
         micro_batch_size=micro,
         hidden_dim=args.hidden_dim,
         depth=args.depth,
-        learning_rate=args.learning_rate * 2,
+        learning_rate=args.learning_rate,
         non_blocking=True,
         dual_window=dual_window,
         device_ids=device_ids,
@@ -58,6 +63,7 @@ def main():
     total_loss = 0.0
     inputs = torch.empty(config.batch_size, config.input_dim, dtype=config.dtype)
     targets = torch.empty_like(inputs)
+    child_result = prepare_pipeline_child_result(experiment)
     start = perf_counter()
 
     for step in range(args.steps):
@@ -84,10 +90,18 @@ def main():
         f"elements/s={elems_per_sec:,.0f}"
     )
     print(format_telemetry("optimized-dualpipe", telemetry_total))
+    publish_pipeline_child_result(
+        experiment=experiment,
+        context=child_result,
+        final_training_input=inputs,
+        final_training_target=targets,
+        completed_iterations=args.steps,
+        elapsed_seconds=elapsed,
+    )
 
 
 def get_benchmark():
-    return TorchrunScriptBenchmark(
+    return make_numerically_unavailable_pipeline_benchmark(
         script_path=Path(__file__).parent / "pipeline_dualpipe.py",
         base_args=[
             "--mode",
@@ -107,9 +121,15 @@ def get_benchmark():
             "--depth",
             "12",
         ],
-        config_arg_map={"iterations": "--steps"},
+        config_arg_map={"iterations": "--steps", "seed": "--seed"},
         target_label="labs/train_distributed:dualpipe_2stages",
         default_nproc_per_node=1,
         multi_gpu_required=False,
         name="optimized_pipeline_dualpipe_2stages",
+        child_result_contract=make_pipeline_child_result_contract(
+            "pipeline-dualpipe",
+            batch_size=256,
+            hidden_dim=2048,
+            depth=12,
+        ),
     )

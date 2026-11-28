@@ -10,6 +10,10 @@ from collections import deque
 import torch
 import torch.nn as nn
 
+from labs.train_distributed.training_utils.utils import (
+    configure_training_matmul_policy,
+)
+
 ScheduleType = Literal["gpipe", "1f1b", "dualpipe", "dualpipev"]
 Tensor = torch.Tensor
 
@@ -241,6 +245,10 @@ class PipelineExperiment:
             torch.cuda.manual_seed_all(config.seed)
         if not torch.cuda.is_available():
             raise RuntimeError("Pipeline demos require CUDA GPUs.")
+        # The benchmark launcher uses its performance policy before running the
+        # child. Apply the same policy explicitly so direct and harness launches
+        # initialize and train the pipeline with the same FP32 matmul behavior.
+        configure_training_matmul_policy()
         available = torch.cuda.device_count()
         if config.device_ids is None:
             if config.n_stages > available:
