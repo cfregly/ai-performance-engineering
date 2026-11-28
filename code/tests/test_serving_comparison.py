@@ -1142,8 +1142,20 @@ def test_shipped_engine_profile_and_launch_digests_are_valid() -> None:
     arms = {arm.arm_id: arm for arm in profile.arms}
     assert arms["vllm-monolithic"].runtime_version == "0.26.0"
     assert "--max-num-queued-reqs" not in arms["vllm-monolithic"].lifecycle["start_command"]
-    assert arms["sglang-monolithic"].runtime_version == "0.5.20"
+    sglang_monolithic = arms["sglang-monolithic"]
+    assert sglang_monolithic.runtime_version == "0.5.20"
+    assert "http://127.0.0.1:8200/health" in sglang_monolithic.lifecycle["ready_urls"]
+    assert (
+        sglang_monolithic.lifecycle["environment"][
+            "SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION"
+        ]
+        == "false"
+    )
     sglang_pd = arms["sglang-prefill-decode"]
+    assert {
+        "http://127.0.0.1:8201/health",
+        "http://127.0.0.1:8202/health",
+    }.issubset(sglang_pd.lifecycle["ready_urls"])
     assert "http://127.0.0.1:8200/readiness" in sglang_pd.lifecycle["ready_urls"]
     assert {probe["url"] for probe in sglang_pd.identity_probes} >= {
         "http://127.0.0.1:8201/v1/models",

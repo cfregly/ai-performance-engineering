@@ -307,6 +307,7 @@
         },
         "working_directory": "../../../../",
         "ready_urls": [
+          "http://127.0.0.1:8200/health",
           "http://127.0.0.1:8200/v1/models",
           "http://127.0.0.1:8200/server_info"
         ],
@@ -382,6 +383,8 @@
         },
         "working_directory": "../../../../",
         "ready_urls": [
+          "http://127.0.0.1:8201/health",
+          "http://127.0.0.1:8202/health",
           "http://127.0.0.1:8201/v1/models",
           "http://127.0.0.1:8201/server_info",
           "http://127.0.0.1:8202/v1/models",
