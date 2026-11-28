@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import torch
 
-from core.benchmark.verification import PrecisionFlags, simple_signature
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig
 from labs.nanochat_fullstack.nanochat.engine import KVCache
@@ -148,20 +147,6 @@ class BaselineNanochatInferenceBenchmark(VerificationPayloadMixin, BaseBenchmark
             precision_flags={"fp16": False, "bf16": True, "fp8": False, "tf32": False},
             output_tolerance=(0.05, 0.2),
         )
-
-    def get_input_signature(self) -> dict:
-        return simple_signature(
-            batch_size=self.batch_size,
-            dtype="int64",
-            prompt_len=self.prompt_len,
-            decode_len=self.decode_len,
-            vocab_size=self.vocab_size,
-            n_layer=self.n_layer,
-            n_head=self.n_head,
-            n_kv_head=self.n_kv_head,
-            n_embd=self.n_embd,
-            precision_flags=PrecisionFlags(bf16=True, tf32=False),
-        ).to_dict()
 
     def validate_result(self) -> str | None:
         if self.output is None:

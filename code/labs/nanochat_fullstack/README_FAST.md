@@ -24,6 +24,16 @@ and version combinations keep the configured default mode. Subclasses that
 set a custom compile mode or backend keep those settings, including on the
 affected runtime tuple.
 
+Compiled prefill and dense one-token decode use separate graphs. Dense decode
+keeps its cache capacity fixed while preserving dynamic input support elsewhere.
+Engine allocates KV storage before it enters the compiled model so the cache
+remains an ordinary, stable input across those graph boundaries. Decode then
+uses a device position for KV writes, rotary lookup, and the attention mask.
+Warm decode steps must reuse the same graph while that position advances.
+This decode path reads fixed-capacity K/V through masked SDPA, which can do
+more attention work than eager prefix-only decode. Compare performance at
+matching cache occupancy after checking output parity.
+
 A cold-cache NVIDIA B200 diagnostic ran the existing real-device `n_layer=1`
 compile-policy test in separate processes with fresh compile caches. Both
 processes seeded the CPU and CUDA generators to 42 before constructing the
@@ -34,6 +44,14 @@ evidence does not attribute the failure to an upstream component and does not
 make a performance claim.
 `get_compile_diagnostics()` records the selected mode and its reason separately
 from compile lifecycle status.
+
+A later NVIDIA B200 correctness run used PyTorch `2.14.1+cu130`, CUDA `13.0`,
+and Triton `3.8.0`. Separate fresh-cache processes passed the same test with
+the static and standard Inductor launchers at both `n_layer=1` and `n_layer=2`.
+Each case retained eager comparisons for prefill, first decode, and warmed
+decode, including logits, every valid KV prefix, stable cache pointers, and a
+fail-on-recompile guard. Those checks establish compile stability on the
+tested runtime and model sizes.
 
 Retire the allowlist only after the original `max-autotune` mode passes the
 same real-device test for both `n_layer=1` and `n_layer=2` from separate fresh

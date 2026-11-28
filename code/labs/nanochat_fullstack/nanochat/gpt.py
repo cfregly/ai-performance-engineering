@@ -342,7 +342,7 @@ class CausalSelfAttention(nn.Module):
 
     def forward(self, x, cos_sin, kv_cache, attention_mask=None, token_mask=None):
         B, T, C = x.size()
-        graph_decode = kv_cache is not None and kv_cache.graph_mode
+        device_position_decode = kv_cache is not None and kv_cache.uses_device_position
 
         # Project the input to get queries, keys, and values
         q = self.c_q(x).view(B, T, self.n_head, self.head_dim)
@@ -353,7 +353,7 @@ class CausalSelfAttention(nn.Module):
         cos, sin = cos_sin
         if (
             not torch.compiler.is_compiling()
-            and not graph_decode
+            and not device_position_decode
             and (not torch.is_grad_enabled() or not q.requires_grad)
         ):
             q = apply_rotary_emb(q, cos, sin, out=self._rotary_buffer("_rotary_q_cache", q))
@@ -381,8 +381,8 @@ class CausalSelfAttention(nn.Module):
         # Allow callers to force efficient/math paths when flash/TE is undesired.
         sdpa_order = None if self.use_flash_sdp and q.is_cuda else list(_NON_FLASH_SDP_BACKENDS)
         attn_mask = None
-        if graph_decode:
-            # Fixed capacity, but visible keys advance on the device at replay.
+        if device_position_decode:
+            # Fixed capacity, but visible keys advance on the device each step.
             # This masked path uses SDPA, not the unmasked external varlen backend.
             attn_mask = kv_cache.graph_attention_mask.view(1, 1, 1, -1)
         elif use_mask:
@@ -678,9 +678,11 @@ class GPT(nn.Module):
         assert idx.device == self.cos.device, f"Rotary embeddings and idx are on different devices: {idx.device} != {self.cos.device}"
         assert self.cos.dtype == torch.bfloat16, "Rotary embeddings must be in bfloat16"
         # if kv cache exists, we need to offset the rotary embeddings to the current position in the cache
-        if kv_cache is not None and kv_cache.graph_mode:
+        if kv_cache is not None and kv_cache.uses_device_position:
             if T != 1 or attention_mask is not None or token_mask is not None:
-                raise ValueError("Graph rotary lookup supports dense single-token decode only")
+                raise ValueError(
+                    "Device-position rotary lookup supports dense single-token decode only"
+                )
             cos_sin = (self.cos.index_select(1, kv_cache.graph_position),
                        self.sin.index_select(1, kv_cache.graph_position))
         elif kv_cache is not None and kv_cache.get_row_pos() is not None and self.config.use_padded_attention:

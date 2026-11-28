@@ -92,6 +92,80 @@ def test_cpu_engine_reports_compile_as_unsupported_and_still_runs_decode(monkeyp
     assert engine.compile_status == "unsupported_hardware"
 
 
+def test_device_position_cache_matches_dense_eager_decode() -> None:
+    eager_model = _small_model()
+    fixed_model = _small_model()
+    fixed_model.load_state_dict(eager_model.state_dict())
+    eager_cache = KVCache(
+        batch_size=1,
+        num_heads=2,
+        seq_len=16,
+        head_dim=8,
+        num_layers=1,
+    )
+    fixed_cache = KVCache(
+        batch_size=1,
+        num_heads=2,
+        seq_len=16,
+        head_dim=8,
+        num_layers=1,
+    )
+    tokens = torch.tensor([[1, 2, 3, 4, 5, 6]])
+
+    with torch.inference_mode():
+        eager_model(tokens[:, :3], kv_cache=eager_cache)
+        fixed_model(tokens[:, :3], kv_cache=fixed_cache)
+        fixed_cache.prepare_compiled_decode()
+        cache_data_ptrs = _assert_cache_prefix_matches(
+            eager_cache,
+            fixed_cache,
+            expected_pos=3,
+        )
+        for expected_pos in range(4, tokens.size(1) + 1):
+            step = tokens[:, expected_pos - 1 : expected_pos]
+            expected = eager_model(step, kv_cache=eager_cache)
+            actual = fixed_model(step, kv_cache=fixed_cache)
+            fixed_cache.advance_compiled_position()
+            torch.testing.assert_close(actual, expected, atol=2e-5, rtol=2e-5)
+            _assert_cache_prefix_matches(
+                eager_cache,
+                fixed_cache,
+                expected_pos=expected_pos,
+                expected_data_ptrs=cache_data_ptrs,
+            )
+
+    assert fixed_cache.compiled_decode_mode is True
+    assert fixed_cache.graph_mode is False
+    assert fixed_cache.graph_position.item() == tokens.size(1)
+
+
+def test_compiled_model_preallocates_stable_kv_storage_before_forward() -> None:
+    class _CacheObserver(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.weight = nn.Parameter(torch.ones(1))
+            self.observed_cache = None
+
+        def forward(self, ids, *, kv_cache):
+            self.observed_cache = kv_cache.kv_cache
+            return ids
+
+    engine = Engine(_small_model(), tokenizer=None)
+    cache = _cache(engine)
+    observer = _CacheObserver()
+    engine.model = observer
+    engine._compile_active = True
+    ids = torch.tensor([[1]])
+
+    result = engine._model_forward(ids, kv_cache=cache)
+
+    assert result is ids
+    assert observer.observed_cache is cache.kv_cache
+    assert cache.kv_cache.shape == cache.kv_shape
+    assert cache.kv_cache.dtype == observer.weight.dtype
+    assert cache.kv_cache.device == ids.device
+
+
 @pytest.mark.parametrize(
     ("config_overrides", "environment_disabled", "expected_status"),
     [
@@ -398,6 +472,9 @@ def test_blackwell_compiled_multitoken_decode_matches_eager_and_reports_graphs(
                 expected = eager_model(first_decode, kv_cache=eager_cache)
                 actual = engine._execute_decode(first_decode, compiled_cache)
                 torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
+                assert engine.decode_execution_mode == "torch_compile_device_position"
+                assert compiled_cache.compiled_decode_mode is True
+                assert compiled_cache.graph_mode is False
                 _assert_cache_prefix_matches(
                     eager_cache,
                     compiled_cache,
@@ -428,6 +505,7 @@ def test_blackwell_compiled_multitoken_decode_matches_eager_and_reports_graphs(
         assert diagnostics["mode"] == expected_mode
         assert diagnostics["mode_reason"] == expected_mode_reason
         assert diagnostics["dynamo_process_unique_graphs_since_config"] == warmed_graphs
+        assert compiled_cache.graph_position.item() == compiled_cache.pos
     finally:
         torch.compiler.reset()
         torch._dynamo.utils.counters.clear()

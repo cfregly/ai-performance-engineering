@@ -102,6 +102,7 @@ class KVCache:
         self._batch_idx = None
         self._row_position_idx = None
         self.graph_mode = False
+        self.compiled_decode_mode = False
         self.graph_position = None
         self._graph_key_positions = None
         self.graph_attention_mask = None
@@ -120,20 +121,28 @@ class KVCache:
         self.row_pos = None
         self.cache_gen += 1
         self.graph_mode = False
+        self.compiled_decode_mode = False
         self.graph_position = None
         self._graph_key_positions = None
         self.graph_attention_mask = None
 
-    def prepare_graph_decode(self):
-        """Set up fixed storage and device position for dense one-token replay.
+    @property
+    def uses_device_position(self):
+        """Whether dense decode indexes fixed-capacity storage on the device."""
+        return self.graph_mode or self.compiled_decode_mode
+
+    def _prepare_device_position_decode(self, *, graph_mode):
+        """Set up fixed storage and a device position for dense one-token decode.
 
         Python ``pos`` is only a capacity guard/metadata counter outside capture.
         KV indices, rotary indices, and the attention mask use graph_position.
         """
         if self.kv_cache is None or self.row_pos is not None:
-            raise ValueError("Graph decode requires a populated dense KV cache")
+            raise ValueError("Device-position decode requires a populated dense KV cache")
         if self.pos >= self.kv_cache.size(4):
-            raise ValueError("Graph decode KV capacity exhausted; preallocate the decode length")
+            raise ValueError(
+                "Device-position decode KV capacity exhausted; preallocate the decode length"
+            )
         device = self.kv_cache.device
         self.graph_position = torch.tensor([self.pos], dtype=torch.long, device=device)
         self._graph_key_positions = torch.arange(self.kv_cache.size(4), device=device)
@@ -141,10 +150,23 @@ class KVCache:
         # Masked SDPA still reads full-capacity K/V; NaNs in an uninitialized tail
         # can propagate through value products even at zero attention weight.
         self.kv_cache[..., self.pos:, :].zero_()
-        self.graph_mode = True
+        self.graph_mode = graph_mode
+        self.compiled_decode_mode = not graph_mode
+
+    def prepare_graph_decode(self):
+        """Set up device-position cache state for CUDA graph replay."""
+        self._prepare_device_position_decode(graph_mode=True)
+
+    def prepare_compiled_decode(self):
+        """Set up fixed-capacity cache state for one compiled decode graph."""
+        self._prepare_device_position_decode(graph_mode=False)
 
     def advance_graph_position(self):
         """Advance host metadata after one real step (never during capture)."""
+        self.pos += 1
+
+    def advance_compiled_position(self):
+        """Advance host metadata after one compiled device-position step."""
         self.pos += 1
 
     def get_pos(self):
@@ -152,6 +174,16 @@ class KVCache:
 
     def get_row_pos(self):
         return self.row_pos
+
+    def preallocate(self, *, dtype, device):
+        """Allocate stable cache storage before entering a compiled model."""
+        if self.kv_cache is None:
+            self.kv_cache = torch.empty(self.kv_shape, dtype=dtype, device=device)
+            return
+        if self.kv_cache.dtype != dtype or self.kv_cache.device != torch.device(device):
+            raise ValueError(
+                "Preallocated KV cache dtype/device does not match the compiled model"
+            )
 
     def prefill(self, other):
         """
@@ -260,9 +292,11 @@ class KVCache:
         return positions[:batch_size]
 
     def insert_kv(self, layer_idx, k, v, token_mask=None, max_cache_len=None):
-        if self.graph_mode:
+        if self.uses_device_position:
             if k.size(2) != 1 or token_mask is not None or self.row_pos is not None:
-                raise ValueError("Graph KV insertion supports dense single-token decode only")
+                raise ValueError(
+                    "Device-position KV insertion supports dense single-token decode only"
+                )
             keys, values = self.kv_cache[layer_idx, 0], self.kv_cache[layer_idx, 1]
             keys.index_copy_(2, self.graph_position, k)
             values.index_copy_(2, self.graph_position, v)
@@ -444,6 +478,9 @@ class Engine:
     _COMPILE_MODE = "max-autotune"
     _COMPILE_BACKEND = None
     _COMPILE_FULLGRAPH = True
+    # Device-position decode keeps cache extents and mutation inputs stable
+    # without specializing the graph on a Python position. Preserve dynamic
+    # input support for prefill and other model calls.
     _COMPILE_DYNAMIC = True
 
     def __init__(self, model, tokenizer, reuse_ids_buffer=True, enable_batch_decode=False, *, allow_compile=True):
@@ -643,6 +680,14 @@ class Engine:
 
     def _model_forward(self, *args, **kwargs):
         """Run the model while preserving lazy-compile outcome evidence."""
+        kv_cache = kwargs.get("kv_cache")
+        if self._compile_active and kv_cache is not None and kv_cache.kv_cache is None:
+            if not args or not isinstance(args[0], torch.Tensor):
+                raise ValueError(
+                    "Compiled KV-cache execution requires input IDs as the first tensor argument"
+                )
+            model_parameter = next(self.model.parameters())
+            kv_cache.preallocate(dtype=model_parameter.dtype, device=args[0].device)
         try:
             result = self.model.forward(*args, **kwargs)
         except Exception as exc:
@@ -709,6 +754,45 @@ class Engine:
             page_size=getattr(m, "kv_page_size", None),
         )
 
+    def _model_decode_forward(self, ids, kv_cache, attention_mask=None, token_mask=None):
+        """Run eager decode or the fixed-capacity compiled decode graph."""
+        if not self._compile_active:
+            return self._model_forward(
+                ids,
+                kv_cache=kv_cache,
+                attention_mask=attention_mask,
+                token_mask=token_mask,
+            )
+        dense_single_token = (
+            ids.size(1) == 1
+            and attention_mask is None
+            and token_mask is None
+            and kv_cache.row_pos is None
+        )
+        if kv_cache.compiled_decode_mode and not dense_single_token:
+            raise ValueError(
+                "Compiled device-position decode supports dense single-token inputs only"
+            )
+        if not dense_single_token:
+            return self._model_forward(
+                ids,
+                kv_cache=kv_cache,
+                attention_mask=attention_mask,
+                token_mask=token_mask,
+            )
+        if kv_cache.kv_cache is None or kv_cache.get_pos() >= kv_cache.kv_shape[4]:
+            raise ValueError(
+                "Compiled decode KV capacity exhausted or uninitialized. "
+                "Prefill and preallocate the decode length first."
+            )
+        if kv_cache.get_pos() >= self.model.cos.size(1):
+            raise ValueError("Compiled decode exceeds the rotary embedding capacity")
+        if not kv_cache.compiled_decode_mode:
+            kv_cache.prepare_compiled_decode()
+        logits = self._model_forward(ids, kv_cache=kv_cache)
+        kv_cache.advance_compiled_position()
+        return logits
+
     def _decode_forward_step(self, ids, kv_cache, attention_mask=None, token_mask=None):
         """Decode forward path with optional persistent/graph gating."""
         if self.use_persistent_decode_kernel and self._persistent_decode_kernel is not None:
@@ -721,6 +805,7 @@ class Engine:
             )
             self.decode_execution_mode = "custom_kernel_or_explicit_stub"
             return logits
+
         if self.enable_persistent_decode and self._persistent_stream is not None:
             caller = torch.cuda.current_stream(ids.device)
             self._persistent_stream.wait_stream(caller)
@@ -728,11 +813,11 @@ class Engine:
                 if tensor is not None and tensor.is_cuda:
                     tensor.record_stream(self._persistent_stream)
             with torch.cuda.stream(self._persistent_stream):
-                logits = self._model_forward(
+                logits = self._model_decode_forward(
                     ids,
-                    kv_cache=kv_cache,
-                    attention_mask=attention_mask,
-                    token_mask=token_mask,
+                    kv_cache,
+                    attention_mask,
+                    token_mask,
                 )
             caller.wait_stream(self._persistent_stream)
             logits.record_stream(caller)
@@ -743,12 +828,14 @@ class Engine:
             )
             return logits
         else:
-            self.decode_execution_mode = "torch_compile" if self._compile_active else "eager"
-            return self._model_forward(
+            self.decode_execution_mode = (
+                "torch_compile_device_position" if self._compile_active else "eager"
+            )
+            return self._model_decode_forward(
                 ids,
-                kv_cache=kv_cache,
-                attention_mask=attention_mask,
-                token_mask=token_mask,
+                kv_cache,
+                attention_mask,
+                token_mask,
             )
 
     def _reset_decode_graph(self):
