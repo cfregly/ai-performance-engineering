@@ -1,3 +1,4 @@
 # Fixed upstream experiment environment. Keep it separate from the shared stack.
 nvidia-cutlass-dsl[cu13]==4.6.2
+quack-kernels==0.6.4
 flash-attn-4[cu13] @ git+https://github.com/Dao-AILab/flash-attention.git@a93c9a8fb95516a08e0974743bd5723122613377#subdirectory=flash_attn/cute

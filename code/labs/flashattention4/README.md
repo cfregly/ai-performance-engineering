@@ -24,8 +24,12 @@ arms; the GPU test also checks an independent high-precision reference.
 
 Use **two separate CUDA 13 / SM100 environments** with the repository harness
 dependencies available. These experiments need CUTLASS DSL 4.6.2, whereas the
-repository's default stack pins 4.5.2. Install one recipe per environment; installing
+repository's default stack pins 4.5.2. Install one recipe per environment. Installing
 both in one environment replaces the first FA4 revision. From `code/`:
+
+The recipes also pin `quack-kernels` 0.6.4, the newest release that declares
+CUTLASS DSL 4.6.2. Quack 0.6.5 requires CUTLASS DSL 4.7 or newer and cannot be
+mixed with these two frozen upstream revisions.
 
 ```bash
 # In the dedicated decode environment:
