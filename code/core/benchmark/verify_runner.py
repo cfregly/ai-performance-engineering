@@ -944,21 +944,42 @@ class VerifyRunner:
                     if not torch.allclose(exp_tensor, act_tensor, rtol=tol.rtol, atol=tol.atol):
                         return _details(passed=False, tolerance_used=tol)
                     continue
+                if require_discriminating_tolerance:
+                    if not torch.isfinite(exp_tensor).all() or not torch.isfinite(act_tensor).all():
+                        return _details(
+                            passed=False,
+                            tolerance_used=tol,
+                            rejection_reason=f"Output {name!r} contains non-finite values",
+                        )
                 if require_discriminating_tolerance and (tol.rtol or tol.atol):
                     low, high = torch.aminmax(exp_tensor)
                     magnitude = max(abs(float(low)), abs(float(high)))
                     if magnitude == 0:
                         low, high = torch.aminmax(act_tensor)
                         magnitude = max(abs(float(low)), abs(float(high)))
-                    if (
-                        0 < magnitude < math.inf
-                        and tol.atol + tol.rtol * magnitude >= magnitude
-                    ):
+                    if magnitude > 0 and tol.atol + tol.rtol * magnitude >= magnitude:
                         return _details(
                             passed=False,
                             tolerance_used=tol,
                             rejection_reason=f"Tolerance for {name!r} admits an all-zero output",
                         )
+                    if magnitude > 0 and tol.atol + tol.rtol * (magnitude / 2) >= magnitude / 2:
+                        return _details(
+                            passed=False,
+                            tolerance_used=tol,
+                            rejection_reason=f"Tolerance for {name!r} admits a half-scale output",
+                        )
+                    if tol.atol and magnitude > 0:
+                        # An exact zero receives only the absolute allowance
+                        # in the allclose comparison below.
+                        nonzero = exp_tensor != 0
+                        zeroable = nonzero & (exp_tensor.abs() <= tol.atol)
+                        if int(zeroable.sum()) * 2 > int(nonzero.sum()):
+                            return _details(
+                                passed=False,
+                                tolerance_used=tol,
+                                rejection_reason=f"Tolerance for {name!r} admits zero for most nonzero values",
+                            )
                 # Use allclose with tolerances
                 diff = torch.abs(exp_tensor - act_tensor)
                 rel_diff = diff / (torch.abs(exp_tensor) + 1e-12)

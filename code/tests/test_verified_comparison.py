@@ -7,6 +7,7 @@ import torch
 
 from core.benchmark.runtime_comparison import ExecutedRuntimeComparisonError
 from core.benchmark.verification_mixin import VerificationPayloadMixin
+from core.benchmark.verify_runner import VerifyRunner
 from core.benchmark.verified_comparison import (
     VerifiedComparisonError,
     _compare_outputs,
@@ -233,6 +234,41 @@ def test_public_compare_benchmarks_records_stricter_output_tolerance() -> None:
     assert evidence["atol"] == 0.0
     assert evidence["baseline_tolerance"]["atol"] == 1.0
     assert evidence["optimized_tolerance"]["atol"] == 0.0
+
+
+def test_tolerance_rejects_an_accepted_half_scale_output(tmp_path) -> None:
+    reference = torch.linspace(-4, 4, 65)
+    altered = reference * 0.5
+    tolerance = (0.2, 2.0)
+    assert torch.allclose(reference, altered, rtol=tolerance[0], atol=tolerance[1])
+
+    result = VerifyRunner(cache_dir=tmp_path).compare_perf_outputs(
+        reference, altered, tolerance, require_discriminating_tolerance=True,
+    )
+    assert not result.passed
+    assert "half-scale output" in result.rejection_reason
+
+
+def test_tolerance_rejects_zeroing_most_nonzero_values(tmp_path) -> None:
+    reference = torch.tensor([0.5, -0.75, 0.25, -0.25, 8.0, -8.0, 0.0])
+    altered = reference.masked_fill(reference.abs() < 1, 0)
+    tolerance = (0.1, 1.0)
+    assert torch.allclose(reference, altered, rtol=tolerance[0], atol=tolerance[1])
+
+    result = VerifyRunner(cache_dir=tmp_path).compare_perf_outputs(
+        reference, altered, tolerance, require_discriminating_tolerance=True,
+    )
+    assert not result.passed
+    assert "most nonzero values" in result.rejection_reason
+
+
+def test_comparison_rejects_matched_infinite_outputs(tmp_path) -> None:
+    reference = torch.tensor([float("inf"), 2.0])
+    result = VerifyRunner(cache_dir=tmp_path).compare_perf_outputs(
+        reference, reference.clone(), (0.0, 0.0), require_discriminating_tolerance=True,
+    )
+    assert not result.passed
+    assert "non-finite values" in result.rejection_reason
 
 
 @pytest.mark.parametrize("offset", [0.5, 2.0], ids=["match", "mismatch"])
