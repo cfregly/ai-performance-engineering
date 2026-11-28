@@ -26,6 +26,8 @@ The table records historical results from `artifacts/runs/20260303_163946__bench
 
 The earlier `routing_static` and `dynamic_routing` results are retired. Remeasure both with exact route IDs for every request.
 
+The earlier `memory` expectations are retired. Both paths consume the same caller-seeded `uint8` batches. The baseline stages each batch through CPU memory, and the optimized path keeps the corpus on the device. Verification checks the model parameters and the full output of every measured batch. The pair poisons all output destinations before timing to catch missing writes. A current comparison requires a fresh B200 run.
+
 This chapter mixes policy wins with orchestration wins. That is useful, but it means you should read each target as a specific system story rather than as one generic routing number.
 Use the `prefill_decode_disagg*` targets as the chapter-native exemplars; `inference_full` remains a comparison pair for model-side work reduction rather than a disaggregated serving benchmark. Its structured metrics now expose `active_layers`, `identity_layers_skipped`, `story.comparison_pair=1`, and `story.chapter_native_exemplar=0`, while structured story metadata points to the `prefill_decode_disagg*` family as the chapter-native exemplar set.
 

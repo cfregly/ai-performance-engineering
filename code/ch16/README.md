@@ -29,6 +29,8 @@ The table records historical results from `artifacts/runs/20260303_163946__bench
 
 The earlier `runtime_scheduler` timing is retired. Remeasure both schedules with the actual GEMM, CPU-preparation, and transfer inputs verified.
 
+The earlier `regional_compilation` expectations are retired. The regional and `piece_graphs` comparisons verify the weights and the full output from measured execution. Graph paths poison their replay buffers before timing to catch stale outputs. Both comparisons need fresh B200 measurements.
+
 ## Profiler Evidence
 Use deep-dive runs when you want Nsight-backed evidence for backend selection and scheduling behavior:
 

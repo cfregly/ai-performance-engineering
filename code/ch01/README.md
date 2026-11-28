@@ -12,8 +12,8 @@ Chapter 1 sets the measurement contract for the rest of the repo. The useful que
 - benchmark setups that make launch overhead and framework overhead visible
 
 ## Optimized Path
-- FP16 and fused microbatch execution for the training loop
-- separate precision-only and fusion-only variants so the training-loop story is decomposable
+- fused microbatch execution for the matched FP32 training comparison
+- a separate precision-only training target
 - batched or strided CUDA launches to amortize dispatch cost
 - memory-reduction variants where the main win is footprint, not raw speed
 
@@ -23,8 +23,9 @@ The table records historical results from `artifacts/runs/20260303_163946__bench
 | Target | Baseline | Optimized | Measured delta | What changed |
 | --- | ---: | ---: | ---: | --- |
 | `gemm` | `0.364 ms` | `0.012 ms` | `29.51x` | strided batched GEMM removes launch overhead |
-| `performance` | `68.836 ms` | `14.286 ms` | `4.82x` | FP16 + fused microbatches raise goodput |
 | `nvfp4_mlp` | `1.130 ms` | `1.167 ms` | `0.97x` | near-flat latency, but `37.9%` lower memory use |
+
+The earlier `performance` and `performance_fusion` results are retired. The full-training check now covers every microbatch and target, initial and final parameters, and completed optimizer updates. The matched FP32 fusion pair needs a fresh B200 measurement.
 
 This chapter intentionally includes both pure speedup examples and one memory-oriented tradeoff so later chapters do not overfit on "speedup only" thinking.
 
@@ -33,22 +34,21 @@ The Chapter 1 training loop is intentionally split into three related targets:
 
 | Target | Isolated change | Intended lesson |
 | --- | --- | --- |
-| `performance` | FP16 math + fused microbatches | the combined goodput story |
+| `performance` | FP16 math and fused microbatches against FP32 | on hold until a full-training accuracy policy supports the precision change |
 | `performance_fp16` | FP16 math only | what tensor-core-friendly precision buys you without changing batching; uses a more compute-heavy local shape so precision is visible |
-| `performance_fusion` | fused microbatches only | what launch amortization buys you without changing math precision |
+| `performance_fusion` | fused microbatches in FP32 | isolate launch amortization with FP32 on both sides |
 
 ## Profiler Evidence
 Use deep-dive harness runs when you want proof of where the win comes from instead of only a runtime delta:
 
 ```bash
 python -m cli.aisp bench run --targets ch01:gemm --profile deep_dive --single-gpu
-python -m cli.aisp bench run --targets ch01:performance --profile deep_dive --single-gpu
+python -m cli.aisp bench run --targets ch01:performance_fusion --profile deep_dive --single-gpu
 python -m cli.aisp bench run --targets ch01:nvfp4_mlp --profile deep_dive --single-gpu
 ```
 
 The expected profiler story is straightforward:
 - `gemm`: fewer launches and lower dispatch overhead
-- `performance`: fewer launches plus faster tensor-core math
 - `performance_fp16`: faster GEMMs from FP16 tensor-core math with the same microbatch structure, using a benchmark-local compute-heavy shape so the precision delta is not drowned out by Python overhead
 - `performance_fusion`: fewer forward/backward launches at unchanged FP32 math
 - `nvfp4_mlp`: reduced memory footprint rather than a large wall-clock win
@@ -85,7 +85,7 @@ python -m cli.aisp bench run --targets ch01 --profile minimal
 - Expectation baselines live next to each chapter in `expectations_{hardware_key}.json`; refresh with `--update-expectations` after validating new hardware. In portable mode, add `--allow-portable-expectations-update` to write expectation files explicitly.
 
 ## Validation Checklist
-- `python -m ch01.compare` reports the chapter baseline/optimized training loop pair through the shared harness with consistent workloads.
+- Run `python -m cli.aisp bench run --targets ch01:performance_fusion --profile deep_dive --single-gpu` to check the matched FP32 training pair on hardware.
 - Running `make && ./baseline_gemm_sm100` vs `./optimized_gemm_batched_sm100` shows a substantial drop in launch count and total runtime.
 
 ## Notes

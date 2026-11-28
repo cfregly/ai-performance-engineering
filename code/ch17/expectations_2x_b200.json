@@ -1,59 +1,5 @@
 {
   "examples": {
-    "memory": {
-      "example": "memory",
-      "metadata": {
-        "best_memory_savings_pct": -13.664644650514973,
-        "best_memory_savings_ratio": 0.8797810463180552,
-        "best_optimization": "optimized_memory",
-        "best_optimization_file": "optimized_memory.py",
-        "best_optimization_memory_mb": 242.2744140625,
-        "best_optimization_speedup": 5.062496900060814,
-        "best_optimization_technique": "optimized_memory",
-        "best_optimization_time_ms": 0.5002860207225859,
-        "optimization_goal": "speed"
-      },
-      "metrics": {
-        "baseline_memory_mb": 213.1484375,
-        "baseline_p75_ms": 2.518656015396118,
-        "baseline_throughput.bytes_per_s": null,
-        "baseline_throughput.custom_unit_name": null,
-        "baseline_throughput.custom_unit_per_s": null,
-        "baseline_throughput.goodput": null,
-        "baseline_throughput.latency_ms": 2.532696429051851,
-        "baseline_throughput.requests_per_s": 3158.688861497273,
-        "baseline_throughput.samples_per_s": null,
-        "baseline_throughput.schemaVersion": "1.0",
-        "baseline_throughput.tokens_per_s": 3312125331.6333647,
-        "baseline_time_ms": 2.532696429051851,
-        "best_memory_savings_pct": -13.664644650514973,
-        "best_memory_savings_ratio": 0.8797810463180552,
-        "best_optimized_memory_mb": 242.2744140625,
-        "best_optimized_p75_ms": 0.5007039904594421,
-        "best_optimized_speedup": 5.062496900060814,
-        "best_optimized_throughput.bytes_per_s": null,
-        "best_optimized_throughput.custom_unit_name": null,
-        "best_optimized_throughput.custom_unit_per_s": null,
-        "best_optimized_throughput.goodput": null,
-        "best_optimized_throughput.latency_ms": 0.5002860207225859,
-        "best_optimized_throughput.requests_per_s": 15990.852569586566,
-        "best_optimized_throughput.samples_per_s": null,
-        "best_optimized_throughput.schemaVersion": "1.0",
-        "best_optimized_throughput.tokens_per_s": 16767624224.006804,
-        "best_optimized_time_ms": 0.5002860207225859,
-        "best_speedup": 5.062496900060814,
-        "is_regression": false
-      },
-      "provenance": {
-        "git_commit": "c3156855a344c00635b8958b323c049e529bb26a",
-        "hardware_key": "2x_b200",
-        "iterations": 20,
-        "profile_name": "none",
-        "timestamp": "2026-01-02T20:45:14.338964",
-        "warmup_iterations": 5
-      },
-      "type": "python"
-    },
     "moe_router_uniform": {
       "example": "moe_router_uniform",
       "metadata": {

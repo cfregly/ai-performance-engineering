@@ -1162,8 +1162,8 @@ ENTRIES["ch01"] = chapter_entry(
             "Optimized Path",
             dedent(
                 """\
-                - FP16 and fused microbatch execution for the training loop
-                - separate precision-only and fusion-only variants so the training-loop story is decomposable
+                - fused microbatch execution for the matched FP32 training comparison
+                - a separate precision-only training target
                 - batched or strided CUDA launches to amortize dispatch cost
                 - memory-reduction variants where the main win is footprint, not raw speed"""
             ),
@@ -1177,8 +1177,9 @@ ENTRIES["ch01"] = chapter_entry(
                 | Target | Baseline | Optimized | Measured delta | What changed |
                 | --- | ---: | ---: | ---: | --- |
                 | `gemm` | `0.364 ms` | `0.012 ms` | `29.51x` | strided batched GEMM removes launch overhead |
-                | `performance` | `68.836 ms` | `14.286 ms` | `4.82x` | FP16 + fused microbatches raise goodput |
                 | `nvfp4_mlp` | `1.130 ms` | `1.167 ms` | `0.97x` | near-flat latency, but `37.9%` lower memory use |
+
+                The earlier `performance` and `performance_fusion` results are retired. The full-training check now covers every microbatch and target, initial and final parameters, and completed optimizer updates. The matched FP32 fusion pair needs a fresh B200 measurement.
 
                 This chapter intentionally includes both pure speedup examples and one memory-oriented tradeoff so later chapters do not overfit on "speedup only" thinking."""
             ),
@@ -1191,9 +1192,9 @@ ENTRIES["ch01"] = chapter_entry(
 
                 | Target | Isolated change | Intended lesson |
                 | --- | --- | --- |
-                | `performance` | FP16 math + fused microbatches | the combined goodput story |
+                | `performance` | FP16 math and fused microbatches against FP32 | on hold until a full-training accuracy policy supports the precision change |
                 | `performance_fp16` | FP16 math only | what tensor-core-friendly precision buys you without changing batching; uses a more compute-heavy local shape so precision is visible |
-                | `performance_fusion` | fused microbatches only | what launch amortization buys you without changing math precision |"""
+                | `performance_fusion` | fused microbatches in FP32 | isolate launch amortization with FP32 on both sides |"""
             ),
         ),
         MarkdownSection(
@@ -1204,13 +1205,12 @@ ENTRIES["ch01"] = chapter_entry(
 
                 ```bash
                 python -m cli.aisp bench run --targets ch01:gemm --profile deep_dive --single-gpu
-                python -m cli.aisp bench run --targets ch01:performance --profile deep_dive --single-gpu
+                python -m cli.aisp bench run --targets ch01:performance_fusion --profile deep_dive --single-gpu
                 python -m cli.aisp bench run --targets ch01:nvfp4_mlp --profile deep_dive --single-gpu
                 ```
 
                 The expected profiler story is straightforward:
                 - `gemm`: fewer launches and lower dispatch overhead
-                - `performance`: fewer launches plus faster tensor-core math
                 - `performance_fp16`: faster GEMMs from FP16 tensor-core math with the same microbatch structure, using a benchmark-local compute-heavy shape so the precision delta is not drowned out by Python overhead
                 - `performance_fusion`: fewer forward/backward launches at unchanged FP32 math
                 - `nvfp4_mlp`: reduced memory footprint rather than a large wall-clock win"""
@@ -1240,7 +1240,7 @@ ENTRIES["ch01"] = chapter_entry(
         ("`compare.py`, `workload_config.py`, `arch_config.py`, `expectations_{hardware_key}.json`", "Harness entrypoint, workload shapes, architecture overrides, and stored expectation thresholds."),
     ],
     validation=[
-        "`python -m ch01.compare` reports the chapter baseline/optimized training loop pair through the shared harness with consistent workloads.",
+        "Run `python -m cli.aisp bench run --targets ch01:performance_fusion --profile deep_dive --single-gpu` to check the matched FP32 training pair on hardware.",
         "Running `make && ./baseline_gemm_sm100` vs `./optimized_gemm_batched_sm100` shows a substantial drop in launch count and total runtime.",
     ],
     notes=[
@@ -2120,6 +2120,8 @@ ENTRIES["ch09"] = chapter_entry(
 
                 The earlier `cublaslt_gemm` expectations remain retired. The revised FP32, FP16, FP8, FP4, and per-channel FP4 cuBLASLt selectors await current B200 comparison evidence with full measured output verification.
 
+                The earlier `compute_bound` expectations are retired. Both arms now verify the input vector, weights, and biases. The optimized path poisons the replay destination before timing and checks the complete output. A current comparison requires a fresh B200 run.
+
                 The right chapter-level read is not that every CUTLASS or Triton change is dramatic. It is that arithmetic-intensity gains and fusion gains show up very differently depending on whether the workload is math-limited or traffic-limited."""
             ),
         ),
@@ -2643,7 +2645,8 @@ ENTRIES["ch13"] = chapter_entry(
                 | --- | ---: | ---: | ---: | --- |
                 | `kv_cache_naive` | `1664.672 ms / 1194.135 MB` | `1739.080 ms / 370.394 MB` | `68.98% less memory` | token-by-token paged allocation preserves the batch contract while cutting KV-cache footprint |
                 | `memory_profiling` | eager forward and backward | checkpointed forward and backward | awaiting B200 rerun | checkpointing recomputes activations to save memory, with matched predictions, loss, and parameter gradients |
-                | `autograd_standard` | `1.644 ms` | `0.204 ms` | `8.04x` | compiled/optimized autograd path |
+
+                The earlier `autograd_standard` results are retired. The eager and CUDA Graph arms now check the same starting model state for the measured step and retain its full predictions, loss, gradients, and optimizer update. Remeasure the pair on B200 with those checks enabled.
 
                 This chapter is one of the easiest places to fool yourself with framework overhead. That is why the benchmark contract and side-by-side baseline/optimized structure matter here more than almost anywhere else.
 
@@ -3073,7 +3076,9 @@ ENTRIES["ch16"] = chapter_entry(
                 | `flash_sdp` | `0.322 ms` | `0.198 ms` | `1.63x` | Flash SDP path |
                 | `flashinfer_block_sparse` | `0.941 ms` | `0.239 ms` | `3.94x` | block-sparse attention path |
 
-                The earlier `runtime_scheduler` timing is retired. Remeasure both schedules with the actual GEMM, CPU-preparation, and transfer inputs verified."""
+                The earlier `runtime_scheduler` timing is retired. Remeasure both schedules with the actual GEMM, CPU-preparation, and transfer inputs verified.
+
+                The earlier `regional_compilation` expectations are retired. The regional and `piece_graphs` comparisons verify the weights and the full output from measured execution. Graph paths poison their replay buffers before timing to catch stale outputs. Both comparisons need fresh B200 measurements."""
             ),
         ),
         MarkdownSection(
@@ -3293,6 +3298,8 @@ ENTRIES["ch17"] = chapter_entry(
                 | `prefill_decode_disagg_ttft` | `2678.148 ms` | `938.237 ms` | `2.85x` | disaggregated prefill/decode handoff optimized for TTFT |
 
                 The earlier `routing_static` and `dynamic_routing` results are retired. Remeasure both with exact route IDs for every request.
+
+                The earlier `memory` expectations are retired. Both paths consume the same caller-seeded `uint8` batches. The baseline stages each batch through CPU memory, and the optimized path keeps the corpus on the device. Verification checks the model parameters and the full output of every measured batch. The pair poisons all output destinations before timing to catch missing writes. A current comparison requires a fresh B200 run.
 
                 This chapter mixes policy wins with orchestration wins. That is useful, but it means you should read each target as a specific system story rather than as one generic routing number.
                 Use the `prefill_decode_disagg*` targets as the chapter-native exemplars; `inference_full` remains a comparison pair for model-side work reduction rather than a disaggregated serving benchmark. Its structured metrics now expose `active_layers`, `identity_layers_skipped`, `story.comparison_pair=1`, and `story.chapter_native_exemplar=0`, while structured story metadata points to the `prefill_decode_disagg*` family as the chapter-native exemplar set."""
@@ -3650,9 +3657,10 @@ ENTRIES["ch20"] = chapter_entry(
                 | Target | Baseline | Optimized | Measured delta | What changed |
                 | --- | ---: | ---: | ---: | --- |
                 | `integrated_kv_cache` | `986.812 ms` | `139.676 ms` | `7.07x` | block-wise paged KV-cache integration across the end-to-end loop |
-                | `bf16_mlp` | `0.616 ms` | `0.234 ms` | `2.63x` | BF16 precision policy on the same eager MLP graph |
 
-                The `integrated_kv_cache` row is pinned to `artifacts/runs/20260328_162954__bench__profile_minimal_targets_ch20_integrated_kv_cache/`. The `bf16_mlp` row is pinned to `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`.
+                The `integrated_kv_cache` row is pinned to `artifacts/runs/20260328_162954__bench__profile_minimal_targets_ch20_integrated_kv_cache/`.
+
+                The earlier `bf16_mlp` result is retired. Both arms run the same eager graph with common FP32 source weights, biases, and activations. The candidate verifies its preconverted BF16 operands and requires native BF16 on CUDA. Across three full-shape CPU seeds, the largest absolute error stayed below `0.000784`. The provisional absolute tolerance is `0.002` with zero relative tolerance. B200 must confirm the bound and supply a fresh performance comparison.
 
                 This chapter is the best place to check whether wins compose. `pipeline_sequential` now remains available as an informational overlap demo, while canonical chapter claims focus on the pairs that still hold up as end-to-end improvements. The AI-assisted kernel-generation thread is represented here by `ai_kernel_generator.py` plus the verifier helpers, even though the full manuscript chapter covers a broader RL/AlphaTensor narrative than the current harness surface."""
             ),

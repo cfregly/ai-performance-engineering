@@ -22,9 +22,10 @@ The table records historical measurements that predate the current comparison ev
 | Target | Baseline | Optimized | Measured delta | What changed |
 | --- | ---: | ---: | ---: | --- |
 | `integrated_kv_cache` | `986.812 ms` | `139.676 ms` | `7.07x` | block-wise paged KV-cache integration across the end-to-end loop |
-| `bf16_mlp` | `0.616 ms` | `0.234 ms` | `2.63x` | BF16 precision policy on the same eager MLP graph |
 
-The `integrated_kv_cache` row is pinned to `artifacts/runs/20260328_162954__bench__profile_minimal_targets_ch20_integrated_kv_cache/`. The `bf16_mlp` row is pinned to `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`.
+The `integrated_kv_cache` row is pinned to `artifacts/runs/20260328_162954__bench__profile_minimal_targets_ch20_integrated_kv_cache/`.
+
+The earlier `bf16_mlp` result is retired. Both arms run the same eager graph with common FP32 source weights, biases, and activations. The candidate verifies its preconverted BF16 operands and requires native BF16 on CUDA. Across three full-shape CPU seeds, the largest absolute error stayed below `0.000784`. The provisional absolute tolerance is `0.002` with zero relative tolerance. B200 must confirm the bound and supply a fresh performance comparison.
 
 This chapter is the best place to check whether wins compose. `pipeline_sequential` now remains available as an informational overlap demo, while canonical chapter claims focus on the pairs that still hold up as end-to-end improvements. The AI-assisted kernel-generation thread is represented here by `ai_kernel_generator.py` plus the verifier helpers, even though the full manuscript chapter covers a broader RL/AlphaTensor narrative than the current harness surface.
 

@@ -79,9 +79,10 @@ def test_vector_mlp_roofline_counts_gemv_flops_and_parameter_bytes(
         assert result["total_bytes"] == expected_bytes
 
 
-def test_b200_compute_bound_expectation_drops_invalid_roofline_metrics() -> None:
-    payload = json.loads((CODE_ROOT / "ch09" / "expectations_b200.json").read_text(encoding="utf-8"))
-    assert "custom_metrics" not in payload["examples"]["compute_bound"]
+def test_compute_bound_expectations_remain_retired_until_fresh_gpu_measurement() -> None:
+    for path in sorted((CODE_ROOT / "ch09").glob("expectations_*.json")):
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        assert "compute_bound" not in payload["examples"], path.name
 
 
 def test_nvfp4_vec16_scale_layout_is_a_bijection(tmp_path: Path) -> None:

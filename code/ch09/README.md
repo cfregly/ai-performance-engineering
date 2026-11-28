@@ -27,6 +27,8 @@ The table records historical results from `artifacts/runs/20260303_163946__bench
 
 The earlier `cublaslt_gemm` expectations remain retired. The revised FP32, FP16, FP8, FP4, and per-channel FP4 cuBLASLt selectors await current B200 comparison evidence with full measured output verification.
 
+The earlier `compute_bound` expectations are retired. Both arms now verify the input vector, weights, and biases. The optimized path poisons the replay destination before timing and checks the complete output. A current comparison requires a fresh B200 run.
+
 The right chapter-level read is not that every CUTLASS or Triton change is dramatic. It is that arithmetic-intensity gains and fusion gains show up very differently depending on whether the workload is math-limited or traffic-limited.
 
 ## Profiler Evidence

@@ -253,10 +253,12 @@ def test_all_generator_readmes_match_generated_content() -> None:
 
 def test_superseded_results_are_not_published_in_generated_readmes() -> None:
     retired_rows = {
+        "ch01": ("| `performance` | `68.836 ms` | `14.286 ms` | `4.82x` |",),
         "ch05": ("| `storage_cpu` | `111.652 ms` | `53.898 ms` | `2.07x` |",),
         "ch06": ("| `attention_ilp` | `140.603 ms` | `0.529 ms` | `265.82x` |",),
         "ch10": ("| `cluster_group_single_cta` | `2.203 ms` | `0.031 ms` | `71.42x` |",),
         "ch12": ("| `cuda_graphs` | `529.532 ms` | `125.874 ms` | `4.21x` |",),
+        "ch13": ("| `autograd_standard` | `1.644 ms` | `0.204 ms` | `8.04x` |",),
         "ch14": (
             "| `regional_triton` | `1.944 ms` | `0.863 ms` | `2.25x` |",
             "| `model_compile_reduced_precision` | `29.873 ms` | `7.978 ms` | `3.74x` |",
@@ -265,6 +267,7 @@ def test_superseded_results_are_not_published_in_generated_readmes() -> None:
         "ch17": ("| `routing_static` | `5.680 ms` | `0.804 ms` | `7.07x` |",),
         "ch16": ("| `runtime_scheduler` | `112.762 ms` | `63.425 ms` | `1.78x` |",),
         "ch18": ("| `tensor_cores` | `3.805 ms` | `0.243 ms` | `15.65x` |",),
+        "ch20": ("| `bf16_mlp` | `0.616 ms` | `0.234 ms` | `2.63x` |",),
         "labs/moe_cuda": (
             "| `kv_transfer` | `1.224 ms` | `1.085 ms` | `1.13x` |",
             "| `kv_transfer_graphs` | `1.224 ms` | `0.315 ms` | `3.88x` |",
@@ -278,31 +281,38 @@ def test_superseded_results_are_not_published_in_generated_readmes() -> None:
         assert "retired" in markdown
 
     status_notes = {
+        "ch01": "on hold until a full-training accuracy policy supports the precision change",
         "ch02": "The earlier `memory_transfer_multigpu_cuda` expectation is retired",
         "ch03": "the earlier `rack_prep` expectation is retired",
         "ch04": "the earlier multi-GPU `nvlink_multigpu` and `bandwidth_benchmark_suite_multigpu` expectations are retired",
         "ch09": "The earlier `cublaslt_gemm` expectations remain retired",
         "ch11": "the earlier native `warp_specialized_multistream` and `warp_specialized_two_pipelines_driver` expectations are retired",
+        "ch16": "The earlier `regional_compilation` expectations are retired",
+        "ch17": "The earlier `memory` expectations are retired",
         "ch18": "the earlier `vllm_decode_graphs` expectations are retired",
         "ch19": "The earlier `kv_prefetch_overlap_cuda` expectations are retired",
+        "ch20": "The provisional absolute tolerance is `0.002` with zero relative tolerance",
         "labs/moe_optimization_journey": "The earlier `moe` and shared-level variant results are retired",
         "labs/parameterized_cuda_graphs": "requires every configured slot to execute during timing",
     }
     for slug, status_note in status_notes.items():
         assert status_note in _format_markdown(ENTRIES[slug])
 
+    assert "The earlier `compute_bound` expectations are retired" in _format_markdown(ENTRIES["ch09"])
     moe_journey = _format_markdown(ENTRIES["labs/moe_optimization_journey"])
     assert "| `moe_pad_quant` | `4.681 ms` | `1.790 ms` | `2.62x` |" in moe_journey
 
 
 def test_changed_workload_expectations_are_retired_across_hardware_profiles() -> None:
     retired_keys = {
+        "ch01": {"performance", "performance_fusion"},
         "ch02": {"memory_transfer_multigpu_cuda"},
         "ch03": {"rack_prep"},
         "ch04": {"bandwidth_benchmark_suite_multigpu", "nvlink_multigpu"},
         "ch09": {
             "cublaslt_gemm_cuda", "cublaslt_gemm_fp4_cuda",
             "cublaslt_gemm_fp8_cuda", "cublaslt_gemm_fp16_cuda", "cublas_gemm_fp4_perchannel_cuda",
+            "compute_bound",
         },
         "ch11": {
             "warp_specialized_multistream_cuda",
@@ -314,18 +324,19 @@ def test_changed_workload_expectations_are_retired_across_hardware_profiles() ->
         },
         "ch13": {
             "training_speed", "quantization", "fp4_perchannel", "fp8_perchannel",
-            "torchao_quantization", "precisionmixed", "memory_profiling",
+            "torchao_quantization", "precisionmixed", "memory_profiling", "autograd_standard",
         },
         "ch14": {"sliding_window", "model_compile_reduced_precision"},
         "ch15": {"single_gpu_kv_handoff"},
-        "ch16": {"runtime_scheduler"},
-        "ch17": {"routing_static", "dynamic_routing"},
+        "ch16": {"runtime_scheduler", "regional_compilation"},
+        "ch17": {"routing_static", "dynamic_routing", "memory"},
         "ch18": {"tensor_cores", "vllm_decode_graphs"},
         "ch19": {
             "kv_prefetch_overlap_cuda", "mxfp8_moe", "fp4_weight_quantization", "fp4_hardware_kernel_cuda",
             "dynamic_quantized_cache", "dynamic_quantized_cache_coalesced", "memory_double_buffering",
             "vectorization_memory",
         },
+        "ch20": {"bf16_mlp"},
         "labs/block_scaling": {"block_scaling"},
         "labs/flashattention4": {"best_available_attention", "best_available_attention_dense", "flashattention4", "flashattention4_alibi"},
         "labs/kv_optimization": {"kv_standard"},
