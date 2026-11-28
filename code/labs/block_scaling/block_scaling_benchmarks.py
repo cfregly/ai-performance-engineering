@@ -241,7 +241,7 @@ class OptimizedBlockScalingBenchmarkBase(BlockScalingBenchmarkBase):
     def prepare_timed_iteration(self) -> None:
         super().prepare_timed_iteration()
         problem = self._require_problem()
-        output_backing = problem.tensor_backings[-1]
+        output_backing = problem.output_backing
         if not isinstance(output_backing, torch.Tensor) or not output_backing.is_floating_point():
             raise RuntimeError("The hardware output must have a floating-point tensor backing")
         output_backing.fill_(float("nan"))

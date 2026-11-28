@@ -104,7 +104,8 @@ class BlockScalingProblem:
     sfb_tensor: Any
     c_tensor: Any
     current_stream: Any
-    tensor_backings: tuple[Any, ...]
+    input_backings: tuple[Any, ...]
+    output_backing: torch.Tensor
     compiled_gemm: Optional[Any] = None
     c_ref_device: Optional[torch.Tensor] = None
     prescaled_a: Optional[torch.Tensor] = None
@@ -713,6 +714,7 @@ def build_problem(
         sfb_tensor=sfb_tensor,
         c_tensor=c_tensor,
         current_stream=current_stream,
-        tensor_backings=(a_backing, b_backing, sfa_backing, sfb_backing, c_backing),
+        input_backings=(a_backing, b_backing, sfa_backing, sfb_backing),
+        output_backing=c_backing,
         compiled_gemm=compiled_gemm,
     )

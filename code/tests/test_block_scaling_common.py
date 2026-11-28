@@ -97,7 +97,7 @@ def test_block_scaling_retains_the_complete_measured_software_result() -> None:
         sfa_ref=scale_a, sfb_ref=scale_b, baseline_a=a, baseline_b=b,
         baseline_sfa=scale_a, baseline_sfb=scale_b, a_tensor=None, b_tensor=None,
         sfa_tensor=None, sfb_tensor=None, c_tensor=None, current_stream=None,
-        tensor_backings=(),
+        input_backings=(), output_backing=c,
     )
     benchmark.prepare_timed_iteration()
     benchmark.benchmark_fn()
