@@ -11,6 +11,20 @@ from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig, WorkloadMetadata
 
 
+def capture_memory_profile_state(
+    model: nn.Module,
+) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+    """Capture the model inputs and gradients of the measured backward pass."""
+    parameters = {}
+    gradients = {}
+    for name, parameter in model.named_parameters():
+        if parameter.grad is None:
+            raise RuntimeError(f"Measured backward pass did not produce a gradient for {name}")
+        parameters[f"parameter.{name}"] = parameter.detach()
+        gradients[f"gradient.{name}"] = parameter.grad.detach()
+    return parameters, gradients
+
+
 class SimpleModel(nn.Module):
     """Simple model for memory profiling."""
     
@@ -48,6 +62,8 @@ class BaselineMemoryProfilingBenchmark(VerificationPayloadMixin, BaseBenchmark):
             tokens_per_iteration=float(tokens),
         )
         self.output = None
+        self._loss: Optional[torch.Tensor] = None
+        self._measured_outputs: Optional[dict[str, torch.Tensor]] = None
         self._verify_output_buffer: Optional[torch.Tensor] = None
         self.register_workload_metadata(
             requests_per_iteration=1.0,
@@ -75,16 +91,21 @@ class BaselineMemoryProfilingBenchmark(VerificationPayloadMixin, BaseBenchmark):
             outputs = self.model(self.inputs)
             loss = self.criterion(outputs, self.targets)
             loss.backward()
+            self._loss = loss.detach()
             self.output = outputs.detach_()
         if self.inputs is None or self.targets is None or self.output is None:
             raise RuntimeError("benchmark_fn() must produce output for verification")
 
     def capture_verification_payload(self) -> None:
-        if self.output is None or self._verify_output_buffer is None:
+        if (
+            self.output is None or self._verify_output_buffer is None
+            or self._loss is None or self.model is None
+        ):
             raise RuntimeError("benchmark_fn() must run before capture_verification_payload()")
         self._verify_output_buffer.copy_(self.output)
+        parameters, gradients = capture_memory_profile_state(self.model)
         self._set_verification_payload(
-            inputs={"input": self.inputs, "targets": self.targets},
+            inputs={"input": self.inputs, "targets": self.targets, **parameters},
             output=self._verify_output_buffer,
             batch_size=self.inputs.shape[0],
             precision_flags={
@@ -93,8 +114,18 @@ class BaselineMemoryProfilingBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 "fp8": False,
                 "tf32": torch.backends.cuda.matmul.allow_tf32 if torch.cuda.is_available() else False,
             },
-            output_tolerance=(0.5, 5.0),
+            output_tolerance=(0.0, 0.0),
         )
+        self._measured_outputs = {
+            "predictions": self._verify_output_buffer,
+            "loss": self._loss,
+            **gradients,
+        }
+
+    def get_verify_output(self) -> dict[str, torch.Tensor]:
+        if self._measured_outputs is None:
+            raise RuntimeError("Capture the measured backward pass before verification")
+        return self._measured_outputs
 
     def finalize_iteration_metrics(self) -> Optional[dict]:
         """Poll allocator peak after harness timing has already finalized."""
@@ -109,6 +140,8 @@ class BaselineMemoryProfilingBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.targets = None
         self.criterion = None
         self.output = None
+        self._loss = None
+        self._measured_outputs = None
         self._verify_output_buffer = None
         super().teardown()
     
