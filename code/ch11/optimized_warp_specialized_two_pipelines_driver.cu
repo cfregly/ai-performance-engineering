@@ -52,6 +52,7 @@ int main() {
     CUDA_CHECK(cudaDeviceSynchronize());
     CUDA_CHECK(cudaMemset(device_c, 0xff, bytes));
     CUDA_CHECK(cudaDeviceSynchronize());
+    host.poison_output();
 
     const auto start = std::chrono::steady_clock::now();
     for (int slot = 0; slot < num_streams; ++slot) {

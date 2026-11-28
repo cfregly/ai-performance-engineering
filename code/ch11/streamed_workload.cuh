@@ -1,6 +1,12 @@
 #pragma once
 
 #include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <limits>
 #include <string>
 
 #include "../core/common/headers/cuda_capture.cuh"
@@ -32,7 +38,23 @@ public:
         CUDA_CHECK(cudaFreeHost(c));
     }
 
+    // Capture reads this pinned host buffer. Poison it after warmup so an old
+    // device-to-host result cannot satisfy measured-output verification.
+    void poison_output() {
+        std::fill_n(c, elements_, std::numeric_limits<float>::quiet_NaN());
+    }
+
     void capture(const std::string& shape) const {
+        // Reject missing or partial measured delivery before publishing files.
+        for (size_t index = 0; index < elements_; ++index) {
+            if (!std::isfinite(c[index])) {
+                std::fprintf(
+                    stderr,
+                    "Measured output delivery incomplete at element %zu\n",
+                    index);
+                std::exit(EXIT_FAILURE);
+            }
+        }
         aisp_capture::write_host_tensor("input", "A", "float32", shape.c_str(), a, bytes_);
         aisp_capture::write_host_tensor("input", "B", "float32", shape.c_str(), b, bytes_);
         aisp_capture::write_host_tensor("output", "C", "float32", shape.c_str(), c, bytes_);

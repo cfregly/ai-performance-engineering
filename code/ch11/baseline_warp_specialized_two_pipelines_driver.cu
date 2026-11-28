@@ -42,6 +42,7 @@ int main() {
         CUDA_CHECK(cudaMemsetAsync(device_c[slot], 0xff, tile_bytes, streams[slot]));
     }
     CUDA_CHECK(cudaDeviceSynchronize());
+    host.poison_output();
 
     const auto start = std::chrono::steady_clock::now();
     for (int tile = 0; tile < batches; ++tile) {

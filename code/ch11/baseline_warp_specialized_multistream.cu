@@ -94,6 +94,7 @@ void run_baseline() {
     process_batches(warmup_batches);
     CUDA_CHECK(cudaMemset(device_c, 0xff, bytes));
     CUDA_CHECK(cudaDeviceSynchronize());
+    host.poison_output();
     const auto start = std::chrono::steady_clock::now();
     process_batches(batches);
     const auto stop = std::chrono::steady_clock::now();
