@@ -128,18 +128,5 @@ class NVSHMEMTrainingPatternsMultiGPU(
             timing_iterations_per_sample=100,
         )
 
-    def get_custom_metrics(self) -> Optional[dict]:
-        """Return domain-specific metrics using standardized helper."""
-        from core.benchmark.metrics import compute_memory_transfer_metrics
-
-        return compute_memory_transfer_metrics(
-            bytes_transferred=self._bytes_transferred
-            if hasattr(self, "_bytes_transferred")
-            else float(getattr(self, "N", 1024) * 4),
-            elapsed_ms=getattr(self, "_last_elapsed_ms", None),
-            transfer_type="hbm",
-        )
-
-
 def get_benchmark() -> BaseBenchmark:
     return NVSHMEMTrainingPatternsMultiGPU()

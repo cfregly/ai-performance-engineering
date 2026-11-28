@@ -31,7 +31,11 @@ class SymmetricMemoryMultiGPU(
 
     def __init__(self) -> None:
         super().__init__()
-        self.register_workload_metadata(requests_per_iteration=1.0)
+        # One logical ring tensor per timed child iteration.
+        self.register_workload_metadata(
+            requests_per_iteration=1.0,
+            bytes_per_iteration=2_097_152.0,
+        )
         self._benchmark_ready = False
 
     def setup(self) -> None:
@@ -121,13 +125,9 @@ class SymmetricMemoryMultiGPU(
         from core.benchmark.metrics import compute_memory_transfer_metrics
 
         return compute_memory_transfer_metrics(
-            bytes_transferred=(
-                self._bytes_transferred
-                if hasattr(self, "_bytes_transferred")
-                else float(getattr(self, "N", 1024) * 4)
-            ),
+            bytes_transferred=2_097_152.0,
             elapsed_ms=getattr(self, "_last_elapsed_ms", None),
-            transfer_type="hbm",
+            transfer_type="nvlink",
         )
 
 

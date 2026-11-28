@@ -689,7 +689,8 @@ def test_ch04_comm_and_optimizer_payloads_cache_parameter_counts() -> None:
 
         assert "self._payload_parameter_count = 0" in source
         assert "model_param_count = sum(p.numel() for p in base_model.parameters())" in setup_section
-        assert "self._payload_parameter_count = model_param_count * 2" in setup_section
+        assert "self._payload_parameter_count = model_param_count" in setup_section
+        assert "self._payload_parameter_count = model_param_count * 2" not in setup_section
         assert "parameter_count=self._payload_parameter_count" in capture_section
         assert "total_params =" not in capture_section
         assert "sum(p.numel()" not in capture_section
@@ -4595,11 +4596,11 @@ def test_ch04_distributed_benchmarks_cache_nvtx_and_parameter_counts() -> None:
     for relative, label, parameter_expr in (
         ("ch04/ddp_no_overlap.py", "no_overlap", "self._model_parameters"),
         ("ch04/ddp_overlap.py", "overlap_ddp", "self.model.parameters()"),
-        ("ch04/baseline_disaggregated.py", "baseline_disaggregated", "self.model.parameters()) * 2"),
+        ("ch04/baseline_disaggregated.py", "baseline_disaggregated", "self.model.parameters())"),
         (
             "ch04/baseline_disaggregated_multigpu.py",
             "baseline_disaggregated_multigpu",
-            "self.model.parameters()) * 2",
+            "self.model.parameters())",
         ),
     ):
         source = (REPO_ROOT / relative).read_text(encoding="utf-8")

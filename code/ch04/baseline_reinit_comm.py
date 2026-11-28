@@ -131,15 +131,6 @@ class BaselineReinitCommBenchmark(VerificationPayloadMixin, BaseBenchmark):
             enable_profiling=False,
         )
 
-    def get_custom_metrics(self) -> Optional[dict]:
-        """Return domain-specific metrics using standardized helper."""
-        from core.benchmark.metrics import compute_memory_transfer_metrics
-        return compute_memory_transfer_metrics(
-            bytes_transferred=self._bytes_transferred if hasattr(self, '_bytes_transferred') else float(getattr(self, 'N', 1024) * 4),
-            elapsed_ms=getattr(self, '_last_elapsed_ms', None),
-            transfer_type="hbm",
-        )
-
     def validate_result(self) -> Optional[str]:
         """Validate benchmark result."""
         if self.tensor is None:

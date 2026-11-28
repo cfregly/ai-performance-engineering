@@ -29,7 +29,11 @@ class OptimizedGb200LocalityBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.output: Optional[torch.Tensor] = None
         self._materialization_buffer: Optional[torch.Tensor] = None
         tokens = float(self.numel)
-        self._workload = WorkloadMetadata(tokens_per_iteration=tokens, requests_per_iteration=1.0)
+        self._workload = WorkloadMetadata(
+            tokens_per_iteration=tokens,
+            requests_per_iteration=1.0,
+            bytes_per_iteration=float(self.numel * 4),
+        )
 
     def setup(self) -> None:
         # Keep data resident on GPU to maximize locality.
@@ -79,15 +83,6 @@ class OptimizedGb200LocalityBenchmark(VerificationPayloadMixin, BaseBenchmark):
 
     def get_workload_metadata(self) -> Optional[WorkloadMetadata]:
         return self._workload
-
-    def get_custom_metrics(self) -> Optional[dict]:
-        """Return domain-specific metrics using standardized helper."""
-        from core.benchmark.metrics import compute_memory_transfer_metrics
-        return compute_memory_transfer_metrics(
-            bytes_transferred=self._bytes_transferred if hasattr(self, '_bytes_transferred') else float(getattr(self, 'N', 1024) * 4),
-            elapsed_ms=getattr(self, '_last_elapsed_ms', None),
-            transfer_type="hbm",
-        )
 
     def validate_result(self) -> Optional[str]:
         return None

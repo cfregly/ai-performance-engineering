@@ -73,7 +73,7 @@ class BaselineDisaggregatedBenchmark(VerificationPayloadMixin, BaseBenchmark):
         
         if self.is_distributed:
             self.model = nn.parallel.DistributedDataParallel(self.model)
-        self._payload_parameter_count = sum(p.numel() for p in self.model.parameters()) * 2
+        self._payload_parameter_count = sum(p.numel() for p in self.model.parameters())
         config = getattr(self, "_config", None) or self.get_config()
         self._enable_nvtx = get_nvtx_enabled(config) if config else False
         
@@ -143,15 +143,6 @@ class BaselineDisaggregatedBenchmark(VerificationPayloadMixin, BaseBenchmark):
     def get_workload_metadata(self) -> Optional[WorkloadMetadata]:
         return self._workload
     
-    def get_custom_metrics(self) -> Optional[dict]:
-        """Return domain-specific metrics using standardized helper."""
-        from core.benchmark.metrics import compute_memory_transfer_metrics
-        return compute_memory_transfer_metrics(
-            bytes_transferred=self._bytes_transferred if hasattr(self, '_bytes_transferred') else float(getattr(self, 'N', 1024) * 4),
-            elapsed_ms=getattr(self, '_last_elapsed_ms', None),
-            transfer_type="hbm",
-        )
-
     def validate_result(self) -> Optional[str]:
         """Validate benchmark result."""
         if self.model is None:

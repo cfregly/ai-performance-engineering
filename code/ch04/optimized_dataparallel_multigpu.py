@@ -254,14 +254,6 @@ class OptimizedDataParallelMultiGPUBenchmark(VerificationPayloadMixin, BaseBench
     def get_workload_metadata(self) -> Optional[WorkloadMetadata]:
         return self._workload
 
-    def get_custom_metrics(self) -> Optional[dict]:
-        from core.benchmark.metrics import compute_memory_transfer_metrics
-        return compute_memory_transfer_metrics(
-            bytes_transferred=self._bytes_transferred if hasattr(self, "_bytes_transferred") else float(getattr(self, "N", 1024) * 4),
-            elapsed_ms=getattr(self, "_last_elapsed_ms", None),
-            transfer_type="hbm",
-        )
-
     def get_custom_streams(self) -> List[torch.cuda.Stream]:
         return self.streams
 

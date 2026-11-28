@@ -62,9 +62,11 @@ class NVLSCollectivesBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.tensor: Optional[torch.Tensor] = None
         self._verify_output_buffer: Optional[torch.Tensor] = None
         self._initialized = False
+        # Physical NVLS traffic depends on the collective algorithm and rank count.
+        self._logical_transfer_bytes = float(32 * 32 * 4)
         self._workload = WorkloadMetadata(
             requests_per_iteration=1.0,
-            bytes_per_iteration=float(32 * 32 * 4),
+            bytes_per_iteration=self._logical_transfer_bytes,
         )
         self._enable_nvtx = False
         self._empty_iteration_result = {}
@@ -134,9 +136,9 @@ class NVLSCollectivesBenchmark(VerificationPayloadMixin, BaseBenchmark):
         """Return domain-specific metrics using standardized helper."""
         from core.benchmark.metrics import compute_memory_transfer_metrics
         return compute_memory_transfer_metrics(
-            bytes_transferred=self._bytes_transferred if hasattr(self, '_bytes_transferred') else float(getattr(self, 'N', 1024) * 4),
+            bytes_transferred=self._logical_transfer_bytes,
             elapsed_ms=getattr(self, '_last_elapsed_ms', None),
-            transfer_type="hbm",
+            transfer_type="nvlink",
         )
     def get_verify_output(self) -> torch.Tensor:
         """Return output tensor for verification comparison."""

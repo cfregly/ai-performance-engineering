@@ -39,10 +39,12 @@ class OptimizedPcieStagingBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.host_buffer = None
         self.output: Optional[torch.Tensor] = None
         self.N = 20_000_000
+        # Count the GPU-to-host and host-to-GPU payloads once each.
+        self._logical_transfer_bytes = float(self.N * 4 * 2)
         self.register_workload_metadata(
             requests_per_iteration=1.0,
             tokens_per_iteration=float(self.N),
-            bytes_per_iteration=float(self.N * 4),
+            bytes_per_iteration=self._logical_transfer_bytes,
         )
     
     def setup(self) -> None:
@@ -100,7 +102,7 @@ class OptimizedPcieStagingBenchmark(VerificationPayloadMixin, BaseBenchmark):
         """Return domain-specific metrics using standardized helper."""
         from core.benchmark.metrics import compute_memory_transfer_metrics
         metrics = compute_memory_transfer_metrics(
-            bytes_transferred=self._bytes_transferred if hasattr(self, '_bytes_transferred') else float(getattr(self, 'N', 1024) * 4),
+            bytes_transferred=self._logical_transfer_bytes,
             elapsed_ms=getattr(self, '_last_elapsed_ms', None),
             transfer_type="pcie",
         )

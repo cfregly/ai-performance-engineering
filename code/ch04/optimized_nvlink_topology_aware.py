@@ -29,11 +29,14 @@ class OptimizedNvlinkTopologyAwareBenchmark(VerificationPayloadMixin, BaseBenchm
         self.numel = 16 * 1024 * 1024
         self.chunk_elems = self.numel // 8
         self.dtype = torch.float16  # Match baseline dtype
+        # Count the GPU-to-host and host-to-GPU payloads once each.
+        self._logical_transfer_bytes = float(self.numel * 2 * 2)
         self.src_id = 0
         self.dst_id = 0
         self._workload = WorkloadMetadata(
             requests_per_iteration=1.0,
             tokens_per_iteration=float(self.numel),
+            bytes_per_iteration=self._logical_transfer_bytes,
         )
 
     def setup(self) -> None:
@@ -100,9 +103,9 @@ class OptimizedNvlinkTopologyAwareBenchmark(VerificationPayloadMixin, BaseBenchm
         """Return domain-specific metrics using standardized helper."""
         from core.benchmark.metrics import compute_memory_transfer_metrics
         return compute_memory_transfer_metrics(
-            bytes_transferred=self._bytes_transferred if hasattr(self, '_bytes_transferred') else float(getattr(self, 'N', 1024) * 4),
+            bytes_transferred=self._logical_transfer_bytes,
             elapsed_ms=getattr(self, '_last_elapsed_ms', None),
-            transfer_type="hbm",
+            transfer_type="pcie",
         )
 
     def validate_result(self) -> Optional[str]:
