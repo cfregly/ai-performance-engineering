@@ -32,7 +32,6 @@ import torch.nn.functional as F
 from ch14.baseline_flex_attention_sparse import (
     SPARSE_ATTENTION_OUTPUT_TOLERANCE,
     sliding_window_causal_allowed,
-    verification_row_slice,
 )
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.benchmark_harness import (
@@ -335,8 +334,6 @@ class FlexAttentionSparseBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.parameter_count: int = 0
         self._verification_payload = None
         self.output = None
-        self._verify_output_buffer: Optional[torch.Tensor] = None
-        self._verify_rows: Optional[slice] = None
         self._enable_nvtx = False
         
         tokens = self.batch_size * self.seq_len
@@ -371,15 +368,6 @@ class FlexAttentionSparseBenchmark(VerificationPayloadMixin, BaseBenchmark):
             device=self.device,
             dtype=dtype,
         )
-        self._verify_output_buffer = torch.empty(
-            self.batch_size,
-            min(128, self.seq_len),
-            min(256, self.hidden_dim),
-            device=self.device,
-            dtype=torch.float32,
-        )
-        self._verify_rows = verification_row_slice(self.seq_len, self._verify_output_buffer.shape[1])
-
         self.attn._get_block_mask(self.batch_size, self.seq_len, self.device)
         
         # Warmup
@@ -398,22 +386,19 @@ class FlexAttentionSparseBenchmark(VerificationPayloadMixin, BaseBenchmark):
 
     def capture_verification_payload(self) -> None:
         if (
-            self.x is None
+            self.attn is None
+            or self.x is None
             or self.output is None
-            or self._verify_output_buffer is None
-            or self._verify_rows is None
         ):
             raise RuntimeError("capture_verification_payload() requires completed run")
-        output_slice = self.output[
-            : self._verify_output_buffer.shape[0],
-            self._verify_rows,
-            : self._verify_output_buffer.shape[2],
-        ]
-        self._verify_output_buffer.copy_(output_slice)
         dtype = self._payload_dtype
         self._set_verification_payload(
-            inputs={"input": self.x},
-            output=self._verify_output_buffer,
+            inputs={
+                "input": self.x,
+                "qkv_weight": self.attn.qkv_proj.weight,
+                "out_proj_weight": self.attn.out_proj.weight,
+            },
+            output=self.output,
             batch_size=self.batch_size,
             parameter_count=self.parameter_count,
             precision_flags={
@@ -431,8 +416,6 @@ class FlexAttentionSparseBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.model = None
         self.x = None
         self.output = None
-        self._verify_output_buffer = None
-        self._verify_rows = None
         torch.cuda.empty_cache()
 
     def get_config(self) -> BenchmarkConfig:

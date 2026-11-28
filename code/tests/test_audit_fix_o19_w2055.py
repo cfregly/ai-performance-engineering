@@ -26,7 +26,6 @@ from ch14.baseline_flex_attention_sparse import (
     BaselineFlexAttentionSparseBenchmark,
     DenseMaskedSlidingWindowAttention,
     dense_sliding_window_causal_mask,
-    verification_row_slice,
 )
 from ch14.optimized_flex_attention_sparse import (
     FlexAttentionSparseBenchmark,
@@ -66,14 +65,6 @@ def _captured_baseline(seed: int) -> BaselineFlexAttentionSparseBenchmark:
     bench.parameter_count = sum(p.numel() for p in bench.model.parameters())
     bench.allowed_mask = dense_sliding_window_causal_mask(bench.seq_len, bench.window_size, bench.device)
     bench.x = torch.randn(bench.batch_size, bench.seq_len, bench.embed_dim, device=bench.device, dtype=bench.dtype)
-    bench._verify_output_buffer = torch.empty(
-        bench.batch_size,
-        min(128, bench.seq_len),
-        min(256, bench.embed_dim),
-        device=bench.device,
-        dtype=torch.float32,
-    )
-    bench._verify_rows = verification_row_slice(bench.seq_len, bench._verify_output_buffer.shape[1])
     bench.benchmark_fn()
     bench.capture_verification_payload()
     return bench
@@ -96,14 +87,6 @@ def _captured_optimized(seed: int) -> FlexAttentionSparseBenchmark:
     bench.model = bench.attn
     bench.parameter_count = sum(p.numel() for p in bench.attn.parameters())
     bench.x = torch.randn(bench.batch_size, bench.seq_len, embed_dim, device=bench.device, dtype=DTYPE)
-    bench._verify_output_buffer = torch.empty(
-        bench.batch_size,
-        min(128, bench.seq_len),
-        min(256, bench.hidden_dim),
-        device=bench.device,
-        dtype=torch.float32,
-    )
-    bench._verify_rows = verification_row_slice(bench.seq_len, bench._verify_output_buffer.shape[1])
     bench.benchmark_fn()
     bench.capture_verification_payload()
     return bench
@@ -168,16 +151,9 @@ def test_demo_mask_factories_build_block_masks() -> None:
     assert torch.equal(sparse_allowed, (q_block == kv_block) | (kv_block % 2 == 0))
 
 
-def test_verification_rows_reach_steady_state_queries() -> None:
+def test_payload_shape_covers_every_query_and_hidden_element() -> None:
     baseline = BaselineFlexAttentionSparseBenchmark()
-    rows = torch.arange(baseline.seq_len)[verification_row_slice(baseline.seq_len, 128)]
-
-    assert rows.numel() == 128
-    assert int(rows[-1]) == baseline.seq_len - 1
-    assert int((rows >= baseline.window_size).sum()) > 100
-    assert torch.arange(10)[verification_row_slice(10, 10)].tolist() == list(range(10))
-    with pytest.raises(ValueError):
-        verification_row_slice(64, 128)
+    assert (baseline.batch_size, baseline.seq_len, baseline.embed_dim) == (1, 4096, 1024)
 
 
 @pytest.mark.parametrize("seed", [0, 42])
@@ -187,14 +163,48 @@ def test_payloads_match_for_the_shared_window(runner: VerifyRunner, seed: int) -
 
     assert torch.equal(baseline.model.qkv_proj.weight, optimized.attn.qkv_proj.weight)
     assert torch.equal(baseline.model.out_proj.weight, optimized.attn.out_proj.weight)
-    assert torch.equal(baseline.get_verify_inputs()["input"], optimized.get_verify_inputs()["input"])
+    baseline_inputs = baseline.get_verify_inputs()
+    optimized_inputs = optimized.get_verify_inputs()
+    assert tuple(baseline_inputs) == ("input", "qkv_weight", "out_proj_weight")
+    assert tuple(optimized_inputs) == tuple(baseline_inputs)
+    for name in baseline_inputs:
+        assert torch.equal(baseline_inputs[name], optimized_inputs[name]), name
     assert baseline.get_output_tolerance() == SPARSE_ATTENTION_OUTPUT_TOLERANCE
     assert optimized.get_output_tolerance() == SPARSE_ATTENTION_OUTPUT_TOLERANCE
     expected = baseline.get_verify_output()
     actual = optimized.get_verify_output()
-    torch.testing.assert_close(actual, optimized.output[:, verification_row_slice(optimized.seq_len, 128), :256].float())
+    assert expected.shape == (baseline.batch_size, baseline.seq_len, baseline.embed_dim)
+    assert actual.shape == expected.shape
+    torch.testing.assert_close(actual, optimized.output)
     comparison = runner.compare_perf_outputs(expected, actual, SPARSE_ATTENTION_OUTPUT_TOLERANCE)
     assert comparison.passed, comparison
+
+
+def test_payload_rejects_disagreement_in_an_unselected_tail_row(runner: VerifyRunner) -> None:
+    baseline = _captured_baseline(0)
+    optimized = _captured_optimized(0)
+    expected = baseline.get_verify_output()
+
+    tail_row = CPU_SEQ_LEN - 2
+    old_stride = CPU_SEQ_LEN // 128
+    old_rows = slice(old_stride - 1, old_stride * 128, old_stride)
+    assert tail_row not in range(old_rows.start, old_rows.stop, old_rows.step)
+
+    optimized.output = optimized.output.clone()
+    optimized.output[:, tail_row, :].add_(1.0)
+    optimized.capture_verification_payload()
+    actual = optimized.get_verify_output()
+
+    assert runner.compare_perf_outputs(
+        expected[:, old_rows, :256],
+        actual[:, old_rows, :256],
+        SPARSE_ATTENTION_OUTPUT_TOLERANCE,
+    ).passed
+    assert not runner.compare_perf_outputs(
+        expected,
+        actual,
+        SPARSE_ATTENTION_OUTPUT_TOLERANCE,
+    ).passed
 
 
 @pytest.mark.parametrize("seed", [0, 42])
@@ -205,8 +215,8 @@ def test_payload_rejects_off_by_one_window(runner: VerifyRunner, seed: int) -> N
     baseline.benchmark_fn()
     baseline.capture_verification_payload()
 
-    # The pre-fix payload sampled rows [0, 128), where both masks agree, so
-    # the pre-fix check accepted the mismatched pair.
+    # The former loose tolerance accepted this semantic mismatch even when
+    # more than the cropped head rows were compared.
     head_rows = slice(0, 128)
     assert runner.compare_perf_outputs(
         baseline.output[:, head_rows, :256].float(),
@@ -223,11 +233,18 @@ def test_payload_rejects_off_by_one_window(runner: VerifyRunner, seed: int) -> N
     ).passed
 
 
-def test_payload_tolerance_rejects_zero_output(runner: VerifyRunner) -> None:
+def test_full_payload_rejects_zero_output_hidden_by_the_former_crop(runner: VerifyRunner) -> None:
     baseline = _captured_baseline(0)
     expected = baseline.get_verify_output()
+    old_stride = CPU_SEQ_LEN // 128
+    old_rows = slice(old_stride - 1, old_stride * 128, old_stride)
 
-    assert runner.compare_perf_outputs(expected, torch.zeros_like(expected), PRE_FIX_TOLERANCE).passed
+    old_payload = expected[:, old_rows, :256].float()
+    assert runner.compare_perf_outputs(
+        old_payload,
+        torch.zeros_like(old_payload),
+        PRE_FIX_TOLERANCE,
+    ).passed
     assert not runner.compare_perf_outputs(
         expected, torch.zeros_like(expected), SPARSE_ATTENTION_OUTPUT_TOLERANCE
     ).passed
