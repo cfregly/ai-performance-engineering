@@ -53,6 +53,7 @@ class PrefillDecodeDisaggBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.decode_length = int(self.cfg.decode_length)
         self.hidden_size = int(self.cfg.hidden_size)
         self._decode_step_range = range(self.decode_length)
+        self._decode_output_steps = max(1, self.decode_length)
 
         self._workload: Optional[WorkloadMetadata] = None
         self._refresh_workload_metadata()
@@ -70,10 +71,8 @@ class PrefillDecodeDisaggBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._request_output_groups: list[
             tuple[int, torch.device, nn.Module, nn.Module, torch.Tensor]
         ] = []
-        self._verify_probe: Optional[torch.Tensor] = None
         self._output_shards: Optional[list[torch.Tensor]] = None
         self._output_shard_count = 0
-        self._verify_output_stack: Optional[torch.Tensor] = None
         self._verify_output_buffer: Optional[torch.Tensor] = None
         self._parameter_count = 0
 
@@ -204,12 +203,10 @@ class PrefillDecodeDisaggBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._require_peer_paths(self.pairs)
         split_sizes = self._split_sizes(len(self.pairs))
 
-        data_gen = torch.Generator().manual_seed(1234)
         cpu_inputs = torch.randn(
             self.batch_size,
             self.prefill_length,
             self.hidden_size,
-            generator=data_gen,
             dtype=torch.bfloat16,
         )
 
@@ -226,11 +223,9 @@ class PrefillDecodeDisaggBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._decode_step_range = range(self.decode_length)
         self._output_shards = []
         self._output_shard_count = 0
-        probe_width = min(256, self.hidden_size)
-        probe_shape = torch.Size((1, 1, probe_width))
-        self._verify_probe = self._empty_cpu_staging(probe_shape, torch.bfloat16)
-        verify_shape = torch.Size((min(2, self.batch_size), min(256, self.hidden_size)))
-        self._verify_output_stack = self._empty_cpu_staging(verify_shape, torch.bfloat16)
+        verify_shape = torch.Size(
+            (self.batch_size, self._decode_output_steps, self.hidden_size)
+        )
         self._verify_output_buffer = self._empty_cpu_staging(verify_shape, torch.float32)
         self._parameter_count = 0
 
@@ -290,15 +285,16 @@ class PrefillDecodeDisaggBenchmark(VerificationPayloadMixin, BaseBenchmark):
             )
         ]
         self._output_shards = [
-            torch.empty(self.hidden_size, device=decode_device, dtype=torch.bfloat16)
+            torch.empty(
+                self._decode_output_steps,
+                self.hidden_size,
+                device=decode_device,
+                dtype=torch.bfloat16,
+            )
             for _, decode_device, _, _, _ in self._request_output_groups
         ]
         self._output_shard_count = len(self._output_shards)
 
-        self._verify_probe.copy_(
-            self.prefill_inputs[0][:1, :1, :probe_width],
-            non_blocking=False,
-        )
         for prefill_device, decode_device in self.pairs:
             torch.cuda.synchronize(prefill_device)
             torch.cuda.synchronize(decode_device)
@@ -361,13 +357,19 @@ class PrefillDecodeDisaggBenchmark(VerificationPayloadMixin, BaseBenchmark):
         token_state = kv_decode[:, -1:, :]
         decode_weight_t = self._decode_weight_t.get(id(decode_model))
         if decode_weight_t is None:
-            for _ in self._decode_step_range:
+            if self.decode_length <= 0:
+                output_shard[0].copy_(token_state.reshape(-1), non_blocking=True)
+                return
+            for step_idx in self._decode_step_range:
                 token_state = decode_model(token_state)
-            output_shard.copy_(token_state.reshape(-1), non_blocking=True)
+                output_shard[step_idx].copy_(
+                    token_state.reshape(-1),
+                    non_blocking=True,
+                )
             return
 
         if self.decode_length <= 0:
-            output_shard.copy_(token_state.reshape(-1), non_blocking=True)
+            output_shard[0].copy_(token_state.reshape(-1), non_blocking=True)
             return
 
         token_buffers = self._decode_token_buffer_pair(
@@ -376,17 +378,15 @@ class PrefillDecodeDisaggBenchmark(VerificationPayloadMixin, BaseBenchmark):
             dtype=decode_weight_t.dtype,
         )
         bias = getattr(decode_model, "bias", None)
-        last_step_idx = self.decode_length - 1
-        output_state = output_shard.view(1, 1, self.hidden_size)
         for step_idx in self._decode_step_range:
-            next_state = (
-                output_state
-                if step_idx == last_step_idx
-                else token_buffers[step_idx & 1]
-            )
+            next_state = token_buffers[step_idx & 1]
             torch.matmul(token_state, decode_weight_t, out=next_state)
             if isinstance(bias, torch.Tensor):
                 next_state.add_(bias.detach())
+            output_shard[step_idx].copy_(
+                next_state.reshape(-1),
+                non_blocking=True,
+            )
             token_state = next_state
 
     def _handoff_kv(self, prefill_out: torch.Tensor, decode_device: torch.device) -> torch.Tensor:
@@ -455,25 +455,21 @@ class PrefillDecodeDisaggBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._output_shards = outputs
 
     def capture_verification_payload(self) -> None:
-        if self._output_shards is None or self._verify_probe is None:
+        if self._output_shards is None or not self.prefill_inputs:
             raise RuntimeError("setup() and benchmark_fn() must run before capture_verification_payload()")
-        if self._verify_output_stack is None:
-            raise RuntimeError("Verification output stack not initialized")
         if self._verify_output_buffer is None:
             raise RuntimeError("Verification output buffer not initialized")
-
-        selected_count = min(2, len(self._output_shards))
-        verify_width = self._verify_output_stack.shape[1]
-        for output_idx in range(selected_count):
-            self._verify_output_stack[output_idx].copy_(
-                self._output_shards[output_idx][:verify_width],
-                non_blocking=False,
-            )
-        verify_output = self._verify_output_buffer[:selected_count]
-        verify_output.copy_(self._verify_output_stack[:selected_count], non_blocking=False)
+        if len(self._output_shards) != self.batch_size:
+            raise RuntimeError("Decode output shard count does not match batch_size")
+        for output_idx, output_shard in enumerate(self._output_shards):
+            self._verify_output_buffer[output_idx].copy_(output_shard, non_blocking=False)
+        verification_inputs = {
+            f"prefill_input_{input_idx}": input_shard
+            for input_idx, input_shard in enumerate(self.prefill_inputs)
+        }
         self._set_verification_payload(
-            inputs={"probe": self._verify_probe},
-            output=verify_output,
+            inputs=verification_inputs,
+            output=self._verify_output_buffer,
             batch_size=int(self.batch_size),
             parameter_count=int(self._parameter_count),
             precision_flags={
@@ -497,10 +493,8 @@ class PrefillDecodeDisaggBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._handoff_staging = {}
         self._request_groups = []
         self._request_output_groups = []
-        self._verify_probe = None
         self._output_shards = None
         self._output_shard_count = 0
-        self._verify_output_stack = None
         self._verify_output_buffer = None
         self._parameter_count = 0
         if torch.cuda.is_available():

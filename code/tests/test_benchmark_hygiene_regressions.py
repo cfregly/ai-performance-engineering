@@ -21459,19 +21459,13 @@ def test_ch15_wide_ep_packs_directly_into_reusable_buffers() -> None:
         assert "self.inputs.view(-1, self.hidden_size)" not in benchmark_section
         assert "param_count = sum(" not in capture_section
         assert "parameter_count=self._payload_parameter_count" in capture_section
-        assert "self._verify_output_buffer: Optional[torch.Tensor] = None" in source
-        assert "probe_cols = min(256, self.hidden_size)" in setup_section
-        assert "self._verify_probe = torch.empty((1, 1, probe_cols), dtype=self.inputs.dtype, pin_memory=True)" in setup_section
-        assert "self._verify_probe.copy_(" in setup_section
-        assert "self.inputs[:1, :1, :probe_cols]" in setup_section
+        assert "self._verify_probe" not in source
+        assert "self._verify_meta" not in source
+        assert "self._verify_output_buffer" not in source
         assert ".detach().cpu()" not in setup_section
-        assert "self._verify_output_buffer = torch.empty((2, 2, 256), dtype=torch.float32)" in setup_section
-        assert "self._verify_output_buffer.copy_(output_slice, non_blocking=False)" in capture_section
-        assert "output=self._verify_output_buffer" in capture_section
+        assert 'inputs={"tokens": self.inputs, "expert_ids": self.expert_ids}' in capture_section
+        assert "output=self.output" in capture_section
         assert ".detach().cpu().float().clone()" not in capture_section
-        assert "self._verify_probe = None" in teardown_section
-        assert "self._verify_meta = None" in teardown_section
-        assert "self._verify_output_buffer = None" in teardown_section
 
     assert "self._dest_ranks = torch.div(" in baseline_setup
     assert "self._rank_indices.append(indices)" in baseline_setup
@@ -21534,11 +21528,9 @@ def test_ch15_moe_overlap_and_routing_use_inference_mode() -> None:
         assert "with torch.inference_mode():" in benchmark_section
         assert "with torch.no_grad():" not in setup_section
         assert "with torch.no_grad():" not in benchmark_section
-        assert "self._verify_output_buffer: Optional[torch.Tensor] = None" in source
-        assert "probe_cols = min(256, self.hidden_size)" in setup_section
-        assert "self._verify_probe = torch.empty((1, 1, probe_cols), dtype=self.inputs.dtype, pin_memory=True)" in setup_section
-        assert "self._verify_probe.copy_(" in setup_section
-        assert "self.inputs[:1, :1, :probe_cols]" in setup_section
+        assert "self._verify_probe" not in source
+        assert "self._verify_meta" not in source
+        assert "self._verify_output_buffer" not in source
         setup_without_remote_staging = setup_section.replace(
             "self._remote_cpu_flat = self._flat_inputs.detach().cpu().pin_memory()",
             "",
@@ -21547,13 +21539,9 @@ def test_ch15_moe_overlap_and_routing_use_inference_mode() -> None:
             "",
         )
         assert ".detach().cpu()" not in setup_without_remote_staging
-        assert "self._verify_output_buffer = torch.empty((2, 2, 256), dtype=torch.float32)" in setup_section
-        assert "self._verify_output_buffer.copy_(output_slice, non_blocking=False)" in capture_section
-        assert "output=self._verify_output_buffer" in capture_section
+        assert 'inputs={"tokens": self.inputs, "expert_ids": self.expert_ids}' in capture_section
+        assert "output=self.output" in capture_section
         assert ".detach().cpu().float().clone()" not in capture_section
-        assert "self._verify_probe = None" in teardown_section
-        assert "self._verify_meta = None" in teardown_section
-        assert "self._verify_output_buffer = None" in teardown_section
         if relative.endswith(("baseline_moe_overlap.py", "optimized_moe_overlap_shared_expert.py")):
             assert "self._payload_parameter_count = 0" in source
             assert "self._payload_parameter_count = sum(p.numel() for p in self.shared_expert.parameters())" in setup_section
@@ -24403,7 +24391,12 @@ def test_decode_handoff_benchmarks_do_not_allocate_placeholder_outputs_in_hot_pa
         assert "torch.empty(0)" not in benchmark_section
         assert "not initialized" in benchmark_section
         if path == "ch15/prefill_decode_disagg_common.py":
+            capture_section = source.split(
+                "def capture_verification_payload",
+                maxsplit=1,
+            )[1].split("def teardown", maxsplit=1)[0]
             assert "self._decode_step_range = range(self.decode_length)" in source
+            assert "self._decode_output_steps = max(1, self.decode_length)" in source
             assert "for step_idx in self._decode_step_range:" in source
             assert "for _ in range(self.decode_length):" not in benchmark_section
             assert "or buffer.numel() < numel" in source
@@ -24415,9 +24408,12 @@ def test_decode_handoff_benchmarks_do_not_allocate_placeholder_outputs_in_hot_pa
             assert "torch.empty(0)" not in source
             assert "torch.matmul(request, weight_t, out=decode_buf)" in source
             assert "torch.matmul(token_state, decode_weight_t, out=next_state)" in source
-            assert "output_state = output_shard.view(1, 1, self.hidden_size)" in source
-            assert "if step_idx == last_step_idx" in source
-            assert "output_shard.copy_(token_state.reshape(-1), non_blocking=True)" in source
+            assert "next_state = token_buffers[step_idx & 1]" in source
+            assert "output_shard[step_idx].copy_(" in source
+            assert "output_shard[0].copy_(token_state.reshape(-1), non_blocking=True)" in source
+            assert "(self.batch_size, self._decode_output_steps, self.hidden_size)" in source
+            assert 'f"prefill_input_{input_idx}": input_shard' in capture_section
+            assert "output=self._verify_output_buffer" in capture_section
             assert "kv_decode = self._prefill_into_decode_kv(" in benchmark_section
             assert "if kv_decode is None:" in benchmark_section
             assert "self._decode_into_output_shard(" in benchmark_section

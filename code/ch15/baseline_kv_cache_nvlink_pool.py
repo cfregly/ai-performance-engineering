@@ -34,10 +34,10 @@ class BaselineKVCacheLocalOnlyBenchmark(VerificationPayloadMixin, BaseBenchmark)
             requests_per_iteration=float(self.batch),
             tokens_per_iteration=float(tokens),
         )
-        self._verify_q: Optional[torch.Tensor] = None
         self._query_steps: Optional[torch.Tensor] = None
         self._key_steps: Optional[torch.Tensor] = None
         self._value_steps: Optional[torch.Tensor] = None
+        self._output_steps: Optional[torch.Tensor] = None
         self._decode_step_inputs: list[tuple[int, torch.Tensor, torch.Tensor, torch.Tensor]] = []
         self._k_gather_buffer: Optional[torch.Tensor] = None
         self._v_gather_buffer: Optional[torch.Tensor] = None
@@ -63,6 +63,7 @@ class BaselineKVCacheLocalOnlyBenchmark(VerificationPayloadMixin, BaseBenchmark)
         self._query_steps = torch.randn(self.seq_len, self.batch, 1, self.hidden, device=self.device)
         self._key_steps = torch.randn(self.seq_len, self.batch, 1, self.hidden, device=self.device)
         self._value_steps = torch.randn(self.seq_len, self.batch, 1, self.hidden, device=self.device)
+        self._output_steps = torch.empty_like(self._query_steps)
         self._decode_step_inputs = list(
             zip(range(self.seq_len), self._query_steps, self._key_steps, self._value_steps, strict=True)
         )
@@ -127,7 +128,6 @@ class BaselineKVCacheLocalOnlyBenchmark(VerificationPayloadMixin, BaseBenchmark)
             host_capacity + 1,
             self.local_cache_limit + 1,
         )
-        self._verify_q = self._query_steps[0, :1].detach().clone()
         self._synchronize()
 
     def benchmark_fn(self) -> None:
@@ -150,7 +150,9 @@ class BaselineKVCacheLocalOnlyBenchmark(VerificationPayloadMixin, BaseBenchmark)
             local_start = 0
             local_count = 0
             host_count = 0
-            for _step, q, k, v in self._decode_step_inputs:
+            if self._output_steps is None:
+                raise RuntimeError("Decode output buffer not initialized")
+            for step, q, k, v in self._decode_step_inputs:
                 if local_count < self.local_cache_limit:
                     local_slot = (local_start + local_count) % self.local_cache_limit
                     local_count += 1
@@ -182,14 +184,25 @@ class BaselineKVCacheLocalOnlyBenchmark(VerificationPayloadMixin, BaseBenchmark)
                 k_all = k_gather_prefixes[gather_idx - 1]
                 v_all = v_gather_prefixes[gather_idx - 1]
                 out, _ = self.model(q, k_all, v_all)
-                self.output = out
+                self._output_steps[step].copy_(out)
+            self.output = self._output_steps
 
     def capture_verification_payload(self) -> None:
-        if self.model is None or self.output is None or self._verify_q is None:
+        if (
+            self.model is None
+            or self.output is None
+            or self._query_steps is None
+            or self._key_steps is None
+            or self._value_steps is None
+        ):
             raise RuntimeError("setup() and benchmark_fn() must be called before capture_verification_payload()")
         self._synchronize()
         self._set_verification_payload(
-            inputs={"q": self._verify_q},
+            inputs={
+                "q": self._query_steps,
+                "k": self._key_steps,
+                "v": self._value_steps,
+            },
             output=self.output,
             batch_size=int(self.batch),
             parameter_count=self._payload_parameter_count,
@@ -207,6 +220,8 @@ class BaselineKVCacheLocalOnlyBenchmark(VerificationPayloadMixin, BaseBenchmark)
         self._query_steps = None
         self._key_steps = None
         self._value_steps = None
+        self._output_steps = None
+        self.output = None
         self._decode_step_inputs = []
         self._k_gather_buffer = None
         self._v_gather_buffer = None

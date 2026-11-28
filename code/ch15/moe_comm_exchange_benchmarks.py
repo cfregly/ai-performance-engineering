@@ -260,12 +260,19 @@ class MoeCommExchangeBenchmark(VerificationPayloadMixin, BaseBenchmark):
             or self.expert_ids is None
         ):
             raise RuntimeError("setup() and benchmark_fn() must run before capture_verification_payload()")
+        verification_tokens = self.inputs
+        if self.variant == "hierarchical":
+            if self._hierarchical_cpu_sorted is None:
+                raise RuntimeError("Hierarchical transport input not initialized")
+            # The timed hierarchical path consumes the route-packed host buffer.
+            # Surface that live storage so jitter exercises the measured input.
+            verification_tokens = self._hierarchical_cpu_sorted.view_as(self.inputs)
         self._set_verification_payload(
             inputs={
-                "tokens": self.inputs.detach(),
-                "expert_ids": self.expert_ids.detach(),
+                "tokens": verification_tokens,
+                "expert_ids": self.expert_ids,
             },
-            output=self.output.detach(),
+            output=self.output,
             batch_size=int(self.batch),
             parameter_count=self._payload_parameter_count,
             precision_flags={

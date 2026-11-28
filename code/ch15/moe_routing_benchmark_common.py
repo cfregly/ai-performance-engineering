@@ -54,11 +54,59 @@ def active_expert_ids_for_static_route(
     raise ValueError(f"Unknown route mode: {route_mode}")
 
 
+def dispatch_shared_expert_fixed_microbatches(
+    flat_tokens: torch.Tensor,
+    expert_ids: torch.Tensor,
+    expert: nn.Module,
+    *,
+    num_experts: int,
+    rows_per_microbatch: int,
+    pad_input: torch.Tensor,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """Dispatch shared-expert tokens with a route-invariant GEMM row shape.
+
+    BF16 GEMM can choose a different reduction kernel when the routed group
+    size changes. That makes identical shared experts produce different rounded
+    values for different routing policies. Fixed-size microbatches keep the
+    expert computation shape stable while still scanning, gathering, and
+    scattering by the live route.
+    """
+    if rows_per_microbatch <= 0:
+        raise ValueError("rows_per_microbatch must be positive")
+    if out.shape != flat_tokens.shape:
+        raise ValueError("out must have the same shape as flat_tokens")
+    expected_pad_shape = (rows_per_microbatch, flat_tokens.shape[1])
+    if tuple(pad_input.shape) != expected_pad_shape:
+        raise ValueError(f"pad_input must have shape {expected_pad_shape}")
+
+    out.zero_()
+    for expert_id in range(int(num_experts)):
+        mask = expert_ids == expert_id
+        if not mask.any():
+            continue
+        indices = mask.nonzero(as_tuple=False).squeeze(-1)
+        for start in range(0, indices.numel(), rows_per_microbatch):
+            chunk_indices = indices[start : start + rows_per_microbatch]
+            chunk_rows = chunk_indices.numel()
+            if chunk_rows == rows_per_microbatch:
+                chunk_output = expert(flat_tokens.index_select(0, chunk_indices))
+            else:
+                pad_input.zero_()
+                pad_input[:chunk_rows].copy_(
+                    flat_tokens.index_select(0, chunk_indices)
+                )
+                chunk_output = expert(pad_input)[:chunk_rows]
+            out.index_copy_(0, chunk_indices, chunk_output)
+    return out
+
+
 class SharedExpertMoEBenchmarkBase(VerificationPayloadMixin, BaseBenchmark):
     """Benchmark base that keeps expert weights fixed across routing studies."""
 
     route_mode = "uniform"
     dispatch_mode = "mask_scan"
+    normalize_mask_scan_shape = False
     nvtx_label = "moe"
 
     def __init__(self) -> None:
@@ -90,10 +138,9 @@ class SharedExpertMoEBenchmarkBase(VerificationPayloadMixin, BaseBenchmark):
         self._out_flat: Optional[torch.Tensor] = None
         self._output_view: Optional[torch.Tensor] = None
         self.output: Optional[torch.Tensor] = None
-        self._verify_probe: Optional[torch.Tensor] = None
-        self._verify_meta: Optional[torch.Tensor] = None
-        self._verify_output_buffer: Optional[torch.Tensor] = None
         self._payload_parameter_count = 0
+        self._dispatch_microbatch_rows = 0
+        self._dispatch_pad_input: Optional[torch.Tensor] = None
 
     def _build_expert_ids(self, token_ids: torch.Tensor) -> torch.Tensor:
         if self.route_mode == "uniform":
@@ -133,14 +180,20 @@ class SharedExpertMoEBenchmarkBase(VerificationPayloadMixin, BaseBenchmark):
             self._active_dispatch_indices = None
         self._out_flat = torch.empty(self.batch * self.seq, self.hidden_size, device=self.device, dtype=self.dtype)
         self._output_view = self._out_flat.view(self.batch, self.seq, self.hidden_size)
-        probe_cols = min(256, self.hidden_size)
-        self._verify_probe = torch.empty((1, 1, probe_cols), dtype=self.inputs.dtype, pin_memory=True)
-        self._verify_probe.copy_(
-            self.inputs[:1, :1, :probe_cols],
-            non_blocking=False,
-        )
-        self._verify_meta = torch.zeros(self.num_experts, dtype=torch.int8)
-        self._verify_output_buffer = torch.empty((2, 2, 256), dtype=torch.float32)
+        if self.normalize_mask_scan_shape:
+            self._dispatch_microbatch_rows = max(
+                1,
+                (self.batch * self.seq + self.num_experts - 1) // self.num_experts,
+            )
+            self._dispatch_pad_input = torch.empty(
+                self._dispatch_microbatch_rows,
+                self.hidden_size,
+                device=self.device,
+                dtype=self.dtype,
+            )
+        else:
+            self._dispatch_microbatch_rows = 0
+            self._dispatch_pad_input = None
 
         for _ in range(3):
             with torch.inference_mode():
@@ -164,13 +217,24 @@ class SharedExpertMoEBenchmarkBase(VerificationPayloadMixin, BaseBenchmark):
         with self._nvtx_range(self.nvtx_label):
             with torch.inference_mode():
                 if self.dispatch_mode == "mask_scan":
-                    dispatch_shared_expert_mask_scan(
-                        flat,
-                        expert_ids_flat,
-                        self.expert,
-                        num_experts=self.num_experts,
-                        out=self._out_flat,
-                    )
+                    if self._dispatch_microbatch_rows and self._dispatch_pad_input is not None:
+                        dispatch_shared_expert_fixed_microbatches(
+                            flat,
+                            expert_ids_flat,
+                            self.expert,
+                            num_experts=self.num_experts,
+                            rows_per_microbatch=self._dispatch_microbatch_rows,
+                            pad_input=self._dispatch_pad_input,
+                            out=self._out_flat,
+                        )
+                    else:
+                        dispatch_shared_expert_mask_scan(
+                            flat,
+                            expert_ids_flat,
+                            self.expert,
+                            num_experts=self.num_experts,
+                            out=self._out_flat,
+                        )
                 elif self.dispatch_mode == "active_experts":
                     if self._active_dispatch_indices is not None:
                         dispatch_shared_expert_precomputed_indices(
@@ -193,20 +257,13 @@ class SharedExpertMoEBenchmarkBase(VerificationPayloadMixin, BaseBenchmark):
     def capture_verification_payload(self) -> None:
         if (
             self.output is None
-            or self._verify_probe is None
-            or self._verify_meta is None
-            or self._verify_output_buffer is None
+            or self.inputs is None
+            or self.expert_ids is None
         ):
             raise RuntimeError("setup() and benchmark_fn() must run before capture_verification_payload()")
-        output_slice = self.output[
-            : self._verify_output_buffer.shape[0],
-            : self._verify_output_buffer.shape[1],
-            : self._verify_output_buffer.shape[2],
-        ].detach()
-        self._verify_output_buffer.copy_(output_slice, non_blocking=False)
         self._set_verification_payload(
-            inputs={"probe": self._verify_probe, "expert_meta": self._verify_meta},
-            output=self._verify_output_buffer,
+            inputs={"tokens": self.inputs, "expert_ids": self.expert_ids},
+            output=self.output,
             batch_size=int(self.batch),
             parameter_count=self._payload_parameter_count,
             precision_flags={
@@ -228,9 +285,8 @@ class SharedExpertMoEBenchmarkBase(VerificationPayloadMixin, BaseBenchmark):
         self._out_flat = None
         self._output_view = None
         self.output = None
-        self._verify_probe = None
-        self._verify_meta = None
-        self._verify_output_buffer = None
+        self._dispatch_microbatch_rows = 0
+        self._dispatch_pad_input = None
         super().teardown()
 
     def get_config(self) -> BenchmarkConfig:

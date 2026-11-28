@@ -11,6 +11,7 @@ from ch15.moe_routing_benchmark_common import SharedExpertMoEBenchmarkBase
 class BaselineMoERoutingTopologyAwareBenchmark(SharedExpertMoEBenchmarkBase):
     route_mode = "uniform"
     dispatch_mode = "mask_scan"
+    normalize_mask_scan_shape = True
     nvtx_label = "baseline_moe_routing_topology_aware"
 
 

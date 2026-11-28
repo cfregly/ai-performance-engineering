@@ -75,9 +75,6 @@ class OptimizedMoeOverlapSharedExpertBenchmark(VerificationPayloadMixin, BaseBen
         self._comm_round_range = range(self.comm_round_trips)
         self._comm_round_count = 0
         self.output: Optional[torch.Tensor] = None
-        self._verify_probe: Optional[torch.Tensor] = None
-        self._verify_meta: Optional[torch.Tensor] = None
-        self._verify_output_buffer: Optional[torch.Tensor] = None
         self._payload_parameter_count = 0
 
     def setup(self) -> None:
@@ -119,15 +116,6 @@ class OptimizedMoeOverlapSharedExpertBenchmark(VerificationPayloadMixin, BaseBen
         ]
         self._comm_round_range = range(self.comm_round_trips)
         self._comm_round_count = len(self._comm_round_range)
-
-        probe_cols = min(256, self.hidden_size)
-        self._verify_probe = torch.empty((1, 1, probe_cols), dtype=self.inputs.dtype, pin_memory=True)
-        self._verify_probe.copy_(
-            self.inputs[:1, :1, :probe_cols],
-            non_blocking=False,
-        )
-        self._verify_meta = torch.zeros(self.num_experts, dtype=torch.int8)
-        self._verify_output_buffer = torch.empty((2, 2, 256), dtype=torch.float32)
 
         for _ in range(3):
             with torch.inference_mode():
@@ -181,20 +169,13 @@ class OptimizedMoeOverlapSharedExpertBenchmark(VerificationPayloadMixin, BaseBen
     def capture_verification_payload(self) -> None:
         if (
             self.output is None
-            or self._verify_probe is None
-            or self._verify_meta is None
-            or self._verify_output_buffer is None
+            or self.inputs is None
+            or self.expert_ids is None
         ):
             raise RuntimeError("setup() and benchmark_fn() must run before capture_verification_payload()")
-        output_slice = self.output[
-            : self._verify_output_buffer.shape[0],
-            : self._verify_output_buffer.shape[1],
-            : self._verify_output_buffer.shape[2],
-        ].detach()
-        self._verify_output_buffer.copy_(output_slice, non_blocking=False)
         self._set_verification_payload(
-            inputs={"probe": self._verify_probe, "expert_meta": self._verify_meta},
-            output=self._verify_output_buffer,
+            inputs={"tokens": self.inputs, "expert_ids": self.expert_ids},
+            output=self.output,
             batch_size=int(self.batch),
             parameter_count=self._payload_parameter_count,
             precision_flags={
@@ -221,9 +202,6 @@ class OptimizedMoeOverlapSharedExpertBenchmark(VerificationPayloadMixin, BaseBen
         self._comm_round_range = range(self.comm_round_trips)
         self._comm_round_count = 0
         self.output = None
-        self._verify_probe = None
-        self._verify_meta = None
-        self._verify_output_buffer = None
         super().teardown()
 
     def get_config(self) -> BenchmarkConfig:
