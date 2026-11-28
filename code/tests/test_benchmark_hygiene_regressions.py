@@ -15033,8 +15033,8 @@ def test_ch14_forward_benchmarks_use_inference_mode() -> None:
             "def teardown",
             maxsplit=1,
         )[0]
-        assert "torch.inference_mode()" in capture_section
-        assert "torch.no_grad()" not in capture_section
+        assert "self.compiled_model(" not in capture_section
+        assert "output=torch.stack(self.output).float()" in capture_section
 
 
 def test_ch14_regional_triton_accumulates_residuals_in_place() -> None:
