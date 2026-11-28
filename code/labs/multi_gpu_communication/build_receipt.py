@@ -21,7 +21,12 @@ def main() -> int:
     parser.add_argument("--build-option", action="append", default=[], help="Effective Makefile option as name=value")
     args = parser.parse_args()
     directory = Path(__file__).resolve().parent
-    paths = ("jacobi_contract.hpp", "jacobi_native.cu", "Makefile")
+    paths = (
+        "jacobi_contract.hpp",
+        "jacobi_native.cu",
+        "Makefile",
+        "../../core/common/headers/cuda_capture.cuh",
+    )
     build_options = {}
     for option in args.build_option:
         name, separator, value = option.partition("=")

@@ -205,7 +205,7 @@ def test_jacobi_adapter_describes_real_input_and_output_artifacts() -> None:
 
     benchmark = NativeJacobiBenchmark(overlapped=False)
     benchmark.apply_target_overrides(["--nx", "11", "--ny", "9", "--steps", "3", "--ranks", "3"])
-    assert benchmark.parameter_signature_only is False
+    assert benchmark.parameter_signature_only is True
     assert [(spec.name, spec.shape) for spec in benchmark.capture_spec.inputs] == [
         ("initial_fields", (2, (9 - 2 + 2 * 3) * 11)),
     ]

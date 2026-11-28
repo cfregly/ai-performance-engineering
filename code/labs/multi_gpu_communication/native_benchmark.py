@@ -72,7 +72,6 @@ class NativeJacobiBenchmark(CudaBinaryBenchmark):
     """Use maximum-rank native timing and retain every element of the timed output."""
 
     multi_gpu_required = True
-    parameter_signature_only = False
 
     def __init__(self, *, overlapped: bool) -> None:
         super().__init__(
@@ -112,8 +111,14 @@ class NativeJacobiBenchmark(CudaBinaryBenchmark):
         if self.workload.backend == "nvshmem" and not os.environ.get("NVSHMEM_HOME"):
             raise NativeUnavailable("SKIPPED: Set NVSHMEM_HOME for the explicit native NVSHMEM build")
         architecture = detect_supported_arch()
-        command = ["make", f"ARCH={architecture}", "NVTX_ENABLED=1", "WITH_NCCL=1",
-                   f"WITH_NVSHMEM={int(self.workload.backend == 'nvshmem')}", "jacobi_native"]
+        command = [
+            "make",
+            f"ARCH={architecture}",
+            "NVTX_ENABLED=0",
+            "WITH_NCCL=1",
+            f"WITH_NVSHMEM={int(self.workload.backend == 'nvshmem')}",
+            "jacobi_native",
+        ]
         completed = subprocess.run(command, cwd=LAB_DIR, capture_output=True, text=True, check=False)
         if completed.returncode != 0:
             raise RuntimeError(f"Native build failed\n{completed.stdout}\n{completed.stderr}")

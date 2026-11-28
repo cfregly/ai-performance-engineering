@@ -1,5 +1,6 @@
 // Native Jacobi halo exchange with explicit CUDA stream dependencies.
 #include "jacobi_contract.hpp"
+#include "../../core/common/headers/cuda_capture.cuh"
 #include "../../core/common/nvtx_utils.cuh"
 
 #include <cuda_runtime.h>
@@ -125,6 +126,24 @@ Options parse_options(int argc, char** argv) {
         throw std::invalid_argument("Input capture requires a separate output path and distinct artifact paths");
     }
     return result;
+}
+
+void configure_standalone_capture_directory(const Options& options) {
+    const char* configured = std::getenv("AISP_CAPTURE_DIR");
+    if ((configured != nullptr && configured[0] != '\0') || options.dump_input.empty()) {
+        return;
+    }
+    const auto input = std::filesystem::absolute(options.dump_input).lexically_normal();
+    const auto output = std::filesystem::absolute(options.dump_output).lexically_normal();
+    if (input.filename() != "input_initial_fields.bin" ||
+        output.filename() != "output_final_mesh.bin" ||
+        input.parent_path() != output.parent_path()) {
+        return;
+    }
+    const auto directory = input.parent_path().string();
+    if (::setenv("AISP_CAPTURE_DIR", directory.c_str(), 1) != 0) {
+        throw std::runtime_error("Could not configure the standalone native capture directory");
+    }
 }
 
 std::string json_quote(const std::string& value) {
@@ -485,9 +504,14 @@ std::size_t write_initial_fields(
                               counts.data(), offsets.data(), MPI_FLOAT, 0, MPI_COMM_WORLD));
     }
     if (solver.rank == 0) {
+        const auto bytes = fields.size() * sizeof(float);
         std::ofstream file(solver.options.dump_input, std::ios::binary);
-        file.write(reinterpret_cast<const char*>(fields.data()), fields.size() * sizeof(float));
+        file.write(reinterpret_cast<const char*>(fields.data()), bytes);
+        file.close();
         if (!file) throw std::runtime_error("Cannot write complete input " + solver.options.dump_input);
+        const auto shape = std::string("2,") + std::to_string(elements_per_field);
+        aisp_capture::write_host_tensor_file(
+            "input", "initial_fields", "float32", shape.c_str(), fields.data(), bytes);
     }
     return elements_per_field;
 }
@@ -501,6 +525,7 @@ int main(int argc, char** argv) {
     MPI_Comm_set_errhandler(MPI_COMM_WORLD, MPI_ERRORS_RETURN);
     try {
         auto options = parse_options(argc, argv);
+        configure_standalone_capture_directory(options);
         std::array<int, 11> configuration{options.nx, options.ny, options.iterations, options.warmup,
             options.backend == "mpi" ? 0 : (options.backend == "nccl" ? 1 : 2),
             options.schedule == "serialized" ? 0 : 1, options.registered, options.graph,
@@ -592,9 +617,14 @@ int main(int argc, char** argv) {
                             options.nx, output.data());
                 std::copy_n(output.data() + options.nx, options.nx,
                             output.data() + static_cast<std::size_t>(options.ny - 1) * options.nx);
+                const auto bytes = output.size() * sizeof(float);
                 std::ofstream file(options.dump_output, std::ios::binary);
-                file.write(reinterpret_cast<const char*>(output.data()), output.size() * sizeof(float));
+                file.write(reinterpret_cast<const char*>(output.data()), bytes);
+                file.close();
                 if (!file) throw std::runtime_error("Cannot write complete-output artifact " + options.dump_output);
+                const auto shape = aisp_capture::shape_2d(options.ny, options.nx);
+                aisp_capture::write_host_tensor_file(
+                    "output", "final_mesh", "float32", shape.c_str(), output.data(), bytes);
             }
         }
         std::array<double, 2> mapping{static_cast<double>(solver.domain.rows), static_cast<double>(solver.device)};
@@ -663,16 +693,21 @@ int main(int argc, char** argv) {
                 if (!file) throw std::runtime_error("Cannot write result " + options.json_out);
             }
             std::cout << json.str() << '\n';
-            if (all_correct) std::cout << "TIME_MS: " << steady_ms / options.iterations << '\n';
-            if (all_correct && input_elements_per_field) {
-                std::cout << "AISP_CAPTURE_V1 role=input name=initial_fields dtype=float32 shape=2,"
-                          << input_elements_per_field << " bytes=" << 2 * input_elements_per_field * sizeof(float)
-                          << " file=" << std::filesystem::path(options.dump_input).filename().string()
-                          << " phase=post_timing build=perf\n";
-                std::cout << "AISP_CAPTURE_V1 role=output name=final_mesh dtype=float32 shape="
-                          << options.ny << ',' << options.nx << " bytes=" << reference.size() * sizeof(float)
-                          << " file=" << std::filesystem::path(options.dump_output).filename().string()
-                          << " phase=post_timing build=perf\n";
+            if (all_correct) {
+                std::cout << "TIME_MS: " << steady_ms / options.iterations << std::endl;
+            }
+            if (all_correct && input_elements_per_field && aisp_capture::enabled()) {
+                const auto input_shape = std::string("2,") + std::to_string(input_elements_per_field);
+                const auto output_shape = aisp_capture::shape_2d(options.ny, options.nx);
+                const bool input_emitted = aisp_capture::emit_tensor_record(
+                    "input", "initial_fields", "float32", input_shape.c_str(),
+                    2 * input_elements_per_field * sizeof(float));
+                const bool output_emitted = aisp_capture::emit_tensor_record(
+                    "output", "final_mesh", "float32", output_shape.c_str(),
+                    reference.size() * sizeof(float));
+                if (!input_emitted || !output_emitted) {
+                    throw std::runtime_error("Could not publish complete Jacobi capture records");
+                }
             }
         }
         MPI_CHECK(MPI_Finalize());

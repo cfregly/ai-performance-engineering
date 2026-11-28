@@ -1,0 +1,409 @@
+"""CPU controls for Jacobi performance-build and native-capture custody."""
+
+from __future__ import annotations
+
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from core.benchmark.cuda_binary_benchmark import BinaryRunResult
+from core.benchmark.verification import ToleranceSpec, coerce_input_signature
+from core.benchmark.verify_runner import (
+    VerifyConfig,
+    VerifyRunner,
+    _OutputToleranceSnapshot,
+)
+from labs.multi_gpu_communication import native_benchmark
+from labs.multi_gpu_communication import native_common
+from labs.multi_gpu_communication.native_benchmark import NativeJacobiBenchmark
+
+
+CODE_ROOT = Path(__file__).resolve().parents[1]
+LAB_ROOT = CODE_ROOT / "labs" / "multi_gpu_communication"
+CAPTURE_HEADER_DIR = CODE_ROOT / "core" / "common" / "headers"
+CXX_COMMAND = shlex.split(os.environ.get("CXX", "c++"))
+
+
+def test_verified_wrapper_requests_an_nvtx_disabled_performance_build(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    benchmark = NativeJacobiBenchmark(overlapped=False)
+    benchmark._config = SimpleNamespace(
+        enable_profiling=False,
+        profile_mode="none",
+        profile_type="none",
+        profiling_output_dir=str(tmp_path),
+    )
+    commands: list[list[str]] = []
+
+    monkeypatch.setattr(native_benchmark.shutil, "which", lambda name: f"/fake/{name}")
+    monkeypatch.setattr(native_benchmark, "detect_supported_arch", lambda: "sm_100")
+
+    def fake_run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(native_benchmark.subprocess, "run", fake_run)
+    benchmark.setup()
+    try:
+        assert commands == [
+            [
+                "make",
+                "ARCH=sm_100",
+                "NVTX_ENABLED=0",
+                "WITH_NCCL=1",
+                "WITH_NVSHMEM=0",
+                "jacobi_native",
+            ]
+        ]
+    finally:
+        benchmark.teardown()
+
+
+@pytest.mark.skipif(shutil.which("make") is None, reason="make is required")
+@pytest.mark.parametrize("nvtx_enabled", (0, 1), ids=("perf", "profile"))
+def test_make_dry_run_exposes_the_effective_nvtx_compile_mode(
+    nvtx_enabled: int,
+) -> None:
+    command = [
+        "make",
+        "-Bn",
+        "--no-print-directory",
+        "ARCH=sm_100",
+        f"NVTX_ENABLED={nvtx_enabled}",
+        "MPI_COMPILE_FLAGS=-I/fake",
+        "WITH_NCCL=0",
+        "WITH_NVSHMEM=0",
+        "jacobi_native",
+    ]
+    completed = subprocess.run(
+        command,
+        cwd=LAB_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert f"nvtx_enabled={nvtx_enabled}" in completed.stdout
+    assert ("-DENABLE_NVTX_PROFILING" in completed.stdout) is bool(nvtx_enabled)
+
+
+@pytest.mark.skipif(
+    not CXX_COMMAND or shutil.which(CXX_COMMAND[0]) is None,
+    reason="C++ compiler is required",
+)
+@pytest.mark.parametrize(
+    "compile_flags,expected_mode",
+    [([], "perf"), (["-DENABLE_NVTX_PROFILING=1"], "profile")],
+)
+def test_common_capture_record_reports_the_actual_compile_macro(
+    tmp_path: Path,
+    compile_flags: list[str],
+    expected_mode: str,
+) -> None:
+    source = tmp_path / f"capture_{expected_mode}.cpp"
+    binary = tmp_path / f"capture_{expected_mode}"
+    source.write_text(
+        """
+#include "cuda_capture.cuh"
+#include <cstdio>
+
+int main() {
+    const float values[2] = {1.0f, 2.0f};
+    if (!aisp_capture::write_host_tensor_file(
+            "input", "values", "float32", "2", values, sizeof(values))) {
+        return 2;
+    }
+    std::puts("TIME_MS: 1.0");
+    return aisp_capture::emit_tensor_record(
+        "input", "values", "float32", "2", sizeof(values)) ? 0 : 3;
+}
+""",
+        encoding="utf-8",
+    )
+    build = subprocess.run(
+        [
+            *CXX_COMMAND,
+            "-std=c++17",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-I",
+            str(CAPTURE_HEADER_DIR),
+            *compile_flags,
+            str(source),
+            "-o",
+            str(binary),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert build.returncode == 0, build.stdout + build.stderr
+
+    capture_dir = tmp_path / f"capture-{expected_mode}"
+    capture_dir.mkdir()
+    environment = os.environ.copy()
+    environment["AISP_CAPTURE_DIR"] = str(capture_dir)
+    run = subprocess.run(
+        [str(binary)],
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert run.returncode == 0, run.stdout + run.stderr
+    timing_index = run.stdout.index("TIME_MS: 1.0")
+    record_index = run.stdout.index("AISP_CAPTURE_V1 ")
+    assert timing_index < record_index
+    assert f"build={expected_mode}" in run.stdout
+    assert (capture_dir / "input_values.bin").read_bytes() == torch.tensor(
+        [1.0, 2.0], dtype=torch.float32
+    ).numpy().tobytes()
+
+
+def test_invoke_native_preserves_named_dumps_and_owns_helper_capture_directory(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    workload = native_common.NativeWorkload(
+        backend="mpi",
+        schedule="serialized",
+        nx=3,
+        ny=4,
+        iterations=1,
+        warmup=0,
+        ranks=2,
+    )
+    binary = tmp_path / "jacobi_native"
+    binary.write_bytes(b"cpu-custody-fixture")
+    source_hashes = native_common.source_hashes()
+    receipt = {
+        "schema": "multi_gpu_communication.build.v1",
+        "binary_sha256": sha256(binary.read_bytes()).hexdigest(),
+        "source_sha256": {
+            name: source_hashes[name]
+            for name in (
+                "jacobi_contract.hpp",
+                "jacobi_native.cu",
+                "Makefile",
+                "../../core/common/headers/cuda_capture.cuh",
+            )
+        },
+        "with_nccl": False,
+        "with_nvshmem": False,
+    }
+    binary.with_name("jacobi_native.build.json").write_text(
+        json.dumps(receipt),
+        encoding="utf-8",
+    )
+    json_out = tmp_path / "named-result.json"
+    dump_input = tmp_path / "arbitrary-starting-state.bin"
+    dump_output = tmp_path / "arbitrary-final-state.bin"
+    observed_environment: dict[str, str] = {}
+
+    def fake_run(
+        command: list[str],
+        *,
+        env: dict[str, str],
+        **_kwargs: object,
+    ) -> subprocess.CompletedProcess[str]:
+        observed_environment.update(env)
+        capture_dir = Path(env["AISP_CAPTURE_DIR"])
+        input_bytes = 2 * workload.initial_field_elements * 4
+        output_bytes = workload.nx * workload.ny * 4
+        dump_input.write_bytes(bytes(input_bytes))
+        dump_output.write_bytes(bytes(output_bytes))
+        (capture_dir / "input_initial_fields.bin").write_bytes(bytes(input_bytes))
+        (capture_dir / "output_final_mesh.bin").write_bytes(bytes(output_bytes))
+        payload = {
+            "schema": "multi_gpu_communication.v1",
+            "status": "passed",
+            "stopping_policy": "fixed_iterations",
+            "backend": workload.backend,
+            "schedule": workload.schedule,
+            "registered_buffers": False,
+            "graph": False,
+            "nx": workload.nx,
+            "ny": workload.ny,
+            "iterations": workload.iterations,
+            "warmup": workload.warmup,
+            "ranks": workload.ranks,
+            "checked_owned_elements": workload.nx * (workload.ny - 2),
+            "checked_halo_elements": 2 * workload.ranks * workload.nx,
+            "setup_ms": 0.1,
+            "allocation_ms": 0.1,
+            "registration_ms": 0.0,
+            "allocation_registration_ms": 0.1,
+            "capture_ms": 0.0,
+            "warmup_ms": 0.0,
+            "graph_warmup_ms": 0.0,
+            "steady_ms": 1.0,
+            "time_per_iteration_ms": 1.0,
+            "verification_ms": 0.1,
+            "cleanup_ms": 0.1,
+            "max_abs_error": 0.0,
+            "rank_mapping": [
+                {"rank": 0, "owned_rows": 1},
+                {"rank": 1, "owned_rows": 1},
+            ],
+        }
+        json_out.write_text(json.dumps(payload), encoding="utf-8")
+        stdout = "\n".join(
+            (
+                "TIME_MS: 1.0",
+                "AISP_CAPTURE_V1 role=input name=initial_fields dtype=float32 "
+                f"shape=2,{workload.initial_field_elements} bytes={input_bytes} "
+                "file=input_initial_fields.bin phase=post_timing build=perf",
+                "AISP_CAPTURE_V1 role=output name=final_mesh dtype=float32 "
+                f"shape={workload.ny},{workload.nx} bytes={output_bytes} "
+                "file=output_final_mesh.bin phase=post_timing build=perf",
+            )
+        )
+        return subprocess.CompletedProcess(command, 0, stdout, "")
+
+    monkeypatch.setattr(native_common.shutil, "which", lambda _launcher: "/fake/mpirun")
+    monkeypatch.setattr(native_common.subprocess, "run", fake_run)
+    result = native_common.invoke_native(
+        workload,
+        binary=binary,
+        json_out=json_out,
+        dump_input=dump_input,
+        dump_output=dump_output,
+    )
+
+    assert observed_environment["AISP_CAPTURE_DIR"] == str(tmp_path)
+    assert dump_input.is_file()
+    assert dump_output.is_file()
+    assert result["capture_records"][0].endswith("build=perf")
+    assert result["process_exit_code"] == 0
+
+
+def _captured_benchmark(tmp_path: Path) -> tuple[NativeJacobiBenchmark, dict[str, torch.Tensor]]:
+    benchmark = NativeJacobiBenchmark(overlapped=False)
+    benchmark.apply_target_overrides(
+        [
+            "--backend",
+            "mpi",
+            "--nx",
+            "3",
+            "--ny",
+            "4",
+            "--steps",
+            "1",
+            "--ranks",
+            "2",
+        ]
+    )
+    initial = torch.arange(
+        2 * benchmark.workload.initial_field_elements,
+        dtype=torch.float32,
+    ).reshape(2, benchmark.workload.initial_field_elements)
+    output = torch.arange(
+        benchmark.workload.ny * benchmark.workload.nx,
+        dtype=torch.float32,
+    ).reshape(benchmark.workload.ny, benchmark.workload.nx)
+    capture_dir = tmp_path / "capture"
+    capture_dir.mkdir()
+    (capture_dir / "input_initial_fields.bin").write_bytes(initial.numpy().tobytes())
+    (capture_dir / "output_final_mesh.bin").write_bytes(output.numpy().tobytes())
+    input_bytes = initial.numel() * initial.element_size()
+    output_bytes = output.numel() * output.element_size()
+    stdout = "\n".join(
+        (
+            "TIME_MS: 1.25",
+            "AISP_CAPTURE_V1 role=input name=initial_fields dtype=float32 "
+            f"shape=2,{benchmark.workload.initial_field_elements} bytes={input_bytes} "
+            "file=input_initial_fields.bin phase=post_timing build=perf",
+            "AISP_CAPTURE_V1 role=output name=final_mesh dtype=float32 "
+            f"shape={benchmark.workload.ny},{benchmark.workload.nx} bytes={output_bytes} "
+            "file=output_final_mesh.bin phase=post_timing build=perf",
+        )
+    )
+    benchmark.exec_path = tmp_path / "jacobi_native"
+    benchmark._load_native_capture(
+        capture_dir=capture_dir,
+        stdout=stdout,
+        provenance="measured_invocation",
+        binary_sha256=sha256(b"jacobi-perf-binary").hexdigest(),
+        time_ms=1.25,
+    )
+    benchmark._native_sample_times_ms = [1.25]
+    assert benchmark._native_capture_receipt is not None
+    benchmark._native_capture_receipt["measured_times_ms"] = [1.25]
+    benchmark._last_result = BinaryRunResult(1.25, stdout, "")
+    return benchmark, {"final_mesh": output}
+
+
+def test_direct_verifier_admits_receipt_bound_native_capture_bytes(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    benchmark, outputs = _captured_benchmark(tmp_path)
+    runner = VerifyRunner(persist_golden=False)
+    signature = coerce_input_signature(benchmark.get_input_signature())
+    inputs = benchmark.get_verify_inputs()
+
+    with pytest.raises(ValueError, match="Input 'workload'.*missing"):
+        runner._validate_inputs_match_signature(signature, inputs)
+
+    input_hashes, receipt = runner.get_measured_native_capture(
+        benchmark,
+        outputs,
+        [1.25],
+    )
+    assert input_hashes == {
+        "initial_fields": sha256(
+            (tmp_path / "capture" / "input_initial_fields.bin").read_bytes()
+        ).hexdigest()
+    }
+    assert receipt is not None
+    assert receipt["input_bytes"] == inputs["initial_fields"].numel() * 4
+    assert benchmark.parameter_signature_only is True
+
+    tolerance = _OutputToleranceSnapshot(
+        value=ToleranceSpec(rtol=0.0, atol=2e-6),
+        output_tolerances=None,
+        error=None,
+    )
+    monkeypatch.setattr(
+        runner,
+        "_run_with_seed",
+        lambda *_args, **_kwargs: (
+            outputs,
+            {},
+            {},
+            inputs,
+            signature,
+            tolerance,
+            None,
+        ),
+    )
+    monkeypatch.setattr(runner, "_enforce_skip_policy", lambda *_args: None)
+    result = runner.verify_baseline(
+        benchmark,
+        VerifyConfig(skip_workload_check=True),
+    )
+    assert result.passed, result.reason
+
+
+def test_jacobi_source_keeps_named_dumps_and_uses_common_capture_records() -> None:
+    source = (LAB_ROOT / "jacobi_native.cu").read_text(encoding="utf-8")
+    assert '#include "../../core/common/headers/cuda_capture.cuh"' in source
+    assert "aisp_capture::write_host_tensor_file(" in source
+    assert source.count("aisp_capture::emit_tensor_record(") == 2
+    assert "build=perf" not in source
+    assert "std::ofstream file(solver.options.dump_input" in source
+    assert "std::ofstream file(options.dump_output" in source
+    assert source.index('std::cout << "TIME_MS: "') < source.index(
+        "aisp_capture::emit_tensor_record("
+    )

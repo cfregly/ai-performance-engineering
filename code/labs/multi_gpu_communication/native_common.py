@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -92,7 +93,13 @@ class NativeWorkload:
 
 
 def source_hashes() -> dict[str, str]:
-    names = ("jacobi_contract.hpp", "jacobi_native.cu", "Makefile", "native_common.py")
+    names = (
+        "jacobi_contract.hpp",
+        "jacobi_native.cu",
+        "Makefile",
+        "native_common.py",
+        "../../core/common/headers/cuda_capture.cuh",
+    )
     return {name: hashlib.sha256((LAB_DIR / name).read_bytes()).hexdigest() for name in names}
 
 
@@ -167,7 +174,12 @@ def invoke_native(
     sources = source_hashes()
     if build.get("schema") != "multi_gpu_communication.build.v1" or build.get("binary_sha256") != binary_hash:
         raise RuntimeError("Native binary differs from its build receipt. Rebuild before running")
-    for name in ("jacobi_contract.hpp", "jacobi_native.cu", "Makefile"):
+    for name in (
+        "jacobi_contract.hpp",
+        "jacobi_native.cu",
+        "Makefile",
+        "../../core/common/headers/cuda_capture.cuh",
+    ):
         current_hash = sources[name]
         if build.get("source_sha256", {}).get(name) != current_hash:
             raise RuntimeError(f"Native source {name} changed after the binary was built. Rebuild before running")
@@ -178,7 +190,17 @@ def invoke_native(
     executable = shutil.which(launcher)
     if executable is None:
         raise NativeUnavailable(f"SKIPPED: MPI launcher {launcher!r} is unavailable")
-    for path in paths:
+    managed_paths = list(paths)
+    capture_dir = None
+    if dump_input is not None:
+        capture_dir = dump_input.resolve().parent
+        managed_paths.extend(
+            (
+                capture_dir / "input_initial_fields.bin",
+                capture_dir / "output_final_mesh.bin",
+            )
+        )
+    for path in dict.fromkeys(managed_paths):
         if path.exists():
             raise FileExistsError(f"Refusing to reuse an existing native artifact: {path}")
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -188,7 +210,17 @@ def invoke_native(
         command.extend(["--dump-output", str(dump_output.resolve())])
     if dump_input is not None:
         command.extend(["--dump-input", str(dump_input.resolve())])
-    completed = subprocess.run(command, capture_output=True, text=True, check=False)
+    environment = os.environ.copy()
+    environment.pop("AISP_CAPTURE_DIR", None)
+    if capture_dir is not None:
+        environment["AISP_CAPTURE_DIR"] = str(capture_dir)
+    completed = subprocess.run(
+        command,
+        capture_output=True,
+        text=True,
+        check=False,
+        env=environment,
+    )
     if completed.returncode != 0:
         lines = (completed.stdout + "\n" + completed.stderr).splitlines()
         skip = next((line[line.index("SKIPPED:"):] for line in lines if "SKIPPED:" in line), None)
@@ -209,6 +241,14 @@ def invoke_native(
         expected_bytes = 2 * workload.initial_field_elements * 4
         if not dump_input.is_file() or dump_input.stat().st_size != expected_bytes:
             raise RuntimeError("The native process did not retain both complete starting fields")
+        assert capture_dir is not None
+        capture_input = capture_dir / "input_initial_fields.bin"
+        capture_output = capture_dir / "output_final_mesh.bin"
+        if not capture_input.is_file() or capture_input.stat().st_size != expected_bytes:
+            raise RuntimeError("The native capture helper did not retain both complete starting fields")
+        expected_output_bytes = workload.nx * workload.ny * 4
+        if not capture_output.is_file() or capture_output.stat().st_size != expected_output_bytes:
+            raise RuntimeError("The native capture helper did not retain the complete timed output")
         lines = completed.stdout.splitlines()
         capture_records = [line for line in lines if line.startswith("AISP_CAPTURE_V1 ")]
         timing_index = next((index for index, line in enumerate(lines) if line.startswith("TIME_MS: ")), -1)
