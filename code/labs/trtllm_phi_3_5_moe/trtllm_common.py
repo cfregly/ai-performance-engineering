@@ -26,7 +26,6 @@ MODEL_PATH_ENV = "AISP_PHI35_MOE_MODEL_PATH"
 ENGINE_PATH_ENV = "AISP_PHI35_MOE_ENGINE_PATH"
 PROMPT_TEXT = "Explain GPU kernel fusion in one sentence."
 _ACCELERATE_IMPORT_PATCHED = False
-VERIFICATION_TOKEN_PREFIX = 8
 _TOKEN_OFFSET_CACHE: dict[tuple[int, torch.device], torch.Tensor] = {}
 _OPTIONAL_MODELOPT_PLUGIN_WARNING_PATTERNS: tuple[str, ...] = (
     r"Failed to import vllm plugin due to: .*You may ignore this warning if you do not need this plugin\.",
@@ -350,15 +349,3 @@ def slice_generated_token_ids(
     gathered = output_ids.gather(1, gather_positions.clamp_max(output_ids.size(1) - 1))
     gathered.masked_fill_(valid_positions.logical_not_(), pad_value)
     return gathered.contiguous()
-
-
-def verification_token_prefix_length(max_new_tokens: int) -> int:
-    """Use a short deterministic prefix for backend-parity verification.
-
-    HF eager generation and TRT-LLM stay aligned on the early greedy decode
-    prefix for this lab, but numerical drift accumulates later in the
-    autoregressive rollout. The benchmark is a serving-stack comparison, so the
-    verification target should cover the stable generated-token prefix rather
-    than the full 128-token suffix.
-    """
-    return min(int(max_new_tokens), VERIFICATION_TOKEN_PREFIX)

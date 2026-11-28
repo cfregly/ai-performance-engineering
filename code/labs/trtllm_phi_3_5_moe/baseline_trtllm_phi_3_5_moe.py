@@ -18,7 +18,6 @@ from labs.trtllm_phi_3_5_moe.trtllm_common import (
     parse_trtllm_args,
     resolve_model_path,
     slice_generated_token_ids,
-    verification_token_prefix_length,
 )
 
 
@@ -87,7 +86,7 @@ class BaselineTrtLlmPhi35MoeBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.attention_mask = attention_mask.to(self.device)
         self._verify_output_buffer = torch.empty(
             self.batch_size,
-            verification_token_prefix_length(self.max_new_tokens),
+            self.max_new_tokens,
             dtype=torch.long,
             device="cpu",
         )
@@ -129,13 +128,13 @@ class BaselineTrtLlmPhi35MoeBenchmark(VerificationPayloadMixin, BaseBenchmark):
             or self._verify_output_buffer is None
         ):
             raise RuntimeError("setup() and benchmark_fn() must run before capture_verification_payload()")
-        generated_prefix = slice_generated_token_ids(
+        generated_tokens = slice_generated_token_ids(
             self._generated_output_ids,
             prompt_lengths=self.prompt_lengths,
             max_new_tokens=self.max_new_tokens,
             pad_token_id=self.pad_token_id,
-        )[:, : self._verify_output_buffer.shape[1]]
-        self._verify_output_buffer.copy_(generated_prefix, non_blocking=False)
+        )
+        self._verify_output_buffer.copy_(generated_tokens, non_blocking=False)
         prompt_lengths = torch.tensor(self.prompt_lengths, dtype=torch.long)
         # Keep signature fields backend-agnostic so baseline Transformers and optimized
         # TRT-LLM engine runs compare on equivalent workload semantics.

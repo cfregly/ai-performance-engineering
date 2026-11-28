@@ -26,7 +26,7 @@ def test_trtllm_capture_retains_every_request_and_live_prompt(
 ) -> None:
     bench = benchmark_cls()
     bench.batch_size = 3
-    bench.max_new_tokens = 4
+    bench.max_new_tokens = 12
     bench.pad_token_id = 0
     bench.input_ids = torch.tensor(
         [
@@ -47,9 +47,9 @@ def test_trtllm_capture_retains_every_request_and_live_prompt(
     bench.prompt_lengths = [2, 3, 1]
     generated = torch.tensor(
         [
-            [11, 12, 101, 102, 103, 104, 0],
-            [21, 22, 23, 201, 202, 203, 204],
-            [31, 301, 302, 303, 304, 0, 0],
+            [11, 12, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 0],
+            [21, 22, 23, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212],
+            [31, 301, 302, 303, 304, 305, 306, 307, 308, 309, 310, 311, 312, 0, 0],
         ],
         dtype=torch.int32,
     )
@@ -67,9 +67,9 @@ def test_trtllm_capture_retains_every_request_and_live_prompt(
 
     expected = torch.tensor(
         [
-            [101, 102, 103, 104],
-            [201, 202, 203, 204],
-            [301, 302, 303, 304],
+            [101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112],
+            [201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212],
+            [301, 302, 303, 304, 305, 306, 307, 308, 309, 310, 311, 312],
         ],
         dtype=torch.long,
     )
@@ -90,16 +90,18 @@ def test_trtllm_capture_retains_every_request_and_live_prompt(
 
     changed = generated.clone()
     if with_beam_dimension:
-        changed[1, 0, 4] = 777
+        changed[1, 0, 13] = 777
     else:
-        changed[1, 4] = 777
+        changed[1, 13] = 777
     bench._generated_output_ids = changed
     bench.capture_verification_payload()
 
     changed_output = bench.get_verify_output()
     assert torch.equal(changed_output[0], expected[0])
-    assert changed_output[1, 1].item() == 777
+    assert changed_output[1, 10].item() == 777
     assert not torch.equal(changed_output, expected)
 
     setup_source = inspect.getsource(benchmark_cls.setup)
     assert "self._verify_output_buffer = torch.empty(\n            self.batch_size," in setup_source
+    assert "self.max_new_tokens," in setup_source
+    assert "verification_token_prefix_length" not in setup_source
