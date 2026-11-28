@@ -3437,7 +3437,7 @@ ENTRIES["ch18"] = chapter_entry(
                 python -m cli.aisp bench run --targets ch18:rope_q_cache --profile deep_dive --single-gpu
                 ```
 
-                For serving integration, use the chapter-specific vLLM path only after the direct benchmark targets are clean, because the chapter harness gives you the more trustworthy baseline/optimized comparison."""
+                The vLLM V1 pair compares eager execution with decode graph replay and prefix caching using the same model, prompts, and precision."""
             ),
         ),
         MarkdownSection(
@@ -3473,7 +3473,7 @@ ENTRIES["ch18"] = chapter_entry(
     ],
     validation=[
         "`python -m ch18.compare` runs the chapter baseline/optimized sweep through the shared harness.",
-        "`python -m cli.aisp bench run --targets ch18:vllm_v1_integration --profile minimal` completes with accuracy parity vs the native FlexAttention path.",
+        "Run `python -m cli.aisp bench verify --targets ch18:vllm_v1_integration --verify-phase gate` to compare all generated tokens.",
         "`python -m pytest -q ch18/test_flex_attention.py` passes locally, confirming mask/score-mod helpers are wired correctly.",
         "`ch18:eos_early_exit` reports fewer decoded steps on the optimized path while preserving the generated-token verification buffer.",
     ],
