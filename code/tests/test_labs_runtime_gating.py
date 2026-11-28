@@ -606,8 +606,9 @@ def test_trtllm_capture_verification_payload_uses_small_cpu_slice() -> None:
 
     bench = OptimizedTrtLlmPhi35MoeBenchmark()
     bench.input_ids = torch.arange(256, dtype=torch.long).view(1, 256)
+    bench.attention_mask = torch.ones_like(bench.input_ids)
     bench.prompt_lengths = [0]
-    bench._generated_output_ids = torch.arange(256, dtype=torch.long).view(2, 128)
+    bench._generated_output_ids = torch.arange(128, dtype=torch.long).view(1, 128)
     bench._verify_output_buffer = torch.empty(1, trtllm_common.VERIFICATION_TOKEN_PREFIX, dtype=torch.long)
 
     bench.capture_verification_payload()

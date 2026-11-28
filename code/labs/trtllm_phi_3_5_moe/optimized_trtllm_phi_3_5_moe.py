@@ -88,7 +88,7 @@ class OptimizedTrtLlmPhi35MoeBenchmark(VerificationPayloadMixin, BaseBenchmark):
             for i, valid_len in enumerate(self.prompt_lengths)
         ]
         self._verify_output_buffer = torch.empty(
-            1,
+            self.batch_size,
             verification_token_prefix_length(self.max_new_tokens),
             dtype=torch.long,
             device="cpu",
@@ -163,21 +163,27 @@ class OptimizedTrtLlmPhi35MoeBenchmark(VerificationPayloadMixin, BaseBenchmark):
         if (
             self._generated_output_ids is None
             or self.input_ids is None
+            or self.attention_mask is None
             or self.prompt_lengths is None
             or self._verify_output_buffer is None
         ):
             raise RuntimeError("setup() and benchmark_fn() must run before capture_verification_payload()")
         generated_prefix = slice_generated_token_ids(
-            self._generated_output_ids[:1],
-            prompt_lengths=[self.prompt_lengths[0]],
+            self._generated_output_ids,
+            prompt_lengths=self.prompt_lengths,
             max_new_tokens=self.max_new_tokens,
             pad_token_id=self.pad_token_id,
         )[:, : self._verify_output_buffer.shape[1]]
         self._verify_output_buffer.copy_(generated_prefix, non_blocking=False)
+        prompt_lengths = torch.tensor(self.prompt_lengths, dtype=torch.long)
         # Keep signature fields backend-agnostic so baseline Transformers and optimized
         # TRT-LLM engine runs compare on equivalent workload semantics.
         self._set_verification_payload(
-            inputs={"input_ids": self.input_ids},
+            inputs={
+                "input_ids": self.input_ids,
+                "attention_mask": self.attention_mask,
+                "prompt_lengths": prompt_lengths,
+            },
             output=self._verify_output_buffer,
             batch_size=int(self.batch_size),
             parameter_count=0,
