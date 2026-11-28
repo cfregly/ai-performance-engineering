@@ -7642,9 +7642,16 @@ def _test_chapter_impl(
                                     "baseline": baseline_native_capture,
                                     "optimized": optimized_native_capture,
                                 }
-                                perf_compare_runner.require_matching_native_inputs(
-                                    baseline_native_capture, optimized_native_capture,
-                                )
+                                try:
+                                    perf_compare_runner.require_matching_native_inputs(
+                                        baseline_native_capture, optimized_native_capture,
+                                    )
+                                except RuntimeError as exc:
+                                    verification_receipt["native_capture"]["input_hashes_match"] = False
+                                    opt_result.setdefault("input_verification", {}).update(
+                                        passed=False, error=str(exc)
+                                    )
+                                    raise
                                 verification_receipt["native_capture"]["input_hashes_match"] = True
                             effective_tolerance = resolve_global_output_tolerance(
                                 baseline_verify_tolerance, optimized_verify_tolerance,
@@ -7686,7 +7693,9 @@ def _test_chapter_impl(
                                 raise RuntimeError(reason)
                         except Exception as exc:
                             opt_result["status"] = "failed_verification"
-                            opt_result["error"] = f"Output verification failed: {exc}"
+                            input_passed = opt_result.get("input_verification", {}).get("passed", True)
+                            check = "Output" if input_passed else "Input"
+                            opt_result["error"] = f"{check} verification failed: {exc}"
                     
                     comparison_passed = verify_input and verify_output and opt_result["status"] == "succeeded"
                     opt_result["comparison_verified"] = comparison_passed
