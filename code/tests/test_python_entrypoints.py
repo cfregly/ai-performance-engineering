@@ -39,6 +39,17 @@ def test_build_python_entry_command_supports_module_launch() -> None:
     assert cmd == [sys.executable, "-m", "ch11.stream_overlap_demo", "--help"]
 
 
+def test_ch10_scaling_helper_distinguishes_work_latency_and_throughput(capsys) -> None:
+    from ch10.analyze_scaling import main
+
+    main()
+
+    report = capsys.readouterr().out
+    assert "64× as many FLOPs" in report
+    assert "Latency rises 36.98× and FLOPs per second rise 1.73×" in report
+    assert "Latency rises 35.27× and FLOPs per second rise 1.81×" in report
+
+
 def test_build_python_entry_command_supports_script_launch(tmp_path: Path) -> None:
     script_path = tmp_path / "tool.py"
     script_path.write_text("print('ok')\n", encoding="utf-8")

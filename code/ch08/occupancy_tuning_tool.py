@@ -3,10 +3,10 @@
 This tool runs the `occupancy_tuning` CUDA binary with a small set of presets to
 illustrate how block size, shared memory, unrolling, and maxrregcount interact.
 
-Usage:
-  python ch08/occupancy_tuning_tool.py
-  python ch08/occupancy_tuning_tool.py --preset baseline --preset optimized
-  python ch08/occupancy_tuning_tool.py --preset maxrreg32 --runs 5
+Run from the code directory.
+  python -m ch08.occupancy_tuning_tool
+  python -m ch08.occupancy_tuning_tool --preset baseline --preset optimized
+  python -m ch08.occupancy_tuning_tool --preset maxrreg32 --runs 5
 """
 
 from __future__ import annotations
@@ -24,9 +24,6 @@ from typing import Optional, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from torch import Tensor
-
-if not __package__:
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 
 @dataclass(frozen=True)
@@ -86,23 +83,10 @@ PRESETS: dict[str, Preset] = {
 
 
 def _detect_arch_suffix() -> tuple[str, str]:
-    try:
-        import torch
-    except ImportError as exc:  # pragma: no cover
-        raise RuntimeError("PyTorch is required for occupancy tuning tool") from exc
+    from core.benchmark.cuda_binary_benchmark import ARCH_SUFFIX, detect_supported_arch
 
-    if not torch.cuda.is_available():
-        raise RuntimeError("CUDA device required to run occupancy tuning tool")
-
-    major, minor = torch.cuda.get_device_capability()
-    capability = major * 10 + minor
-    if capability >= 121:
-        return "sm_121", "_sm121"
-    if capability >= 103:
-        return "sm_103", "_sm103"
-    if capability >= 100:
-        return "sm_100", "_sm100"
-    raise RuntimeError(f"Unsupported compute capability {major}.{minor}")
+    arch = detect_supported_arch()
+    return arch, ARCH_SUFFIX[arch]
 
 
 def _build_binary(chapter_dir: Path, arch: str, suffix: str, maxrregcount: Optional[int]) -> Path:
