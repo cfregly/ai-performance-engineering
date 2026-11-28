@@ -1300,7 +1300,7 @@ def collect_expectation_metrics(result_entry: Dict[str, Any]) -> Tuple[Dict[str,
                 _capture_metric(metrics, "best_speedup", stored_speedup)
                 _capture_metric(metrics, "best_optimized_speedup", stored_speedup)
     else:
-        # No successful optimization - use result_entry's best_speedup (likely 1.0)
+        # Read the stored ratio from legacy result documents.
         best_speedup = _coerce_positive_float(result_entry.get("best_speedup"))
         if best_speedup is not None:
             _capture_metric(metrics, "best_speedup", best_speedup)
@@ -6393,7 +6393,7 @@ def _test_chapter_impl(
                 'baseline_memory_mb': None,  # Peak memory for baseline
                 'baseline_profiler_statuses': {},
                 'optimizations': [],
-                'best_speedup': 1.0,
+                'best_speedup': None,
                 'best_memory_savings_pct': 0.0,  # Memory reduction percentage
                 'optimization_goal': 'speed',  # Primary goal: speed, memory, throughput
                 'minimum_required_speedup': None,
@@ -7457,8 +7457,6 @@ def _test_chapter_impl(
                             except Exception:
                                 optimized_custom_metrics = {}
                     optimized_time = optimized_timing.mean_ms if optimized_timing else 0.0
-                    # Speedup is always derived from timing values (schema v2 integrity)
-                    speedup = baseline_time / optimized_time if optimized_time > 0 else 1.0
                     emit_event(
                         event_logger,
                         logger,
@@ -7613,7 +7611,13 @@ def _test_chapter_impl(
                             opt_result["error"] = f"Output verification failed: {exc}"
                     
                     comparison_passed = verify_input and verify_output and opt_result["status"] == "succeeded"
+                    opt_result["comparison_verified"] = comparison_passed
                     if comparison_passed:
+                        baseline_ms = _coerce_positive_float(baseline_time)
+                        optimized_ms = _coerce_positive_float(optimized_time)
+                        if baseline_ms is None or optimized_ms is None:
+                            raise RuntimeError("A verified comparison requires two finite positive timing measurements")
+                        speedup = baseline_ms / optimized_ms
                         opt_result["speedup"] = speedup
                         # Track scenario speedup separately in custom_metrics (not replacing timing speedup)
                         b_phase = (result_entry.get('baseline_custom_metrics') or {}).get("scenario_total_phase_ms")
@@ -8145,8 +8149,9 @@ def _test_chapter_impl(
                     
                     _update_best_measured_speedup(result_entry)
                     _update_best_measured_memory_savings(result_entry)
-                    if comparison_passed and _coerce_positive_float(speedup) is not None:
-                        speedups.append(speedup)
+                    measured_speedup = _coerce_positive_float(opt_result.get("speedup"))
+                    if opt_result["status"] == "succeeded" and measured_speedup is not None:
+                        speedups.append(measured_speedup)
                     
                 except Exception as e:
                     # Get comprehensive error information with timeout protection
@@ -10397,8 +10402,8 @@ def _test_chapter_impl(
         for bench_result in benchmark_results:
             # Run LLM analysis for benchmarks that need optimization
             # Default: <1.1x speedup, but --force-llm runs on ALL benchmarks
-            best_speedup = bench_result.get('best_speedup', 1.0)
-            needs_analysis = force_llm or best_speedup < 1.1
+            best_speedup = _coerce_positive_float(bench_result.get("best_speedup"))
+            needs_analysis = best_speedup is not None and (force_llm or best_speedup < 1.1)
             if bench_result.get('status') in ('succeeded', 'failed_regression', 'failed_no_speedup') and needs_analysis:
                 emit_progress(
                     "llm_analysis",
@@ -13736,8 +13741,9 @@ def main():
     for r in all_results:
         if r['status'] == 'completed':
             for bench in r['benchmarks']:
-                if bench['status'] == 'succeeded' and bench['best_speedup'] > 1.0:
-                    all_speedups.append(bench['best_speedup'])
+                speedup = _coerce_positive_float(bench.get("best_speedup"))
+                if bench["status"] == "succeeded" and speedup is not None and speedup > 1.0:
+                    all_speedups.append(speedup)
     
     if all_speedups:
         logger.info(f"\nSpeedup Statistics:")

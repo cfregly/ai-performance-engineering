@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,7 +18,7 @@ class IssueEntry:
     chapter: str
     example: str
     severity: str
-    best_improvement: float
+    best_improvement: Optional[float]
     optimization_goal: str
     baseline_ms: Optional[float]
     baseline_memory_mb: Optional[float]
@@ -98,7 +99,7 @@ def _should_treat_failure_as_skip(benchmark: Dict, notes: str) -> bool:
     return False
 
 
-def _derive_best_speedup(benchmark: Dict) -> float:
+def _derive_best_speedup(benchmark: Dict) -> Optional[float]:
     """Derive best_speedup from optimization entries when metadata is missing."""
     best_speedup = benchmark.get("best_speedup")
     optimizations = benchmark.get("optimizations") or []
@@ -107,6 +108,8 @@ def _derive_best_speedup(benchmark: Dict) -> float:
             float(opt.get("speedup") or 0.0)
             for opt in optimizations
             if opt.get("speedup") is not None
+            and opt.get("status", "succeeded") == "succeeded"
+            and opt.get("comparison_verified") is not False
         ]
         if derived_speedups:
             derived_best = max(derived_speedups)
@@ -114,8 +117,9 @@ def _derive_best_speedup(benchmark: Dict) -> float:
             if derived_best or best_speedup is None:
                 best_speedup = derived_best
     if best_speedup is None:
-        best_speedup = 1.0
-    return float(best_speedup)
+        return None
+    speedup = float(best_speedup)
+    return speedup if math.isfinite(speedup) and speedup > 0 else None
 
 
 def _derive_best_memory_ratio(benchmark: Dict) -> Tuple[Optional[float], Optional[float], Optional[float]]:
@@ -126,7 +130,7 @@ def _derive_best_memory_ratio(benchmark: Dict) -> Tuple[Optional[float], Optiona
 
     optimized_candidates: List[float] = []
     for opt in benchmark.get("optimizations", []) or []:
-        if (opt.get("status") or "").lower() != "succeeded":
+        if (opt.get("status") or "").lower() != "succeeded" or opt.get("comparison_verified") is False:
             continue
         memory_mb = opt.get("memory_mb")
         if memory_mb is None:
@@ -186,6 +190,10 @@ def classify_entry(
         severity = "fail"
     elif status == "skipped":
         severity = "skipped"
+    elif benchmark.get("optimizations") and all(
+        opt.get("comparison_verified") is False for opt in benchmark["optimizations"]
+    ):
+        return None
     elif optimization_goal == "memory":
         if best_memory_ratio is None:
             severity = "fail"
@@ -193,7 +201,7 @@ def classify_entry(
                 notes = "Missing memory metrics for memory-goal benchmark"
         elif best_memory_ratio < threshold:
             severity = "needs-work"
-    elif best_speedup < threshold:
+    elif best_speedup is not None and best_speedup < threshold:
         severity = "needs-work"
 
     if severity is None:
@@ -310,7 +318,7 @@ def write_csv(issues: List[IssueEntry], output_csv: Path) -> None:
                 entry.chapter,
                 entry.example,
                 entry.severity,
-                f"{entry.best_improvement:.2f}",
+                f"{entry.best_improvement:.2f}" if entry.best_improvement is not None else "",
                 entry.optimization_goal,
                 f"{entry.baseline_ms:.3f}" if entry.baseline_ms is not None else "",
                 f"{entry.baseline_memory_mb:.1f}" if entry.baseline_memory_mb is not None else "",

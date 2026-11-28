@@ -499,7 +499,7 @@ def select_best_optimization(
 
     for opt in optimizations or []:
         # Only consider successful optimizations
-        if opt.get("status") != "succeeded":
+        if opt.get("status") != "succeeded" or opt.get("comparison_verified") is False:
             continue
 
         opt_goal = str(opt.get("optimization_goal") or "").strip().lower()

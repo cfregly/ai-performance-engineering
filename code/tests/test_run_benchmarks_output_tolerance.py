@@ -96,6 +96,8 @@ def test_chapter_applies_pair_output_tolerance(
     optimized_rtol, optimized_atol = optimized_tolerance
     assert receipt["passed"] == (status == "succeeded")
     assert ("speedup" in variant) == receipt["passed"]
+    assert variant["comparison_verified"] == receipt["passed"]
+    assert (entry["best_speedup"] is not None) == receipt["passed"]
     assert variant["time_ms"] > 0
     assert receipt["baseline_tolerance"]["atol"] == 1.0
     assert receipt["optimized_tolerance"]["rtol"] == optimized_rtol

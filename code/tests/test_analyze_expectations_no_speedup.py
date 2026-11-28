@@ -1,6 +1,7 @@
 from pathlib import Path
 
 from core.analysis.analyze_expectations import classify_entry
+from core.benchmark.expectations import select_best_optimization
 
 
 def test_classify_entry_treats_failed_no_speedup_as_fail(tmp_path: Path) -> None:
@@ -31,3 +32,40 @@ def test_classify_entry_treats_failed_no_speedup_as_fail(tmp_path: Path) -> None
     assert entry is not None
     assert entry.severity == "fail"
     assert entry.optimization_goal == "speed"
+
+
+def test_unverified_raw_timing_cannot_rank_or_create_a_speedup_issue(tmp_path: Path) -> None:
+    chapter = tmp_path / "ch01"
+    chapter.mkdir()
+    (chapter / "baseline_example.py").touch()
+    (chapter / "optimized_example.py").touch()
+    baseline = {
+        "example": "raw_timing",
+        "status": "succeeded",
+        "baseline_time_ms": 10.0,
+        "baseline_file": "baseline_example.py",
+    }
+    variant = {
+        "file": "optimized_example.py",
+        "status": "succeeded",
+        "time_ms": 3.0,
+        "memory_mb": 4.0,
+        "comparison_verified": False,
+    }
+
+    assert select_best_optimization([variant]) is None
+    assert select_best_optimization([variant], goal="memory") is None
+    assert classify_entry(
+        "ch01", {**baseline, "optimizations": [variant]}, "runs/test", 1.05, tmp_path,
+    ) is None
+
+    entry = classify_entry(
+        "ch01",
+        {**baseline, "optimizations": [variant], "status": "failed_verification"},
+        "runs/test",
+        1.05,
+        tmp_path,
+    )
+    assert entry is not None
+    assert entry.severity == "fail"
+    assert entry.best_improvement is None
