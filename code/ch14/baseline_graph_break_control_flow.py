@@ -63,18 +63,16 @@ class BaselineGraphBreakControlFlowBenchmark(VerificationPayloadMixin, BaseBench
         self.a: Optional[torch.Tensor] = None
         self.b_pos: Optional[torch.Tensor] = None
         self.b_neg: Optional[torch.Tensor] = None
-        self._last_b: Optional[torch.Tensor] = None
-        self.output: Optional[torch.Tensor] = None
-        self._step = 0
+        self.output: Optional[tuple[torch.Tensor, torch.Tensor]] = None
         self.parameter_count = 0
 
-        tokens = self.batch_size * self.hidden_size
+        tokens = 2 * self.batch_size
         self._workload = WorkloadMetadata(
-            requests_per_iteration=float(self.batch_size),
+            requests_per_iteration=float(tokens),
             tokens_per_iteration=float(tokens),
         )
         self.register_workload_metadata(
-            requests_per_iteration=float(self.batch_size),
+            requests_per_iteration=float(tokens),
             tokens_per_iteration=float(tokens),
         )
 
@@ -108,7 +106,6 @@ class BaselineGraphBreakControlFlowBenchmark(VerificationPayloadMixin, BaseBench
         )
         self.b_pos = base_b.abs() + 1e-2
         self.b_neg = -self.b_pos
-        self._last_b = self.b_neg
 
         # Warm up both branch directions to surface baseline recompile pressure.
         for i in range(20):
@@ -121,24 +118,20 @@ class BaselineGraphBreakControlFlowBenchmark(VerificationPayloadMixin, BaseBench
         if self.compiled_model is None or self.a is None or self.b_pos is None or self.b_neg is None:
             raise RuntimeError("Benchmark not initialized")
 
-        b = self.b_pos if (self._step % 2 == 0) else self.b_neg
-        self._step += 1
-
+        # Each measured sample covers both outcomes of the predicate.
         with torch.inference_mode(), self._nvtx_range("baseline_graph_break_control_flow"):
-            self._last_b = b
-            self.output = self.compiled_model(self.a, b)
-        if self.output is None or self._last_b is None:
-            raise RuntimeError("benchmark_fn() must produce output")
+            self.output = (
+                self.compiled_model(self.a, self.b_pos),
+                self.compiled_model(self.a, self.b_neg),
+            )
 
     def capture_verification_payload(self) -> None:
-        if self.compiled_model is None or self.a is None or self.b_neg is None:
-            raise RuntimeError("Benchmark not initialized for verification")
-        with torch.inference_mode():
-            verify_output = self.compiled_model(self.a, self.b_neg)
+        if self.a is None or self.b_pos is None or self.b_neg is None or self.output is None:
+            raise RuntimeError("Both timed branch outputs are required for verification")
         self._set_verification_payload(
-            inputs={"a": self.a, "b": self.b_neg},
-            output=verify_output.float(),
-            batch_size=self.batch_size,
+            inputs={"a": self.a, "b_positive": self.b_pos, "b_negative": self.b_neg},
+            output=torch.stack(self.output).float(),
+            batch_size=2 * self.batch_size,
             parameter_count=self.parameter_count,
             precision_flags={
                 "fp16": self.dtype == torch.float16,
@@ -155,14 +148,13 @@ class BaselineGraphBreakControlFlowBenchmark(VerificationPayloadMixin, BaseBench
         self.a = None
         self.b_pos = None
         self.b_neg = None
-        self._last_b = None
         self.output = None
         super().teardown()
 
     def get_config(self) -> BenchmarkConfig:
         return BenchmarkConfig(
-            iterations=40,
-            warmup=10,
+            iterations=20,
+            warmup=5,
             setup_timeout_seconds=900,
             measurement_timeout_seconds=900,
             use_subprocess=True,

@@ -8309,17 +8309,14 @@ def test_moe_cuda_kv_transfer_defers_verification_tensors_outside_hot_loop() -> 
         assert "t is None for t in" not in benchmark_section
         assert ".clone()" not in benchmark_section
         assert ".float()" not in benchmark_section
-        assert "self._verify_output_buffer: Optional[torch.Tensor] = None" in source
-        assert "self._verify_output_buffer = torch.empty_like(self._output_view, dtype=torch.float32)" in setup_section
-        assert "self._verify_output_buffer.copy_(self.output)" in capture_section
-        assert "output=self._verify_output_buffer" in capture_section
-        assert "self.output.detach().float().clone()" not in capture_section
-        assert "self._output_view: Optional[torch.Tensor] = None" in source
-        assert "self._output_view = self.kv_dest[0, :1, : min(8, self.hidden_size)]" in setup_section
-        assert "self.output = self._output_view" in benchmark_section
-        assert "self.kv_dest[0, :1, : min(8, self.hidden_size)]" not in benchmark_section
-        assert "self._output_view = None" in teardown_section
-        assert "self._verify_output_buffer = None" in teardown_section
+        assert "_verify_output_buffer" not in source
+        assert "_output_view" not in source
+        assert "_payload_meta" not in source
+        assert "self.output = self.kv_dest" in benchmark_section
+        assert 'inputs={"input_chunks": self.input_chunks, "weight": self.weight}' in capture_section
+        assert "output=self.output" in capture_section
+        assert "batch_size=self.num_chunks" in capture_section
+        assert "self.output = None" in teardown_section
         assert "self.workspace = torch.empty_like(self.input_chunks)" in setup_section
         assert "self.kv_dest = torch.empty_like(self.input_chunks)" in setup_section
         assert "torch.zeros_like(self.input_chunks)" not in setup_section
@@ -8421,9 +8418,9 @@ def test_moe_cuda_direct_kv_transfer_writes_matmul_into_destination() -> None:
     assert "for input_chunk" not in benchmark_section
     assert "for i in" not in benchmark_section
     assert ".copy_(" not in benchmark_section
-    assert "self.output = self._output_view" in benchmark_section
-    assert "self._verify_output_buffer.copy_(self.output)" in capture_section
-    assert "output=self._verify_output_buffer" in capture_section
+    assert "self.output = self.kv_dest" in benchmark_section
+    assert 'inputs={"input_chunks": self.input_chunks, "weight": self.weight}' in capture_section
+    assert "output=self.output" in capture_section
     assert "_chunk_spec" not in source
 
 
@@ -8465,7 +8462,7 @@ def test_moe_cuda_direct_graphed_kv_transfer_replays_destination_graph() -> None
     assert "with torch.inference_mode():" in benchmark_section
     assert "self.graph.replay()" in benchmark_section
     assert "moe_cuda_kv_direct_destination_graphed" in benchmark_section
-    assert "self.output = self._output_view" in benchmark_section
+    assert "self.output = self.kv_dest" in benchmark_section
     assert ".copy_(" not in benchmark_section
     assert "self.graph = None" in teardown_section
     assert "super().teardown()" in teardown_section
@@ -9101,7 +9098,7 @@ def test_ch20_benchmarks_cache_verification_parameter_count() -> None:
         assert "sum(p.numel()" not in capture_section
 
 
-def test_ch20_verification_forwards_reuse_output_buffers() -> None:
+def test_ch20_captures_complete_measured_forwards() -> None:
     for relative in (
         "ch20/baseline_autotuning.py",
         "ch20/optimized_autotuning.py",
@@ -9109,9 +9106,8 @@ def test_ch20_verification_forwards_reuse_output_buffers() -> None:
         "ch20/optimized_moe.py",
     ):
         source = (REPO_ROOT / relative).read_text(encoding="utf-8")
-        setup_section = source.split("def setup", maxsplit=1)[1].split(
-            "def benchmark_fn",
-            maxsplit=1,
+        benchmark_section = source.split("def benchmark_fn", maxsplit=1)[1].split(
+            "def capture_verification_payload", maxsplit=1
         )[0]
         capture_section = source.split("def capture_verification_payload", maxsplit=1)[
             1
@@ -9124,17 +9120,41 @@ def test_ch20_verification_forwards_reuse_output_buffers() -> None:
             maxsplit=1,
         )[0]
 
-        assert "self._verify_output_buffer: Optional[torch.Tensor] = None" in source
-        assert (
-            "self._verify_output_buffer = torch.empty_like(self._verify_input, dtype=torch.float32)"
-            in setup_section
-        )
-        assert "verify_output = self.model(self._verify_input)" in capture_section
-        assert "self._verify_output_buffer.copy_(verify_output)" in capture_section
-        assert "self.output = self._verify_output_buffer" in capture_section
-        assert "self.model(self._verify_input).float().clone()" not in capture_section
+        assert "_verify_output_buffer" not in source
+        assert "_verify_input" not in source
+        assert "self.output = self.model(self.inputs)" in benchmark_section
+        assert "self.model(" not in capture_section
+        assert 'inputs={"input": self.inputs}' in capture_section
         assert "output=self.output" in capture_section
-        assert "self._verify_output_buffer = None" in teardown_section
+        assert "batch_size=self.batch" in capture_section
+        assert "self.output = None" in teardown_section
+
+
+def test_ch14_graph_break_captures_both_measured_branches(monkeypatch) -> None:
+    from ch14.baseline_graph_break_control_flow import BaselineGraphBreakControlFlowBenchmark
+    from ch14.optimized_graph_break_control_flow import OptimizedGraphBreakControlFlowBenchmark
+
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: False)
+    for benchmark_type in (BaselineGraphBreakControlFlowBenchmark, OptimizedGraphBreakControlFlowBenchmark):
+        benchmark = benchmark_type()
+        benchmark.batch_size = 4
+        benchmark.a = torch.arange(12, dtype=torch.float32).reshape(4, 3)
+        benchmark.b_pos = torch.ones_like(benchmark.a)
+        benchmark.b_neg = -benchmark.b_pos
+        calls = []
+
+        def forward(a, b):
+            calls.append(b)
+            return a + b
+
+        benchmark.compiled_model = forward
+        benchmark.benchmark_fn()
+        benchmark.capture_verification_payload()
+
+        assert len(calls) == 2
+        assert calls[0] is benchmark.b_pos and calls[1] is benchmark.b_neg
+        expected = torch.stack((benchmark.a + benchmark.b_pos, benchmark.a + benchmark.b_neg))
+        torch.testing.assert_close(benchmark.get_verify_output(), expected, rtol=0, atol=0)
 
 
 def test_ch20_integrated_and_pipeline_cache_nvtx_enablement() -> None:
@@ -17541,7 +17561,7 @@ def test_ch06_optimized_warp_divergence_reuses_branch_scratch_buffers() -> None:
     assert "result = torch.where(" not in kernel_section
 
 
-def test_ch13_precisionfp8_defers_verification_forwards_and_casts_outside_hot_loop() -> None:
+def test_ch13_precisionfp8_captures_measured_outputs_outside_hot_loop() -> None:
     training_pair = (
         "baseline_precisionfp8.py",
         "optimized_precisionfp8.py",
@@ -17570,23 +17590,25 @@ def test_ch13_precisionfp8_defers_verification_forwards_and_casts_outside_hot_lo
             "def get_config", maxsplit=1
         )[0]
 
-        assert "_verify_input_fp16" not in source
+        assert "self.inputs_fp16 = self.inputs.to(torch.float16)" in setup_section
+        assert "self.targets_fp16 = self.targets.to(torch.float16)" in setup_section
         assert "manual_seed" not in setup_section
         assert ".detach().float().clone()" not in benchmark_section
         assert ".to(dtype=torch.float16)" not in benchmark_section
-        assert "self._verify_output_buffer: Optional[torch.Tensor] = None" in source
-        assert "self._verify_output_buffer = torch.empty(" in setup_section
-        assert "min(128, self.batch_size)" in setup_section
-        assert "min(256, self.hidden_dim)" in setup_section
-        if name == "baseline_precisionfp8.py":
-            assert "verify_input_fp16 = self._verify_input.to(dtype=torch.float16)" in capture_section
-            assert "verify_out = self.model(verify_input_fp16)" in capture_section
-        else:
-            assert "_capture_fp8_verification_output(" in capture_section
-            assert "self._verify_input," in capture_section
-        assert "output=self._verify_output_buffer" in capture_section
-        assert "output=self.output.detach().float().clone()" not in capture_section
-        assert "self._verify_output_buffer = None" in teardown_section
+        assert "_verify_input" not in source
+        assert "_verify_output_buffer" not in source
+        assert "self.output, self.loss = self._train_step()" in benchmark_section
+        assert "self.model(" not in capture_section
+        assert "output_slice" not in capture_section
+        assert 'inputs={"input": self.inputs_fp16, "target": self.targets_fp16}' in capture_section
+        assert "output=self.output" in capture_section
+        assert '"predictions": predictions' in capture_section
+        assert '"loss": self.loss.detach().clone()' in capture_section
+        assert "output_tolerance=(0.25, 2.0)" in capture_section
+        assert "self.output = None" in teardown_section
+        assert "self.loss = None" in teardown_section
+        if name != "baseline_precisionfp8.py":
+            assert "self.output = _dequantize_fp8_training_output(self.output)" in capture_section
 
     for name, expected_assignment in forward_pair:
         source = (REPO_ROOT / "ch13" / name).read_text(encoding="utf-8")
@@ -17819,18 +17841,17 @@ def test_ch13_training_benchmarks_defer_verification_materialization_outside_hot
             "def get_config", maxsplit=1
         )[0]
 
-        assert "logits[:1, :1, :8].detach().float().clone()" not in benchmark_section
-        assert "self.output = None" in benchmark_section
-        assert "verify_logits = self.model(self.input_ids)" in capture_section
-        assert "self._verify_output_buffer: Optional[torch.Tensor] = None" in source
-        assert "self._verify_output_buffer = torch.empty(" in setup_section
-        assert "output_slice = verify_logits[" in capture_section
-        assert "self._verify_output_buffer.copy_(output_slice)" in capture_section
-        assert "self.output = self._verify_output_buffer" in capture_section
-        assert 'inputs={"input_ids": self.input_ids}' in capture_section
-        assert "verify_logits[:1, :1, :8].detach().float().clone()" not in capture_section
+        assert "_verify_output_buffer" not in source
+        assert "self.model(" not in capture_section
+        assert "output_slice" not in capture_section
+        assert 'inputs={"input_ids": self.input_ids, "targets": self.targets}' in capture_section
+        assert "output=self.output" in capture_section
+        assert '"predictions": predictions' in capture_section
+        assert '"loss": self.loss.detach().clone()' in capture_section
         assert "self.input_ids.detach().clone()" not in capture_section
         if name in {"baseline_training_standard.py", "optimized_training_standard.py"}:
+            assert "self.output = logits" in benchmark_section
+            assert "self.loss = loss" in benchmark_section
             assert "self._targets_flat = self.targets.view(-1)" in setup_section
             assert "self._targets_flat" in benchmark_section
             assert "self.targets.view(-1)" not in benchmark_section
@@ -17843,10 +17864,10 @@ def test_ch13_training_benchmarks_defer_verification_materialization_outside_hot
             assert "self._peak_memory_gb = max(self._peak_memory_gb, peak_memory_gb)" in finalize_section
             assert "self.finalize_iteration_metrics()" in teardown_section
         if name == "baseline_training_speed.py":
+            assert "self.output, self.loss = self._train_step(" in benchmark_section
             assert "self.targets_flat = self.targets.view(-1)" in setup_section
             assert "self.targets_flat" in benchmark_section
             assert "targets.view(-1)" not in benchmark_section
-        assert "self._verify_output_buffer = None" in source
 
     optimized_speed = (REPO_ROOT / "ch13" / "optimized_training_speed.py").read_text(encoding="utf-8")
     optimized_benchmark = optimized_speed.split("def benchmark_fn", maxsplit=1)[1].split(
@@ -17856,8 +17877,9 @@ def test_ch13_training_benchmarks_defer_verification_materialization_outside_hot
     assert "output_buffer" not in optimized_speed
     assert "logits[:1, :1, :8]" not in optimized_speed
     assert "self.static_target_flat = self.static_target.view(-1)" in optimized_speed
-    assert "self._train_step(self.static_input, self.static_target_flat)" in optimized_speed
-    assert "self.output = None" in optimized_benchmark
+    assert "self._graph_output, self._graph_loss = self._train_step(" in optimized_speed
+    assert "self.output = self._graph_output" in optimized_benchmark
+    assert "self.loss = self._graph_loss" in optimized_benchmark
 
 
 def test_ch13_benchmark_guards_avoid_generator_allocations() -> None:
@@ -22455,11 +22477,8 @@ def test_ch13_fp4_perchannel_wrappers_capture_complete_verification_outputs() ->
         assert "self._verify_output_buffer = None" in teardown_section
 
 
-def test_ch13_static_and_training_helpers_use_inference_mode() -> None:
+def test_ch13_forward_helpers_use_inference_mode() -> None:
     filenames = (
-        "baseline_training_standard.py",
-        "optimized_training_standard.py",
-        "baseline_training_speed.py",
         "context_parallelism.py",
         "fp8_static_demo.py",
         "optimized_fp8_static.py",

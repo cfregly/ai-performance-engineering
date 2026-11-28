@@ -55,8 +55,6 @@ class BaselineMoeBenchmark(VerificationPayloadMixin, BaseBenchmark):
             requests_per_iteration=float(self.batch),
             tokens_per_iteration=float(self.batch),
         )
-        self._verify_input: Optional[torch.Tensor] = None
-        self._verify_output_buffer: Optional[torch.Tensor] = None
         self.output: Optional[torch.Tensor] = None
         self._payload_parameter_count = 0
 
@@ -64,8 +62,6 @@ class BaselineMoeBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.model = ToyMoe(self.hidden_dim).to(self.device).half().eval()
         self._payload_parameter_count = sum(p.numel() for p in self.model.parameters())
         self.inputs = torch.randn(self.batch, self.hidden_dim, device=self.device, dtype=torch.float16)
-        self._verify_input = self.inputs[0:1].clone()
-        self._verify_output_buffer = torch.empty_like(self._verify_input, dtype=torch.float32)
         for _ in range(2):
             with torch.inference_mode():
                 _ = self.model(self.inputs)
@@ -75,19 +71,15 @@ class BaselineMoeBenchmark(VerificationPayloadMixin, BaseBenchmark):
             raise RuntimeError("Model/inputs not initialized")
         with self._nvtx_range("baseline_moe"):
             with torch.inference_mode():
-                _ = self.model(self.inputs)
+                self.output = self.model(self.inputs)
 
     def capture_verification_payload(self) -> None:
-        if self._verify_input is None or self.model is None or self._verify_output_buffer is None:
-            raise RuntimeError("setup() must prepare verify input before verification")
-        with torch.inference_mode():
-            verify_output = self.model(self._verify_input)
-            self._verify_output_buffer.copy_(verify_output)
-            self.output = self._verify_output_buffer
+        if self.inputs is None or self.output is None:
+            raise RuntimeError("benchmark_fn() must produce the complete measured output")
         self._set_verification_payload(
-            inputs={"verify_input": self._verify_input},
+            inputs={"input": self.inputs},
             output=self.output,
-            batch_size=int(self._verify_input.shape[0]),
+            batch_size=self.batch,
             parameter_count=self._payload_parameter_count,
             output_tolerance=(0.1, 1.0),
         )
@@ -95,8 +87,6 @@ class BaselineMoeBenchmark(VerificationPayloadMixin, BaseBenchmark):
     def teardown(self) -> None:
         self.model = None
         self.inputs = None
-        self._verify_input = None
-        self._verify_output_buffer = None
         self.output = None
         torch.cuda.empty_cache()
 

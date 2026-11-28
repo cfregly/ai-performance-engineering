@@ -37,10 +37,7 @@ class OptimizedKVTransferBenchmark(VerificationPayloadMixin, BaseBenchmark):
             requests_per_iteration=float(self.num_chunks),
             tokens_per_iteration=float(tokens),
         )
-        self._payload_meta: Optional[torch.Tensor] = None
         self.output: Optional[torch.Tensor] = None
-        self._output_view: Optional[torch.Tensor] = None
-        self._verify_output_buffer: Optional[torch.Tensor] = None
         self._enable_nvtx = False
 
     def setup(self) -> None:
@@ -80,9 +77,6 @@ class OptimizedKVTransferBenchmark(VerificationPayloadMixin, BaseBenchmark):
             len(self._copy_chunk_specs),
         )
         self._expected_chunk_spec_counts = (self.num_chunks, self.num_chunks)
-        self._output_view = self.kv_dest[0, :1, : min(8, self.hidden_size)]
-        self._verify_output_buffer = torch.empty_like(self._output_view, dtype=torch.float32)
-        self._payload_meta = torch.tensor([self.hidden_size], dtype=torch.int64, device="cpu")
         
         # Warmup the streams so the steady-state path doesn't include one-time setup overhead.
         self.compute_stream.wait_stream(torch.cuda.current_stream(self.device))
@@ -144,19 +138,17 @@ class OptimizedKVTransferBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 torch.cuda.current_stream(self.device).wait_stream(self.copy_stream)
         if self.kv_dest is None:
             raise RuntimeError("KV destination missing")
-        self.output = self._output_view
+        self.output = self.kv_dest
         if self.output is None:
             raise RuntimeError("benchmark_fn() did not produce output")
 
     def capture_verification_payload(self) -> None:
-        meta = self._payload_meta
-        if meta is None or self.output is None or self._verify_output_buffer is None:
+        if self.input_chunks is None or self.weight is None or self.output is None:
             raise RuntimeError("benchmark_fn() must run before capture_verification_payload()")
-        self._verify_output_buffer.copy_(self.output)
         self._set_verification_payload(
-            inputs={"meta": meta},
-            output=self._verify_output_buffer,
-            batch_size=1,
+            inputs={"input_chunks": self.input_chunks, "weight": self.weight},
+            output=self.output,
+            batch_size=self.num_chunks,
             parameter_count=0,
             precision_flags={},
             output_tolerance=(0.1, 1.0),
@@ -177,9 +169,6 @@ class OptimizedKVTransferBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._chunk_spec_counts = (0, 0)
         self._expected_chunk_spec_counts = (0, 0)
         self.output = None
-        self._output_view = None
-        self._verify_output_buffer = None
-        self._payload_meta = None
         self.compute_done_events = []
         self.compute_stream = None
         self.copy_stream = None

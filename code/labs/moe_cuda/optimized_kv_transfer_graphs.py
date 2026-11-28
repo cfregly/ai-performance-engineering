@@ -33,10 +33,7 @@ class GraphedKVTransferBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.kv_dest: Optional[torch.Tensor] = None
         self.graph: Optional[torch.cuda.CUDAGraph] = None
         self._graph_chunk_triplets: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
-        self._payload_meta: Optional[torch.Tensor] = None
         self.output: Optional[torch.Tensor] = None
-        self._output_view: Optional[torch.Tensor] = None
-        self._verify_output_buffer: Optional[torch.Tensor] = None
         tokens = self.num_chunks * self.chunk_size
         self._workload = WorkloadMetadata(
             requests_per_iteration=float(self.num_chunks),
@@ -73,9 +70,6 @@ class GraphedKVTransferBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 strict=True,
             )
         )
-        self._output_view = self.kv_dest[0, :1, : min(8, self.hidden_size)]
-        self._verify_output_buffer = torch.empty_like(self._output_view, dtype=torch.float32)
-        self._payload_meta = torch.tensor([self.hidden_size], dtype=torch.int64, device="cpu")
 
         # Warmup to ensure cuBLAS/allocator state is initialized before graph capture.
         first_input, first_workspace, first_dest = self._graph_chunk_triplets[0]
@@ -122,19 +116,17 @@ class GraphedKVTransferBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 self.graph.replay()
         if self.kv_dest is None:
             raise RuntimeError("KV destination missing")
-        self.output = self._output_view
+        self.output = self.kv_dest
         if self.output is None:
             raise RuntimeError("benchmark_fn() did not produce output")
 
     def capture_verification_payload(self) -> None:
-        meta = self._payload_meta
-        if meta is None or self.output is None or self._verify_output_buffer is None:
+        if self.input_chunks is None or self.weight is None or self.output is None:
             raise RuntimeError("benchmark_fn() must run before capture_verification_payload()")
-        self._verify_output_buffer.copy_(self.output)
         self._set_verification_payload(
-            inputs={"meta": meta},
-            output=self._verify_output_buffer,
-            batch_size=1,
+            inputs={"input_chunks": self.input_chunks, "weight": self.weight},
+            output=self.output,
+            batch_size=self.num_chunks,
             parameter_count=0,
             precision_flags={},
             output_tolerance=(0.1, 1.0),
@@ -148,9 +140,6 @@ class GraphedKVTransferBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.kv_dest = None
         self._graph_chunk_triplets = []
         self.output = None
-        self._output_view = None
-        self._verify_output_buffer = None
-        self._payload_meta = None
         
         torch.cuda.empty_cache()
 

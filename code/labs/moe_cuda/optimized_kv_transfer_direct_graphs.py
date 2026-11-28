@@ -46,7 +46,7 @@ class DirectGraphedKVTransferBenchmark(DirectKVTransferBenchmark):
         with nvtx_range("moe_cuda_kv_direct_destination_graphed", enable=self._enable_nvtx):
             with torch.inference_mode():
                 self.graph.replay()
-        self.output = self._output_view
+        self.output = self.kv_dest
         if self.output is None:
             raise RuntimeError("benchmark_fn() did not produce output")
 
