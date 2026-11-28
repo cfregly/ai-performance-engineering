@@ -1,15 +1,15 @@
 """
-Enhanced FlexAttention with Custom Block Masks and Dynamic Shapes
+FlexAttention with Custom Block Masks and Dynamic Shapes
 
-Demonstrates advanced FlexAttention patterns for Blackwell B200/GB10:
+Demonstrates FlexAttention patterns on Blackwell B200 and compatible CUDA GPUs:
 - Sliding window + causal masking
 - Variable-length sequences with dynamic shapes
 - Custom attention patterns (local + sparse global)
-- Proper torch.compile integration for 2-3x speedup
+- torch.compile integration
+- Complete output checks against math SDPA for each defined mask
 
-Architecture-aware optimizations:
-- B200: Optimized for HBM3e bandwidth patterns
-- GB10: Leverages NVLink-C2C for large sequence handling
+The example keeps Q, K, and V in CUDA memory. It does not measure CPU-GPU
+interconnects or host-memory placement.
 """
 import os
 
@@ -17,7 +17,9 @@ import copy
 
 import torch
 import torch.nn as nn
-from torch.nn.attention.flex_attention import flex_attention, create_block_mask
+import torch.nn.functional as F
+from torch.nn.attention import SDPBackend, sdpa_kernel
+from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 from typing import Tuple
 
 from core.utils.compile_utils import enable_tf32, compile_model
@@ -86,7 +88,9 @@ class SlidingWindowCausalAttention(nn.Module):
     Benefits:
     - Reduces O(n²) to O(n*w) where w is window size
     - Causal constraint for autoregressive models
-    - 2-3x faster than full attention for long sequences
+    - Reduces the number of logically allowed query-key pairs
+
+    Timing depends on the sequence length, window, and generated kernel.
     """
     def __init__(self, window_size=2048):
         super().__init__()
@@ -217,7 +221,7 @@ def benchmark_attention(
     num_warmup: int = 50,
     num_iters: int = 200,
 ):
-    """Benchmark attention implementation. Returns (time_ms, used_compiled)."""
+    """Benchmark one mask and return its time plus the complete last timed output."""
     print(f"\nBenchmarking: {name}")
     if QUICK_MODE:
         num_warmup = min(num_warmup, BASE_WARMUP)
@@ -231,13 +235,17 @@ def benchmark_attention(
     count = max(num_iters, 1)
     start = torch.cuda.Event(enable_timing=True)
     end = torch.cuda.Event(enable_timing=True)
+    timed_output = None
     with torch.inference_mode():
         current_stream = torch.cuda.current_stream(Q.device)
         start.record(current_stream)
         for _ in range(count):
-            _ = model(Q, K, V)
+            timed_output = model(Q, K, V)
         end.record(current_stream)
     end.synchronize()
+
+    if timed_output is None:
+        raise RuntimeError("Timed attention loop did not produce an output")
 
     avg_time_ms = start.elapsed_time(end) / count
     print(f"  Average time: {avg_time_ms:.2f} ms")
@@ -246,44 +254,108 @@ def benchmark_attention(
     if isinstance(model, torch.nn.Module) and getattr(model, "_orig_mod", None) is None:
         used_compiled = False
 
-    return avg_time_ms, used_compiled
+    return avg_time_ms, used_compiled, timed_output
+
+
+def build_dense_attention_mask(mask_fn, Q: torch.Tensor) -> torch.Tensor:
+    """Materialize the exact logical mask for the independent math SDPA check."""
+    batch_size, num_heads, seq_len, _head_dim = Q.shape
+    batch_idx = torch.arange(batch_size, device=Q.device).view(batch_size, 1, 1, 1)
+    head_idx = torch.arange(num_heads, device=Q.device).view(1, num_heads, 1, 1)
+    query_idx = torch.arange(seq_len, device=Q.device).view(1, 1, seq_len, 1)
+    key_idx = torch.arange(seq_len, device=Q.device).view(1, 1, 1, seq_len)
+    logical_mask = mask_fn(batch_idx, head_idx, query_idx, key_idx).to(torch.bool)
+    return logical_mask.expand(batch_size, num_heads, seq_len, seq_len)
+
+
+def check_full_output_against_math_sdpa(
+    name: str,
+    actual: torch.Tensor,
+    Q: torch.Tensor,
+    K: torch.Tensor,
+    V: torch.Tensor,
+    *,
+    mask_fn=None,
+    is_causal: bool = False,
+) -> dict[str, float | int]:
+    """Check every timed output element against an independent math SDPA result."""
+    if mask_fn is not None and is_causal:
+        raise ValueError("Use either a custom attention mask or is_causal, not both")
+
+    dense_mask = build_dense_attention_mask(mask_fn, Q) if mask_fn is not None else None
+    with torch.inference_mode(), sdpa_kernel([SDPBackend.MATH]):
+        reference = F.scaled_dot_product_attention(
+            Q.double(),
+            K.double(),
+            V.double(),
+            attn_mask=dense_mask,
+            is_causal=is_causal,
+        ).to(actual.dtype)
+
+    if not bool(torch.isfinite(actual).all()) or not bool(torch.isfinite(reference).all()):
+        raise AssertionError(f"{name} produced nonfinite attention output")
+    torch.testing.assert_close(actual, reference)
+
+    absolute_error = (actual.float() - reference.float()).abs()
+    if dense_mask is None:
+        seq_len = Q.shape[-2]
+        allowed_fraction = (seq_len + 1) / (2 * seq_len) if is_causal else 1.0
+    else:
+        allowed_fraction = int(dense_mask.sum(dtype=torch.int64)) / dense_mask.numel()
+    receipt = {
+        "checked_elements": actual.numel(),
+        "allowed_fraction": allowed_fraction,
+        "max_abs_error": float(absolute_error.max()),
+        "mean_abs_error": float(absolute_error.mean()),
+    }
+    print(
+        f"  Full-output check: PASS ({receipt['checked_elements']:,} elements, "
+        f"logical allowed pairs {100 * allowed_fraction:.2f}%, "
+        f"max abs error {receipt['max_abs_error']:.6g})"
+    )
+    return receipt
 
 
 def detect_architecture():
-    """Detect GPU architecture"""
+    """Return an architecture label and the actual CUDA device identity."""
     if not torch.cuda.is_available():
-        return "cpu", 0, 0
+        return "cpu", 0, 0, "CUDA unavailable", -1
     
-    props = torch.cuda.get_device_properties(0)
+    device_index = torch.cuda.current_device()
+    props = torch.cuda.get_device_properties(device_index)
+    device_name = props.name
     
-    if props.major == 12:
-        return "gb10", props.major, props.minor
-    elif props.major == 10 and props.minor == 0:
-        return "b200", props.major, props.minor
+    if props.major == 10 and props.minor == 0 and "B200" in device_name:
+        arch_type = "b200"
+    elif props.major == 12 and props.minor == 1 and "GB10" in device_name:
+        arch_type = "gb10"
     else:
-        return "other", props.major, props.minor
+        arch_type = "other"
+    return arch_type, props.major, props.minor, device_name, device_index
 
 
 def main():
-    """Demonstrate Enhanced FlexAttention patterns"""
+    """Measure and verify the defined FlexAttention patterns."""
     
     configure_for_enhanced_flex_attention()
     
-    arch_type, major, minor = detect_architecture()
-    print(f"Architecture: ", end="")
+    arch_type, major, minor, device_name, device_index = detect_architecture()
+    if arch_type == "cpu":
+        raise RuntimeError("CUDA is required for the FlexAttention example")
+    print(f"CUDA device {device_index}: {device_name}")
+    print("Architecture: ", end="")
     if arch_type == "gb10":
-        print(f"Grace-Blackwell GB10 (SM {major}.{minor})")
-        print("Optimizations: NVLink-C2C coherent memory for large sequences")
+        print(f"Blackwell GB10 (SM {major}.{minor})")
     elif arch_type == "b200":
         print(f"Blackwell B200 (SM {major}.{minor})")
-        print("Optimizations: HBM3e bandwidth patterns")
     else:
         print(f"Generic GPU (SM {major}.{minor})")
+    print("Run scope: Q, K, V, masks, and outputs remain in CUDA memory")
     
     # Test configuration
     batch_size = 2 if QUICK_MODE else 4
     num_heads = 8 if QUICK_MODE else 16
-    seq_len = 1024 if QUICK_MODE else 4096  # Longer sequence to show benefits
+    seq_len = 1024 if QUICK_MODE else 4096
     head_dim = 64
     
     print(f"\nTest Configuration:")
@@ -301,25 +373,35 @@ def main():
     print(f"  Memory per tensor: {bytes_per_tensor / 1e6:.2f} MB [{DTYPE}]")
     print(f"  Total memory: {3 * bytes_per_tensor / 1e6:.2f} MB")
     
-    # Baseline: Regular SDPA (full attention)
+    # Dense causal attention. This is a separate workload, not a correctness
+    # baseline for the sparse masks below.
     print("\n" + "=" * 80)
-    print("Baseline: Full Attention (scaled_dot_product_attention)")
+    print("Dense Causal Attention (scaled_dot_product_attention)")
     print("=" * 80)
-    baseline_time = None
-    try:
-        baseline_fn = lambda q, k, v: torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=True)
-        baseline_time, _ = benchmark_attention(
-            lambda Q, K, V: baseline_fn(Q, K, V),
-            Q,
-            K,
-            V,
-            "Full Attention",
-        )
-    except Exception as e:
-        print(f"Baseline failed: {e}")
-        baseline_time = None
-    
+    baseline_fn = lambda q, k, v: F.scaled_dot_product_attention(q, k, v, is_causal=True)
+    baseline_time, _baseline_compiled, baseline_output = benchmark_attention(
+        baseline_fn,
+        Q,
+        K,
+        V,
+        "Dense Causal Attention",
+    )
+    baseline_check = check_full_output_against_math_sdpa(
+        "Dense Causal Attention",
+        baseline_output,
+        Q,
+        K,
+        V,
+        is_causal=True,
+    )
+
     results: dict[str, dict[str, object]] = {}
+    results["dense_causal"] = {
+        "time": baseline_time,
+        "compiled": False,
+        "check": baseline_check,
+        "work": "dense causal mask",
+    }
     
     # Test 1: Sliding Window + Causal
     print("\n" + "=" * 80)
@@ -328,7 +410,7 @@ def main():
     
     model1 = SlidingWindowCausalAttention(window_size=1024).cuda().eval()
     model1_compiled, model1_compiled_ok = compile_module(model1, "Sliding Window + Causal")
-    time1, used_compiled1 = benchmark_attention(
+    time1, used_compiled1, output1 = benchmark_attention(
         model1_compiled,
         Q,
         K,
@@ -336,9 +418,20 @@ def main():
         "Sliding Window + Causal",
         num_warmup=COMPILED_WARMUP,
     )
-    results["sliding_window"] = {"time": time1, "compiled": model1_compiled_ok and used_compiled1}
-    if baseline_time:
-        print(f"  Speedup vs baseline: {baseline_time / time1:.2f}x")
+    check1 = check_full_output_against_math_sdpa(
+        "Sliding Window + Causal",
+        output1,
+        Q,
+        K,
+        V,
+        mask_fn=model1.mask_fn,
+    )
+    results["sliding_window"] = {
+        "time": time1,
+        "compiled": model1_compiled_ok and used_compiled1,
+        "check": check1,
+        "work": "causal window of 1,024 tokens",
+    }
     
     # Test 2: Local + Global Sparse
     print("\n" + "=" * 80)
@@ -347,7 +440,7 @@ def main():
     
     model2 = LocalGlobalAttention(local_window=512, global_stride=64).cuda().eval()
     model2_compiled, model2_compiled_ok = compile_module(model2, "Local + Global Sparse")
-    time2, used_compiled2 = benchmark_attention(
+    time2, used_compiled2, output2 = benchmark_attention(
         model2_compiled,
         Q,
         K,
@@ -355,9 +448,20 @@ def main():
         "Local + Global Sparse",
         num_warmup=COMPILED_WARMUP,
     )
-    results["local_global"] = {"time": time2, "compiled": model2_compiled_ok and used_compiled2}
-    if baseline_time:
-        print(f"  Speedup vs baseline: {baseline_time / time2:.2f}x")
+    check2 = check_full_output_against_math_sdpa(
+        "Local + Global Sparse",
+        output2,
+        Q,
+        K,
+        V,
+        mask_fn=model2.mask_fn,
+    )
+    results["local_global"] = {
+        "time": time2,
+        "compiled": model2_compiled_ok and used_compiled2,
+        "check": check2,
+        "work": "causal local window of 512 plus every 64th key",
+    }
     
     # Test 3: Dynamic per-head windows
     print("\n" + "=" * 80)
@@ -366,7 +470,12 @@ def main():
     
     if QUICK_MODE:
         print("  Skipping dynamic windows benchmark in quick mode.")
-        results["dynamic_windows"] = {"time": None, "compiled": False}
+        results["dynamic_windows"] = {
+            "time": None,
+            "compiled": False,
+            "check": None,
+            "work": "per-head causal windows of 256, 512, 1,024, and full context",
+        }
     else:
         model3 = DynamicSlidingWindowAttention(num_heads=num_heads, base_window=256).cuda().eval()
         candidate_module, candidate_ok = compile_module(copy.deepcopy(model3).cuda().eval(), "Dynamic Windows")
@@ -378,7 +487,7 @@ def main():
         else:
             raise RuntimeError("SKIPPED: Dynamic windows compilation unavailable.")
 
-        time3, used_compiled3 = benchmark_attention(
+        time3, used_compiled3, output3 = benchmark_attention(
             model3_compiled,
             Q,
             K,
@@ -386,54 +495,62 @@ def main():
             "Dynamic Windows",
             num_warmup=COMPILED_WARMUP,
         )
-        results["dynamic_windows"] = {"time": time3, "compiled": model3_compiled_ok and used_compiled3}
-        if baseline_time:
-            print(f"  Speedup vs baseline: {baseline_time / time3:.2f}x")
+        check3 = check_full_output_against_math_sdpa(
+            "Dynamic Windows",
+            output3,
+            Q,
+            K,
+            V,
+            mask_fn=model3.mask_fn,
+        )
+        results["dynamic_windows"] = {
+            "time": time3,
+            "compiled": model3_compiled_ok and used_compiled3,
+            "check": check3,
+            "work": "per-head causal windows of 256, 512, 1,024, and full context",
+        }
     
     # Results summary
     print("\n" + "=" * 80)
     print("RESULTS SUMMARY")
     print("=" * 80)
     
-    if baseline_time:
-        print(f"Baseline (Full Attention):     {baseline_time:.2f} ms (1.00x)")
-    else:
-        print(f"Baseline (Full Attention):     N/A")
-    
+    print("Each row uses a different logical mask and therefore a different amount of work.")
+    print("Latency ratios across rows are not same-work speedups.")
+
     for name, entry in results.items():
         time_ms = entry.get("time")
         compiled_ok = entry.get("compiled", False)
+        check = entry.get("check")
+        work = entry.get("work")
         note = "" if compiled_ok else " (eager)"
         if time_ms is None:
-            print(f"{name:30s}: unavailable{note}")
+            print(f"{name:30s}: unavailable{note} | work: {work}")
         else:
-            speedup = baseline_time / time_ms if baseline_time else 1.0
-            print(f"{name:30s}: {time_ms:6.2f} ms ({speedup:.2f}x){note}")
+            allowed_fraction = float(check["allowed_fraction"]) if isinstance(check, dict) else 0.0
+            print(
+                f"{name:30s}: {time_ms:6.2f} ms{note} | "
+                f"logical allowed pairs {100 * allowed_fraction:6.2f}% | work: {work}"
+            )
     
-    # Architecture-specific insights
+    # Run-scope reminder
     print("\n" + "=" * 80)
-    print("Architecture-Specific Insights")
+    print("RUN SCOPE")
     print("=" * 80)
-    
-    if arch_type == "gb10":
-        print("[OK] GB10 (Grace-Blackwell) Benefits:")
-        print("  • NVLink-C2C enables efficient handling of very long sequences")
-        print("  • Can keep embeddings/KV cache in CPU memory (900 GB/s access)")
-        print("  • Ideal for: 16K-128K token context windows")
-    elif arch_type == "b200":
-        print("[OK] B200 (Blackwell) Benefits:")
-        print("  • HBM3e (7.8 TB/s) bandwidth for attention patterns")
-        print("  • Optimal for: 4K-16K token sequences with sparse patterns")
-        print("  • FlexAttention reduces memory from O(n²) to O(n*k)")
+    print(f"  Device: {device_name} (SM {major}.{minor})")
+    print("  Placement: Q, K, V, masks, and outputs are CUDA-resident")
+    print("  Timing: CUDA events around repeated attention calls")
+    print("  Excluded: compilation, mask-reference construction, and correctness checks")
+    print("  Not measured: host-memory placement, interconnect bandwidth, or transfer time")
     
     print("\n" + "=" * 80)
     print("KEY PATTERNS FOR PRODUCTION")
     print("=" * 80)
-    print("1. Sliding Window + Causal:  Best for autoregressive generation")
-    print("2. Local + Global Sparse:    Best for long documents (summarization)")
-    print("3. Dynamic Windows:          Best for diverse attention needs per head")
-    print("4. Always use torch.compile: 2-3x speedup vs non-compiled")
-    print("5. Longer sequences = more benefit from sparse patterns")
+    print("1. Sliding Window + Causal:  Bounded causal history")
+    print("2. Local + Global Sparse:    Local history plus strided global keys")
+    print("3. Dynamic Windows:          Different causal history per head")
+    print("4. Compile FlexAttention before using its fused kernel path")
+    print("5. Compare timings only after accounting for each mask's different work")
     print("=" * 80)
 
 

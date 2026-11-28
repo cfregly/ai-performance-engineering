@@ -1,0 +1,131 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+import torch
+import torch.nn.functional as F
+from torch.nn.attention import SDPBackend, sdpa_kernel
+
+from ch18.flex_attention_enhanced import (
+    DynamicSlidingWindowAttention,
+    LocalGlobalAttention,
+    SlidingWindowCausalAttention,
+    build_dense_attention_mask,
+    check_full_output_against_math_sdpa,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_dense_reference_masks_match_each_defined_attention_pattern() -> None:
+    query = torch.empty((1, 4, 5, 2), dtype=torch.float32)
+    patterns = (
+        (
+            SlidingWindowCausalAttention(window_size=2),
+            lambda head, query_idx, key_idx: key_idx <= query_idx
+            and query_idx - key_idx <= 2,
+        ),
+        (
+            LocalGlobalAttention(local_window=1, global_stride=3),
+            lambda head, query_idx, key_idx: key_idx <= query_idx
+            and (abs(query_idx - key_idx) <= 1 or key_idx % 3 == 0),
+        ),
+        (
+            DynamicSlidingWindowAttention(num_heads=4, base_window=1),
+            lambda head, query_idx, key_idx: key_idx <= query_idx
+            and query_idx - key_idx <= (1, 2, 4, 999999)[head],
+        ),
+    )
+
+    for model, expected in patterns:
+        mask = build_dense_attention_mask(model.mask_fn, query)
+
+        assert mask.shape == (1, 4, 5, 5)
+        for head in range(4):
+            for query_idx in range(5):
+                for key_idx in range(5):
+                    assert bool(mask[0, head, query_idx, key_idx]) is expected(
+                        head,
+                        query_idx,
+                        key_idx,
+                    )
+
+
+def test_full_output_check_validates_every_element_against_math_sdpa() -> None:
+    generator = torch.Generator().manual_seed(1042)
+    query = torch.randn((1, 2, 5, 3), generator=generator)
+    key = torch.randn((1, 2, 5, 3), generator=generator)
+    value = torch.randn((1, 2, 5, 3), generator=generator)
+    model = SlidingWindowCausalAttention(window_size=2)
+    mask = build_dense_attention_mask(model.mask_fn, query)
+    with torch.inference_mode(), sdpa_kernel([SDPBackend.MATH]):
+        output = F.scaled_dot_product_attention(
+            query.double(),
+            key.double(),
+            value.double(),
+            attn_mask=mask,
+        ).to(query.dtype)
+
+    receipt = check_full_output_against_math_sdpa(
+        "test sliding window",
+        output,
+        query,
+        key,
+        value,
+        mask_fn=model.mask_fn,
+    )
+
+    assert receipt["checked_elements"] == output.numel()
+    with torch.inference_mode(), sdpa_kernel([SDPBackend.MATH]):
+        unmasked_output = F.scaled_dot_product_attention(
+            query.double(),
+            key.double(),
+            value.double(),
+        ).to(query.dtype)
+    unmasked_receipt = check_full_output_against_math_sdpa(
+        "test unmasked attention",
+        unmasked_output,
+        query,
+        key,
+        value,
+    )
+    assert unmasked_receipt["allowed_fraction"] == 1.0
+
+    corrupted = output.clone()
+    corrupted.flatten()[-1] += 1.0
+    with pytest.raises(AssertionError):
+        check_full_output_against_math_sdpa(
+            "corrupted sliding window",
+            corrupted,
+            query,
+            key,
+            value,
+            mask_fn=model.mask_fn,
+        )
+
+
+def test_benchmark_retains_timed_output_and_reports_distinct_work() -> None:
+    source = (REPO_ROOT / "ch18" / "flex_attention_enhanced.py").read_text(
+        encoding="utf-8"
+    )
+    timing_section = source.split("def benchmark_attention", maxsplit=1)[1].split(
+        "def build_dense_attention_mask",
+        maxsplit=1,
+    )[0]
+
+    assert "timed_output = model(Q, K, V)" in timing_section
+    assert "return avg_time_ms, used_compiled, timed_output" in timing_section
+    assert "start.record(current_stream)" in timing_section
+    assert "end.record(current_stream)" in timing_section
+    assert "end.synchronize()" in timing_section
+    assert source.count("check_full_output_against_math_sdpa(") == 5
+    assert "Q.double()" in source
+    assert "K.double()" in source
+    assert "V.double()" in source
+    assert "sdpa_kernel([SDPBackend.MATH])" in source
+    assert "torch.testing.assert_close(actual, reference)" in source
+    assert "CUDA device {device_index}: {device_name}" in source
+    assert "Latency ratios across rows are not same-work speedups." in source
+    assert "Speedup vs baseline" not in source
+    assert "NVLink-C2C" not in source
