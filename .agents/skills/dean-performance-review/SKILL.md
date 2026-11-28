@@ -146,6 +146,12 @@ before timing so that warmup output cannot qualify the measured call. For peer
 transfers, test a later chunk copied from the wrong device. Check the CLI and
 launcher paths that consume the evidence.
 
+Check that the named optimization actually runs in the timed path. For a
+compilation comparison, confirm the compiled callable executes and inspect the
+trace for the claimed regions. If graph capture is part of the claim, warm the
+compiled shapes before capture, time replay separately, and verify a failed
+capture cannot produce a timing for eager execution under the same target.
+
 For training, retain the parameters at the start of measurement and verify the
 measured updates, gradients or optimizer state that the workload promises.
 Measure relative error against the baseline and challenge the policy with
@@ -159,6 +165,12 @@ under locked clocks and report their distributions.
 When a change invalidates a published comparison, trace the affected target through
 its expectations, README generator, and report readers. Retire superseded numbers
 until a matched rerun supplies replacement evidence.
+
+When inputs, outputs, or admission semantics change, advance the comparison
+verification version. Feed a receipt from the previous contract to the report
+reader, export, and expectation writer. Keep older measurements available for
+diagnosis. Exclude them from current rankings when a newer run rejects the same
+comparison.
 
 Report these fields:
 

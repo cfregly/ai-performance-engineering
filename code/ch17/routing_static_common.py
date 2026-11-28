@@ -3,6 +3,14 @@
 import torch
 
 
+def make_static_model_input(
+    batch_size: int, hidden_dim: int, *, device: torch.device, dtype: torch.dtype, seed: int,
+) -> torch.Tensor:
+    """Generate the model's timed input without resetting the harness RNG."""
+    generator = torch.Generator(device=device).manual_seed(seed)
+    return torch.randn(batch_size, hidden_dim, device=device, dtype=dtype, generator=generator)
+
+
 def make_static_route_scores(
     requests: int, routes: int, *, device: torch.device, dtype: torch.dtype, seed: int,
 ) -> torch.Tensor:

@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import random
 from typing import Optional
 
 import torch
 import torch.nn as nn
 
-from ch17.routing_static_common import make_static_route_scores, verify_static_route_ids
+from ch17.routing_static_common import make_static_model_input, make_static_route_scores, verify_static_route_ids
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig, WorkloadMetadata
 
@@ -54,8 +53,6 @@ class OptimizedRoutingStaticBenchmark(VerificationPayloadMixin, BaseBenchmark):
         )
 
     def setup(self) -> None:
-        # Capture the harness seed before model/runtime setup. Inputs deliberately restart
-        # from that seed so paired implementations keep aligned stochastic data.
         setup_seed = int(torch.initial_seed())
 
         self.model = LargeModel(self.hidden_dim, self.num_layers).to(self.device)
@@ -65,10 +62,10 @@ class OptimizedRoutingStaticBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.parameter_count = sum(p.numel() for p in self.model.parameters())
 
         dtype = next(self.model.parameters()).dtype
-        self.inputs = torch.randn(self.batch_size, self.hidden_dim, device=self.device, dtype=dtype)
-        torch.manual_seed(setup_seed)
-        torch.cuda.manual_seed_all(setup_seed)
-        self._verify_input = torch.randn(self.batch_size, self.hidden_dim, device=self.device, dtype=dtype)
+        self.inputs = make_static_model_input(
+            self.batch_size, self.hidden_dim, device=self.device, dtype=dtype, seed=setup_seed
+        )
+        self._verify_input = self.inputs
         self._verify_output_buffer = torch.empty(
             self.batch_size,
             10,
@@ -94,6 +91,7 @@ class OptimizedRoutingStaticBenchmark(VerificationPayloadMixin, BaseBenchmark):
         if self.route_ids is None:
             raise RuntimeError("Routing id buffer not initialized")
         self.route_ids.fill_(-1)
+        self.output = None
 
     def benchmark_fn(self) -> None:
         assert self.model is not None and self.inputs is not None
@@ -115,6 +113,7 @@ class OptimizedRoutingStaticBenchmark(VerificationPayloadMixin, BaseBenchmark):
     def capture_verification_payload(self) -> None:
         if (
             self.output is None
+            or self.model is None
             or self.route_scores is None
             or self.route_ids is None
             or self._verify_input is None
@@ -128,6 +127,7 @@ class OptimizedRoutingStaticBenchmark(VerificationPayloadMixin, BaseBenchmark):
             inputs={
                 "verify_input": self._verify_input,
                 "route_scores": self.route_scores,
+                **{f"parameter.{name}": value.detach() for name, value in self.model.named_parameters()},
             },
             output=self._verify_output_buffer,
             batch_size=self._verify_input.shape[0],
@@ -152,6 +152,8 @@ class OptimizedRoutingStaticBenchmark(VerificationPayloadMixin, BaseBenchmark):
     def teardown(self) -> None:
         self.model = None
         self.inputs = None
+        self._verify_input = None
+        self.output = None
         self.route_scores = None
         self.route_ids = None
         self._verify_output_buffer = None

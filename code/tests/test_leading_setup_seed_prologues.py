@@ -105,7 +105,7 @@ def _legacy_dataloader_artifacts(seed: int) -> tuple[TensorTuple, torch.Tensor, 
 def _static_routing_artifacts(
     benchmark_type: type[BaselineRoutingStaticBenchmark] | type[OptimizedRoutingStaticBenchmark],
     seed: int,
-) -> tuple[TensorTuple, torch.Tensor, torch.Tensor, torch.Tensor, int]:
+) -> tuple[TensorTuple, torch.Tensor, torch.Tensor, int, torch.Tensor]:
     random.seed(seed)
     torch.manual_seed(seed)
     benchmark = benchmark_type()
@@ -118,17 +118,17 @@ def _static_routing_artifacts(
     try:
         benchmark.setup()
         assert benchmark.model is not None
-        assert benchmark.inputs is not None
         assert benchmark._verify_input is not None
+        assert benchmark.inputs is benchmark._verify_input
         parameters = tuple(parameter.detach().clone() for parameter in benchmark.model.parameters())
         with torch.inference_mode():
             output = benchmark.model(benchmark._verify_input).detach().clone()
         return (
             parameters,
-            benchmark.inputs.detach().clone(),
             benchmark._verify_input.detach().clone(),
             output,
             int(torch.initial_seed()),
+            torch.get_rng_state(),
         )
     finally:
         benchmark.teardown()
@@ -139,7 +139,7 @@ def _legacy_static_routing_artifacts(
 ) -> tuple[TensorTuple, torch.Tensor, torch.Tensor, torch.Tensor]:
     torch.manual_seed(42)
     model = model_type(hidden_dim=8, num_layers=2).eval()
-    inputs = torch.randn(4, 8)
+    expected_rng_state = torch.get_rng_state()
     torch.manual_seed(42)
     torch.cuda.manual_seed_all(42)
     verify_input = torch.randn(4, 8)
@@ -147,9 +147,9 @@ def _legacy_static_routing_artifacts(
         output = model(verify_input).detach().clone()
     return (
         tuple(parameter.detach().clone() for parameter in model.parameters()),
-        inputs,
         verify_input,
         output,
+        expected_rng_state,
     )
 
 
@@ -221,12 +221,13 @@ def test_alignment_restart_uses_active_seed_and_preserves_default_artifacts() ->
 
             _assert_tensors_equal(actual_42[0], expected[0])
             _assert_tensors_equal(actual_42[0], repeated_42[0])
-            for actual, legacy, repeated in zip(actual_42[1:4], expected[1:], repeated_42[1:4], strict=True):
+            for actual, legacy, repeated in zip(actual_42[1:3], expected[1:3], repeated_42[1:3], strict=True):
                 assert torch.equal(actual, legacy)
                 assert torch.equal(actual, repeated)
-            assert actual_42[4] == repeated_42[4] == 42
-            assert fresh_1042[4] == 1042
+            assert actual_42[3] == repeated_42[3] == 42
+            assert fresh_1042[3] == 1042
+            assert torch.equal(actual_42[4], expected[3])
+            assert torch.equal(actual_42[4], repeated_42[4])
             assert not torch.equal(actual_42[0][0], fresh_1042[0][0])
             assert not torch.equal(actual_42[1], fresh_1042[1])
             assert not torch.equal(actual_42[2], fresh_1042[2])
-            assert not torch.equal(actual_42[3], fresh_1042[3])

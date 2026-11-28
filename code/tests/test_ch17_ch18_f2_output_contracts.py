@@ -233,7 +233,11 @@ def test_static_routing_captures_route_ids_and_model_output_exactly() -> None:
         optimized = _static_snapshot(OptimizedRoutingStaticBenchmark)
 
     assert baseline["tolerance"] == optimized["tolerance"] == (0.0, 0.0)
-    assert baseline["inputs"].keys() == {"verify_input", "route_scores"}
+    assert baseline["inputs"].keys() == optimized["inputs"].keys()
+    expected_parameters = {
+        f"parameter.layers.{layer}.{name}" for layer in range(3) for name in ("weight", "bias")
+    } | {"parameter.output.weight", "parameter.output.bias"}
+    assert baseline["inputs"].keys() == {"verify_input", "route_scores"} | expected_parameters
     for name in baseline["inputs"]:
         torch.testing.assert_close(
             baseline["inputs"][name],
