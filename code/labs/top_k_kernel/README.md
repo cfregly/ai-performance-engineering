@@ -91,13 +91,18 @@ Direct Triton-vs-CUDA matrix runner:
 python -m labs.top_k_kernel.compare_top_k_matrix
 ```
 
-## Current Host Snapshot
-The numbers below come from harnessed runs on the current virtualized B200 host with the portable validity profile and locked app clocks. They are useful for directional comparison, but they are not canonical publish-grade numbers.
+## Performance Status
 
-| Mode | Shape | Baseline (ms) | Triton (ms) | CUDA (ms) | CUDA vs Triton |
-| --- | --- | ---: | ---: | ---: | ---: |
-| `forward` | `batch=4, heads=8, kv_heads=1, q_len=32768, d=128, top_k=16, block=64` | `228.91` | `53.30` | `10.22` | `5.21x` |
-| `fwd_bwd` | `batch=16, heads=16, kv_heads=1, q_len=1024, d=128, top_k=16, block=64` | `4.07` | `1.78` | `2.76` | `0.64x` |
+The earlier CUDA timing table measured an FP16-rounded score path. That path
+can change Top-K order and the rank-weighted backward objective, so those
+figures do not describe the repaired implementation and must not be reused.
+
+A locked-clock B200 score-stage diagnostic measured the verified FP32 CUTLASS
+path at `2.8892 ms` median and the superseded FP16-rounded path at `1.3571 ms`
+median for the default forward shape. The FP32 score stage was `2.129x` slower
+in that matched diagnostic. This is a score-stage result, not an updated
+end-to-end benchmark claim. Re-run the complete matched benchmark before
+publishing a repaired CUDA speedup.
 
 ## Notes
 - The optimized paths keep the reduced block-score interface explicit. This lab does **not** implement the full selected-attention `P @ V` stage yet; it isolates the grouped Top-K routing stage.

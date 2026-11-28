@@ -17,7 +17,7 @@ import labs.top_k_kernel.top_k_kernel_common as topk_common
 import labs.top_k_kernel.top_k_kernel_extension as topk_extension
 from labs.kv_optimization.optimized_kv_standard import OptimizedKVFP8Compressed
 from labs.kv_optimization.verification import FP8_KV_OUTPUT_TOLERANCE
-from labs.top_k_kernel.top_k_kernel_common import TopKKernelBenchmark, build_verification_tensor
+from labs.top_k_kernel.top_k_kernel_common import TopKKernelBenchmark
 
 _AUTOTUNE_MODULE = "labs.custom_vs_cublas.autotune"
 _TCGEN05_KERNEL_NAMES = (
@@ -311,6 +311,23 @@ def _run_topk_benchmark(backend: str, mode: str) -> topk_common.TopKKernelOutput
         bench.teardown()
 
 
+def _assert_topk_outputs_match(
+    actual: topk_common.TopKKernelOutputs,
+    expected: topk_common.TopKKernelOutputs,
+    *,
+    rtol: float,
+    atol: float,
+) -> None:
+    assert torch.equal(actual.indices, expected.indices)
+    torch.testing.assert_close(actual.probs, expected.probs, rtol=rtol, atol=atol)
+    assert (actual.q_grad is None) is (expected.q_grad is None)
+    assert (actual.k_grad is None) is (expected.k_grad is None)
+    if actual.q_grad is not None and expected.q_grad is not None:
+        torch.testing.assert_close(actual.q_grad, expected.q_grad, rtol=rtol, atol=atol)
+    if actual.k_grad is not None and expected.k_grad is not None:
+        torch.testing.assert_close(actual.k_grad, expected.k_grad, rtol=rtol, atol=atol)
+
+
 @pytest.mark.parametrize("mode", ["forward", "fwd_bwd"])
 def test_w2_137_cuda_topk_preloads_extension_and_matches_baseline(
     monkeypatch: pytest.MonkeyPatch,
@@ -350,21 +367,12 @@ def test_w2_137_cuda_topk_preloads_extension_and_matches_baseline(
 
     baseline_outputs = _run_topk_benchmark("baseline", mode)
     rtol, atol = _harness_topk_tolerance("cuda", mode)
-    torch.testing.assert_close(
-        build_verification_tensor(cuda_outputs),
-        build_verification_tensor(baseline_outputs),
+    _assert_topk_outputs_match(
+        cuda_outputs,
+        baseline_outputs,
         rtol=rtol,
         atol=atol,
     )
-    if mode == "fwd_bwd":
-        assert cuda_outputs.q_grad is not None and baseline_outputs.q_grad is not None
-        assert cuda_outputs.k_grad is not None and baseline_outputs.k_grad is not None
-        torch.testing.assert_close(
-            cuda_outputs.q_grad.float(), baseline_outputs.q_grad.float(), rtol=rtol, atol=atol
-        )
-        torch.testing.assert_close(
-            cuda_outputs.k_grad.float(), baseline_outputs.k_grad.float(), rtol=rtol, atol=atol
-        )
 
 
 def _cuda_cutlass_topk_supported() -> bool:
@@ -419,34 +427,12 @@ def test_w2_137_cutlass_topk_matches_baseline_on_gpu(mode: str) -> None:
             bench.teardown()
 
     rtol, atol = _harness_topk_tolerance("cuda", mode)
-    torch.testing.assert_close(
-        build_verification_tensor(outputs["cuda"]),
-        build_verification_tensor(outputs["baseline"]),
+    _assert_topk_outputs_match(
+        outputs["cuda"],
+        outputs["baseline"],
         rtol=rtol,
         atol=atol,
     )
-    assert torch.equal(outputs["cuda"].indices, outputs["baseline"].indices)
-    torch.testing.assert_close(
-        outputs["cuda"].probs,
-        outputs["baseline"].probs,
-        rtol=rtol,
-        atol=atol,
-    )
-    if mode == "fwd_bwd":
-        assert outputs["cuda"].q_grad is not None and outputs["baseline"].q_grad is not None
-        assert outputs["cuda"].k_grad is not None and outputs["baseline"].k_grad is not None
-        torch.testing.assert_close(
-            outputs["cuda"].q_grad.float(),
-            outputs["baseline"].q_grad.float(),
-            rtol=rtol,
-            atol=atol,
-        )
-        torch.testing.assert_close(
-            outputs["cuda"].k_grad.float(),
-            outputs["baseline"].k_grad.float(),
-            rtol=rtol,
-            atol=atol,
-        )
 
 
 def test_w2_137_cutlass_helper_comments_match_the_kernel_and_backward_path() -> None:

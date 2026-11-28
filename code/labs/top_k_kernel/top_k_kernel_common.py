@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Optional
 
 import torch
@@ -593,6 +593,123 @@ def _run_cuda_reduced_group_block_scores(
     return block_scores, q_sum, block_k
 
 
+def _dense_reduction_score_error_bound(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    workload: TopKKernelWorkload,
+) -> torch.Tensor:
+    """Bound the FP32 dense-versus-reduced score difference per query row."""
+    # Every exact q[g, d] * k[p, d] term crosses at most one multiplication,
+    # the D-wide dot-product reduction, the P-position reduction, the G-head
+    # reduction, and the final scale. Counting separate multiplication and
+    # addition rounding for the dot product is conservative for fused FMA.
+    operation_count = (
+        2 * workload.head_dim
+        + workload.positions_per_block
+        + workload.gqa_size
+        + 4
+    )
+    unit_roundoff = 2.0**-24
+    gamma = (operation_count * unit_roundoff) / (
+        1.0 - operation_count * unit_roundoff
+    )
+
+    q_abs = _group_q(q, workload).double().abs().sum(dim=3)
+    q_abs_norm = torch.linalg.vector_norm(q_abs, dim=-1)
+    k_abs = (
+        k.view(
+            workload.batch_size,
+            workload.kv_heads,
+            workload.num_blocks,
+            workload.positions_per_block,
+            workload.head_dim,
+        )
+        .double()
+        .abs()
+        .sum(dim=3)
+    )
+    max_k_abs_norm = torch.linalg.vector_norm(k_abs, dim=-1).amax(dim=-1)
+
+    # Both FP32 associations can deviate from the exact real sum. Their
+    # pairwise difference is bounded by the sum of the two forward errors.
+    # Inflate the double-precision norm result so its final rounding cannot
+    # narrow the FP32 interval.
+    return (
+        2.0
+        * gamma
+        * q_abs_norm
+        * max_k_abs_norm[:, :, None]
+        * workload.scale
+        * (1.0 + 1.0e-12)
+    )
+
+
+def _rows_requiring_dense_rank_refinement(
+    block_scores: torch.Tensor,
+    score_error_bound: torch.Tensor,
+    workload: TopKKernelWorkload,
+) -> torch.Tensor:
+    candidate_count = min(workload.top_k + 1, workload.num_blocks)
+    ranked_values = torch.topk(block_scores, candidate_count, dim=-1).values.double()
+    rank_gaps = ranked_values[..., :-1] - ranked_values[..., 1:]
+    if rank_gaps.shape[-1] == 0:
+        return torch.zeros_like(score_error_bound, dtype=torch.bool)
+    # The extra candidate covers the selection boundary. Earlier gaps cover
+    # the exact order of every selected rank. Equality remains ambiguous.
+    return (rank_gaps <= 2.0 * score_error_bound[..., None]).any(dim=-1)
+
+
+def _finalize_cuda_topk_with_dense_rank_refinement(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    block_scores: torch.Tensor,
+    workload: TopKKernelWorkload,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    probs, topk_indices = _finalize_topk_from_block_scores(block_scores, workload)
+    score_error_bound = _dense_reduction_score_error_bound(q, k, workload)
+    refine_rows = _rows_requiring_dense_rank_refinement(
+        block_scores,
+        score_error_bound,
+        workload,
+    )
+
+    for batch_idx in range(workload.batch_size):
+        for kv_idx in range(workload.kv_heads):
+            row_indices = refine_rows[batch_idx, kv_idx].nonzero(as_tuple=False).flatten()
+            if row_indices.numel() == 0:
+                continue
+            head_start = kv_idx * workload.gqa_size
+            head_end = head_start + workload.gqa_size
+            q_rows = q[
+                batch_idx : batch_idx + 1,
+                head_start:head_end,
+                row_indices,
+                :,
+            ].contiguous()
+            k_group = k[
+                batch_idx : batch_idx + 1,
+                kv_idx : kv_idx + 1,
+                :,
+                :,
+            ].contiguous()
+            refined_workload = replace(
+                workload,
+                batch_size=1,
+                heads=workload.gqa_size,
+                kv_heads=1,
+                q_len=int(row_indices.numel()),
+            )
+            refined_probs, refined_indices = baseline_top_k_select(
+                q_rows,
+                k_group,
+                refined_workload,
+            )
+            probs[batch_idx, kv_idx, row_indices] = refined_probs[0, 0]
+            topk_indices[batch_idx, kv_idx, row_indices] = refined_indices[0, 0]
+
+    return probs, topk_indices
+
+
 def _validate_cuda_backend_workload(workload: TopKKernelWorkload) -> None:
     if workload.dtype != torch.float16:
         raise ValueError(
@@ -722,7 +839,12 @@ class CudaTopKSelectionFunction(torch.autograd.Function):
             workload,
             use_cutlass=True,
         )
-        probs, topk_indices = _finalize_topk_from_block_scores(block_scores, workload)
+        probs, topk_indices = _finalize_cuda_topk_with_dense_rank_refinement(
+            q,
+            k,
+            block_scores,
+            workload,
+        )
         if needs_backward:
             ctx.save_for_backward(q_sum, block_k, probs, topk_indices)
         else:
@@ -763,41 +885,19 @@ def run_optimized_top_k_select(
     raise ValueError(f"Unsupported optimized backend: {backend}")
 
 
-def _verification_tensor_size(outputs: TopKKernelOutputs) -> int:
-    size = 32
-    if outputs.q_grad is not None:
-        size += 16
-    if outputs.k_grad is not None:
-        size += 16
-    return size
-
-
-def _copy_verification_piece(out: torch.Tensor, offset: int, tensor: torch.Tensor) -> int:
-    flat = tensor.reshape(-1)
-    next_offset = offset + int(flat.numel())
-    out[offset:next_offset].copy_(flat)
-    return next_offset
-
-
-def build_verification_tensor(
+def build_verification_outputs(
     outputs: TopKKernelOutputs,
-    out: Optional[torch.Tensor] = None,
-) -> torch.Tensor:
-    required_size = _verification_tensor_size(outputs)
-    if out is None:
-        out = torch.empty(required_size, device=outputs.probs.device, dtype=torch.float32)
-    elif out.numel() < required_size or out.dtype != torch.float32 or out.device != outputs.probs.device:
-        raise RuntimeError("verification output buffer has an incompatible shape, dtype, or device")
-
-    sorted_indices = outputs.indices[:1, :1, :4, :4].sort(dim=-1).values
-    offset = 0
-    offset = _copy_verification_piece(out, offset, outputs.probs[:1, :1, :4, :4])
-    offset = _copy_verification_piece(out, offset, sorted_indices)
+) -> dict[str, torch.Tensor]:
+    """Return every logical result while preserving rank order and dtype."""
+    verification_outputs = {
+        "probs": outputs.probs,
+        "indices": outputs.indices,
+    }
     if outputs.q_grad is not None:
-        offset = _copy_verification_piece(out, offset, outputs.q_grad[:1, :1, :2, :8])
+        verification_outputs["q_grad"] = outputs.q_grad
     if outputs.k_grad is not None:
-        offset = _copy_verification_piece(out, offset, outputs.k_grad[:1, :1, :2, :8])
-    return out[:offset]
+        verification_outputs["k_grad"] = outputs.k_grad
+    return verification_outputs
 
 
 class TopKKernelBenchmark(VerificationPayloadMixin, BaseBenchmark):
@@ -814,7 +914,7 @@ class TopKKernelBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.outputs: Optional[TopKKernelOutputs] = None
         self.device = resolve_device()
         self._custom_metrics: dict[str, float] = {}
-        self._verify_output_buffer: Optional[torch.Tensor] = None
+        self._verify_outputs: Optional[dict[str, torch.Tensor]] = None
         self._loss_weights_flat: Optional[torch.Tensor] = None
         self._refresh_workload_metadata()
 
@@ -834,8 +934,7 @@ class TopKKernelBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.inputs = build_inputs(self.workload, self.device)
         self._loss_weights_flat = self.inputs.loss_weights.reshape(-1)
         self.outputs = None
-        verify_size = 64 if self.workload.mode == "fwd_bwd" else 32
-        self._verify_output_buffer = torch.empty(verify_size, device=self.device, dtype=torch.float32)
+        self._verify_outputs = None
         if self.workload.mode == "fwd_bwd":
             self.inputs.q.requires_grad_(True)
             self.inputs.k.requires_grad_(True)
@@ -950,12 +1049,13 @@ class TopKKernelBenchmark(VerificationPayloadMixin, BaseBenchmark):
     def capture_verification_payload(self) -> None:
         if self.inputs is None or self.outputs is None:
             raise RuntimeError("setup() and benchmark_fn() must run before verification capture")
+        self._verify_outputs = build_verification_outputs(self.outputs)
         self._set_verification_payload(
             inputs={
                 "q": self.inputs.q.detach(),
                 "k": self.inputs.k.detach(),
             },
-            output=build_verification_tensor(self.outputs, self._verify_output_buffer),
+            output=self.outputs.probs,
             batch_size=self.workload.batch_size,
             parameter_count=0,
             precision_flags={
@@ -964,12 +1064,34 @@ class TopKKernelBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 "tf32": torch.backends.cuda.matmul.allow_tf32,
             },
             output_tolerance=(1e-2, 1e-2),
+            output_tolerances=self.get_output_tolerances(),
         )
+
+    def get_verify_output(self) -> dict[str, torch.Tensor]:
+        if self._verify_outputs is None:
+            raise RuntimeError("capture_verification_payload() must run before get_verify_output()")
+        return {
+            name: tensor.detach().clone()
+            for name, tensor in self._verify_outputs.items()
+        }
+
+    def get_output_tolerances(self) -> dict[str, tuple[float, float]]:
+        tolerances = {
+            "probs": (1e-2, 1e-2),
+            "indices": (0.0, 0.0),
+        }
+        # The coordinator can inspect this policy before the subprocess has
+        # captured any outputs. Declare the complete mode-specific key set up
+        # front so the transported policy must match the child receipt.
+        if self.workload.mode == "fwd_bwd":
+            tolerances["q_grad"] = (1e-2, 1e-2)
+            tolerances["k_grad"] = (1e-2, 1e-2)
+        return tolerances
 
     def teardown(self) -> None:
         self.inputs = None
         self.outputs = None
-        self._verify_output_buffer = None
+        self._verify_outputs = None
         self._loss_weights_flat = None
         torch.cuda.empty_cache()
 
@@ -980,6 +1102,10 @@ class TopKKernelBenchmark(VerificationPayloadMixin, BaseBenchmark):
             setup_timeout_seconds=240,
             measurement_timeout_seconds=180,
             ncu_replay_mode="application",
+            # The dense reference and reduced CUTLASS path must both use IEEE
+            # FP32 score math. TF32 can change near-tie rank order even when
+            # probabilities remain inside the numeric tolerance.
+            backend_policy="fp32_strict",
         )
 
     def get_workload_metadata(self) -> Optional[WorkloadMetadata]:

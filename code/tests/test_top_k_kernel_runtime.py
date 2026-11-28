@@ -79,7 +79,7 @@ def test_top_k_repeats_k_heads_with_expand_reshape() -> None:
     torch.testing.assert_close(repeated, expected)
 
 
-def test_top_k_verification_tensor_reuses_output_buffer() -> None:
+def test_top_k_verification_preserves_full_outputs_order_and_dtype() -> None:
     source = (REPO_ROOT / "labs" / "top_k_kernel" / "top_k_kernel_common.py").read_text(
         encoding="utf-8"
     )
@@ -102,38 +102,83 @@ def test_top_k_verification_tensor_reuses_output_buffer() -> None:
         q_grad=q_grad,
         k_grad=k_grad,
     )
-    buffer = torch.empty(64, dtype=torch.float32)
+    forward_verify = topk_common.build_verification_outputs(forward_outputs)
+    assert set(forward_verify) == {"probs", "indices"}
+    assert forward_verify["probs"].data_ptr() == probs.data_ptr()
+    assert forward_verify["indices"].data_ptr() == indices.data_ptr()
+    assert forward_verify["probs"].shape == probs.shape
+    assert forward_verify["indices"].shape == indices.shape
+    assert forward_verify["probs"].dtype == torch.float32
+    assert forward_verify["indices"].dtype == torch.int64
+    assert torch.equal(forward_verify["indices"], indices)
 
-    forward_verify = topk_common.build_verification_tensor(forward_outputs, buffer)
-    expected_forward = torch.cat(
-        [
-            probs.reshape(-1),
-            indices.sort(dim=-1).values.reshape(-1).float(),
-        ],
-        dim=0,
+    backward_verify = topk_common.build_verification_outputs(backward_outputs)
+    assert set(backward_verify) == {"probs", "indices", "q_grad", "k_grad"}
+    assert backward_verify["q_grad"].shape == q_grad.shape
+    assert backward_verify["k_grad"].shape == k_grad.shape
+    assert backward_verify["q_grad"].dtype == torch.float16
+    assert backward_verify["k_grad"].dtype == torch.float16
+    assert torch.equal(backward_verify["q_grad"], q_grad)
+    assert torch.equal(backward_verify["k_grad"], k_grad)
+
+    capture_section = source.split("def capture_verification_payload", maxsplit=1)[1].split(
+        "def get_verify_output",
+        maxsplit=1,
+    )[0]
+    assert "self._verify_outputs: Optional[dict[str, torch.Tensor]] = None" in source
+    assert "self._verify_outputs = build_verification_outputs(self.outputs)" in capture_section
+    assert "output_tolerances=self.get_output_tolerances()" in capture_section
+    assert "[:1, :1, :4, :4]" not in source
+    assert ".sort(dim=-1)" not in source
+    assert "_verify_output_buffer" not in source
+
+
+def test_top_k_benchmark_publishes_exact_indices_and_numeric_tolerances(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(topk_common, "resolve_device", lambda: torch.device("cpu"))
+    benchmark = TopKKernelBenchmark(backend="baseline", label="topk_full_payload_test")
+    q = torch.zeros((1, 1, 2, 2), dtype=torch.float16)
+    k = torch.zeros((1, 1, 2, 2), dtype=torch.float16)
+    probs = torch.tensor([[[[0.75, 0.25], [0.6, 0.4]]]], dtype=torch.float32)
+    indices = torch.tensor([[[[9, 2], [7, 5]]]], dtype=torch.int64)
+    benchmark.inputs = topk_common.TopKKernelInputs(
+        q=q,
+        k=k,
+        loss_weights=torch.ones_like(probs),
     )
-    assert forward_verify.data_ptr() == buffer.data_ptr()
-    assert forward_verify.numel() == expected_forward.numel() == 32
-    torch.testing.assert_close(forward_verify, expected_forward)
-
-    backward_verify = topk_common.build_verification_tensor(backward_outputs, buffer)
-    expected_backward = torch.cat(
-        [
-            expected_forward,
-            q_grad.reshape(-1).float(),
-            k_grad.reshape(-1).float(),
-        ],
-        dim=0,
+    benchmark.outputs = topk_common.TopKKernelOutputs(
+        probs=probs,
+        indices=indices,
     )
-    assert backward_verify.data_ptr() == buffer.data_ptr()
-    assert backward_verify.numel() == expected_backward.numel() == 64
-    torch.testing.assert_close(backward_verify, expected_backward)
 
-    assert "self._verify_output_buffer: Optional[torch.Tensor] = None" in source
-    assert 'verify_size = 64 if self.workload.mode == "fwd_bwd" else 32' in source
-    assert "self._verify_output_buffer = torch.empty(verify_size, device=self.device, dtype=torch.float32)" in source
-    assert "output=build_verification_tensor(self.outputs, self._verify_output_buffer)" in source
-    assert "return torch.cat(pieces, dim=0)" not in source
+    benchmark.capture_verification_payload()
+
+    payload = benchmark.get_verify_output()
+    assert torch.equal(payload["probs"], probs)
+    assert torch.equal(payload["indices"], indices)
+    assert payload["indices"].dtype == torch.int64
+    assert benchmark.get_output_tolerances() == {
+        "probs": (1e-2, 1e-2),
+        "indices": (0.0, 0.0),
+    }
+
+    benchmark.apply_target_overrides(["--mode", "fwd_bwd"])
+    assert benchmark.get_output_tolerances() == {
+        "probs": (1e-2, 1e-2),
+        "indices": (0.0, 0.0),
+        "q_grad": (1e-2, 1e-2),
+        "k_grad": (1e-2, 1e-2),
+    }
+
+
+def test_top_k_benchmark_requires_strict_fp32_backend_policy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(topk_common, "resolve_device", lambda: torch.device("cpu"))
+    benchmark = TopKKernelBenchmark(backend="cuda", label="topk_fp32_policy_test")
+
+    assert benchmark.get_config().backend_policy == "fp32_strict"
 
 
 def test_top_k_benchmark_detaches_backward_probs_in_place() -> None:
@@ -292,6 +337,70 @@ def test_cutlass_scores_preserve_fp32_rank_and_selection_boundary(
     assert seen_dtypes == [(torch.float32, torch.float32)] * 2
     torch.testing.assert_close(scores, expected_scores, rtol=1e-6, atol=1e-6)
     assert indices[:, 0, 0].tolist() == [[3, 0], [3, 0]]
+
+
+def test_dense_rank_refinement_repairs_order_and_selection_boundary() -> None:
+    workload = TopKKernelWorkload(
+        batch_size=1,
+        heads=2,
+        kv_heads=1,
+        q_len=1,
+        compressed_k_len=4,
+        head_dim=8,
+        top_k=2,
+        selection_block_size=1,
+        mode="forward",
+        dtype=torch.float16,
+    )
+    generator = torch.Generator().manual_seed(20261128)
+    q = torch.randn(
+        workload.batch_size,
+        workload.heads,
+        workload.q_len,
+        workload.head_dim,
+        generator=generator,
+        dtype=torch.float16,
+    )
+    k = torch.randn(
+        workload.batch_size,
+        workload.kv_heads,
+        workload.compressed_k_len,
+        workload.head_dim,
+        generator=generator,
+        dtype=torch.float16,
+    )
+    expected_probs, expected_indices = topk_common.baseline_top_k_select(q, k, workload)
+    expected_order = expected_indices[0, 0, 0].tolist()
+    outsider = next(index for index in range(workload.num_blocks) if index not in expected_order)
+
+    reduced_scores = torch.full(
+        (
+            workload.batch_size,
+            workload.kv_heads,
+            workload.q_len,
+            workload.num_blocks,
+        ),
+        -1.0,
+        dtype=torch.float32,
+    )
+    reduced_scores[0, 0, 0, expected_order[0]] = 1.0
+    reduced_scores[0, 0, 0, expected_order[1]] = 1.0 - 2.0e-6
+    reduced_scores[0, 0, 0, outsider] = 1.0 - 1.0e-6
+    _wrong_probs, wrong_indices = topk_common._finalize_topk_from_block_scores(
+        reduced_scores,
+        workload,
+    )
+    assert not torch.equal(wrong_indices, expected_indices)
+
+    actual_probs, actual_indices = topk_common._finalize_cuda_topk_with_dense_rank_refinement(
+        q,
+        k,
+        reduced_scores,
+        workload,
+    )
+
+    assert torch.equal(actual_indices, expected_indices)
+    torch.testing.assert_close(actual_probs, expected_probs, rtol=0.0, atol=0.0)
 
 
 def test_cuda_top_k_forward_scores_reduced_query_tiles(
