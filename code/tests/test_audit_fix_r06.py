@@ -279,7 +279,8 @@ def test_w2_129_optimized_fp8_quantize_path_meets_shared_tolerance() -> None:
 
 def _harness_topk_tolerance(backend: str, mode: str) -> tuple[float, float]:
     # Mirrors TopKKernelBenchmark.capture_verification_payload.
-    return (2e-2, 2e-2) if backend == "cuda" and mode == "fwd_bwd" else (1e-2, 1e-2)
+    del backend, mode
+    return (1e-2, 1e-2)
 
 
 def _topk_overrides(mode: str) -> list[str]:
@@ -323,9 +324,9 @@ def test_w2_137_cuda_topk_preloads_extension_and_matches_baseline(
         @staticmethod
         def matmul_cutlass_topk(a: torch.Tensor, b_rows: torch.Tensor) -> torch.Tensor:
             events.append("gemm")
-            assert a.dtype == torch.float16 and b_rows.dtype == torch.float16
+            assert a.dtype == torch.float32 and b_rows.dtype == torch.float32
             assert a.is_contiguous() and b_rows.is_contiguous()
-            return a.float() @ b_rows.float().T
+            return a @ b_rows.T
 
     def load_extension() -> type[ReferenceGemmExtension]:
         events.append("load")
@@ -359,10 +360,10 @@ def test_w2_137_cuda_topk_preloads_extension_and_matches_baseline(
         assert cuda_outputs.q_grad is not None and baseline_outputs.q_grad is not None
         assert cuda_outputs.k_grad is not None and baseline_outputs.k_grad is not None
         torch.testing.assert_close(
-            cuda_outputs.q_grad.float(), baseline_outputs.q_grad.float(), rtol=2e-2, atol=2e-2
+            cuda_outputs.q_grad.float(), baseline_outputs.q_grad.float(), rtol=rtol, atol=atol
         )
         torch.testing.assert_close(
-            cuda_outputs.k_grad.float(), baseline_outputs.k_grad.float(), rtol=2e-2, atol=2e-2
+            cuda_outputs.k_grad.float(), baseline_outputs.k_grad.float(), rtol=rtol, atol=atol
         )
 
 
@@ -395,15 +396,13 @@ def test_w2_137_cutlass_topk_matches_baseline_on_gpu(mode: str) -> None:
     inputs = topk_common.build_inputs(workload, device)
 
     # Every score element, including the tail tile, matches an FP64 GEMM of the
-    # same FP16-rounded operands that the CUTLASS kernel reads.
+    # same FP32 reductions that the CUTLASS kernel reads.
     with torch.inference_mode():
         scores, q_sum, block_k = topk_common._run_cuda_reduced_group_block_scores(
             inputs.q, inputs.k, workload, use_cutlass=True
         )
-        reference_scores = (
-            q_sum.half().double() @ block_k.half().double().transpose(-1, -2)
-        ) * workload.scale
-    torch.testing.assert_close(scores.double(), reference_scores, rtol=1e-3, atol=1e-2)
+        reference_scores = (q_sum.double() @ block_k.double().transpose(-1, -2)) * workload.scale
+    torch.testing.assert_close(scores.double(), reference_scores, rtol=1e-5, atol=1e-4)
 
     outputs: dict[str, topk_common.TopKKernelOutputs] = {}
     for backend in ("baseline", "cuda"):
@@ -426,6 +425,28 @@ def test_w2_137_cutlass_topk_matches_baseline_on_gpu(mode: str) -> None:
         rtol=rtol,
         atol=atol,
     )
+    assert torch.equal(outputs["cuda"].indices, outputs["baseline"].indices)
+    torch.testing.assert_close(
+        outputs["cuda"].probs,
+        outputs["baseline"].probs,
+        rtol=rtol,
+        atol=atol,
+    )
+    if mode == "fwd_bwd":
+        assert outputs["cuda"].q_grad is not None and outputs["baseline"].q_grad is not None
+        assert outputs["cuda"].k_grad is not None and outputs["baseline"].k_grad is not None
+        torch.testing.assert_close(
+            outputs["cuda"].q_grad.float(),
+            outputs["baseline"].q_grad.float(),
+            rtol=rtol,
+            atol=atol,
+        )
+        torch.testing.assert_close(
+            outputs["cuda"].k_grad.float(),
+            outputs["baseline"].k_grad.float(),
+            rtol=rtol,
+            atol=atol,
+        )
 
 
 def test_w2_137_cutlass_helper_comments_match_the_kernel_and_backward_path() -> None:
@@ -447,8 +468,8 @@ def test_w2_137_cutlass_helper_comments_match_the_kernel_and_backward_path() -> 
     assert "load_top_k_kernel_extension" not in backward_source
 
     doc = topk_extension.load_top_k_kernel_extension.__doc__ or ""
-    assert doc == "Load the CUTLASS SM80 tensor-op GEMM helper that scores the forward CUDA Top-K path."
+    assert doc == "Load the CUTLASS SM80 FP32 GEMM helper for the CUDA Top-K score path."
     assert "SM100" not in doc
-    assert "cutlass::arch::OpClassTensorOp" in cuda_source
+    assert "cutlass::arch::OpClassSimt" in cuda_source
     assert "cutlass::arch::Sm80" in cuda_source
     assert "Sm100" not in cuda_source

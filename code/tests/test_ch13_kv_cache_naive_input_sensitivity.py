@@ -6,7 +6,9 @@ import pytest
 import torch
 
 import ch13.baseline_kv_cache_naive as baseline_module
+import ch13.optimized_kv_cache_naive as paged_module
 import ch13.optimized_kv_cache_naive_flash_blockwise as optimized_module
+import ch13.optimized_kv_cache_naive_pool as pool_module
 from ch13.kv_cache_workload import KVCacheWorkload
 
 
@@ -22,6 +24,16 @@ from ch13.kv_cache_workload import KVCacheWorkload
             optimized_module,
             optimized_module.OptimizedKVCacheNaiveFlashBlockwiseBenchmark,
             "_input_block_views",
+        ),
+        (
+            paged_module,
+            paged_module.OptimizedKVCachePagedBenchmark,
+            "_input_token_views",
+        ),
+        (
+            pool_module,
+            pool_module.OptimizedKVCacheNaivePoolBenchmark,
+            "_input_token_views",
         ),
     ),
 )

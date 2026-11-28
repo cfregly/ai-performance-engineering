@@ -352,6 +352,8 @@ def test_dynamic_decode_compile_policy_disables_cuda_graph_capture(
     ]
 
     monkeypatch.setattr(blackwell, "compile_model", record_model)
+    monkeypatch.setattr(blackwell.torch, "__version__", "2.14.1+cu130")
+    monkeypatch.setattr(blackwell.torch.version, "cuda", "13.0")
     model = _decoder_stack(window_size=3)
     pipeline = blackwell.BlackwellInferencePipeline(model, max_seq_len=17, compile=True)
 
@@ -360,10 +362,34 @@ def test_dynamic_decode_compile_policy_disables_cuda_graph_capture(
         (
             model,
             {
-                "mode": "max-autotune-no-cudagraphs",
                 "fullgraph": False,
                 "dynamic": True,
                 "backend": "inductor",
+                "mode": None,
+                "options": {"triton.cudagraphs": False},
+            },
+        )
+    ]
+
+    model_calls.clear()
+    monkeypatch.setattr(blackwell.torch, "__version__", "2.15.0+cu132")
+    monkeypatch.setattr(blackwell.torch.version, "cuda", "13.2")
+    newer_model = _decoder_stack(window_size=3)
+    newer_pipeline = blackwell.BlackwellInferencePipeline(
+        newer_model,
+        max_seq_len=17,
+        compile=True,
+    )
+
+    assert newer_pipeline.model is newer_model
+    assert model_calls == [
+        (
+            newer_model,
+            {
+                "fullgraph": False,
+                "dynamic": True,
+                "backend": "inductor",
+                "mode": "max-autotune-no-cudagraphs",
             },
         )
     ]

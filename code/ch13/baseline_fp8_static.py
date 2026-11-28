@@ -65,7 +65,9 @@ class BaselineFP8StaticBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.static_linear.freeze_scales()
 
         self.x = torch.randn(self.batch_size, self.seq_len, self.dim, device=self.device)
-        self._verify_input = self.x.detach().clone()
+        # Jitter must mutate the tensor consumed by benchmark_fn(), not a stale
+        # snapshot that is used only to describe the verification signature.
+        self._verify_input = self.x
         self._verify_output_buffer = torch.empty(
             self.batch_size,
             min(128, self.seq_len),

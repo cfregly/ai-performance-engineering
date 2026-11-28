@@ -659,35 +659,51 @@ class OptimizedDecoderLayer(nn.Module):
         cache_key = (int(batch_size), int(self.num_heads), int(seq_len), int(total_len), device)
         block_mask = self._block_mask_cache.get(cache_key)
         if block_mask is None:
-            query_start = torch.scalar_tensor(
-                total_len - seq_len,
-                dtype=torch.int64,
-                device=device,
-            )
-            window_size = torch.scalar_tensor(
-                self.window_size,
-                dtype=torch.int64,
-                device=device,
-            )
-
-            def sliding_window_with_cache(b, h, q_idx, kv_idx):
-                return _sliding_window_causal_mask(
-                    q_idx,
-                    kv_idx,
-                    query_start=query_start,
-                    window_size=window_size,
-                )
-
-            block_mask = create_block_mask(
-                sliding_window_with_cache,
-                B=batch_size,
-                H=self.num_heads,
-                Q_LEN=seq_len,
-                KV_LEN=total_len,
-                device=device,
+            block_mask = self._build_block_mask_eager(
+                batch_size,
+                seq_len,
+                total_len,
+                device,
             )
             self._block_mask_cache[cache_key] = block_mask
         return block_mask
+
+    @torch.compiler.disable
+    def _build_block_mask_eager(
+        self,
+        batch_size: int,
+        seq_len: int,
+        total_len: int,
+        device: torch.device,
+    ):
+        """Build one persistent mask outside CUDA Graph-owned storage."""
+        query_start = torch.scalar_tensor(
+            total_len - seq_len,
+            dtype=torch.int64,
+            device=device,
+        )
+        window_size = torch.scalar_tensor(
+            self.window_size,
+            dtype=torch.int64,
+            device=device,
+        )
+
+        def sliding_window_with_cache(b, h, q_idx, kv_idx):
+            return _sliding_window_causal_mask(
+                q_idx,
+                kv_idx,
+                query_start=query_start,
+                window_size=window_size,
+            )
+
+        return create_block_mask(
+            sliding_window_with_cache,
+            B=batch_size,
+            H=self.num_heads,
+            Q_LEN=seq_len,
+            KV_LEN=total_len,
+            device=device,
+        )
 
     def _cached_dense_mask(
         self,
@@ -884,19 +900,30 @@ class BlackwellInferencePipeline:
         self._next_token_values: Optional[torch.Tensor] = None
         self._generated_token_buffer: Optional[torch.Tensor] = None
         # Compile the model with torch.compile. The KV length changes
-        # on every decode step, so the pipeline uses max autotuning without CUDA
-        # Graph Trees. Retire this policy only after the compile=True case in
-        # test_cuda_fp8_cache_serves_a_bf16_model_through_the_pipeline passes
-        # with graph capture enabled.
+        # on every decode step, so CUDA Graph Trees stay disabled. PyTorch
+        # 2.14.1+cu130 also has an Inductor generated-code cache defect where
+        # max-autotune can reuse a FlexAttention template with a different input
+        # aliasing signature (pytorch/pytorch#188069). Keep real Inductor
+        # compilation but use the options-only default mode on that stack.
+        # Retire the mode guard after the pinned PyTorch cache key includes input
+        # aliasing. Retire the graph policy after the compile=True pipeline test
+        # passes with graph capture enabled.
         if compile:
             print("Compiling model with torch.compile...")
-            self.model = compile_model(
-                self.model,
-                mode="max-autotune-no-cudagraphs",
-                fullgraph=False,
-                dynamic=True,
-                backend="inductor",
-            )
+            compile_kwargs = {
+                "fullgraph": False,
+                "dynamic": True,
+                "backend": "inductor",
+            }
+            torch_release = str(torch.__version__).split("+", 1)[0]
+            if torch_release == "2.14.1" and torch.version.cuda == "13.0":
+                compile_kwargs.update(
+                    mode=None,
+                    options={"triton.cudagraphs": False},
+                )
+            else:
+                compile_kwargs["mode"] = "max-autotune-no-cudagraphs"
+            self.model = compile_model(self.model, **compile_kwargs)
             print(" Model compiled")
         
         self.compiled = compile

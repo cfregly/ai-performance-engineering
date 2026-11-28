@@ -1152,6 +1152,7 @@ class TestEndToEnd:
         # Warmup
         with torch.no_grad():
             for _ in range(10):
+                torch.compiler.cudagraph_mark_step_begin()
                 _ = compiled_layer(x)
         torch.cuda.synchronize()
         
@@ -1163,6 +1164,7 @@ class TestEndToEnd:
         start.record()
         with torch.no_grad():
             for _ in range(iterations):
+                torch.compiler.cudagraph_mark_step_begin()
                 output = compiled_layer(x)
         end.record()
         torch.cuda.synchronize()

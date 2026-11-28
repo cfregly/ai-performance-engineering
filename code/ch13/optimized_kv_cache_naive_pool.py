@@ -277,7 +277,10 @@ class OptimizedKVCacheNaivePoolBenchmark(VerificationPayloadMixin, BaseBenchmark
             self._input_count,
         )
         if self.inputs:
-            self._verify_input = self.inputs[0].detach().clone()
+            # The timed output is the final token from the final request. Bind
+            # verification to that request's live storage so its shape matches
+            # the baseline and jitter reaches the precomputed token views.
+            self._verify_input = self.inputs[-1]
         
         self._synchronize()
     
