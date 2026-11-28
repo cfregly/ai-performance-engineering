@@ -27,7 +27,6 @@ from ch01.performance_common import (
     preallocate_fused_microbatches,
     refresh_preallocated_fused_microbatches,
     restore_tf32_state,
-    seed_chapter1,
     set_tf32_state,
     TrainingVerificationMixin,
     validate_preallocated_fused_microbatches,
@@ -65,7 +64,6 @@ class OptimizedPerformanceFusionBenchmark(TrainingVerificationMixin, Verificatio
         self.register_workload_metadata(samples_per_iteration=samples)
 
     def setup(self) -> None:
-        seed_chapter1()
         self._tf32_state = set_tf32_state(False)
 
         self.model = build_training_mlp(self.hidden_dim).to(self.device).eval()

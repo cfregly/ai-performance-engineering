@@ -155,6 +155,14 @@ class TestPythonBenchmarkDiscovery:
         
         # Should find at least some pairs if chapter exists
         assert isinstance(pairs, list)
+        training = {
+            name: (baseline.name, [path.name for path in variants])
+            for baseline, variants, name in pairs if name.startswith("performance")
+        }
+        assert training == {
+            name: (f"baseline_{name}.py", [f"optimized_{name}.py"])
+            for name in ("performance", "performance_fusion", "performance_fp16")
+        }
         for baseline_path, optimized_paths, example_name in pairs:
             assert baseline_path.exists()
             assert baseline_path.name.startswith("baseline_")

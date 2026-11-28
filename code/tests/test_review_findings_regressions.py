@@ -872,6 +872,7 @@ def test_ch01_training_loop_targets_keep_combined_and_fusion_only_stories_separa
         "| `performance_fusion` | fused microbatches in FP32 | isolate launch amortization with FP32 on both sides |"
         in readme_text
     )
+    assert "`performance_fp16` | FP16 math with unchanged microbatch grouping | on hold" in readme_text
 
 
 def test_ch05_and_ch20_noncanonical_pairs_are_marked_informational() -> None:

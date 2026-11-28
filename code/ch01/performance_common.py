@@ -12,22 +12,15 @@ from core.utils.compile_utils import configure_tf32, restore_tf32
 TF32State = tuple[tuple[str | None, str | None], str]
 
 
-def seed_chapter1(seed: int | None = None) -> None:
-    """Rewind the generators without replacing a harness-selected seed."""
-    active_seed = torch.initial_seed() if seed is None else seed
-    torch.manual_seed(active_seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(active_seed)
-
-
 def build_training_mlp(hidden_dim: int) -> torch.nn.Sequential:
     """Return the small MLP used by the Chapter 1 goodput benchmarks."""
+    options = {"device": "cpu", "dtype": torch.float32}
     return torch.nn.Sequential(
-        torch.nn.Linear(hidden_dim, hidden_dim),
+        torch.nn.Linear(hidden_dim, hidden_dim, **options),
         torch.nn.ReLU(inplace=True),
-        torch.nn.Linear(hidden_dim, hidden_dim),
+        torch.nn.Linear(hidden_dim, hidden_dim, **options),
         torch.nn.ReLU(inplace=True),
-        torch.nn.Linear(hidden_dim, 10),
+        torch.nn.Linear(hidden_dim, 10, **options),
     )
 
 
@@ -151,6 +144,7 @@ class TrainingVerificationMixin:
         updates_per_iteration: int,
         microbatches_per_iteration: int,
         samples_per_iteration: int,
+        logical_initial_parameters: tuple[tuple[str, torch.Tensor], ...] | None = None,
     ) -> None:
         if self.model is None or self.optimizer is None:
             raise RuntimeError("Model and optimizer must exist before training verification is initialized")
@@ -165,6 +159,7 @@ class TrainingVerificationMixin:
             (name, parameter.detach().clone())
             for name, parameter in self.model.named_parameters()
         )
+        self._logical_training_initial_parameters = logical_initial_parameters
         self._training_parameters = tuple(self.model.parameters())
         self.input_jitter_bounds = {
             f"microbatch_{index:03d}": (-16.0, 16.0)
@@ -183,6 +178,23 @@ class TrainingVerificationMixin:
 
     def _validate_training_input_materialization(self) -> None:
         """Validate that a packed timed representation still matches its sources."""
+
+    def _verification_initial_parameters(self) -> tuple[tuple[str, torch.Tensor], ...]:
+        """Validate reduced-precision initial weights and return their logical sources."""
+        physical = self._training_initial_parameters
+        logical = self._logical_training_initial_parameters
+        if logical is None:
+            return physical
+        if len(logical) != len(physical):
+            raise RuntimeError("Logical and physical initial parameter sets differ")
+        for (name, source), (physical_name, converted) in zip(logical, physical, strict=True):
+            if (
+                name != physical_name
+                or source.dtype != torch.float32
+                or not torch.equal(converted.cpu(), source.to(device="cpu", dtype=converted.dtype))
+            ):
+                raise RuntimeError(f"Timed initial parameter {name} does not match its FP32 source")
+        return logical
 
     def _restore_training_initial_state(self) -> None:
         if self.model is None or self.optimizer is None or self._training_initial_parameters is None:
@@ -266,7 +278,7 @@ class TrainingVerificationMixin:
         inputs.update(
             {
                 f"initial_weight_{index:03d}_{name}": tensor
-                for index, (name, tensor) in enumerate(self._training_initial_parameters)
+                for index, (name, tensor) in enumerate(self._verification_initial_parameters())
             }
         )
 
@@ -297,6 +309,7 @@ class TrainingVerificationMixin:
 
     def _clear_training_verification(self) -> None:
         self._training_initial_parameters = None
+        self._logical_training_initial_parameters = None
         self._training_parameters = None
         self._training_result = None
         self._timed_training_started = False

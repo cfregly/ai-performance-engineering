@@ -25,7 +25,7 @@ The table records historical results from `artifacts/runs/20260303_163946__bench
 | `gemm` | `0.364 ms` | `0.012 ms` | `29.51x` | strided batched GEMM removes launch overhead |
 | `nvfp4_mlp` | `1.130 ms` | `1.167 ms` | `0.97x` | near-flat latency, but `37.9%` lower memory use |
 
-The earlier `performance` and `performance_fusion` results are retired. The full-training check now covers every microbatch and target, initial and final parameters, and completed optimizer updates. The matched FP32 fusion pair needs a fresh B200 measurement.
+The earlier `performance`, `performance_fp16`, and `performance_fusion` results are retired. The full-training check now covers every microbatch and target, initial and final parameters, and completed optimizer updates. The matched FP32 fusion pair needs a fresh B200 measurement.
 
 This chapter intentionally includes both pure speedup examples and one memory-oriented tradeoff so later chapters do not overfit on "speedup only" thinking.
 
@@ -35,7 +35,7 @@ The Chapter 1 training loop is intentionally split into three related targets:
 | Target | Isolated change | Intended lesson |
 | --- | --- | --- |
 | `performance` | FP16 math and fused microbatches against FP32 | on hold until a full-training accuracy policy supports the precision change |
-| `performance_fp16` | FP16 math only | what tensor-core-friendly precision buys you without changing batching; uses a more compute-heavy local shape so precision is visible |
+| `performance_fp16` | FP16 math with unchanged microbatch grouping | on hold until B200 calibration verifies the full training updates against FP32 |
 | `performance_fusion` | fused microbatches in FP32 | isolate launch amortization with FP32 on both sides |
 
 ## Profiler Evidence
@@ -49,7 +49,7 @@ python -m cli.aisp bench run --targets ch01:nvfp4_mlp --profile deep_dive --sing
 
 The expected profiler story is straightforward:
 - `gemm`: fewer launches and lower dispatch overhead
-- `performance_fp16`: faster GEMMs from FP16 tensor-core math with the same microbatch structure, using a benchmark-local compute-heavy shape so the precision delta is not drowned out by Python overhead
+- `performance_fp16`: FP16 GEMMs use the same logical training inputs and microbatch grouping as FP32. The larger shape makes GEMM cost visible during calibration.
 - `performance_fusion`: fewer forward/backward launches at unchanged FP32 math
 - `nvfp4_mlp`: reduced memory footprint rather than a large wall-clock win
 
@@ -69,7 +69,7 @@ python -m cli.aisp bench run --targets ch01:gemm --profile deep_dive --single-gp
 ## Directory Layout
 | Path | Description |
 | --- | --- |
-| `baseline_performance.py`, `optimized_performance.py`, `baseline_performance_fp16.py`, `optimized_performance_fp16.py`, `optimized_performance_fusion.py` | Training-loop variants covering the baseline, the combined FP16+fusion path, the FP16-only pair with a benchmark-local compute-heavy shape, and the fusion-only path. |
+| `baseline_performance.py`, `optimized_performance.py`, `baseline_performance_fp16.py`, `optimized_performance_fp16.py`, `baseline_performance_fusion.py`, `optimized_performance_fusion.py` | Three training comparisons cover FP16 with fusion, FP16 with unchanged grouping, and FP32 fusion. |
 | `baseline_gemm.cu`, `optimized_gemm_batched.cu`, `optimized_gemm_strided.cu` | CUDA GEMM variants (single, batched, strided) used to illustrate launch amortization and memory coalescing. |
 | `compare.py`, `workload_config.py`, `arch_config.py`, `expectations_{hardware_key}.json` | Harness entrypoint, workload shapes, architecture overrides, and stored expectation thresholds. |
 

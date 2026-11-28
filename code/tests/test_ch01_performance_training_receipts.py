@@ -36,6 +36,7 @@ def test_ch01_fp32_fusion_receipt_matches_all_training_inputs_and_completed_work
     benchmarks = (baseline, optimized)
     try:
         for benchmark in benchmarks:
+            torch.manual_seed(42)
             benchmark.setup()
             _run_two_timed_iterations(benchmark)
 
@@ -68,6 +69,7 @@ def test_ch01_fusion_receipt_rejects_a_changed_later_microbatch() -> None:
     benchmarks = (baseline, optimized)
     try:
         for benchmark in benchmarks:
+            torch.manual_seed(42)
             benchmark.setup()
             benchmark.prepare_timed_iteration()
             benchmark.benchmark_fn()

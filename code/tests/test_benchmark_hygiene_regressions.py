@@ -143,120 +143,84 @@ def test_ch01_fused_microbatches_preallocate_output_buffers() -> None:
         assert "zip(self._fused_batches, self._fused_targets)" not in benchmark_section
 
 
-def test_ch01_fp16_benchmark_precomputes_microbatch_groups() -> None:
-    source = (REPO_ROOT / "ch01" / "optimized_performance_fp16.py").read_text(
-        encoding="utf-8"
-    )
+def test_ch01_fp16_casts_activations_before_the_shared_hot_loop() -> None:
+    prepare = inspect.getsource(BaselinePerformanceFP16Benchmark._refresh_training_input_materialization)
+    run = inspect.getsource(OptimizedPerformanceFP16Benchmark.benchmark_fn)
+
+    assert "batch.to(dtype=self._model_dtype)" in prepare
+    assert "self._refresh_training_input_materialization()" in inspect.getsource(BaselinePerformanceFP16Benchmark.setup)
+    assert ".to(" not in run
+    assert "self._refresh_training_input_materialization()" not in run
+
+def test_ch01_combined_verification_reuses_cached_model_dtype() -> None:
+    filename = "optimized_performance.py"
+    source = (REPO_ROOT / "ch01" / filename).read_text(encoding="utf-8")
     setup_section = source.split("def setup", maxsplit=1)[1].split(
-        "def benchmark_fn", maxsplit=1
-    )[0]
-    benchmark_section = source.split("def benchmark_fn", maxsplit=1)[1].split(
-        "def capture_verification_payload", maxsplit=1
-    )[0]
-
-    assert "self._microbatch_groups = []" in setup_section
-    assert "self._target_groups = []" in setup_section
-    assert "self._group_sizes = []" in setup_section
-    assert "self._training_groups = []" in setup_section
-    assert "data_group = tuple(self.microbatches[start : start + self.fusion])" in setup_section
-    assert "target_group = tuple(self.targets[start : start + self.fusion])" in setup_section
-    assert "paired_group = tuple(zip(data_group, target_group, strict=True))" in setup_section
-    assert "self._training_groups.append((paired_group, group_size))" in setup_section
-    assert "for paired_group, group_size in self._training_groups:" in benchmark_section
-    assert "for data, target in paired_group:" in benchmark_section
-    assert "zip(" not in benchmark_section
-    assert "self.microbatches[start : start + self.fusion]" not in benchmark_section
-    assert "self.targets[start : start + self.fusion]" not in benchmark_section
-    assert "group_size = max(" not in benchmark_section
-
-
-def test_ch01_optimized_verification_reuses_cached_model_dtype() -> None:
-    for filename in ("optimized_performance.py", "optimized_performance_fp16.py"):
-        source = (REPO_ROOT / "ch01" / filename).read_text(encoding="utf-8")
-        setup_section = source.split("def setup", maxsplit=1)[1].split(
-            "def benchmark_fn",
-            maxsplit=1,
-        )[0]
-        capture_section = source.split("def capture_verification_payload", maxsplit=1)[1].split(
-            "def teardown",
-            maxsplit=1,
-        )[0]
-
-        assert "self._model_dtype = torch.float32" in source
-        assert "self._model_dtype = dtype" in setup_section
-        assert "self._verify_model_input = None" in source
-        assert "self._verify_model_input = self._verify_input.to(dtype=dtype, device=self.device)" in setup_section
-        assert (
-            "self._verify_output = torch.empty("
-            "self._verify_input.shape[0], 10, device=self.device, dtype=torch.float32)"
-            in setup_section
-        )
-        assert "with torch.inference_mode():" in capture_section
-        assert "or self._verify_model_input is None" in capture_section
-        assert "verify_input = verify_input.to(dtype=self._model_dtype, device=self.device)" not in capture_section
-        assert "verify_output = self.model(self._verify_model_input)" in capture_section
-        assert "self._verify_output.copy_(verify_output)" in capture_section
-        assert "self.model(verify_input).float().clone()" not in capture_section
-        assert "list(self.model.parameters())" not in capture_section
-        assert "model_params" not in capture_section
-
-
-def test_ch01_fp32_verification_reuses_output_buffers() -> None:
-    for filename in ("baseline_performance.py", "optimized_performance_fusion.py"):
-        source = (REPO_ROOT / "ch01" / filename).read_text(encoding="utf-8")
-        setup_section = source.split("def setup", maxsplit=1)[1].split(
-            "def benchmark_fn",
-            maxsplit=1,
-        )[0]
-        capture_section = source.split("def capture_verification_payload", maxsplit=1)[
-            1
-        ].split(
-            "def teardown",
-            maxsplit=1,
-        )[0]
-        teardown_section = source.split("def teardown", maxsplit=1)[1].split(
-            "def get_config",
-            maxsplit=1,
-        )[0]
-
-        assert "self._verify_output = torch.empty(" in setup_section
-        assert "verify_output = self.model(self._verify_input)" in capture_section
-        assert "self._verify_output.copy_(verify_output)" in capture_section
-        assert "self.model(self._verify_input).detach().clone()" not in capture_section
-        assert "self._verify_output = None" in teardown_section
-
-
-def test_ch01_baseline_benchmarks_precompute_microbatch_groups() -> None:
-    base_source = inspect.getsource(BaselinePerformanceBenchmark)
-    base_setup = base_source.split("def setup", maxsplit=1)[1].split(
         "def benchmark_fn",
         maxsplit=1,
     )[0]
+    capture_section = source.split("def capture_verification_payload", maxsplit=1)[1].split(
+        "def teardown",
+        maxsplit=1,
+    )[0]
 
-    assert "data_group = tuple(self.microbatches[start : start + self.fusion])" in base_setup
-    assert "target_group = tuple(self.targets[start : start + self.fusion])" in base_setup
-    assert "paired_group = tuple(zip(data_group, target_group, strict=True))" in base_setup
-    assert "self._training_groups.append((paired_group, group_size))" in base_setup
+    assert "self._model_dtype = torch.float32" in source
+    assert "self._model_dtype = dtype" in setup_section
+    assert "self._verify_model_input = None" in source
+    assert "self._verify_model_input = self._verify_input.to(dtype=dtype, device=self.device)" in setup_section
+    assert (
+        "self._verify_output = torch.empty("
+        "self._verify_input.shape[0], 10, device=self.device, dtype=torch.float32)"
+        in setup_section
+    )
+    assert "with torch.inference_mode():" in capture_section
+    assert "or self._verify_model_input is None" in capture_section
+    assert "verify_input = verify_input.to(dtype=self._model_dtype, device=self.device)" not in capture_section
+    assert "verify_output = self.model(self._verify_model_input)" in capture_section
+    assert "self._verify_output.copy_(verify_output)" in capture_section
+    assert "self.model(verify_input).float().clone()" not in capture_section
+    assert "list(self.model.parameters())" not in capture_section
+    assert "model_params" not in capture_section
 
-    for benchmark_cls in (BaselinePerformanceBenchmark, BaselinePerformanceFP16Benchmark):
-        source = inspect.getsource(benchmark_cls)
-        benchmark_end = (
-            "def capture_verification_payload"
-            if benchmark_cls is BaselinePerformanceBenchmark
-            else "def get_benchmark"
-        )
-        benchmark_section = source.split("def benchmark_fn", maxsplit=1)[1].split(
-            benchmark_end,
-            maxsplit=1,
-        )[0]
+def test_ch01_fusion_verification_reuses_output_buffer() -> None:
+    filename = "optimized_performance_fusion.py"
+    source = (REPO_ROOT / "ch01" / filename).read_text(encoding="utf-8")
+    setup_section = source.split("def setup", maxsplit=1)[1].split(
+        "def benchmark_fn",
+        maxsplit=1,
+    )[0]
+    capture_section = source.split("def capture_verification_payload", maxsplit=1)[
+        1
+    ].split(
+        "def teardown",
+        maxsplit=1,
+    )[0]
+    teardown_section = source.split("def teardown", maxsplit=1)[1].split(
+        "def get_config",
+        maxsplit=1,
+    )[0]
 
-        assert "for paired_group, group_size in self._training_groups:" in benchmark_section
-        assert "for data, target in paired_group:" in benchmark_section
-        assert "zip(" not in benchmark_section
-        assert "self.microbatches[start : start + self.fusion]" not in benchmark_section
-        assert "self.targets[start : start + self.fusion]" not in benchmark_section
-        assert "group_size = max(" not in benchmark_section
+    assert "self._verify_output = torch.empty(" in setup_section
+    assert "verify_output = self.model(self._verify_input)" in capture_section
+    assert "self._verify_output.copy_(verify_output)" in capture_section
+    assert "self.model(self._verify_input).detach().clone()" not in capture_section
+    assert "self._verify_output = None" in teardown_section
 
+def test_ch01_baseline_benchmarks_precompute_microbatch_groups() -> None:
+    prepare = inspect.getsource(BaselinePerformanceBenchmark._refresh_training_input_materialization)
+    run = inspect.getsource(BaselinePerformanceBenchmark.benchmark_fn)
+
+    assert "self.microbatches[start : start + self.fusion]" in prepare
+    assert "target_group = tuple(self.targets[start : start + self.fusion])" in prepare
+    assert "paired_group = tuple(zip(data_group, target_group, strict=True))" in prepare
+    assert "self._training_groups.append((paired_group, len(paired_group)))" in prepare
+    assert BaselinePerformanceFP16Benchmark.benchmark_fn is BaselinePerformanceBenchmark.benchmark_fn
+    assert OptimizedPerformanceFP16Benchmark.benchmark_fn is BaselinePerformanceBenchmark.benchmark_fn
+    assert "for paired_group, group_size in self._training_groups:" in run
+    assert "for data, target in paired_group:" in run
+    assert "zip(" not in run
+    assert "self.microbatches[" not in run
+    assert "self.targets[" not in run
 
 def test_ch02_cublas_metrics_report_gemm_workload_not_transfer_placeholders() -> None:
     baseline_metrics = BaselineCublasBenchmark().get_custom_metrics()
@@ -4479,14 +4443,14 @@ def test_ch04_reduction_mlp_reuses_larger_workspace_capacity() -> None:
 
 
 def test_ch01_fp16_and_ch04_nvls_cache_nvtx_enablement() -> None:
-    ch01_source = (REPO_ROOT / "ch01" / "baseline_performance_fp16.py").read_text(encoding="utf-8")
+    ch01_source = (REPO_ROOT / "ch01" / "baseline_performance.py").read_text(encoding="utf-8")
     nvls_source = (REPO_ROOT / "ch04" / "nvls_collectives.py").read_text(encoding="utf-8")
     ch01_setup = ch01_source.split("def setup", maxsplit=1)[1].split(
         "def benchmark_fn",
         maxsplit=1,
     )[0]
     ch01_benchmark = ch01_source.split("def benchmark_fn", maxsplit=1)[1].split(
-        "def get_benchmark",
+        "def capture_verification_payload",
         maxsplit=1,
     )[0]
     nvls_setup = nvls_source.split("def setup", maxsplit=1)[1].split(

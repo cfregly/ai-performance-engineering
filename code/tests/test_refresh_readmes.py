@@ -305,7 +305,7 @@ def test_superseded_results_are_not_published_in_generated_readmes() -> None:
 
 def test_changed_workload_expectations_are_retired_across_hardware_profiles() -> None:
     retired_keys = {
-        "ch01": {"performance", "performance_fusion"},
+        "ch01": {"performance", "performance_fp16", "performance_fusion"},
         "ch02": {"memory_transfer_multigpu_cuda"},
         "ch03": {"rack_prep"},
         "ch04": {"bandwidth_benchmark_suite_multigpu", "nvlink_multigpu"},

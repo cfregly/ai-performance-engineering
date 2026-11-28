@@ -24,12 +24,12 @@ from typing import Optional
 
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig
 from core.benchmark.verification_mixin import VerificationPayloadMixin
+from core.profiling.nvtx_helper import get_nvtx_enabled, nvtx_range
 from ch01.performance_common import (
     build_training_mlp,
     TF32State,
     get_environment_custom_metrics,
     restore_tf32_state,
-    seed_chapter1,
     set_tf32_state,
     TrainingVerificationMixin,
 )
@@ -46,6 +46,8 @@ class BaselinePerformanceBenchmark(TrainingVerificationMixin, VerificationPayloa
     allow_cpu = True
     signature_equivalence_group = "ch01_performance_precision"
     signature_equivalence_ignore_fields = ("precision_flags",)
+    _manage_tf32_state = True
+    _training_nvtx_label = "baseline_performance"
     
     def __init__(self):
         super().__init__()
@@ -62,27 +64,30 @@ class BaselinePerformanceBenchmark(TrainingVerificationMixin, VerificationPayloa
         self.microbatches = None
         self.targets = None
         self._verify_input = None
-        self._verify_output = None
         self.parameter_count = 0
-        self._microbatch_groups = None
-        self._target_groups = None
-        self._group_sizes = None
         self._training_groups = None
+        self._model_dtype = torch.float32
+        self._enable_nvtx = False
         self._tf32_state: TF32State | None = None
         samples = float(self.batch_size * self.num_microbatches)
         self.register_workload_metadata(samples_per_iteration=samples)
     
     def setup(self) -> None:
-        """Setup: initialize model, fixed inputs, and verification output."""
-        seed_chapter1()
-        self._tf32_state = set_tf32_state(False)
-        
-        self.model = build_training_mlp(self.hidden_dim).to(self.device)
-        
-        self.model.eval()
+        """Create matched logical operands and prepare the timed training groups."""
+        if self._manage_tf32_state:
+            self._tf32_state = set_tf32_state(False)
+        self._verification_payload = None
+        self._model_dtype = self._training_dtype()
+        self.model = build_training_mlp(self.hidden_dim)
+        logical_initial_parameters = None
+        if self._model_dtype != torch.float32:
+            logical_initial_parameters = tuple(
+                (name, parameter.detach()) for name, parameter in self.model.named_parameters()
+            )
+        self.model.to(self.device, dtype=self._model_dtype).eval()
         self.parameter_count = sum(p.numel() for p in self.model.parameters())
         self.microbatches = [
-            torch.randn(self.batch_size, self.hidden_dim, device=self.device)
+            torch.randn(self.batch_size, self.hidden_dim, device=self.device, dtype=torch.float32)
             for _ in range(self.num_microbatches)
         ]
         self.targets = [
@@ -90,55 +95,69 @@ class BaselinePerformanceBenchmark(TrainingVerificationMixin, VerificationPayloa
             for _ in range(self.num_microbatches)
         ]
         
-        # Create FIXED verification input - output will be captured at END of benchmark_fn()
-        self._verify_input = self.microbatches[0].clone()
-        self._verify_output = torch.empty(
-            self._verify_input.shape[0],
-            10,
-            device=self.device,
-            dtype=torch.float32,
-        )
-        
+        self._verify_input = self.microbatches[0]
+        self._refresh_training_input_materialization()
+        first_batch, first_target = self._training_groups[0][0][0]
+        config = getattr(self, "_config", None) or self.get_config()
+        self._enable_nvtx = get_nvtx_enabled(config) if config else False
         self.optimizer = torch.optim.SGD(self.model.parameters(), lr=1e-3)
         self._initialize_training_verification(
             updates_per_iteration=(len(self.microbatches) + self.fusion - 1) // self.fusion,
             microbatches_per_iteration=len(self.microbatches),
             samples_per_iteration=sum(int(batch.shape[0]) for batch in self.microbatches),
+            logical_initial_parameters=logical_initial_parameters,
         )
         # Warm up: run a few iterations so kernel autotuning/caches are populated
         # before the harness starts timing (and to amortize compile overhead if enabled).
         for _ in range(3):
             self.optimizer.zero_grad(set_to_none=True)
-            logits = self.model(self.microbatches[0])
-            loss = torch.nn.functional.cross_entropy(logits, self.targets[0])
+            logits = self.model(first_batch)
+            loss = torch.nn.functional.cross_entropy(logits, first_target)
             loss.backward()
             self.optimizer.step()
         if self.device.type == "cuda":
             torch.cuda.synchronize()
         self.optimizer.zero_grad(set_to_none=True)
-        self._microbatch_groups = []
-        self._target_groups = []
-        self._group_sizes = []
+
+    def _training_dtype(self) -> torch.dtype:
+        return torch.float32
+
+    def _refresh_training_input_materialization(self) -> None:
         self._training_groups = []
         for start in range(0, len(self.microbatches), self.fusion):
-            data_group = tuple(self.microbatches[start : start + self.fusion])
+            data_group = tuple(
+                batch.to(dtype=self._model_dtype)
+                for batch in self.microbatches[start : start + self.fusion]
+            )
             target_group = tuple(self.targets[start : start + self.fusion])
             paired_group = tuple(zip(data_group, target_group, strict=True))
-            group_size = len(data_group)
-            self._microbatch_groups.append(data_group)
-            self._target_groups.append(target_group)
-            self._group_sizes.append(group_size)
-            self._training_groups.append((paired_group, group_size))
+            self._training_groups.append((paired_group, len(paired_group)))
+
+    def _validate_training_input_materialization(self) -> None:
+        offset = 0
+        for group, group_size in self._training_groups:
+            expected_size = min(self.fusion, len(self.microbatches) - offset)
+            if group_size != expected_size or len(group) != expected_size:
+                raise RuntimeError("Timed training groups do not cover the logical microbatches")
+            for data, target in group:
+                logical = self.microbatches[offset]
+                if (
+                    logical.dtype != torch.float32
+                    or data.dtype != self._model_dtype
+                    or data.device != logical.device
+                    or not torch.equal(data, logical.to(dtype=self._model_dtype))
+                    or target is not self.targets[offset]
+                    or target.dtype != torch.int64
+                ):
+                    raise RuntimeError(f"Timed microbatch {offset} does not match its logical input and target")
+                offset += 1
+        if offset != len(self.microbatches):
+            raise RuntimeError("Timed training groups do not cover the logical microbatches")
     
     def benchmark_fn(self) -> None:
         """Function to benchmark."""
-        assert (
-            self._microbatch_groups is not None
-            and self._target_groups is not None
-            and self._group_sizes is not None
-            and self._training_groups is not None
-        )
-        with self._nvtx_range("baseline_performance"):
+        assert self._training_groups is not None
+        with nvtx_range(self._training_nvtx_label, enable=self._enable_nvtx):
             for paired_group, group_size in self._training_groups:
                 self.optimizer.zero_grad(set_to_none=True)
                 for data, target in paired_group:
@@ -148,12 +167,11 @@ class BaselinePerformanceBenchmark(TrainingVerificationMixin, VerificationPayloa
                 self.optimizer.step()
 
     def capture_verification_payload(self) -> None:
-        if self.model is None or self._verify_input is None or self._verify_output is None:
+        if self.model is None or self._verify_input is None:
             raise RuntimeError("setup() and benchmark_fn() must run before capture_verification_payload()")
+        if any(parameter.dtype != self._model_dtype for parameter in self.model.parameters()):
+            raise RuntimeError(f"Timed model parameters must use {self._model_dtype}")
         model_dtype = next(self.model.parameters()).dtype
-        with torch.no_grad():
-            verify_output = self.model(self._verify_input)
-            self._verify_output.copy_(verify_output)
         training_inputs, training_result = self._capture_training_verification_result()
         self._set_verification_payload(
             inputs=training_inputs,
@@ -174,12 +192,8 @@ class BaselinePerformanceBenchmark(TrainingVerificationMixin, VerificationPayloa
         """Cleanup."""
         self._clear_training_verification()
         del self.model, self.microbatches, self.targets, self.optimizer
-        self._microbatch_groups = None
-        self._target_groups = None
-        self._group_sizes = None
         self._training_groups = None
         self._verify_input = None
-        self._verify_output = None
         restore_tf32_state(self._tf32_state)
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -203,18 +217,10 @@ class BaselinePerformanceBenchmark(TrainingVerificationMixin, VerificationPayloa
             return "Model not initialized"
         if not self.microbatches:
             return "Data not initialized"
-        # Use the first microbatch as a validation probe so we avoid allocating
-        # an additional tensor up front.
-        probe = self.microbatches[0]
-        try:
-            with torch.no_grad():
-                test_output = self.model(probe)
-                if test_output.shape[0] != probe.shape[0]:
-                    return f"Output shape mismatch: expected batch_size={probe.shape[0]}, got {test_output.shape[0]}"
-                if test_output.shape[1] != 10:
-                    return f"Output shape mismatch: expected num_classes=10, got {test_output.shape[1]}"
-        except Exception as e:
-            return f"Model forward pass failed: {e}"
+        if self._training_result is None:
+            return "Measured training state is unavailable"
+        if not bool(torch.isfinite(self._training_result).all()):
+            return "Measured training state contains non-finite values"
         return None
 
 
