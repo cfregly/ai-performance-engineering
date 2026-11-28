@@ -17,7 +17,7 @@ import pytest
 import torch
 import torch.nn.functional as functional
 
-from core.benchmark.verification import PrecisionFlags
+from core.benchmark.verification import PrecisionFlags, hash_verification_inputs
 from core.harness.benchmark_harness import (
     BaseBenchmark,
     BenchmarkConfig,
@@ -199,6 +199,7 @@ def test_opted_in_training_child_result_runs_real_torchrun_and_exposes_full_outp
     config.iterations = 3
     config.seed = 1042
     config.nproc_per_node = world_size
+    config.capture_input_hashes = True
     if minimum_visible_gpus is not None:
         # The actual child runs on CPU here. This mask exercises launch routing.
         monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
@@ -226,9 +227,15 @@ def test_opted_in_training_child_result_runs_real_torchrun_and_exposes_full_outp
     assert outputs.keys() == expected_output_names
     assert outputs["completed_iterations"].shape == (2,)
     expected_weight = torch.tensor([[1.0, 2.0, 3.0], [-2.0, 1.0, 0.5]])
+    expected_inputs = {
+        f"rank-{rank}:features": torch.arange(6, dtype=torch.float32).reshape(2, 3) + rank
+        for rank in range(world_size)
+    }
+    assert benchmark._verification_input_hashes == hash_verification_inputs(expected_inputs)
     for rank in range(world_size):
-        expected_input = torch.arange(6, dtype=torch.float32).reshape(2, 3) + rank
-        assert inputs[f"rank-{rank}:features"].shape == (2, 3)
+        name = f"rank-{rank}:features"
+        expected_input = expected_inputs[name]
+        torch.testing.assert_close(inputs[name], expected_input, rtol=0, atol=0)
         torch.testing.assert_close(
             outputs[f"rank-{rank}:prediction"],
             expected_input @ expected_weight.t() + torch.tensor([0.5, -1.0]),
@@ -771,8 +778,11 @@ def test_explicit_none_spec_retains_real_cpu_module_launch(tmp_path, monkeypatch
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         config.rdzv_endpoint = f"127.0.0.1:{listener.getsockname()[1]}"
-    result = harness._benchmark_with_torchrun(module.DefaultSpec(), config)
+    config.capture_input_hashes = True
+    benchmark = module.DefaultSpec()
+    result = harness._benchmark_with_torchrun(benchmark, config)
     assert not result.errors, result.errors
+    assert not hasattr(benchmark, "_verification_input_hashes")
     child = json.loads(marker.read_text())
     assert child["pid"] != os.getpid()
     assert child["value"] == [0, 3, 6, 9]
