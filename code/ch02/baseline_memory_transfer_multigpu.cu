@@ -10,6 +10,7 @@
 #include <cstring>
 #include <vector>
 
+#include "../core/common/headers/cuda_capture.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
 #define CUDA_CHECK(call)                                                       \
@@ -74,6 +75,12 @@ static void validate_and_dump_destination(float *d_dst, int dst_device,
     }
   }
   std::printf("OUTPUT_VALIDATED: %zu\n", count);
+  if (aisp_capture::enabled()) {
+    const std::string shape = std::to_string(count);
+    aisp_capture::write_host_tensor(
+        "output", "destination", "float32", shape.c_str(),
+        output.data(), count * sizeof(float));
+  }
 
   if (dump_path != nullptr) {
     std::FILE *file = std::fopen(dump_path, "wb");
@@ -133,6 +140,10 @@ int main(int argc, char **argv) {
   CUDA_CHECK(cudaMemcpy(d_dst, h_buffer, bytes, cudaMemcpyHostToDevice));
   CUDA_CHECK(cudaDeviceSynchronize());
 
+  CUDA_CHECK(cudaMemset(d_dst, 0xff, bytes));
+  CUDA_CHECK(cudaDeviceSynchronize());
+  std::memset(h_buffer, 0xff, bytes);
+
   const auto start = std::chrono::high_resolution_clock::now();
   for (int iter = 0; iter < kIterations; ++iter) {
     NVTX_RANGE("transfer_sync:h2d");
@@ -152,6 +163,14 @@ int main(int argc, char **argv) {
   std::printf("Bandwidth: %.2f GB/s (host-staged)\n", bandwidth_gbs);
   std::printf("TIME_MS: %.9f\n", avg_ms);
 
+  std::printf("AISP_TIMED_REPEATS: %d\n", kIterations);
+  if (aisp_capture::enabled()) {
+    const std::string shape = std::to_string(kElementCount);
+    std::vector<float> input(kElementCount);
+    CUDA_CHECK(cudaSetDevice(src_device));
+    aisp_capture::copy_device_tensor_to_host_and_write(
+        "input", "source", "float32", shape.c_str(), input.data(), d_src, bytes);
+  }
   validate_and_dump_destination(d_dst, dst_device, kElementCount, dump_path);
 
   CUDA_CHECK(cudaSetDevice(src_device));

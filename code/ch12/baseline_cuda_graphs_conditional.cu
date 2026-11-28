@@ -5,8 +5,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 #include "../core/common/headers/cuda_verify.cuh"
+#include "../core/common/headers/cuda_capture.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
 #define CUDA_CHECK(call)                                                     \
@@ -22,7 +24,7 @@
 constexpr int N = 1 << 16;
 constexpr int KERNEL_ITERS = 1024;
 
-__global__ void expensive_kernel(float* data, int n, float scale) {
+__global__ void expensive_kernel(float* data, int n, float scale, int* iterations_completed) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < n) {
         float val = data[idx];
@@ -31,13 +33,15 @@ __global__ void expensive_kernel(float* data, int n, float scale) {
             val = sqrtf(val * val + scale) * 0.99f;
         }
         data[idx] = val;
+        if (idx == 0) ++(*iterations_completed);
     }
 }
 
-__global__ void cheap_kernel(float* data, int n, float scale) {
+__global__ void cheap_kernel(float* data, int n, float scale, int* iterations_completed) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < n) {
         data[idx] *= scale;
+        if (idx == 0) ++(*iterations_completed);
     }
 }
 
@@ -88,6 +92,11 @@ int main(int argc, char** argv) {
         h_data[i] = 1.0f + (i % 100) * 0.01f;
     }
     CUDA_CHECK(cudaMemcpy(d_data, h_data.data(), bytes, cudaMemcpyHostToDevice));
+    std::vector<float> timed_input;
+    if (aisp_capture::enabled()) {
+        timed_input.resize(N);
+        CUDA_CHECK(cudaMemcpy(timed_input.data(), d_data, bytes, cudaMemcpyDeviceToHost));
+    }
     
     dim3 block(256);
     dim3 grid((N + block.x - 1) / block.x);
@@ -97,6 +106,9 @@ int main(int argc, char** argv) {
     
     int *d_condition = nullptr;
     CUDA_CHECK(cudaMalloc(&d_condition, sizeof(int)));
+    int* d_iterations_completed = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_iterations_completed, sizeof(int)));
+    CUDA_CHECK(cudaMemset(d_iterations_completed, 0, sizeof(int)));
     
     cudaEvent_t start, stop;
     CUDA_CHECK(cudaEventCreate(&start));
@@ -116,9 +128,9 @@ int main(int argc, char** argv) {
         
         // Host-side conditional dispatch
         if (h_condition) {
-            expensive_kernel<<<grid, block>>>(d_data, N, 1.01f);
+            expensive_kernel<<<grid, block>>>(d_data, N, 1.01f, d_iterations_completed);
         } else {
-            cheap_kernel<<<grid, block>>>(d_data, N, 0.99f);
+            cheap_kernel<<<grid, block>>>(d_data, N, 0.99f, d_iterations_completed);
         }
     }
     CUDA_CHECK(cudaEventRecord(stop));
@@ -128,6 +140,22 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
     
     std::printf("Baseline (individual kernel launches): %.2f ms (%.3f ms/iter)\n", ms, ms / ITERS);
+
+    int iterations_completed = 0;
+    CUDA_CHECK(cudaMemcpy(&iterations_completed, d_iterations_completed, sizeof(int), cudaMemcpyDeviceToHost));
+    if (iterations_completed != ITERS) {
+        std::fprintf(stderr, "Expected %d timed updates, observed %d\n", ITERS, iterations_completed);
+        return 1;
+    }
+    std::printf("TIME_MS: %.9f\n", ms);
+    std::printf("AISP_TIMED_REPEATS: %d\n", iterations_completed);
+    if (aisp_capture::enabled()) {
+        const std::string shape = std::to_string(N);
+        aisp_capture::write_host_tensor(
+            "input", "initial_values", "float32", shape.c_str(), timed_input.data(), bytes);
+        aisp_capture::copy_device_tensor_to_host_and_write(
+            "output", "final_values", "float32", shape.c_str(), h_data.data(), d_data, bytes);
+    }
 
     if (dump_path != nullptr) {
         CUDA_CHECK(cudaMemcpy(h_data.data(), d_data, bytes, cudaMemcpyDeviceToHost));
@@ -148,6 +176,7 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaEventDestroy(start));
     CUDA_CHECK(cudaEventDestroy(stop));
     CUDA_CHECK(cudaFree(d_condition));
+    CUDA_CHECK(cudaFree(d_iterations_completed));
     CUDA_CHECK(cudaFree(d_data));
     
     return 0;

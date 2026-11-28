@@ -77,6 +77,11 @@ def test_transfer_pair_validates_full_timed_destination_after_timing(
     assert "constexpr size_t kElementCount = 100 * 1024 * 1024;" in source
     assert "constexpr int kIterations = 100;" in source
     assert "cudaMemset(d_src, 1, bytes)" not in source
+    assert source.index("cudaMemset(d_dst, 0xff, bytes)") < source.index("const auto start")
+    assert source.index('std::printf("TIME_MS:') < source.index('"input", "source", "float32"')
+    spec = benchmark_type().capture_spec
+    assert spec.inputs[0].name == "source"
+    assert spec.inputs[0].shape == spec.outputs[0].shape == (100 * 1024 * 1024,)
     validation = source.split("static void validate_and_dump_destination(", maxsplit=1)[1].split(
         "int main(", maxsplit=1
     )[0]

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
-import tempfile
 from pathlib import Path
 
 import torch
 
-from core.benchmark.cuda_binary_benchmark import CudaBinaryBenchmark
+from core.benchmark.cuda_binary_benchmark import (
+    CudaBinaryBenchmark,
+    NativeCaptureSpec,
+    NativeTensorCaptureSpec,
+)
 from core.harness.benchmark_harness import BenchmarkConfig
 
 TRANSFER_ELEMENTS = 100 * 1024 * 1024
@@ -80,68 +83,28 @@ class MemoryTransferMultiGPUBenchmark(CudaBinaryBenchmark):
             iterations=5,
             warmup=5,
             timeout_seconds=180,
+            time_regex=r"(?m)^TIME_MS: ([0-9.eE+-]+)$",
+            capture_spec=NativeCaptureSpec(
+                inputs=(NativeTensorCaptureSpec("source", "float32", (TRANSFER_ELEMENTS,)),),
+                outputs=(NativeTensorCaptureSpec("destination", "float32", (TRANSFER_ELEMENTS,)),),
+            ),
             workload_params={
                 "device_count": int(torch.cuda.device_count()) if torch.cuda.is_available() else 0,
                 "elements": TRANSFER_ELEMENTS,
                 "bytes": TRANSFER_BYTES,
-                "inner_iterations": TRANSFER_INNER_ITERATIONS,
+                "timed_iterations": TRANSFER_INNER_ITERATIONS,
                 "dtype": "float32",
                 "batch_size": 1,
             },
         )
-        self.output: torch.Tensor | None = None
-        self._output_path: Path | None = None
-        self._output_dir: tempfile.TemporaryDirectory[str] | None = None
-        self._output_pattern_validated = False
+        self.register_workload_metadata(bytes_per_iteration=float(TRANSFER_BYTES))
 
-    def setup(self) -> None:
-        super().setup()
-        self._output_dir = tempfile.TemporaryDirectory(prefix="aisp_multigpu_transfer_")
-        self._output_path = Path(self._output_dir.name) / "timed_destination.f32"
-        self.run_args = ["--dump-output", str(self._output_path)]
-
-    def benchmark_fn(self) -> None:
-        if self._output_path is None:
-            raise RuntimeError("setup() must create the timed destination path")
-        self.output = None
-        self._output_pattern_validated = False
-        super().benchmark_fn()
-        if self._last_result is None:
-            raise RuntimeError("CUDA binary execution did not retain its reported timing")
-        marker = f"OUTPUT_VALIDATED: {TRANSFER_ELEMENTS}"
-        if marker not in self._last_result.raw_stdout:
-            raise RuntimeError(f"CUDA binary did not confirm complete destination validation ({marker})")
-        self.output = load_complete_transfer_output(
-            self._output_path,
-            expected_elements=TRANSFER_ELEMENTS,
-        )
-
-    def get_verify_output(self) -> torch.Tensor:
-        if self._last_result is None or self.output is None:
-            raise RuntimeError("get_verify_output() requires a completed timed binary execution")
-        if not self._output_pattern_validated:
-            validate_transfer_pattern(self.output)
-            self._output_pattern_validated = True
-        return self.output.detach().clone()
-
-    def validate_result(self) -> str | None:
-        error = super().validate_result()
-        if error is not None:
-            return error
-        if self.output is None or self.output.numel() != TRANSFER_ELEMENTS:
-            return "Timed binary did not retain the complete destination output"
-        return None
+    def capture_verification_payload(self) -> None:
+        super().capture_verification_payload()
+        validate_transfer_pattern(self.get_verify_inputs()["source"])
+        validate_transfer_pattern(self.get_verify_output())
 
     def get_config(self) -> BenchmarkConfig:
         config = super().get_config()
         config.multi_gpu_required = True
         return config
-
-    def teardown(self) -> None:
-        self.output = None
-        self._output_path = None
-        self.run_args = []
-        if self._output_dir is not None:
-            self._output_dir.cleanup()
-            self._output_dir = None
-        super().teardown()
