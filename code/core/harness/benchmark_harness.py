@@ -5518,12 +5518,32 @@ class BenchmarkHarness:
         self._annotate_launch_metadata(result, config)
         return result
     
+    @staticmethod
+    def _finalize_timed_iteration(
+        benchmark: Any, result: Any, elapsed_ms: float, wall_elapsed_ms: float
+    ) -> Any:
+        if benchmark is None:
+            return result
+        benchmark._last_elapsed_ms = elapsed_ms
+        benchmark._last_wall_elapsed_ms = wall_elapsed_ms
+        finalize = getattr(benchmark, "finalize_iteration_metrics", None)
+        if callable(finalize):
+            metrics = finalize()
+            if metrics is not None:
+                if result is None:
+                    return metrics
+                if isinstance(result, dict):
+                    return {**result, **metrics}
+        return result
+
     def _benchmark_with_profiling(
         self, fn: Callable, config: BenchmarkConfig
     ) -> tuple[List[float], Dict[str, str]]:
         """Benchmark with profiling enabled."""
-        if getattr(getattr(fn, "__self__", None), "capture_spec", None) is not None:
+        benchmark = getattr(fn, "__self__", None)
+        if getattr(benchmark, "capture_spec", None) is not None:
             raise RuntimeError("Native binaries require separate profiling and reported device timing")
+        prepare = getattr(benchmark, "prepare_timed_iteration", None)
         from core.harness.profiler_guard import assert_no_active_profiler
         assert_no_active_profiler()
         self._ensure_runtime_initialized()
@@ -5582,7 +5602,6 @@ class BenchmarkHarness:
             
             # Run benchmark with PyTorch profiler
             with torch.profiler.profile(**torch_profiler_kwargs) as prof:
-                profile_iterations = min(config.iterations, 10)
                 times_ms = cast(List[float], [])
                 is_cuda = self.device.type == "cuda"
                 
@@ -5592,20 +5611,30 @@ class BenchmarkHarness:
                     end_event = torch.cuda.Event(enable_timing=True)
                     torch.cuda.synchronize(self.device)  # Sync once before loop
                     
-                    for _ in range(profile_iterations):
+                    for _ in range(config.iterations):
+                        if prepare is not None:
+                            prepare()
+                        wall_start = time.perf_counter()
                         start_event.record()
-                        fn()
+                        result = fn()
                         end_event.record()
                         torch.cuda.synchronize(self.device)
-                        times_ms.append(start_event.elapsed_time(end_event))
+                        wall_ms = (time.perf_counter() - wall_start) * 1000
+                        elapsed_ms = start_event.elapsed_time(end_event)
+                        times_ms.append(elapsed_ms)
+                        self._finalize_timed_iteration(benchmark, result, elapsed_ms, wall_ms)
                         prof.step()  # Record each iteration in profiling trace
                 else:
                     # CPU: use high-resolution timer
-                    for _ in range(profile_iterations):
+                    for _ in range(config.iterations):
+                        if prepare is not None:
+                            prepare()
                         start_time = time.perf_counter()
-                        fn()
+                        result = fn()
                         end_time = time.perf_counter()
-                        times_ms.append((end_time - start_time) * 1000)
+                        elapsed_ms = (end_time - start_time) * 1000
+                        times_ms.append(elapsed_ms)
+                        self._finalize_timed_iteration(benchmark, result, elapsed_ms, elapsed_ms)
                         prof.step()  # Record each iteration in profiling trace
             
             # Export profiling data
@@ -5980,21 +6009,7 @@ class BenchmarkHarness:
                     if reported is not None:
                         elapsed_ms = reported
                 times_ms.append(elapsed_ms)
-                if benchmark_obj is not None:
-                    benchmark_obj._last_elapsed_ms = elapsed_ms
-                    benchmark_obj._last_wall_elapsed_ms = wall_elapsed_ms
-
-                if benchmark_obj is not None:
-                    finalize_iteration = getattr(benchmark_obj, "finalize_iteration_metrics", None)
-                    if callable(finalize_iteration):
-                        finalized = finalize_iteration()
-                        if finalized is not None:
-                            if result is None:
-                                result = finalized
-                            elif isinstance(result, dict):
-                                merged = dict(result)
-                                merged.update(finalized)
-                                result = merged
+                result = self._finalize_timed_iteration(benchmark_obj, result, elapsed_ms, wall_elapsed_ms)
                 
                 # Check if function returned inference timing data (only if not graph replay)
                 if result is not None and isinstance(result, dict):
@@ -6231,9 +6246,7 @@ class BenchmarkHarness:
                     if reported is not None:
                         elapsed_ms = reported
                 times_ms.append(elapsed_ms)
-                if benchmark_obj is not None:
-                    benchmark_obj._last_elapsed_ms = elapsed_ms
-                    benchmark_obj._last_wall_elapsed_ms = elapsed_ms
+                result = self._finalize_timed_iteration(benchmark_obj, result, elapsed_ms, elapsed_ms)
                 
                 # Check if function returned inference timing data
                 if isinstance(result, dict):

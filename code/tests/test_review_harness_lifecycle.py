@@ -109,6 +109,46 @@ def _pid_exists(pid: int) -> bool:
     return True
 
 
+@pytest.mark.parametrize("profiling", [False, True])
+def test_cpu_measurement_runs_hooks_for_each_timed_output(tmp_path, profiling) -> None:
+    class CaptureWrites(_CpuTransportBenchmark):
+        def setup(self) -> None:
+            super().setup()
+            self.events = []
+            self.captures = []
+            self.timed = False
+
+        def prepare_timed_iteration(self) -> None:
+            self.events.append("prepare")
+            self.timed = True
+            self.output.fill_(float("nan"))
+
+        def benchmark_fn(self) -> None:
+            super().benchmark_fn()
+            if self.timed:
+                self.events.append("compute")
+
+        def finalize_iteration_metrics(self) -> None:
+            self.events.append("capture")
+            assert self._last_elapsed_ms >= 0
+            self.captures.append(self.output.clone())
+            self.timed = False
+
+    harness, config = _cpu_harness()
+    config.iterations = 12
+    config.enable_profiling = profiling
+    config.profiling_output_dir = str(tmp_path)
+    benchmark = CaptureWrites()
+
+    result = harness.benchmark(benchmark)
+
+    assert not result.errors
+    assert len(result.timing.raw_times_ms) == config.iterations
+    assert benchmark.events == ["prepare", "compute", "capture"] * config.iterations
+    for output in benchmark.captures:
+        torch.testing.assert_close(output, benchmark.input * 2)
+
+
 def test_cpu_memory_tracking_does_not_query_cuda_allocator(monkeypatch) -> None:
     harness, config = _cpu_harness()
     config.enable_memory_tracking = True
