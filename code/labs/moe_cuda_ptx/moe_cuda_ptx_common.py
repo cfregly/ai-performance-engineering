@@ -14,6 +14,7 @@ import torch
 import torch.nn.functional as F
 
 from core.benchmark.numerical_accuracy import ScaleInvariantAccuracyLimits
+from core.benchmark.verification import verification_input_seed
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.common.device_utils import require_cuda_device
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig, WorkloadMetadata
@@ -945,6 +946,8 @@ class MoECudaPtxBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._benchmark_impl: Optional[Callable[[], None]] = None
         self._layer_accuracy_limits: Optional[LayerAccuracyLimits] = None
         self._layer_reference_inputs: Optional[dict[str, torch.Tensor]] = None
+        self._verification_run = False
+        self._refresh_layer_reference = False
         self._layer_reference_output: Optional[torch.Tensor] = None
         self._layer_accuracy_errors: Optional[dict[str, float]] = None
         self._custom_metrics: dict[str, float] = {}
@@ -1027,6 +1030,8 @@ class MoECudaPtxBenchmark(VerificationPayloadMixin, BaseBenchmark):
             else None
         )
         self.state = build_state(self.workload, self.device)
+        self._verification_run = verification_input_seed.get() is not None
+        self._refresh_layer_reference = False
         if layer_forward:
             self._layer_reference_inputs = snapshot_layer_inputs(self.state)
             self._layer_reference_output = reference_layer_forward(self._layer_reference_inputs, self.device)
@@ -1353,6 +1358,11 @@ class MoECudaPtxBenchmark(VerificationPayloadMixin, BaseBenchmark):
     def _benchmark_layer_forward(self) -> None:
         if self.state is None:
             raise RuntimeError("Layer benchmark state is not initialized")
+        if self._refresh_layer_reference:
+            # The verifier perturbs a live activation after the first capture.
+            self._layer_reference_inputs = snapshot_layer_inputs(self.state)
+            self._layer_reference_output = reference_layer_forward(self._layer_reference_inputs, self.device)
+            self._refresh_layer_reference = False
         if self.backend == "baseline":
             self.outputs = run_layer_baseline(self.state, self.workload, output_buffer=self._combined_buffer)
         elif self.backend == "cuda":
@@ -1445,7 +1455,9 @@ class MoECudaPtxBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 raise RuntimeError("setup() must initialize full layer verification storage")
             verification = self._verify_output_buffer.view_as(self.outputs)
             verification.copy_(self.outputs)
-            inputs = {"shape": self._verification_shape_tensor, **self._layer_reference_inputs}
+            inputs = {"shape": self._verification_shape_tensor}
+            inputs.update({name: getattr(self.state, name) for name in self._layer_reference_inputs})
+            self._refresh_layer_reference = self._verification_run
         else:
             verification = build_tensor_slice_verification(self.outputs, self._verify_output_buffer)
 
@@ -1503,6 +1515,7 @@ class MoECudaPtxBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._layer_accuracy_limits = None
         self._layer_reference_inputs = None
         self._layer_reference_output = None
+        self._refresh_layer_reference = False
         self._layer_accuracy_errors = None
         torch.cuda.empty_cache()
 

@@ -229,6 +229,7 @@ class CacheAwareDisaggBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._custom_metrics: Dict[str, float] = {}
         self._empty_kv_template: Optional[torch.Tensor] = None
         self._last_outputs: List[torch.Tensor] = []
+        self._decode_caches: List[torch.Tensor] = []
         self._output_stack: Optional[torch.Tensor] = None
         self._outputs_ready = False
         self._request_event_pool: List[tuple[torch.cuda.Event, torch.cuda.Event, torch.cuda.Event]] = []
@@ -410,6 +411,7 @@ class CacheAwareDisaggBenchmark(VerificationPayloadMixin, BaseBenchmark):
             dtype=self.cfg.dtype,
         )
         self._last_outputs = list(self._output_stack.unbind(0))
+        self._decode_caches = [self._empty_kv()] * self._request_plan_count
         self._last_output_count = self._output_stack.size(0)
         self._outputs_ready = False
         self._timing_history = {"ttft": [], "tpot": []}
@@ -640,6 +642,7 @@ class CacheAwareDisaggBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 prefill_end.record(current_stream)
                 if seed is None:
                     raise RuntimeError("Request finished without a decode seed")
+                self._decode_caches[event_idx] = accumulated_kv
                 outputs[event_idx].copy_(
                     self.decode_model.decode(seed, accumulated_kv, self.cfg.decode_tokens)
                 )
@@ -714,9 +717,20 @@ class CacheAwareDisaggBenchmark(VerificationPayloadMixin, BaseBenchmark):
         )
         custom_metrics["cache_aware.prefill_chunks_per_request"] = float(self.cfg.num_chunks)
         custom_metrics["cache_aware.warm_request_ratio"] = float(self.cfg.warm_request_ratio)
+        # Each request feeds uncached prompt tokens and any retained warm prefix
+        # into the timed path. Keep the actual cache handed to the decoder too.
+        inputs = {
+            f"prompt_{plan.request_idx}": self.prompts[plan.request_idx, :, plan.warm_chunks * self.cfg.chunk_size :]
+            for plan in self.request_plans
+        }
+        inputs.update({
+            f"cached_prefix_{plan.request_idx}": self.shared_prefix_store[plan.request_idx]
+            for plan in self.request_plans if plan.is_warm
+        })
+        full_output = torch.cat((torch.stack(self._decode_caches), self.output.unsqueeze(2)), dim=2)
         self._set_verification_payload(
-            inputs={"prompt": self.prompts[0]},
-            output=self.output,
+            inputs=inputs,
+            output=full_output,
             batch_size=int(self.cfg.batch_size),
             parameter_count=int(self.parameter_count),
             precision_flags=PrecisionFlags(bf16=self.cfg.dtype == torch.bfloat16, tf32=torch.backends.cuda.matmul.allow_tf32),
@@ -739,6 +753,7 @@ class CacheAwareDisaggBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.shared_seed_store = {}
         self.output = None
         self._last_outputs = []
+        self._decode_caches = []
         self._output_stack = None
         self._outputs_ready = False
         self._empty_kv_template = None

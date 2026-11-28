@@ -116,7 +116,7 @@ def test_real_cpu_full_paths_and_independent_snapshot_reference(dtype, histogram
 
 
 @pytest.mark.parametrize("backend", ["baseline", "cuda"])
-def test_real_cpu_benchmark_payload_is_complete_and_owns_original_inputs(backend, monkeypatch, tmp_path):
+def test_real_cpu_benchmark_payload_is_complete_and_keeps_an_independent_reference(backend, monkeypatch, tmp_path):
     _strict_test_policy(monkeypatch, tmp_path)
     bench = MoECudaPtxBenchmark(target="moe_layer", backend=backend, label="cpu-contract")
     bench.device = torch.device("cpu")  # Execute actual Torch math; not a simulated CUDA result.
@@ -131,9 +131,11 @@ def test_real_cpu_benchmark_payload_is_complete_and_owns_original_inputs(backend
         assert inputs["x"].shape == (65, 48)
         assert inputs["expert_indices"].shape == (65, 2)
         assert inputs["gate_proj"].shape == (4, 48, 32)
+        assert inputs["x"].data_ptr() == bench.state.x.data_ptr()
         before = inputs["x"].clone()
         bench.state.x.zero_()
-        torch.testing.assert_close(inputs["x"], before, rtol=0, atol=0)
+        assert torch.count_nonzero(inputs["x"]) == 0
+        torch.testing.assert_close(bench._layer_reference_inputs["x"], before, rtol=0, atol=0)
         # Last output element is beyond both dimensions of the old32x32 slice.
         bench.outputs[-1, -1] += 1
         with pytest.raises(AssertionError, match="accuracy policy"):
