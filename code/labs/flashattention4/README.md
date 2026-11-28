@@ -92,19 +92,17 @@ This lab is here to test two different questions cleanly:
 - prefers the experimental FLASH backend
 - falls back to compiled FlexAttention + TMA when the backend/toolchain combination cannot lower cleanly
 
-## Latest recorded validation and historical results
-The latest repository handoff, dated **2026-08-17** in `HANDOFF.md`, records the ALiBi target passing input/output verification but failing the 1.05x speed gate on B200:
+## Historical Forward and Provider Results
+The **2026-08-17** entry in `HANDOFF.md` records the ALiBi target passing the earlier input/output checks and failing its 1.05x speed gate on B200.
 
 | Path | Latency | Relative |
 | --- | ---: | ---: |
 | Baseline | `3.429079 ms` | `1.00x` |
 | Optimized | `3.572818 ms` | `0.959769x` |
 
-That run had a first-valid-provider selection defect. The source fix measures all correct compiled providers; B200 re-verification remains pending. The recorded result does not prove an inherent regression, but it does not support a current speedup claim.
+That run used first-valid-provider selection. The current source compares correct compiled providers and verifies the full output. The stored `flashattention4`, `flashattention4_alibi`, `best_available_attention`, and `best_available_attention_dense` expectations are retired pending current B200 evidence.
 
-The March 6, 2026 virtualized-host result (5.562 ms / 0.385 ms, 14.45x) in `artifacts/runs/20260306_023114__bench__profile_none_targets_labs_flashattention4_flashattention4_alibi/` is historical and superseded as the latest validation record. It is not the current accepted result. ALiBi and softcap FLOP accounting now uses their actual causal masks, so earlier dense-count TFLOP/s figures for those modes also require recomputation.
-
-No new GPU measurement was performed for this audit repair, and reproducing the published Colfax/PyTorch envelope remains unverified.
+The March 6, 2026 virtualized-host capture is identified by `artifacts/runs/20260306_023114__bench__profile_none_targets_labs_flashattention4_flashattention4_alibi/`. ALiBi and softcap FLOP accounting now uses the causal pair count, so the earlier dense-count TFLOP/s figures also require recomputation.
 
 ## Profiler Evidence
 Use the harness for artifacted Nsight evidence:

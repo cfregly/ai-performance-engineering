@@ -17,7 +17,7 @@ Chapter 6 is where kernel mechanics stop being theoretical. The real question is
 - autotuned or occupancy-tuned schedules where the hardware payoff is visible
 
 ## Measured Delta
-Representative validated results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`:
+The table records historical results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`. These rows predate the current comparison evidence requirements.
 
 | Target | Baseline | Optimized | Measured delta | What changed |
 | --- | ---: | ---: | ---: | --- |

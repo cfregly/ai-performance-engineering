@@ -17,7 +17,7 @@ Chapter 5 exists because GPUs do not care how elegant a kernel is if the input p
 - GPUDirect Storage or cleaner staging paths where the platform supports them
 
 ## Measured Delta
-Representative validated results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`:
+The table records historical results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`. These rows predate the current comparison evidence requirements.
 
 | Target | Baseline | Optimized | Measured delta | What changed |
 | --- | ---: | ---: | ---: | --- |

@@ -17,7 +17,7 @@ Chapter 9 is where roofline reasoning has to cash out in actual kernels. The use
 - the same benchmark contract as the rest of the repo, so the gains are not script-local illusions
 
 ## Measured Delta
-Representative validated results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`:
+The table records historical results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`. These rows predate the current comparison evidence requirements.
 
 | Target | Baseline | Optimized | Measured delta | What changed |
 | --- | ---: | ---: | ---: | --- |
@@ -25,7 +25,7 @@ Representative validated results from `artifacts/runs/20260303_163946__bench__pr
 | `memory_bound` | `3.491 ms` | `0.205 ms` | `17.05x` | less wasted memory movement on a bandwidth-limited workload |
 | `sdpa_attention` | `0.762 ms` | `0.446 ms` | `1.71x` | attention path with improved compute/memory balance |
 
-Result status: the earlier `cublaslt_gemm` expectations are retired because this revision changes the baseline kernel, inputs, and measured output coverage. Remeasure the repaired pair before publishing another result.
+The earlier `cublaslt_gemm` expectations remain retired. The revised FP32, FP16, FP8, FP4, and per-channel FP4 cuBLASLt selectors await current B200 comparison evidence with full measured output verification.
 
 The right chapter-level read is not that every CUTLASS or Triton change is dramatic. It is that arithmetic-intensity gains and fusion gains show up very differently depending on whether the workload is math-limited or traffic-limited.
 

@@ -17,7 +17,7 @@ KV cache growth is one of the fastest ways to turn a good inference path into an
 - designed to answer "does the memory saving justify the latency change?" instead of assuming quantization is always a win
 
 ## Measured Delta
-Current validated expectation-backed B200 result from `labs/kv_optimization/expectations_b200.json`:
+The table records a historical B200 result from `labs/kv_optimization/expectations_b200.json`. The row predates the current comparison evidence requirements.
 
 | Target | Baseline | Optimized | Measured delta | Memory change |
 | --- | ---: | ---: | ---: | ---: |
@@ -30,7 +30,7 @@ That run recorded:
 This lab is useful because it makes the speed/memory tradeoff explicit instead of treating KV compression as a free optimization.
 
 ## Profiler Evidence
-The first thing to trust here is the benchmark pair and its recorded memory delta. When you want deeper attribution, run the same target through the harness with profiling enabled:
+To collect current timing and memory evidence with profiler attribution, run the target through the harness with profiling enabled:
 
 ```bash
 python -m cli.aisp bench run --targets labs/kv_optimization:kv_standard --profile deep_dive --single-gpu

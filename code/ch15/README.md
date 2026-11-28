@@ -17,7 +17,7 @@ Chapter 15 is where inference-system ideas have to justify themselves with end-t
 - still measured through the shared benchmark harness, so the chapter is a performance case study instead of a pile of demos
 
 ## Measured Delta
-Representative validated results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`:
+The table records historical results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`. These rows predate the current comparison evidence requirements.
 
 | Target | Baseline | Optimized | Measured delta | What changed |
 | --- | ---: | ---: | ---: | --- |

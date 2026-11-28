@@ -103,6 +103,26 @@ def test_root_readme_preserves_evidence_first_sections() -> None:
     assert markdown.index("## Tier-1 Canonical Suite") < markdown.index("## Learning Goals")
 
 
+def test_generated_readmes_mark_older_results_and_remove_retired_rows() -> None:
+    for slug in ("ch09", "ch12", "ch13", "ch14", "ch19", "labs/blackwell_gemm_optimizations"):
+        markdown = _format_markdown(ENTRIES[slug])
+        assert "historical" in markdown.split("## Measured Delta", 1)[1].split("\n\n", 1)[0].lower()
+
+    ch19 = _format_markdown(ENTRIES["ch19"])
+    assert "`memory_double_buffering`, `vectorization_memory`, and `fp4_hardware_kernel` expectations are retired" in ch19
+    assert "| `memory_double_buffering` | `5.536 ms`" not in ch19
+
+    block_scaling = _format_markdown(ENTRIES["labs/block_scaling"])
+    assert "The `block_scaling` harness expectation is retired" in block_scaling
+    assert "`1.76x faster`" not in block_scaling
+    assert "Historical Standalone Microbenchmark" in block_scaling
+
+    flashattention = _format_markdown(ENTRIES["labs/flashattention4"])
+    assert "Historical Forward and Provider Results" in flashattention
+    assert "14.45x" not in flashattention
+    assert "1.173108x" in flashattention
+
+
 def test_ch10_and_priority_labs_render_custom_evidence_sections() -> None:
     ch01_markdown = _format_markdown(ENTRIES["ch01"])
     ch02_markdown = _format_markdown(ENTRIES["ch02"])
@@ -251,12 +271,13 @@ def test_superseded_results_are_not_published_in_generated_readmes() -> None:
         assert "retired" in markdown
 
     status_notes = {
+        "ch02": "The earlier `memory_transfer_multigpu_cuda` expectation is retired",
         "ch03": "the earlier `rack_prep` expectation is retired",
         "ch04": "the earlier multi-GPU `nvlink_multigpu` and `bandwidth_benchmark_suite_multigpu` expectations are retired",
-        "ch09": "the earlier `cublaslt_gemm` expectations are retired",
+        "ch09": "The earlier `cublaslt_gemm` expectations remain retired",
         "ch11": "the earlier native `warp_specialized_multistream` and `warp_specialized_two_pipelines_driver` expectations are retired",
         "ch18": "the earlier `vllm_decode_graphs` expectations are retired",
-        "ch19": "the earlier `kv_prefetch_overlap_cuda` expectations are retired",
+        "ch19": "The earlier `kv_prefetch_overlap_cuda` expectations are retired",
     }
     for slug, status_note in status_notes.items():
         assert status_note in _format_markdown(ENTRIES[slug])
@@ -264,11 +285,12 @@ def test_superseded_results_are_not_published_in_generated_readmes() -> None:
 
 def test_changed_workload_expectations_are_retired_across_hardware_profiles() -> None:
     retired_keys = {
+        "ch02": {"memory_transfer_multigpu_cuda"},
         "ch03": {"rack_prep"},
         "ch04": {"bandwidth_benchmark_suite_multigpu", "nvlink_multigpu"},
         "ch09": {
             "cublaslt_gemm_cuda", "cublaslt_gemm_fp4_cuda",
-            "cublaslt_gemm_fp8_cuda", "cublaslt_gemm_fp16_cuda",
+            "cublaslt_gemm_fp8_cuda", "cublaslt_gemm_fp16_cuda", "cublas_gemm_fp4_perchannel_cuda",
         },
         "ch11": {
             "warp_specialized_multistream_cuda",
@@ -284,7 +306,12 @@ def test_changed_workload_expectations_are_retired_across_hardware_profiles() ->
         "ch16": {"runtime_scheduler"},
         "ch17": {"routing_static", "dynamic_routing"},
         "ch18": {"tensor_cores", "vllm_decode_graphs"},
-        "ch19": {"kv_prefetch_overlap_cuda", "mxfp8_moe", "fp4_weight_quantization"},
+        "ch19": {
+            "kv_prefetch_overlap_cuda", "mxfp8_moe", "fp4_weight_quantization", "fp4_hardware_kernel_cuda",
+            "memory_double_buffering", "vectorization_memory",
+        },
+        "labs/block_scaling": {"block_scaling"},
+        "labs/flashattention4": {"best_available_attention", "best_available_attention_dense", "flashattention4", "flashattention4_alibi"},
         "labs/moe_cuda": {"kv_transfer", "kv_transfer_graphs"},
     }
     for chapter, keys in retired_keys.items():

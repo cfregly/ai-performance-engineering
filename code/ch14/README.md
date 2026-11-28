@@ -17,7 +17,7 @@ Chapter 14 is where compiler claims have to turn into measured wins. The useful 
 - the same harness contract as every other benchmarked chapter, so the speedups are comparable instead of script-local
 
 ## Measured Delta
-Representative validated results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`:
+The table records historical results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`. These rows predate the current comparison evidence requirements.
 
 | Target | Baseline | Optimized | Measured delta | What changed |
 | --- | ---: | ---: | ---: | --- |

@@ -41,14 +41,14 @@ The deck also includes changes that are useful to measure but should not become 
 Use `python -m labs.blackwell_gemm_optimizations.compare_blackwell_grouped_gemm_matrix --include-experimental` when you want those controls, but keep the public harness surface on the three real milestones.
 
 ## Measured Delta
-Current implementation-state measurements from March 19, 2026 on the local virtualized B200 host:
+These historical measurements were recorded on March 19, 2026 on a virtualized B200 host. The grouped GEMM harness now verifies the full output, including the tokens and columns omitted by the earlier checks.
 
-| Measurement | Shape / Artifact | Result | What it proves |
+| Measurement | Shape / Artifact | Result | Recorded scope |
 | --- | --- | --- | --- |
 | Direct matrix smoke (`artifacts/blackwell_grouped_gemm_smoke_matrix.csv`) | `tokens=128, hidden=256, ffn=512` | `baseline=0.206 ms`, `large_tiles=0.158 ms`, `full_stack=0.176 ms`, `persistent=0.165 ms` | all three public optimized stages beat the baseline on a tiny grouped workload, and the negative controls remain runnable for comparison |
-| Harness pair (`artifacts/runs/20260319_015359__bench__profile_minimal_targets_labs_blackwell_gemm_optimizations_blackwell_grouped_gemm/`) | `tokens=512, hidden=512, ffn=1024` | `baseline=0.132 ms`, `persistent=0.131 ms`, `1.01x` | the public persistent pair already runs with locked clocks, verification, and Nsight traces |
+| Harness pair (`artifacts/runs/20260319_015359__bench__profile_minimal_targets_labs_blackwell_gemm_optimizations_blackwell_grouped_gemm/`) | `tokens=512, hidden=512, ffn=1024` | `baseline=0.132 ms`, `persistent=0.131 ms`, `1.01x` | locked clocks, the earlier verification, and Nsight traces for this shape |
 
-These numbers are directional, not canonical: the current host is virtualized, and the smoke matrix is intentionally small so implementation bugs show up quickly. Treat the tiny-shape ranking as a functional smoke check, not as the final promotion signal. The important point is that the grouped schedule transitions are now reproducible inside the repo instead of living only in screenshots.
+The small smoke matrix recorded implementation checks on that revision. Current performance claims require a new hardware comparison with full-output evidence.
 
 ## Profiler Evidence
 Use deep-dive runs when you want Nsight evidence for the grouped schedule transitions:
@@ -59,7 +59,7 @@ python -m cli.aisp bench run --targets labs/blackwell_gemm_optimizations:blackwe
 python -m cli.aisp bench run --targets labs/blackwell_gemm_optimizations:blackwell_grouped_gemm_persistent --profile deep_dive --single-gpu --gpu-sm-clock-mhz 1500
 ```
 
-The implementation-state persistent pair already has `nsys`, `ncu`, and PyTorch traces in `artifacts/runs/20260319_015359__bench__profile_minimal_targets_labs_blackwell_gemm_optimizations_blackwell_grouped_gemm/`.
+The March 19 persistent pair recorded `nsys`, `ncu`, and PyTorch traces in `artifacts/runs/20260319_015359__bench__profile_minimal_targets_labs_blackwell_gemm_optimizations_blackwell_grouped_gemm/`.
 
 ## Repro Commands
 ```bash

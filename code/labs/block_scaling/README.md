@@ -27,17 +27,11 @@ This lab exists to answer one concrete question: how much faster is Blackwell's 
 - separate microbenchmark path to compare the repo wrapper against the direct Colfax/CUTLASS run path
 
 ## Measured Delta
-Current validated measurements on this B200:
+The `block_scaling` harness expectation is retired. The earlier comparison sampled the output. A fresh hardware comparison must verify the full output before publishing another harness result.
 
-### Harness Pair
-From `artifacts/runs/20260305_222139__bench__profile_none_targets_labs_block_scaling_block_scaling/`:
+### Historical Standalone Microbenchmark
+The standalone measurements below are pinned to the earlier B200 revision. They predate the current comparison evidence requirements.
 
-| Path | Latency | Relative |
-| --- | ---: | ---: |
-| Baseline (`baseline_block_scaling`) | `0.198 ms` | `1.00x` |
-| Optimized (`optimized_block_scaling`) | `0.113 ms` | `1.76x faster` |
-
-### Apples-to-Apples Microbenchmark
 | Path | Latency | TFLOP/s | Relative to lab hardware |
 | --- | ---: | ---: | ---: |
 | Software blockscaled ref | `0.1566 ms` | `877.8` | `2.34x slower` |
@@ -94,7 +88,7 @@ python -m cli.aisp bench run -t labs/block_scaling:block_scaling -p none --itera
 - Set `AISP_BLOCK_SCALING_SKIP_VERIFY=1` only for explicit timing-only sweeps; the default path verifies correctness.
 
 ## Validation Checklist
-- `python labs/block_scaling/compare_block_scaling.py` reports a hardware speedup greater than `1.0x` on a B200 / Blackwell system.
+- `python labs/block_scaling/compare_block_scaling.py` compares the latency of its three paths after verification passes.
 - `python labs/block_scaling/microbenchmark_block_scaling.py` keeps the lab wrapper in the same range as the direct Colfax/CUTLASS example.
 - The comparison runner's correctness check passes before timing is reported.
 - `python -m cli.aisp bench run -t labs/block_scaling:block_scaling -p none ...` executes both paths without recompiling the hardware kernel inside each measured iteration.
@@ -143,8 +137,8 @@ This is the apples-to-apples interpretation:
 - `PyTorch BF16 GEMM` isolates how much of the software path is just GEMM versus scale application overhead.
 - `Lab CUTLASS hardware` vs `Colfax/CUTLASS direct` checks whether the lab wrapper is staying in the same performance range as the original example.
 
-### Representative B200 Ranges
-On this B200, with `python labs/block_scaling/microbenchmark_block_scaling.py --warmup 2 --iterations 10`, the lab produced:
+### Historical B200 Measurements
+The earlier standalone run used `python labs/block_scaling/microbenchmark_block_scaling.py --warmup 2 --iterations 10` on B200.
 
 | Path | Latency | TFLOP/s | Relative to lab hardware |
 | --- | --- | --- | --- |
@@ -158,13 +152,7 @@ The repo harness and the standalone microbenchmark answer slightly different que
 - `microbenchmark_block_scaling.py` uses CUDA-event timing around the direct call sites, so it is the right place to compare against Colfax/CUTLASS and PyTorch-reported kernel-adjacent ranges.
 - `bench run` measures the benchmark pair through the generic harness, including the per-iteration synchronization the harness uses for correctness and stability. That number is expected to be higher than the direct microbenchmark.
 
-On this B200, the harness run:
-- `python -m cli.aisp bench run -t labs/block_scaling:block_scaling -p none --iterations 10 --warmup 5 --timeout-seconds 900 --single-gpu`
-- reported `0.198 ms` baseline, `0.113 ms` optimized, and `1.76x` speedup
-- keeps the headline harness story at roughly `1.76x`, while the local gating floor is `1.75x`
-- treats the older `1.784x` single-run best as historical context, not as the current tier1 gate
-
-Three clean `--profile minimal --single-gpu --validity-profile portable` reruns on this host landed at `1.7590x`, `1.7562x`, and `1.7659x`, so the lab now records that repeated-harness band truthfully instead of implicitly gating on the stale single-run peak.
+The March 5 harness artifact is `artifacts/runs/20260305_222139__bench__profile_none_targets_labs_block_scaling_block_scaling/`. That run and the subsequent portable reruns predate full-output verification. The current harness pair awaits remeasurement.
 
 ## Notes
 - The optimized path requires a Blackwell-class GPU (`sm100+`). The software baseline still requires CUDA because the lab is meant to be compared on the same device.

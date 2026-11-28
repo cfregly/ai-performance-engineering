@@ -17,12 +17,14 @@ Chapter 2 is the "know the machine first" chapter. The point is not to collect p
 - system bring-up driven by measured bandwidth ceilings rather than marketing numbers
 
 ## Measured Delta
-Representative validated results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`:
+The table records historical results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`. These rows predate the current comparison evidence requirements.
 
 | Target | Baseline | Optimized | Measured delta | What changed |
 | --- | ---: | ---: | ---: | --- |
 | `memory_transfer` | `18.901 ms` | `3.637 ms` | `5.20x` | optimized transfer path fits the actual link behavior |
 | `cublas` | `0.590 ms` | `0.114 ms` | `5.17x` | tuned cuBLAS settings match the hardware better |
+
+The earlier `memory_transfer_multigpu_cuda` expectation is retired. The pair now poisons the destination before timing and verifies the transferred bytes against an independently captured source. A current hardware comparison is pending.
 
 `grace_coherent_memory` has no current measured delta. The same run reported `22468.299 ms` to `970.890 ms` (`23.14x`) for it, but that run predates the Grace host check and timed an older optimized path that staged copies through pinned memory. Both variants now do the same work each iteration: read the host buffer, compute `2x + 1`, and leave the result in host memory. The baseline stages that data through pageable H2D and D2H copies. The optimized variant has the GPU read and write a pinned host buffer in place over NVLink-C2C, with no copies. The pair needs a fresh GB200 or GB300 run before it can claim a speedup.
 

@@ -17,7 +17,7 @@ This lab exists to answer a very specific Blackwell question: which part of the 
 - cluster/DSMEM variants when the hardware and shape make them worthwhile
 
 ## Measured Delta
-Representative validated results from `artifacts/runs/20260301_1032__bench__profile_none_targets_labs26_recheck/`:
+The table records historical results from `artifacts/runs/20260301_1032__bench__profile_none_targets_labs26_recheck/`. These rows predate the current comparison evidence requirements.
 
 | Target | Baseline | Optimized | Measured delta | What changed |
 | --- | ---: | ---: | ---: | --- |
@@ -25,7 +25,7 @@ Representative validated results from `artifacts/runs/20260301_1032__bench__prof
 | `blackwell_matmul_tma` | `29.303 ms` | `4.373 ms` | `6.70x` | TMA staging path |
 | `blackwell_matmul_cluster` | `29.259 ms` | `16.307 ms` | `1.79x` | cluster/DSMEM path |
 
-The useful reading is that the current local winner is the TMA path, not the cluster path. The cluster target is still valuable because it keeps the DSMEM route benchmarked and verified, but this repo does not pretend it is the latency leader on every shape.
+TMA was the fastest path on the recorded shape. The cluster target lets readers measure the DSMEM route on their own workload.
 
 ## Profiler Evidence
 Use deep-dive runs when you want Nsight evidence for each schedule family:

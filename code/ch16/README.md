@@ -20,7 +20,7 @@ Chapter 16 is where "serving optimization" stops being a collection of tricks an
 - the same benchmark harness contract as the rest of the repo, so the gains are comparable and reproducible
 
 ## Measured Delta
-Representative validated results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`:
+The table records historical results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`. These rows predate the current comparison evidence requirements.
 
 | Target | Baseline | Optimized | Measured delta | What changed |
 | --- | ---: | ---: | ---: | --- |

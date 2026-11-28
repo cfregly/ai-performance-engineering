@@ -18,7 +18,7 @@ Chapter 1 sets the measurement contract for the rest of the repo. The useful que
 - memory-reduction variants where the main win is footprint, not raw speed
 
 ## Measured Delta
-Representative validated results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`:
+The table records historical results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`. These rows predate the current comparison evidence requirements.
 
 | Target | Baseline | Optimized | Measured delta | What changed |
 | --- | ---: | ---: | ---: | --- |

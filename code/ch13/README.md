@@ -17,7 +17,7 @@ Chapter 13 is where high-level PyTorch optimizations have to prove they are doin
 - still benchmarked through the same harness contract, so the numbers stay comparable to the lower-level chapters
 
 ## Measured Delta
-Representative validated results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`:
+The table records historical results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`. These rows predate the current comparison evidence requirements.
 
 | Target | Baseline | Optimized | Measured delta | What changed |
 | --- | ---: | ---: | ---: | --- |

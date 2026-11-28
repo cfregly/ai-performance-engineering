@@ -17,7 +17,7 @@ Chapter 10 is where the repo stops talking about tensor-core scheduling in the a
 - cluster-enabled kernels that exploit DSMEM and multicast when the hardware supports it
 
 ## Measured Delta
-Representative validated results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`:
+The table records historical results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`. These rows predate the current comparison evidence requirements.
 
 | Target | Baseline | Optimized | Measured delta |
 | --- | ---: | ---: | ---: |

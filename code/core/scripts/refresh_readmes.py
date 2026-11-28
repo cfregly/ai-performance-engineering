@@ -1172,7 +1172,7 @@ ENTRIES["ch01"] = chapter_entry(
             "Measured Delta",
             dedent(
                 """\
-                Representative validated results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`:
+                The table records historical results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`. These rows predate the current comparison evidence requirements.
 
                 | Target | Baseline | Optimized | Measured delta | What changed |
                 | --- | ---: | ---: | ---: | --- |
@@ -1286,12 +1286,14 @@ ENTRIES["ch02"] = chapter_entry(
             "Measured Delta",
             dedent(
                 """\
-                Representative validated results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`:
+                The table records historical results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`. These rows predate the current comparison evidence requirements.
 
                 | Target | Baseline | Optimized | Measured delta | What changed |
                 | --- | ---: | ---: | ---: | --- |
                 | `memory_transfer` | `18.901 ms` | `3.637 ms` | `5.20x` | optimized transfer path fits the actual link behavior |
                 | `cublas` | `0.590 ms` | `0.114 ms` | `5.17x` | tuned cuBLAS settings match the hardware better |
+
+                The earlier `memory_transfer_multigpu_cuda` expectation is retired. The pair now poisons the destination before timing and verifies the transferred bytes against an independently captured source. A current hardware comparison is pending.
 
                 `grace_coherent_memory` has no current measured delta. The same run reported `22468.299 ms` to `970.890 ms` (`23.14x`) for it, but that run predates the Grace host check and timed an older optimized path that staged copies through pinned memory. Both variants now do the same work each iteration: read the host buffer, compute `2x + 1`, and leave the result in host memory. The baseline stages that data through pageable H2D and D2H copies. The optimized variant has the GPU read and write a pinned host buffer in place over NVLink-C2C, with no copies. The pair needs a fresh GB200 or GB300 run before it can claim a speedup.
 
@@ -1392,7 +1394,7 @@ ENTRIES["ch03"] = chapter_entry(
             "Measured Delta",
             dedent(
                 """\
-                Representative validated results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`:
+                The table records historical results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`. These rows predate the current comparison evidence requirements.
 
                 | Target | Baseline | Optimized | Measured delta | What changed |
                 | --- | ---: | ---: | ---: | --- |
@@ -1507,7 +1509,7 @@ ENTRIES["ch04"] = chapter_entry(
             "Measured Delta",
             dedent(
                 """\
-                Representative validated results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`:
+                The table records historical results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`. These rows predate the current comparison evidence requirements.
 
                 | Target | Baseline | Optimized | Measured delta | What changed |
                 | --- | ---: | ---: | ---: | --- |
@@ -1668,7 +1670,7 @@ ENTRIES["ch05"] = chapter_entry(
             "Measured Delta",
             dedent(
                 """\
-                Representative validated results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`:
+                The table records historical results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`. These rows predate the current comparison evidence requirements.
 
                 | Target | Baseline | Optimized | Measured delta | What changed |
                 | --- | ---: | ---: | ---: | --- |
@@ -1776,7 +1778,7 @@ ENTRIES["ch06"] = chapter_entry(
             "Measured Delta",
             dedent(
                 """\
-                Representative validated results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`:
+                The table records historical results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`. These rows predate the current comparison evidence requirements.
 
                 | Target | Baseline | Optimized | Measured delta | What changed |
                 | --- | ---: | ---: | ---: | --- |
@@ -1998,7 +2000,7 @@ ENTRIES["ch08"] = chapter_entry(
             "Measured Delta",
             dedent(
                 """\
-                Representative validated results from `ch08/expectations_b200.json`:
+                The table records historical results from `ch08/expectations_b200.json`. These rows predate the current comparison evidence requirements.
 
                 | Target | Baseline | Optimized | Measured delta | What changed |
                 | --- | ---: | ---: | ---: | --- |
@@ -2108,7 +2110,7 @@ ENTRIES["ch09"] = chapter_entry(
             "Measured Delta",
             dedent(
                 """\
-                Representative validated results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`:
+                The table records historical results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`. These rows predate the current comparison evidence requirements.
 
                 | Target | Baseline | Optimized | Measured delta | What changed |
                 | --- | ---: | ---: | ---: | --- |
@@ -2116,7 +2118,7 @@ ENTRIES["ch09"] = chapter_entry(
                 | `memory_bound` | `3.491 ms` | `0.205 ms` | `17.05x` | less wasted memory movement on a bandwidth-limited workload |
                 | `sdpa_attention` | `0.762 ms` | `0.446 ms` | `1.71x` | attention path with improved compute/memory balance |
 
-                Result status: the earlier `cublaslt_gemm` expectations are retired because this revision changes the baseline kernel, inputs, and measured output coverage. Remeasure the repaired pair before publishing another result.
+                The earlier `cublaslt_gemm` expectations remain retired. The revised FP32, FP16, FP8, FP4, and per-channel FP4 cuBLASLt selectors await current B200 comparison evidence with full measured output verification.
 
                 The right chapter-level read is not that every CUTLASS or Triton change is dramatic. It is that arithmetic-intensity gains and fusion gains show up very differently depending on whether the workload is math-limited or traffic-limited."""
             ),
@@ -2239,7 +2241,7 @@ ENTRIES["ch10"] = chapter_entry(
             "Measured Delta",
             dedent(
                 """\
-                Representative validated results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`:
+                The table records historical results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`. These rows predate the current comparison evidence requirements.
 
                 | Target | Baseline | Optimized | Measured delta |
                 | --- | ---: | ---: | ---: |
@@ -2352,7 +2354,7 @@ ENTRIES["ch11"] = chapter_entry(
             "Measured Delta",
             dedent(
                 """\
-                Representative validated results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`:
+                The table records historical results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`. These rows predate the current comparison evidence requirements.
 
                 | Target | Baseline | Optimized | Measured delta | What changed |
                 | --- | ---: | ---: | ---: | --- |
@@ -2498,7 +2500,7 @@ ENTRIES["ch12"] = chapter_entry(
             "Measured Delta",
             dedent(
                 """\
-                Representative validated results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`:
+                The table records historical results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`. These rows predate the current comparison evidence requirements.
 
                 | Target | Baseline | Optimized | Measured delta | What changed |
                 | --- | ---: | ---: | ---: | --- |
@@ -2644,7 +2646,7 @@ ENTRIES["ch13"] = chapter_entry(
             "Measured Delta",
             dedent(
                 """\
-                Representative validated results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`:
+                The table records historical results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`. These rows predate the current comparison evidence requirements.
 
                 | Target | Baseline | Optimized | Measured delta | What changed |
                 | --- | ---: | ---: | ---: | --- |
@@ -2825,7 +2827,7 @@ ENTRIES["ch14"] = chapter_entry(
             "Measured Delta",
             dedent(
                 """\
-                Representative validated results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`:
+                The table records historical results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`. These rows predate the current comparison evidence requirements.
 
                 | Target | Baseline | Optimized | Measured delta | What changed |
                 | --- | ---: | ---: | ---: | --- |
@@ -2932,7 +2934,7 @@ ENTRIES["ch15"] = chapter_entry(
             "Measured Delta",
             dedent(
                 """\
-                Representative validated results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`:
+                The table records historical results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`. These rows predate the current comparison evidence requirements.
 
                 | Target | Baseline | Optimized | Measured delta | What changed |
                 | --- | ---: | ---: | ---: | --- |
@@ -3073,7 +3075,7 @@ ENTRIES["ch16"] = chapter_entry(
             "Measured Delta",
             dedent(
                 """\
-                Representative validated results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`:
+                The table records historical results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`. These rows predate the current comparison evidence requirements.
 
                 | Target | Baseline | Optimized | Measured delta | What changed |
                 | --- | ---: | ---: | ---: | --- |
@@ -3209,7 +3211,7 @@ ENTRIES["labs/kv_optimization"] = lab_entry(
             "Measured Delta",
             dedent(
                 """\
-                Current validated expectation-backed B200 result from `labs/kv_optimization/expectations_b200.json`:
+                The table records a historical B200 result from `labs/kv_optimization/expectations_b200.json`. The row predates the current comparison evidence requirements.
 
                 | Target | Baseline | Optimized | Measured delta | Memory change |
                 | --- | ---: | ---: | ---: | ---: |
@@ -3226,7 +3228,7 @@ ENTRIES["labs/kv_optimization"] = lab_entry(
             "Profiler Evidence",
             dedent(
                 """\
-                The first thing to trust here is the benchmark pair and its recorded memory delta. When you want deeper attribution, run the same target through the harness with profiling enabled:
+                To collect current timing and memory evidence with profiler attribution, run the target through the harness with profiling enabled:
 
                 ```bash
                 python -m cli.aisp bench run --targets labs/kv_optimization:kv_standard --profile deep_dive --single-gpu
@@ -3303,7 +3305,7 @@ ENTRIES["ch17"] = chapter_entry(
             "Measured Delta",
             dedent(
                 """\
-                Representative validated results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`:
+                The table records historical results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`. These rows predate the current comparison evidence requirements.
 
                 | Target | Baseline | Optimized | Measured delta | What changed |
                 | --- | ---: | ---: | ---: | --- |
@@ -3329,7 +3331,7 @@ ENTRIES["ch17"] = chapter_entry(
                 ```
 
                 Those three targets answer different questions:
-                - `routing_static`: policy overhead versus routing quality
+                - `routing_static`: per-request versus batched scoring with identical route scores and a fixed model forward pass
                 - `moe_router_uniform`: topology-aware MoE routing payoff
                 - `prefill_decode_disagg_ttft`: queueing and handoff behavior in a split prefill/decode system"""
             ),
@@ -3367,7 +3369,7 @@ ENTRIES["ch17"] = chapter_entry(
         ("`baseline_moe_router_uniform.py`, `optimized_moe_router_uniform_topology.py`", "Comparable MoE router benchmark pair contrasting uniform vs topology-aware routing while keeping outputs invariant via shared expert weights."),
         ("`baseline_moe_router_local_capacity.py`, `optimized_moe_router_local_capacity.py`", "MoE capacity-reservation pair contrasting topology-aware overflow spill with all-local expert placement."),
         ("`moe_router_uniform_demo.py`, `moe_router_topology_demo.py`", "MoE routing demos (non-benchmark) contrasting uniform vs topology-aware expert selection."),
-        ("`baseline_routing_static.py`, `optimized_routing_static.py`", "Router variants for static/dynamic sharding decisions (comparable benchmarks)."),
+        ("`baseline_routing_static.py`, `optimized_routing_static.py`", "Static route selection with a loop or a batched argmax. Both arms check each route ID and run the same model forward pass."),
         ("`baseline_memory.py`, `optimized_memory.py`, `blackwell_profiling_guide.py`", "Memory-bound case studies plus profiling guides tailored to routing workloads (use `aisp tools roofline` for roofline analysis)."),
         ("`compare.py`, `Makefile`, `expectations_{hardware_key}.json`, `dynamo_config.yaml`", "Harness entry, build rules, expectation baselines, and Dynamo config knobs."),
     ],
@@ -3440,7 +3442,7 @@ ENTRIES["ch18"] = chapter_entry(
             "Measured Delta",
             dedent(
                 """\
-                Representative validated results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`:
+                The table records historical results from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`. These rows predate the current comparison evidence requirements.
 
                 | Target | Baseline | Optimized | Measured delta | What changed |
                 | --- | ---: | ---: | ---: | --- |
@@ -3554,22 +3556,21 @@ ENTRIES["ch19"] = chapter_entry(
             "Measured Delta",
             dedent(
                 """\
-                Representative validated results from current expectation baselines and recent strict reruns:
+                Historical results for the dynamic cache predate the current comparison evidence requirements.
 
                 | Target | Baseline | Optimized | Measured delta | What changed |
                 | --- | ---: | ---: | ---: | --- |
                 | `dynamic_quantized_cache` | `1.710 ms` | `1.517 ms` | `1.13x` | adaptive-bitwidth quantized refresh over the same full-cache footprint, with CPU-side verification output so the optimized path no longer pays a large GPU memory penalty |
-                | `memory_double_buffering` | `5.536 ms` | `2.809 ms` | `1.97x` | double-buffered memory path |
 
-                Result status: the earlier `kv_prefetch_overlap_cuda` expectations are retired because this revision changes host allocation, warmup, and the multi-stream timing boundary. Remeasure the repaired pair before publishing another result.
+                The earlier `kv_prefetch_overlap_cuda` expectations are retired because host allocation, warmup, and the multi-stream timing boundary changed.
+
+                The `memory_double_buffering`, `vectorization_memory`, and `fp4_hardware_kernel` expectations are retired. The buffering pair now compares the same FP16 MLP with pinned inputs and preallocated outputs across all microbatches. Vectorization changed workload accounting and its output checks. The FP4 kernel changed algorithm selection and output verification. Each pair awaits a fresh hardware comparison.
 
                 The `mxfp8_moe` and `fp4_weight_quantization` ratios are retired. Those pairs and `nvfp4_training` await matched B200 runs with a calibrated output policy.
 
-                The historical `memory_double_buffering` row predates the matched FP16 MLP and full-microbatch output checks. In the current pair, both arms use the same model, pinned inputs, and preallocated outputs. The baseline serializes transfers and compute in one stream, and the optimized arm overlaps them with two streams and two input buffers.
-
                 This chapter is where "low precision" should be read as a systems decision, not just a dtype choice. Some wins come from lower math cost, others from lower memory traffic or better overlap.
 
-                `dynamic_quantized_cache` now uses the fair steady-state full-footprint refresh model introduced on `2026-03-17`. Repeated strict reruns on this virtualized host now land around `1.13-1.15x`, and the optimized path's GPU peak memory dropped from the earlier `~765 MB` down to `~269 MB`, below the baseline's `~404 MB`."""
+                The March 17 steady-state full-cache comparison on a virtualized host recorded `1.13-1.15x` across its reruns. The optimized path used about `269 MB` of peak GPU memory and the baseline used about `404 MB` in that comparison."""
             ),
         ),
         MarkdownSection(
@@ -3670,14 +3671,14 @@ ENTRIES["ch20"] = chapter_entry(
             "Measured Delta",
             dedent(
                 """\
-                Representative validated results:
+                The table records historical measurements that predate the current comparison evidence requirements.
 
                 | Target | Baseline | Optimized | Measured delta | What changed |
                 | --- | ---: | ---: | ---: | --- |
                 | `integrated_kv_cache` | `986.812 ms` | `139.676 ms` | `7.07x` | block-wise paged KV-cache integration across the end-to-end loop |
                 | `bf16_mlp` | `0.616 ms` | `0.234 ms` | `2.63x` | BF16 precision policy on the same eager MLP graph |
 
-                The current `integrated_kv_cache` proof point comes from `artifacts/runs/20260328_162954__bench__profile_minimal_targets_ch20_integrated_kv_cache/`. The `bf16_mlp` row remains from `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`.
+                The `integrated_kv_cache` row is pinned to `artifacts/runs/20260328_162954__bench__profile_minimal_targets_ch20_integrated_kv_cache/`. The `bf16_mlp` row is pinned to `artifacts/runs/20260303_163946__bench__profile_minimal_targets_20/`.
 
                 This chapter is the best place to check whether wins compose. `pipeline_sequential` now remains available as an informational overlap demo, while canonical chapter claims focus on the pairs that still hold up as end-to-end improvements. The AI-assisted kernel-generation thread is represented here by `ai_kernel_generator.py` plus the verifier helpers, even though the full manuscript chapter covers a broader RL/AlphaTensor narrative than the current harness surface."""
             ),
@@ -3773,7 +3774,7 @@ ENTRIES["labs/blackwell_matmul"] = lab_entry(
             "Measured Delta",
             dedent(
                 """\
-                Representative validated results from `artifacts/runs/20260301_1032__bench__profile_none_targets_labs26_recheck/`:
+                The table records historical results from `artifacts/runs/20260301_1032__bench__profile_none_targets_labs26_recheck/`. These rows predate the current comparison evidence requirements.
 
                 | Target | Baseline | Optimized | Measured delta | What changed |
                 | --- | ---: | ---: | ---: | --- |
@@ -3781,7 +3782,7 @@ ENTRIES["labs/blackwell_matmul"] = lab_entry(
                 | `blackwell_matmul_tma` | `29.303 ms` | `4.373 ms` | `6.70x` | TMA staging path |
                 | `blackwell_matmul_cluster` | `29.259 ms` | `16.307 ms` | `1.79x` | cluster/DSMEM path |
 
-                The useful reading is that the current local winner is the TMA path, not the cluster path. The cluster target is still valuable because it keeps the DSMEM route benchmarked and verified, but this repo does not pretend it is the latency leader on every shape."""
+                TMA was the fastest path on the recorded shape. The cluster target lets readers measure the DSMEM route on their own workload."""
             ),
         ),
         MarkdownSection(
@@ -3903,14 +3904,14 @@ ENTRIES["labs/blackwell_gemm_optimizations"] = lab_entry(
             "Measured Delta",
             dedent(
                 """\
-                Current implementation-state measurements from March 19, 2026 on the local virtualized B200 host:
+                These historical measurements were recorded on March 19, 2026 on a virtualized B200 host. The grouped GEMM harness now verifies the full output, including the tokens and columns omitted by the earlier checks.
 
-                | Measurement | Shape / Artifact | Result | What it proves |
+                | Measurement | Shape / Artifact | Result | Recorded scope |
                 | --- | --- | --- | --- |
                 | Direct matrix smoke (`artifacts/blackwell_grouped_gemm_smoke_matrix.csv`) | `tokens=128, hidden=256, ffn=512` | `baseline=0.206 ms`, `large_tiles=0.158 ms`, `full_stack=0.176 ms`, `persistent=0.165 ms` | all three public optimized stages beat the baseline on a tiny grouped workload, and the negative controls remain runnable for comparison |
-                | Harness pair (`artifacts/runs/20260319_015359__bench__profile_minimal_targets_labs_blackwell_gemm_optimizations_blackwell_grouped_gemm/`) | `tokens=512, hidden=512, ffn=1024` | `baseline=0.132 ms`, `persistent=0.131 ms`, `1.01x` | the public persistent pair already runs with locked clocks, verification, and Nsight traces |
+                | Harness pair (`artifacts/runs/20260319_015359__bench__profile_minimal_targets_labs_blackwell_gemm_optimizations_blackwell_grouped_gemm/`) | `tokens=512, hidden=512, ffn=1024` | `baseline=0.132 ms`, `persistent=0.131 ms`, `1.01x` | locked clocks, the earlier verification, and Nsight traces for this shape |
 
-                These numbers are directional, not canonical: the current host is virtualized, and the smoke matrix is intentionally small so implementation bugs show up quickly. Treat the tiny-shape ranking as a functional smoke check, not as the final promotion signal. The important point is that the grouped schedule transitions are now reproducible inside the repo instead of living only in screenshots."""
+                The small smoke matrix recorded implementation checks on that revision. Current performance claims require a new hardware comparison with full-output evidence."""
             ),
         ),
         MarkdownSection(
@@ -3925,7 +3926,7 @@ ENTRIES["labs/blackwell_gemm_optimizations"] = lab_entry(
                 python -m cli.aisp bench run --targets labs/blackwell_gemm_optimizations:blackwell_grouped_gemm_persistent --profile deep_dive --single-gpu --gpu-sm-clock-mhz 1500
                 ```
 
-                The implementation-state persistent pair already has `nsys`, `ncu`, and PyTorch traces in `artifacts/runs/20260319_015359__bench__profile_minimal_targets_labs_blackwell_gemm_optimizations_blackwell_grouped_gemm/`."""
+                The March 19 persistent pair recorded `nsys`, `ncu`, and PyTorch traces in `artifacts/runs/20260319_015359__bench__profile_minimal_targets_labs_blackwell_gemm_optimizations_blackwell_grouped_gemm/`."""
             ),
         ),
         MarkdownSection(
@@ -4566,17 +4567,11 @@ ENTRIES["labs/block_scaling"] = lab_entry(
             "Measured Delta",
             dedent(
                 """\
-                Current validated measurements on this B200:
+                The `block_scaling` harness expectation is retired. The earlier comparison sampled the output. A fresh hardware comparison must verify the full output before publishing another harness result.
 
-                ### Harness Pair
-                From `artifacts/runs/20260305_222139__bench__profile_none_targets_labs_block_scaling_block_scaling/`:
+                ### Historical Standalone Microbenchmark
+                The standalone measurements below are pinned to the earlier B200 revision. They predate the current comparison evidence requirements.
 
-                | Path | Latency | Relative |
-                | --- | ---: | ---: |
-                | Baseline (`baseline_block_scaling`) | `0.198 ms` | `1.00x` |
-                | Optimized (`optimized_block_scaling`) | `0.113 ms` | `1.76x faster` |
-
-                ### Apples-to-Apples Microbenchmark
                 | Path | Latency | TFLOP/s | Relative to lab hardware |
                 | --- | ---: | ---: | ---: |
                 | Software blockscaled ref | `0.1566 ms` | `877.8` | `2.34x slower` |
@@ -4644,7 +4639,7 @@ ENTRIES["labs/block_scaling"] = lab_entry(
     run_heading="Running the Lab",
     run_intro="Use the comparison runner when you want a one-command answer on correctness plus speedup, and the harness path when you want standard repo artifacts.",
     validation=[
-        "`python labs/block_scaling/compare_block_scaling.py` reports a hardware speedup greater than `1.0x` on a B200 / Blackwell system.",
+        "`python labs/block_scaling/compare_block_scaling.py` compares the latency of its three paths after verification passes.",
         "`python labs/block_scaling/microbenchmark_block_scaling.py` keeps the lab wrapper in the same range as the direct Colfax/CUTLASS example.",
         "The comparison runner's correctness check passes before timing is reported.",
         "`python -m cli.aisp bench run -t labs/block_scaling:block_scaling -p none ...` executes both paths without recompiling the hardware kernel inside each measured iteration.",
@@ -4700,8 +4695,8 @@ ENTRIES["labs/block_scaling"] = lab_entry(
             - `PyTorch BF16 GEMM` isolates how much of the software path is just GEMM versus scale application overhead.
             - `Lab CUTLASS hardware` vs `Colfax/CUTLASS direct` checks whether the lab wrapper is staying in the same performance range as the original example.
 
-            ### Representative B200 Ranges
-            On this B200, with `python labs/block_scaling/microbenchmark_block_scaling.py --warmup 2 --iterations 10`, the lab produced:
+            ### Historical B200 Measurements
+            The earlier standalone run used `python labs/block_scaling/microbenchmark_block_scaling.py --warmup 2 --iterations 10` on B200.
 
             | Path | Latency | TFLOP/s | Relative to lab hardware |
             | --- | --- | --- | --- |
@@ -4717,13 +4712,7 @@ ENTRIES["labs/block_scaling"] = lab_entry(
             - `microbenchmark_block_scaling.py` uses CUDA-event timing around the direct call sites, so it is the right place to compare against Colfax/CUTLASS and PyTorch-reported kernel-adjacent ranges.
             - `bench run` measures the benchmark pair through the generic harness, including the per-iteration synchronization the harness uses for correctness and stability. That number is expected to be higher than the direct microbenchmark.
 
-            On this B200, the harness run:
-            - `python -m cli.aisp bench run -t labs/block_scaling:block_scaling -p none --iterations 10 --warmup 5 --timeout-seconds 900 --single-gpu`
-            - reported `0.198 ms` baseline, `0.113 ms` optimized, and `1.76x` speedup
-            - keeps the headline harness story at roughly `1.76x`, while the local gating floor is `1.75x`
-            - treats the older `1.784x` single-run best as historical context, not as the current tier1 gate
-
-            Three clean `--profile minimal --single-gpu --validity-profile portable` reruns on this host landed at `1.7590x`, `1.7562x`, and `1.7659x`, so the lab now records that repeated-harness band truthfully instead of implicitly gating on the stale single-run peak."""
+            The March 5 harness artifact is `artifacts/runs/20260305_222139__bench__profile_none_targets_labs_block_scaling_block_scaling/`. That run and the subsequent portable reruns predate full-output verification. The current harness pair awaits remeasurement."""
         ),
     ],
     notes=[
@@ -4846,21 +4835,19 @@ ENTRIES["labs/flashattention4"] = lab_entry(
             ),
         ),
         MarkdownSection(
-            'Latest recorded validation and historical results',
+            'Historical Forward and Provider Results',
             dedent(
                 """\
-                The latest repository handoff, dated **2026-08-17** in `HANDOFF.md`, records the ALiBi target passing input/output verification but failing the 1.05x speed gate on B200:
+                The **2026-08-17** entry in `HANDOFF.md` records the ALiBi target passing the earlier input/output checks and failing its 1.05x speed gate on B200.
 
                 | Path | Latency | Relative |
                 | --- | ---: | ---: |
                 | Baseline | `3.429079 ms` | `1.00x` |
                 | Optimized | `3.572818 ms` | `0.959769x` |
 
-                That run had a first-valid-provider selection defect. The source fix measures all correct compiled providers; B200 re-verification remains pending. The recorded result does not prove an inherent regression, but it does not support a current speedup claim.
+                That run used first-valid-provider selection. The current source compares correct compiled providers and verifies the full output. The stored `flashattention4`, `flashattention4_alibi`, `best_available_attention`, and `best_available_attention_dense` expectations are retired pending current B200 evidence.
 
-                The March 6, 2026 virtualized-host result (5.562 ms / 0.385 ms, 14.45x) in `artifacts/runs/20260306_023114__bench__profile_none_targets_labs_flashattention4_flashattention4_alibi/` is historical and superseded as the latest validation record. It is not the current accepted result. ALiBi and softcap FLOP accounting now uses their actual causal masks, so earlier dense-count TFLOP/s figures for those modes also require recomputation.
-
-                No new GPU measurement was performed for this audit repair, and reproducing the published Colfax/PyTorch envelope remains unverified.
+                The March 6, 2026 virtualized-host capture is identified by `artifacts/runs/20260306_023114__bench__profile_none_targets_labs_flashattention4_flashattention4_alibi/`. ALiBi and softcap FLOP accounting now uses the causal pair count, so the earlier dense-count TFLOP/s figures also require recomputation.
                 """
             ),
         ),
@@ -6373,13 +6360,13 @@ ENTRIES["labs/trtllm_phi_3_5_moe"] = lab_entry(
             "Measured Delta",
             dedent(
                 """\
-                Representative validated result from `artifacts/runs/20260303_trtllm_phi35moe_minimal_expectations_mixedprov_clean17/`:
+                The table records a historical result from `artifacts/runs/20260303_trtllm_phi35moe_minimal_expectations_mixedprov_clean17/`. The row predates the current comparison evidence requirements.
 
                 | Target | Baseline | Optimized | Measured delta |
                 | --- | ---: | ---: | ---: |
                 | `trtllm_phi_3_5_moe` | `9767.635 ms` | `1065.477 ms` | `9.17x` |
 
-                That is a substantial end-to-end win, and it only became worth documenting after the earlier failure and verification-cleanup passes were sorted out. This is exactly why the repo keeps the validation history instead of hiding the false starts."""
+                The recorded latency delta applies to that inference-stack configuration and its generated-token prefix check."""
             ),
         ),
         MarkdownSection(

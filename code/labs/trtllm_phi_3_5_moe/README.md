@@ -18,13 +18,13 @@ End-to-end serving optimizations are easy to misread because setup, engine build
 - verifies a deterministic generated-token prefix rather than the more fragile full-logits or full-suffix path
 
 ## Measured Delta
-Representative validated result from `artifacts/runs/20260303_trtllm_phi35moe_minimal_expectations_mixedprov_clean17/`:
+The table records a historical result from `artifacts/runs/20260303_trtllm_phi35moe_minimal_expectations_mixedprov_clean17/`. The row predates the current comparison evidence requirements.
 
 | Target | Baseline | Optimized | Measured delta |
 | --- | ---: | ---: | ---: |
 | `trtllm_phi_3_5_moe` | `9767.635 ms` | `1065.477 ms` | `9.17x` |
 
-That is a substantial end-to-end win, and it only became worth documenting after the earlier failure and verification-cleanup passes were sorted out. This is exactly why the repo keeps the validation history instead of hiding the false starts.
+The recorded latency delta applies to that inference-stack configuration and its generated-token prefix check.
 
 ## Profiler Evidence
 ```bash

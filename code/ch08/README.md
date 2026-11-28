@@ -17,7 +17,7 @@ Chapter 8 is where profiler symptoms need to map cleanly to fixes. The useful qu
 - measured through the same harness contract as the rest of the repo, so the gains are not one-off microbench stories
 
 ## Measured Delta
-Representative validated results from `ch08/expectations_b200.json`:
+The table records historical results from `ch08/expectations_b200.json`. These rows predate the current comparison evidence requirements.
 
 | Target | Baseline | Optimized | Measured delta | What changed |
 | --- | ---: | ---: | ---: | --- |

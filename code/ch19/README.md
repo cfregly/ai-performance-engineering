@@ -17,22 +17,21 @@ Chapter 19 is where adaptive precision and memory-system ideas have to prove the
 - benchmarked through the same harness contract so the speedup claims remain comparable and verified
 
 ## Measured Delta
-Representative validated results from current expectation baselines and recent strict reruns:
+Historical results for the dynamic cache predate the current comparison evidence requirements.
 
 | Target | Baseline | Optimized | Measured delta | What changed |
 | --- | ---: | ---: | ---: | --- |
 | `dynamic_quantized_cache` | `1.710 ms` | `1.517 ms` | `1.13x` | adaptive-bitwidth quantized refresh over the same full-cache footprint, with CPU-side verification output so the optimized path no longer pays a large GPU memory penalty |
-| `memory_double_buffering` | `5.536 ms` | `2.809 ms` | `1.97x` | double-buffered memory path |
 
-Result status: the earlier `kv_prefetch_overlap_cuda` expectations are retired because this revision changes host allocation, warmup, and the multi-stream timing boundary. Remeasure the repaired pair before publishing another result.
+The earlier `kv_prefetch_overlap_cuda` expectations are retired because host allocation, warmup, and the multi-stream timing boundary changed.
+
+The `memory_double_buffering`, `vectorization_memory`, and `fp4_hardware_kernel` expectations are retired. The buffering pair now compares the same FP16 MLP with pinned inputs and preallocated outputs across all microbatches. Vectorization changed workload accounting and its output checks. The FP4 kernel changed algorithm selection and output verification. Each pair awaits a fresh hardware comparison.
 
 The `mxfp8_moe` and `fp4_weight_quantization` ratios are retired. Those pairs and `nvfp4_training` await matched B200 runs with a calibrated output policy.
 
-The historical `memory_double_buffering` row predates the matched FP16 MLP and full-microbatch output checks. In the current pair, both arms use the same model, pinned inputs, and preallocated outputs. The baseline serializes transfers and compute in one stream, and the optimized arm overlaps them with two streams and two input buffers.
-
 This chapter is where "low precision" should be read as a systems decision, not just a dtype choice. Some wins come from lower math cost, others from lower memory traffic or better overlap.
 
-`dynamic_quantized_cache` now uses the fair steady-state full-footprint refresh model introduced on `2026-03-17`. Repeated strict reruns on this virtualized host now land around `1.13-1.15x`, and the optimized path's GPU peak memory dropped from the earlier `~765 MB` down to `~269 MB`, below the baseline's `~404 MB`.
+The March 17 steady-state full-cache comparison on a virtualized host recorded `1.13-1.15x` across its reruns. The optimized path used about `269 MB` of peak GPU memory and the baseline used about `404 MB` in that comparison.
 
 ## Profiler Evidence
 Use deep-dive harness runs when you want to inspect whether the gain came from compute reduction, memory reduction, or allocator/buffering behavior:
