@@ -633,9 +633,15 @@ inline Metrics benchmark_variant(Variant variant, const Options& options) {
             const auto a_shape = aisp_capture::shape_2d(options.m, options.k);
             const auto b_shape = aisp_capture::shape_2d(options.k, options.n);
             const auto c_shape = aisp_capture::shape_2d(options.m, options.n);
-            aisp_capture::write_host_tensor("input", "A", "float64", a_shape.c_str(), h_a.data(), a_bytes);
-            aisp_capture::write_host_tensor("input", "B", "float64", b_shape.c_str(), h_b.data(), b_bytes);
-            aisp_capture::write_host_tensor("output", "C", "float64", c_shape.c_str(), h_c.data(), c_bytes);
+            const bool wrote_capture = aisp_capture::write_host_tensor_file(
+                "input", "A", "float64", a_shape.c_str(), h_a.data(), a_bytes) &&
+                aisp_capture::write_host_tensor_file(
+                    "input", "B", "float64", b_shape.c_str(), h_b.data(), b_bytes) &&
+                aisp_capture::write_host_tensor_file(
+                    "output", "C", "float64", c_shape.c_str(), h_c.data(), c_bytes);
+            if (!wrote_capture) {
+                throw std::runtime_error("Could not store the measured Ozaki capture tensors");
+            }
         }
 
         release_resources(&ref_state, &state, start, stop, workspace, d_ref, d_c, d_b, d_a, stream);
@@ -691,10 +697,35 @@ inline void print_metrics(Variant variant, const Options& options, const Metrics
     std::cout << "TIME_MS: " << metrics.time_ms << "\n";
 }
 
+inline void emit_capture_records(const Options& options) {
+    if (!aisp_capture::enabled() || options.accuracy_measure_only) return;
+
+    const auto a_shape = aisp_capture::shape_2d(options.m, options.k);
+    const auto b_shape = aisp_capture::shape_2d(options.k, options.n);
+    const auto c_shape = aisp_capture::shape_2d(options.m, options.n);
+    const std::size_t a_bytes =
+        static_cast<std::size_t>(options.m) * options.k * sizeof(double);
+    const std::size_t b_bytes =
+        static_cast<std::size_t>(options.k) * options.n * sizeof(double);
+    const std::size_t c_bytes =
+        static_cast<std::size_t>(options.m) * options.n * sizeof(double);
+    const bool emitted = aisp_capture::emit_tensor_record(
+        "input", "A", "float64", a_shape.c_str(), a_bytes) &&
+        aisp_capture::emit_tensor_record(
+            "input", "B", "float64", b_shape.c_str(), b_bytes) &&
+        aisp_capture::emit_tensor_record(
+            "output", "C", "float64", c_shape.c_str(), c_bytes);
+    if (!emitted) {
+        throw std::runtime_error("Could not publish the measured Ozaki capture tensors");
+    }
+}
+
 inline int run_and_report(Variant variant, int argc, char** argv) {
     const Options options = parse_args(argc, argv);
     const Metrics metrics = benchmark_variant(variant, options);
     print_metrics(variant, options, metrics);
+    std::cout.flush();
+    emit_capture_records(options);
     return options.accuracy_measure_only ? 2 : 0;
 }
 

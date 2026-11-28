@@ -143,6 +143,12 @@ int main() {
     tiled_fp16_gemm_kernel<<<grid, block>>>(d_A, d_B, d_C, M, N, K, __float2half(1.0f), __float2half(0.0f));
     CUDA_CHECK(cudaDeviceSynchronize());
 
+    if (aisp_capture::enabled()) {
+        // Use a finite nonzero half pattern. The baseline evaluates beta * C
+        // even when beta is zero, so a NaN poison would contaminate valid output.
+        CUDA_CHECK(cudaMemset(d_C, 0x3c, size_C));
+    }
+
     // Timing
     cudaEvent_t start, stop;
     CUDA_CHECK(cudaEventCreate(&start));

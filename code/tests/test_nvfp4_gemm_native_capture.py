@@ -90,6 +90,6 @@ def test_nvfp4_lab_emits_actual_scale_storage_after_timing(arm: str) -> None:
     ).read_text()
     assert "block_SFA.host_data()" in source
     assert "block_SFB.host_data()" in source
-    assert source.index("if (aisp_capture::enabled())") > source.index(
+    assert source.index("aisp_capture::write_host_tensor_file") > source.index(
         "const float avg_ms"
     )

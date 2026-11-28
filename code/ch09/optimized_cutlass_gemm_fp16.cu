@@ -202,6 +202,10 @@ static int run_fp16() {
     CUTLASS_CHECK(gemm.run());
     CUDA_CHECK(cudaDeviceSynchronize());
 
+    if (aisp_capture::enabled()) {
+        CUDA_CHECK(cudaMemset(d_C, 0xff, size_C));
+    }
+
     cudaEvent_t start, stop;
     CUDA_CHECK(cudaEventCreate(&start));
     CUDA_CHECK(cudaEventCreate(&stop));

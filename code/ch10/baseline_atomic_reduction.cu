@@ -23,6 +23,7 @@
 #include "../core/common/headers/cuda_verify.cuh"
 #include "../core/common/headers/cuda_capture.cuh"
 #include "../core/common/nvtx_utils.cuh"
+#include "cluster_group_common.cuh"
 
 #define CUDA_CHECK(call)                                                       \
     do {                                                                       \
@@ -167,7 +168,10 @@ int main() {
     CUDA_CHECK(cudaMalloc(&d_partial, num_blocks * sizeof(float)));
     
     // Initialize
-    std::vector<float> h_input(N, 1.0f);
+    std::vector<float> h_input(N);
+    initialize_input(h_input);
+    const double expected_total =
+        std::accumulate(h_input.begin(), h_input.end(), 0.0);
     CUDA_CHECK(cudaMemcpy(d_input, h_input.data(), N * sizeof(float), cudaMemcpyHostToDevice));
     
     cudaEvent_t start, stop;
@@ -181,6 +185,10 @@ int main() {
         pass2_final_reduction<<<num_groups, BLOCK_SIZE>>>(d_partial, d_output, num_blocks, GROUPS_PER_OUTPUT);
     }
     CUDA_CHECK(cudaDeviceSynchronize());
+
+    if (aisp_capture::enabled()) {
+        CUDA_CHECK(cudaMemset(d_output, 0xff, num_groups * sizeof(float)));
+    }
     
     // Benchmark
     const int iterations = 50;
@@ -196,7 +204,11 @@ int main() {
     
     float ms;
     CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
-    
+
+    printf("Two-Pass Reduction (Baseline):\n");
+    printf("  Time: %.3f ms\n", ms / iterations);
+    printf("AISP_TIMED_REPEATS: %d\n", iterations);
+
     // Verify
     std::vector<float> h_output(num_groups);
     CUDA_CHECK(cudaMemcpy(h_output.data(), d_output, num_groups * sizeof(float), cudaMemcpyDeviceToHost));
@@ -207,11 +219,8 @@ int main() {
         num_groups * sizeof(float));
     float total = std::accumulate(h_output.begin(), h_output.end(), 0.0f);
     
-    printf("Two-Pass Reduction (Baseline):\n");
-    printf("  Time: %.3f ms\n", ms / iterations);
-    printf("AISP_TIMED_REPEATS: %d\n", iterations);
-    printf("  Sum: %.0f (expected: %d) - %s\n", total, N,
-           (abs(total - N) < 1000) ? "PASS" : "FAIL");
+    printf("  Sum: %.3f (expected: %.3f) - %s\n", total, expected_total,
+           (static_cast<double>(total) == expected_total) ? "PASS" : "FAIL");
     printf("\nBottlenecks:\n");
     printf("  - 2 kernel launches per iteration\n");
     printf("  - Global memory round-trip for partial sums\n");

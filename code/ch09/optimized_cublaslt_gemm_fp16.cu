@@ -205,6 +205,11 @@ int main() {
                   << " candidates, selected #" << bestIdx << std::endl;
     }
 
+    if (aisp_capture::enabled()) {
+        // Match the baseline's finite nonzero half poison.
+        CUDA_CHECK(cudaMemset(d_C, 0x3c, size_C));
+    }
+
     cudaEvent_t start, stop;
     CUDA_CHECK(cudaEventCreate(&start));
     CUDA_CHECK(cudaEventCreate(&stop));

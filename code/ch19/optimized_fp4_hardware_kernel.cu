@@ -92,6 +92,19 @@ void quantize_to_nvfp4_kmajor(const float* input,
 int main(int argc, char** argv) {
     NVTX_RANGE("main");
     std::cout << "=== Optimized FP4 Hardware Kernel (cuBLASLt Tensor Cores) ===" << std::endl;
+
+    std::string dump_path;
+    for (int i = 1; i < argc; ++i) {
+        NVTX_RANGE("verify");
+        std::string arg(argv[i]);
+        if (arg == "--dump-output") {
+            if (i + 1 >= argc) {
+                std::cerr << "--dump-output requires a path argument" << std::endl;
+                return 2;
+            }
+            dump_path = std::string(argv[i + 1]);
+        }
+    }
     
     // Check GPU
     cudaDeviceProp prop;
@@ -270,6 +283,10 @@ int main(int argc, char** argv) {
     }
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
+    if (!dump_path.empty()) {
+        CUDA_CHECK(cudaMemsetAsync(d_C, 0xff, elements_C * sizeof(__half), stream));
+    }
+
     // Benchmark
     cudaEvent_t start, stop;
     CUDA_CHECK(cudaEventCreate(&start));
@@ -297,18 +314,6 @@ int main(int argc, char** argv) {
     std::cout << "TIME_MS: " << avg_ms << std::endl;
 
     // Optional dump for harness verification: --dump-output <path>
-    std::string dump_path;
-    for (int i = 1; i < argc; ++i) {
-        NVTX_RANGE("verify");
-        std::string arg(argv[i]);
-        if (arg == "--dump-output") {
-            if (i + 1 >= argc) {
-                std::cerr << "--dump-output requires a path argument" << std::endl;
-                return 2;
-            }
-            dump_path = std::string(argv[i + 1]);
-        }
-    }
     if (!dump_path.empty()) {
         std::vector<__half> h_C(elements_C);
         CUDA_CHECK(cudaMemcpy(h_C.data(), d_C, elements_C * sizeof(__half), cudaMemcpyDeviceToHost));

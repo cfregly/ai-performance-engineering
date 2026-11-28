@@ -36,6 +36,7 @@
 #include "../core/common/headers/cuda_capture.cuh"
 #include "../core/common/headers/cuda_verify.cuh"
 #include "../core/common/nvtx_utils.cuh"
+#include "cluster_group_common.cuh"
 
 namespace cg = cooperative_groups;
 
@@ -302,10 +303,9 @@ int main(int argc, char** argv) {
     
     // Initialize with known pattern
     std::vector<float> h_input(N);
-    for (int i = 0; i < N; ++i) {
-        NVTX_RANGE("warmup");
-        h_input[i] = 1.0f;  // Sum should equal N
-    }
+    initialize_input(h_input);
+    const double expected_total =
+        std::accumulate(h_input.begin(), h_input.end(), 0.0);
     CUDA_CHECK(cudaMemcpy(d_input, h_input.data(), N * sizeof(float), cudaMemcpyHostToDevice));
     
     cudaEvent_t start, stop;
@@ -352,7 +352,7 @@ int main(int argc, char** argv) {
             std::accumulate(h_output.begin(), h_output.end(), 0.0f);
 
         printf("  Time: %.3f ms\n", avg_standard);
-        printf("  Sum: %.0f (expected: %d)\n", total_standard, N);
+        printf("  Sum: %.3f (expected: %.3f)\n", total_standard, expected_total);
     }
     
     //========================================================================
@@ -383,7 +383,11 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaLaunchKernelEx(&config, dsmem_cluster_reduction_kernel, d_input, d_output, N, elements_per_cluster));
     }
     CUDA_CHECK(cudaDeviceSynchronize());
-    
+
+    if (aisp_capture::enabled()) {
+        CUDA_CHECK(cudaMemset(d_output, 0xff, num_clusters * sizeof(float)));
+    }
+
     CUDA_CHECK(cudaEventRecord(start));
     for (int i = 0; i < iterations; ++i) {
         NVTX_RANGE("iteration");
@@ -396,7 +400,10 @@ int main(int argc, char** argv) {
     float ms_dsmem;
     CUDA_CHECK(cudaEventElapsedTime(&ms_dsmem, start, stop));
     float avg_dsmem = ms_dsmem / iterations;
-    
+
+    printf("  Time: %.3f ms\n", avg_dsmem);
+    printf("AISP_TIMED_REPEATS: %d\n", iterations);
+
     // Verify
     CUDA_CHECK(cudaMemcpy(h_output.data(), d_output, num_clusters * sizeof(float), cudaMemcpyDeviceToHost));
     aisp_capture::write_host_tensor(
@@ -406,9 +413,7 @@ int main(int argc, char** argv) {
         num_clusters * sizeof(float));
     float total_dsmem = std::accumulate(h_output.begin(), h_output.end(), 0.0f);
     
-    printf("  Time: %.3f ms\n", avg_dsmem);
-    printf("AISP_TIMED_REPEATS: %d\n", iterations);
-    printf("  Sum: %.0f (expected: %d)\n", total_dsmem, N);
+    printf("  Sum: %.3f (expected: %.3f)\n", total_dsmem, expected_total);
 
     VERIFY_PRINT_CHECKSUM(total_dsmem);
     

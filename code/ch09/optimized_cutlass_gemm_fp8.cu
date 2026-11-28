@@ -236,6 +236,12 @@ static int run_cutlass(const Options& options) {
   CUTLASS_CHECK(gemm.run());
   CUDA_CHECK(cudaDeviceSynchronize());
 
+  if (aisp_capture::enabled()) {
+    CUDA_CHECK(cudaMemset(
+        tensor_D.device_data(), 0xff,
+        static_cast<size_t>(options.m) * options.n * sizeof(ElementD)));
+  }
+
   GpuTimer timer;
   timer.start();
   for (int iter = 0; iter < options.iterations; ++iter) {

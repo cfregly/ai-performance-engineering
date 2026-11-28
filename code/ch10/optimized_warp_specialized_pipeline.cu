@@ -186,6 +186,15 @@ void run_optimized(int tiles) {
 
     CUDA_CHECK(cudaMemcpy(h_C.data(), d_C, bytes, cudaMemcpyDeviceToHost));
 
+    double checksum = 0.0;
+    for (float v : h_C) {
+        NVTX_RANGE("verify");
+        checksum += v;
+    }
+
+    printf("optimized_warp_specialized_pipeline: %d tiles, %.6f ms, checksum %.3f\n",
+           tiles, ms, checksum / h_C.size());
+
     if (aisp_capture::enabled()) {
         const std::string shape = std::to_string(tiles) + "," +
                                   std::to_string(TILE_SIZE) + "," +
@@ -197,15 +206,6 @@ void run_optimized(int tiles) {
         aisp_capture::write_host_tensor(
             "output", "C", "float32", shape.c_str(), h_C.data(), bytes);
     }
-
-    double checksum = 0.0;
-    for (float v : h_C) {
-        NVTX_RANGE("verify");
-        checksum += v;
-    }
-
-    printf("optimized_warp_specialized_pipeline: %d tiles, %.6f ms, checksum %.3f\n",
-           tiles, ms, checksum / h_C.size());
 
 #ifdef VERIFY
     VERIFY_PRINT_CHECKSUM(static_cast<float>(checksum));

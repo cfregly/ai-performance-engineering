@@ -425,6 +425,10 @@ int main(int argc, char** argv) {
         launch_baseline(baseline_option);
     }
     check_cuda(cudaDeviceSynchronize(), "warmup sync");
+
+    if (aisp_capture::enabled()) {
+        check_cuda(cudaMemset(d_out, 0xff, bytes), "mark timed output");
+    }
     
     // Benchmark TMA vs baseline
     cudaEvent_t start, stop;

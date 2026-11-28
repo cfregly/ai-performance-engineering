@@ -26,6 +26,7 @@
 #include "../core/common/headers/cuda_verify.cuh"
 #include "../core/common/headers/cuda_capture.cuh"
 #include "../core/common/nvtx_utils.cuh"
+#include "cluster_group_common.cuh"
 
 #define CUDA_CHECK(call)                                                       \
     do {                                                                       \
@@ -142,7 +143,10 @@ int main() {
     CUDA_CHECK(cudaMalloc(&d_output, num_groups * sizeof(float)));
     
     // Initialize
-    std::vector<float> h_input(N, 1.0f);
+    std::vector<float> h_input(N);
+    initialize_input(h_input);
+    const double expected_total =
+        std::accumulate(h_input.begin(), h_input.end(), 0.0);
     CUDA_CHECK(cudaMemcpy(d_input, h_input.data(), N * sizeof(float), cudaMemcpyHostToDevice));
     
     cudaEvent_t start, stop;
@@ -173,7 +177,12 @@ int main() {
     
     float ms;
     CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
-    
+
+    printf("Single-Pass Atomic Reduction (Optimized):\n");
+    printf("  Time: %.3f ms\n", ms / iterations);
+    printf("AISP_TIMED_REPEATS: %d\n", iterations);
+    printf("  Timing includes cudaMemset(d_output, 0, ...) before each iteration\n");
+
     // Verify
     std::vector<float> h_output(num_groups);
     CUDA_CHECK(cudaMemcpy(h_output.data(), d_output, num_groups * sizeof(float), cudaMemcpyDeviceToHost));
@@ -184,12 +193,8 @@ int main() {
         num_groups * sizeof(float));
     float total = std::accumulate(h_output.begin(), h_output.end(), 0.0f);
     
-    printf("Single-Pass Atomic Reduction (Optimized):\n");
-    printf("  Time: %.3f ms\n", ms / iterations);
-    printf("AISP_TIMED_REPEATS: %d\n", iterations);
-    printf("  Timing includes cudaMemset(d_output, 0, ...) before each iteration\n");
-    printf("  Sum: %.0f (expected: %d) - %s\n", total, N,
-           (abs(total - N) < 1000) ? "PASS" : "FAIL");
+    printf("  Sum: %.3f (expected: %.3f) - %s\n", total, expected_total,
+           (static_cast<double>(total) == expected_total) ? "PASS" : "FAIL");
     printf("\nAdvantages over two-pass:\n");
     printf("  - Single kernel launch\n");
     printf("  - No intermediate global memory buffer\n");

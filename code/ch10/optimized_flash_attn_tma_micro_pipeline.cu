@@ -332,6 +332,10 @@ int main() {
     check_cuda(cudaStreamSynchronize(stream), "warmup sync");
     check_cuda(cudaGetLastError(), "warmup error check");
 
+    if (aisp_capture::enabled()) {
+        check_cuda(cudaMemsetAsync(d_o, 0xff, bytes, stream), "mark timed output");
+    }
+
     cudaEvent_t start, stop;
     check_cuda(cudaEventCreate(&start), "event start");
     check_cuda(cudaEventCreate(&stop), "event stop");
@@ -351,6 +355,10 @@ int main() {
 
     check_cuda(cudaEventDestroy(start), "destroy start");
     check_cuda(cudaEventDestroy(stop), "destroy stop");
+
+    std::printf("FlashAttention TMA pipelined: %.3f ms\n", avg_ms);
+    std::printf("TIME_MS: %.6f\n", avg_ms);
+    std::printf("AISP_TIMED_REPEATS: %d\n", ITERS);
 
     std::vector<float> h_o(seq_len * d_head);
     check_cuda(cudaMemcpy(h_o.data(), d_o, bytes, cudaMemcpyDeviceToHost), "copy o");
@@ -377,9 +385,6 @@ int main() {
     check_cuda(cudaFree(d_v), "free v");
     check_cuda(cudaFree(d_o), "free o");
 
-    std::printf("FlashAttention TMA pipelined: %.3f ms\n", avg_ms);
-    std::printf("TIME_MS: %.6f\n", avg_ms);
-    std::printf("AISP_TIMED_REPEATS: %d\n", ITERS);
     return 0;
 }
 

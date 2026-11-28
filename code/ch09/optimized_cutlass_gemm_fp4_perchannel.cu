@@ -338,6 +338,12 @@ int run_cutlass(const Options& options) {
     CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
     CUDA_CHECK(cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0));
 
+    if (aisp_capture::enabled()) {
+        CUDA_CHECK(cudaMemsetAsync(
+            block_D.device_data(), 0xff,
+            static_cast<size_t>(options.m) * options.n * sizeof(ElementD), stream));
+    }
+
     GpuTimer timer;
     timer.start(stream);
     {

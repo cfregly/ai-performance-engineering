@@ -231,6 +231,10 @@ int main(int argc, char** argv) {
         nvfp4_gemm_manual<<<grid, block>>>(d_A, d_B, d_A_scales, d_B_scales, d_C, M, N, K);
         CUDA_CHECK(cudaDeviceSynchronize());
 
+        if (!dump_path.empty()) {
+            CUDA_CHECK(cudaMemset(d_C, 0xff, elements_C * sizeof(__half)));
+        }
+
         cudaEvent_t start, stop;
         CUDA_CHECK(cudaEventCreate(&start));
         CUDA_CHECK(cudaEventCreate(&stop));

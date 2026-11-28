@@ -326,6 +326,12 @@ float run_cutlass(const Options& options, int capture_index, double* checksum_ac
     CUDA_CHECK(cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0));
     CUDA_CHECK(cudaGraphUpload(graph_exec, stream));
 
+    if (aisp_capture::enabled()) {
+        CUDA_CHECK(cudaMemsetAsync(
+            block_D.device_data(), 0xff,
+            static_cast<size_t>(options.m) * options.n * sizeof(ElementD), stream));
+    }
+
     GpuTimer timer;
     timer.start(stream);
     {
@@ -361,21 +367,25 @@ float run_cutlass(const Options& options, int capture_index, double* checksum_ac
         const std::string a_shape = aisp_capture::shape_2d(options.m, options.k / 2);
         const std::string b_shape = aisp_capture::shape_2d(options.n, options.k / 2);
         const std::string c_shape = aisp_capture::shape_2d(options.m, options.n);
-        aisp_capture::write_host_tensor(
+        const bool wrote_capture = aisp_capture::write_host_tensor_file(
             "input", a_name.c_str(), "uint8", a_shape.c_str(),
-            block_A.host_data(), a_bytes);
-        aisp_capture::write_host_tensor(
+            block_A.host_data(), a_bytes) &&
+        aisp_capture::write_host_tensor_file(
             "input", b_name.c_str(), "uint8", b_shape.c_str(),
-            block_B.host_data(), b_bytes);
-        aisp_capture::write_host_tensor(
+            block_B.host_data(), b_bytes) &&
+        aisp_capture::write_host_tensor_file(
             "input", sfa_name.c_str(), "uint8", std::to_string(sfa_elements).c_str(),
-            block_SFA.host_data(), sfa_elements * sizeof(ElementA::ScaleFactorType));
-        aisp_capture::write_host_tensor(
+            block_SFA.host_data(), sfa_elements * sizeof(ElementA::ScaleFactorType)) &&
+        aisp_capture::write_host_tensor_file(
             "input", sfb_name.c_str(), "uint8", std::to_string(sfb_elements).c_str(),
-            block_SFB.host_data(), sfb_elements * sizeof(ElementB::ScaleFactorType));
-        aisp_capture::write_host_tensor(
+            block_SFB.host_data(), sfb_elements * sizeof(ElementB::ScaleFactorType)) &&
+        aisp_capture::write_host_tensor_file(
             "output", c_name.c_str(), "float16", c_shape.c_str(),
             block_D.host_data(), c_bytes);
+        if (!wrote_capture) {
+            std::cerr << "Could not store the measured native capture tensors." << std::endl;
+            std::exit(EXIT_FAILURE);
+        }
     }
 
 #ifdef VERIFY
@@ -465,6 +475,44 @@ int main() {
     const double geom_ms = std::exp(log_sum / static_cast<double>(times_ms.size()));
     std::cout << "CuTe DSL NVFP4 GEMM (optimized) GEOMEAN_MS: " << geom_ms << " ms" << std::endl;
     std::cout << "TIME_MS: " << geom_ms << std::endl;
+
+    if (aisp_capture::enabled()) {
+        for (size_t shape_index = 0;
+             shape_index < sizeof(kBenchShapes) / sizeof(kBenchShapes[0]);
+             ++shape_index) {
+            const auto& s = kBenchShapes[shape_index];
+            const int capture_index = static_cast<int>(shape_index);
+            const std::string a_name = aisp_capture::indexed_name("A", capture_index);
+            const std::string b_name = aisp_capture::indexed_name("B", capture_index);
+            const std::string sfa_name = aisp_capture::indexed_name("SFA", capture_index);
+            const std::string sfb_name = aisp_capture::indexed_name("SFB", capture_index);
+            const std::string c_name = aisp_capture::indexed_name("C", capture_index);
+            const size_t sfa_elements = static_cast<size_t>(s.m) * s.k / 16;
+            const size_t sfb_elements = static_cast<size_t>(s.n) * s.k / 16;
+            const bool emitted = aisp_capture::emit_tensor_record(
+                "input", a_name.c_str(), "uint8",
+                aisp_capture::shape_2d(s.m, s.k / 2).c_str(),
+                static_cast<size_t>(s.m) * s.k / 2) &&
+            aisp_capture::emit_tensor_record(
+                "input", b_name.c_str(), "uint8",
+                aisp_capture::shape_2d(s.n, s.k / 2).c_str(),
+                static_cast<size_t>(s.n) * s.k / 2) &&
+            aisp_capture::emit_tensor_record(
+                "input", sfa_name.c_str(), "uint8", std::to_string(sfa_elements).c_str(),
+                sfa_elements * sizeof(ElementA::ScaleFactorType)) &&
+            aisp_capture::emit_tensor_record(
+                "input", sfb_name.c_str(), "uint8", std::to_string(sfb_elements).c_str(),
+                sfb_elements * sizeof(ElementB::ScaleFactorType)) &&
+            aisp_capture::emit_tensor_record(
+                "output", c_name.c_str(), "float16",
+                aisp_capture::shape_2d(s.m, s.n).c_str(),
+                static_cast<size_t>(s.m) * s.n * sizeof(ElementD));
+            if (!emitted) {
+                std::cerr << "Could not publish the measured native capture tensors." << std::endl;
+                return 2;
+            }
+        }
+    }
 
 #ifdef VERIFY
     VERIFY_PRINT_CHECKSUM(static_cast<float>(checksum_accum));

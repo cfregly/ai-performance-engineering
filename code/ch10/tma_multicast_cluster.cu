@@ -432,6 +432,10 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaLaunchKernelEx(&config, tma_multicast_gemm_kernel, b_desc, d_A, d_B, d_C, M, N, K));
     CUDA_CHECK(cudaDeviceSynchronize());
 
+    if (aisp_capture::enabled()) {
+        CUDA_CHECK(cudaMemset(d_C, 0xff, bytes_C));
+    }
+
     cudaEvent_t start, stop;
     CUDA_CHECK(cudaEventCreate(&start));
     CUDA_CHECK(cudaEventCreate(&stop));

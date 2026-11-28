@@ -92,5 +92,5 @@ def test_warp_specialized_capture_is_after_cuda_event_timing(source_name: str) -
     source = (Path(__file__).parents[1] / "ch10" / source_name).read_text()
     assert "cuda_capture.cuh" in source
     timing_end = source.index("cudaEventSynchronize(stop)")
-    capture_start = source.index("if (aisp_capture::enabled())")
+    capture_start = source.index("aisp_capture::write_host_tensor")
     assert capture_start > timing_end

@@ -124,6 +124,10 @@ int main() {
     CUTLASS_CHECK(gemm_op.run(stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
+    if (aisp_capture::enabled()) {
+        CUDA_CHECK(cudaMemsetAsync(d_C, 0xff, size_C, stream));
+    }
+
     cudaEvent_t start, stop;
     CUDA_CHECK(cudaEventCreate(&start));
     CUDA_CHECK(cudaEventCreate(&stop));

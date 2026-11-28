@@ -152,6 +152,10 @@ int main() {
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaDeviceSynchronize());
 
+    if (aisp_capture::enabled()) {
+        CUDA_CHECK(cudaMemset(d_C, 0xff, bytes));
+    }
+
     cudaEvent_t start, stop;
     CUDA_CHECK(cudaEventCreate(&start));
     CUDA_CHECK(cudaEventCreate(&stop));
@@ -169,6 +173,10 @@ int main() {
     CUDA_CHECK(cudaEventElapsedTime(&total_ms, start, stop));
     const float avg_ms = total_ms / static_cast<float>(ITERATIONS);
 
+    std::printf("Baseline warp-specialized single-stage pipeline: %.3f ms\n", avg_ms);
+    std::printf("TIME_MS: %.6f\n", avg_ms);
+    std::printf("AISP_TIMED_REPEATS: %d\n", ITERATIONS);
+
     CUDA_CHECK(cudaMemcpy(h_C.data(), d_C, bytes, cudaMemcpyDeviceToHost));
     aisp_capture::write_host_tensor(
         "input", "A", "float32", "4096,64,64", h_A.data(), bytes);
@@ -178,9 +186,6 @@ int main() {
         "output", "C", "float32", "4096,64,64", h_C.data(), bytes);
     const double chk = checksum(h_C);
 
-    std::printf("Baseline warp-specialized single-stage pipeline: %.3f ms\n", avg_ms);
-    std::printf("TIME_MS: %.6f\n", avg_ms);
-    std::printf("AISP_TIMED_REPEATS: %d\n", ITERATIONS);
     std::printf("Checksum: %.6f\n", chk);
     VERIFY_PRINT_CHECKSUM(static_cast<float>(chk));
 

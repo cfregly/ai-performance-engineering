@@ -306,6 +306,11 @@ int main() {
     }
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
+    if (aisp_capture::enabled()) {
+        CUDA_CHECK(cudaMemsetAsync(
+            d_C, 0xff, elements_C * kBatchCount * sizeof(__half), stream));
+    }
+
     cudaEvent_t start, stop;
     CUDA_CHECK(cudaEventCreate(&start));
     CUDA_CHECK(cudaEventCreate(&stop));

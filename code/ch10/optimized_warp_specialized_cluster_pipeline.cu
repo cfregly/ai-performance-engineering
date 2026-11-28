@@ -399,6 +399,10 @@ int run_optimized(int num_tiles) {
     CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
     CUDA_CHECK(cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0));
 
+    if (aisp_capture::enabled()) {
+        CUDA_CHECK(cudaMemsetAsync(d_C, 0xff, bytes, stream));
+    }
+
     CUDA_CHECK(cudaEventRecord(start, stream));
     NVTX_RANGE("compute_kernel:optimized_warp_specialized_cluster_pipeline");
     CUDA_CHECK(cudaGraphLaunch(graph_exec, stream));
@@ -412,18 +416,6 @@ int run_optimized(int num_tiles) {
 
     CUDA_CHECK(cudaMemcpy(h_C.data(), d_C, bytes, cudaMemcpyDeviceToHost));
 
-    if (aisp_capture::enabled()) {
-        const std::string shape = std::to_string(num_tiles) + "," +
-                                  std::to_string(TILE_SIZE) + "," +
-                                  std::to_string(TILE_SIZE);
-        aisp_capture::write_host_tensor(
-            "input", "A", "float32", shape.c_str(), h_A.data(), bytes);
-        aisp_capture::write_host_tensor(
-            "input", "B", "float32", shape.c_str(), h_B.data(), bytes);
-        aisp_capture::write_host_tensor(
-            "output", "C", "float32", shape.c_str(), h_C.data(), bytes);
-    }
-
     const double max_err = verify_output(h_A, h_B, h_C, num_tiles);
 
     double checksum = 0.0;
@@ -436,6 +428,18 @@ int run_optimized(int num_tiles) {
                 avg_ms,
                 checksum / h_C.size());
     std::printf("Verification complete (max error %.3e)\n", max_err);
+
+    if (aisp_capture::enabled()) {
+        const std::string shape = std::to_string(num_tiles) + "," +
+                                  std::to_string(TILE_SIZE) + "," +
+                                  std::to_string(TILE_SIZE);
+        aisp_capture::write_host_tensor(
+            "input", "A", "float32", shape.c_str(), h_A.data(), bytes);
+        aisp_capture::write_host_tensor(
+            "input", "B", "float32", shape.c_str(), h_B.data(), bytes);
+        aisp_capture::write_host_tensor(
+            "output", "C", "float32", shape.c_str(), h_C.data(), bytes);
+    }
 
 #ifdef VERIFY
     VERIFY_PRINT_CHECKSUM(static_cast<float>(checksum));

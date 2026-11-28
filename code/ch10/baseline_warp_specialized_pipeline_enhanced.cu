@@ -115,6 +115,10 @@ void run_warp_specialized_baseline(int tiles,
   CUDA_CHECK(cudaGetLastError());
   CUDA_CHECK(cudaDeviceSynchronize());
 
+  if (aisp_capture::enabled()) {
+    CUDA_CHECK(cudaMemset(d_C, 0xff, bytes));
+  }
+
   // Timed run
   cudaEvent_t start, stop;
   CUDA_CHECK(cudaEventCreate(&start));

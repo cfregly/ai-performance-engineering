@@ -25,6 +25,7 @@
 #include "../core/common/headers/cuda_capture.cuh"
 #include "../core/common/headers/cuda_verify.cuh"
 #include "../core/common/nvtx_utils.cuh"
+#include "cluster_group_common.cuh"
 
 #define CUDA_CHECK(call)                                                       \
     do {                                                                       \
@@ -193,10 +194,9 @@ int main() {
     
     // Initialize with known pattern
     std::vector<float> h_input(N);
-    for (int i = 0; i < N; ++i) {
-        NVTX_RANGE("warmup");
-        h_input[i] = 1.0f;  // Sum should equal N
-    }
+    initialize_input(h_input);
+    const double expected_total =
+        std::accumulate(h_input.begin(), h_input.end(), 0.0);
     CUDA_CHECK(cudaMemcpy(d_input, h_input.data(), N * sizeof(float), cudaMemcpyHostToDevice));
     
     cudaEvent_t start, stop;
@@ -218,6 +218,10 @@ int main() {
         baseline_final_reduction_kernel<<<num_clusters, BLOCK_SIZE>>>(d_partial, d_output, num_blocks, CLUSTER_SIZE);
     }
     CUDA_CHECK(cudaDeviceSynchronize());
+
+    if (aisp_capture::enabled()) {
+        CUDA_CHECK(cudaMemset(d_output, 0xff, num_clusters * sizeof(float)));
+    }
     
     // Benchmark
     CUDA_CHECK(cudaEventRecord(start));
@@ -232,7 +236,11 @@ int main() {
     float ms;
     CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
     float avg_ms = ms / iterations;
-    
+
+    printf("Results:\n");
+    printf("  Time: %.3f ms\n", avg_ms);
+    printf("AISP_TIMED_REPEATS: %d\n", iterations);
+
     // Verify
     std::vector<float> h_output(num_clusters);
     CUDA_CHECK(cudaMemcpy(h_output.data(), d_output, num_clusters * sizeof(float), cudaMemcpyDeviceToHost));
@@ -243,10 +251,7 @@ int main() {
         num_clusters * sizeof(float));
     float total = std::accumulate(h_output.begin(), h_output.end(), 0.0f);
     
-    printf("Results:\n");
-    printf("  Time: %.3f ms\n", avg_ms);
-    printf("AISP_TIMED_REPEATS: %d\n", iterations);
-    printf("  Sum: %.0f (expected: %d)\n", total, N);
+    printf("  Sum: %.3f (expected: %.3f)\n", total, expected_total);
     printf("\nNote: Two-pass reduction requires global memory round-trip.\n");
     printf("Compare with optimized_dsmem_reduction for single-pass cluster reduction.\n");
 

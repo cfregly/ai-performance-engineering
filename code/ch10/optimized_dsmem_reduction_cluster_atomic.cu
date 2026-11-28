@@ -23,6 +23,7 @@
 #include "../core/common/headers/cuda_capture.cuh"
 #include "../core/common/headers/cuda_verify.cuh"
 #include "../core/common/nvtx_utils.cuh"
+#include "cluster_group_common.cuh"
 
 namespace cg = cooperative_groups;
 
@@ -234,7 +235,10 @@ int main() {
     CUDA_CHECK(cudaMalloc(&d_output, num_clusters * sizeof(float)));
     
     // Initialize
-    std::vector<float> h_input(N, 1.0f);
+    std::vector<float> h_input(N);
+    initialize_input(h_input);
+    const double expected_total =
+        std::accumulate(h_input.begin(), h_input.end(), 0.0);
     CUDA_CHECK(cudaMemcpy(d_input, h_input.data(), N * sizeof(float), cudaMemcpyHostToDevice));
     
     cudaEvent_t start, stop;
@@ -269,6 +273,10 @@ int main() {
                                        d_input, d_output, N_param, elements_param));
     }
     CUDA_CHECK(cudaDeviceSynchronize());
+
+    if (aisp_capture::enabled()) {
+        CUDA_CHECK(cudaMemset(d_output, 0xff, num_clusters * sizeof(float)));
+    }
     
     // Benchmark
     const int iterations = env_or_default("AISP_CUDA_BINARY_PROFILE_ITERATIONS", 50);
@@ -284,7 +292,11 @@ int main() {
     
     float ms;
     CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
-    
+
+    printf("DSMEM Cluster Reduction:\n");
+    printf("  Time: %.3f ms\n", ms / iterations);
+    printf("AISP_TIMED_REPEATS: %d\n", iterations);
+
     // Verify
     std::vector<float> h_output(num_clusters);
     CUDA_CHECK(cudaMemcpy(h_output.data(), d_output, num_clusters * sizeof(float), cudaMemcpyDeviceToHost));
@@ -295,11 +307,8 @@ int main() {
         num_clusters * sizeof(float));
     float total = std::accumulate(h_output.begin(), h_output.end(), 0.0f);
     
-    printf("DSMEM Cluster Reduction:\n");
-    printf("  Time: %.3f ms\n", ms / iterations);
-    printf("AISP_TIMED_REPEATS: %d\n", iterations);
-    printf("  Sum: %.0f (expected: %d) - %s\n", total, N,
-           (abs(total - N) < 1000) ? "PASS" : "FAIL");
+    printf("  Sum: %.3f (expected: %.3f) - %s\n", total, expected_total,
+           (static_cast<double>(total) == expected_total) ? "PASS" : "FAIL");
 
     VERIFY_PRINT_CHECKSUM(total);
     

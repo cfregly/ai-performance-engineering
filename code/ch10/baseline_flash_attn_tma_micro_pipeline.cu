@@ -179,7 +179,11 @@ int main() {
     flash_attn_baseline_kernel<<<grid, block, shmem_bytes, stream>>>(
         d_q, d_k, d_v, d_o, seq_len, d_head);
     CHECK_CUDA(cudaStreamSynchronize(stream));
-    
+
+    if (aisp_capture::enabled()) {
+        CHECK_CUDA(cudaMemsetAsync(d_o, 0xff, bytes, stream));
+    }
+
     // Benchmark with multiple iterations
     constexpr int ITERS = 10;
     CHECK_CUDA(cudaEventRecord(start, stream));
@@ -198,6 +202,10 @@ int main() {
     float avg_ms = total_ms / ITERS;
     CHECK_CUDA(cudaEventDestroy(start));
     CHECK_CUDA(cudaEventDestroy(stop));
+
+    std::printf("FlashAttention baseline: %.3f ms\n", avg_ms);
+    std::printf("TIME_MS: %.6f\n", avg_ms);
+    std::printf("AISP_TIMED_REPEATS: %d\n", ITERS);
 
     std::vector<float> h_o(seq_len * d_head);
     CHECK_CUDA(cudaMemcpy(h_o.data(), d_o, bytes, cudaMemcpyDeviceToHost));
@@ -224,8 +232,5 @@ int main() {
     CHECK_CUDA(cudaFree(d_v));
     CHECK_CUDA(cudaFree(d_o));
 
-    std::printf("FlashAttention baseline: %.3f ms\n", avg_ms);
-    std::printf("TIME_MS: %.6f\n", avg_ms);
-    std::printf("AISP_TIMED_REPEATS: %d\n", ITERS);
     return 0;
 }

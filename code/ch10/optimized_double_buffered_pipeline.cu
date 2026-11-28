@@ -226,6 +226,12 @@ int main() {
     float elapsed_ms = 0.0f;
     CUDA_CHECK(cudaEventElapsedTime(&elapsed_ms, start, stop));
     const float avg_ms = elapsed_ms / static_cast<float>(iterations);
+
+    std::printf("Optimized GEMM (double buffered tiles): %.3f ms (avg over %d iters)\n",
+                avg_ms, iterations);
+    std::printf("TIME_MS: %.6f\n", avg_ms);
+    std::printf("AISP_TIMED_REPEATS: %d\n", iterations);
+
     CUDA_CHECK(cudaMemcpy(h_C.data(), d_C, bytes_C, cudaMemcpyDeviceToHost));
     aisp_capture::write_host_tensor(
         "input", "A", "float32", "2048,2048", h_A.data(), bytes_A);
@@ -241,10 +247,6 @@ int main() {
     }
     checksum /= static_cast<double>(M * N);
 
-    std::printf("Optimized GEMM (double buffered tiles): %.3f ms (avg over %d iters)\n",
-                avg_ms, iterations);
-    std::printf("TIME_MS: %.6f\n", avg_ms);
-    std::printf("AISP_TIMED_REPEATS: %d\n", iterations);
     std::printf("Checksum: %.6f\n", checksum);
     VERIFY_PRINT_CHECKSUM(static_cast<float>(checksum));
 

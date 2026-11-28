@@ -319,6 +319,12 @@ int run_cutlass(const Options& options) {
     apply_per_channel_scale<<<grid, block, 0, stream>>>(block_D.device_data(), d_scales, options.m, options.n);
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
+    if (aisp_capture::enabled()) {
+        CUDA_CHECK(cudaMemsetAsync(
+            block_D.device_data(), 0xff,
+            static_cast<size_t>(options.m) * options.n * sizeof(ElementD), stream));
+    }
+
     GpuTimer timer;
     timer.start(stream);
     {
