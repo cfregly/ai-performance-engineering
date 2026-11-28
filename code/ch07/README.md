@@ -89,5 +89,6 @@ python -m cli.aisp bench run --targets ch07 --profile minimal
 
 ## Notes
 - The lookup timer measures a pass over the prepared layout. Both arms start from the same table and indices. The optimized arm constructs its 256 MiB path table before timing, so its kernel time applies to reuse of that layout.
+- Both async-prefetch arms assign the same 4,096-element tiles to each block. The optimized arm double-buffers the shared-memory loads. The harness checks all 67,108,864 input elements and all 67,108,864 output elements from each measured invocation.
 - Toggle `TORCH_COMPILE_MODE` when using the Python matmul wrappers to verify fusion benefits alongside the raw CUDA kernels.
 - HBM tooling reads real peak numbers from `benchmark_peak_results_*.json` when present, providing realistic reference ceilings.

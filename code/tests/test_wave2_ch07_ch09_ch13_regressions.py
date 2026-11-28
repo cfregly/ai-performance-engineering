@@ -12,6 +12,22 @@ CODE_ROOT = Path(__file__).resolve().parents[1]
 REPO_ROOT = CODE_ROOT.parent
 
 
+def test_async_prefetch_wrappers_require_complete_matched_native_capture() -> None:
+    from ch07.baseline_async_prefetch import BaselineAsyncPrefetchBenchmark
+    from ch07.optimized_async_prefetch import OptimizedAsyncPrefetchBenchmark
+
+    baseline = BaselineAsyncPrefetchBenchmark()
+    optimized = OptimizedAsyncPrefetchBenchmark()
+    assert baseline.capture_spec is not None
+    assert baseline.capture_spec == optimized.capture_spec
+    assert baseline._workload_params == optimized._workload_params
+    assert baseline._workload_params["timed_iterations"] == 20
+    elements = 64 * 1024 * 1024
+    assert baseline.capture_spec.inputs[0].shape == (elements,)
+    assert baseline.capture_spec.outputs[0].shape == (elements,)
+    assert baseline.get_output_tolerance() == optimized.get_output_tolerance() == (0.0, 0.0)
+
+
 def test_tma_copy_counts_one_read_and_one_write_per_element() -> None:
     from ch07.baseline_tma_copy import BaselineTMACopyBenchmark
     from ch07.optimized_tma_copy import OptimizedTMACopyBenchmark

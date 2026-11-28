@@ -31,7 +31,8 @@ TMA_COPY_TARGETS = async_prefetch_2d_demo optimized_tma_bulk_tensor_2d optimized
 TMA_HEADERS = ../core/common/headers/arch_detection.cuh ../core/common/headers/tma_helpers.cuh ../core/common/headers/tma_2d_layout.hpp
 $(addsuffix $(SUFFIX),$(TMA_COPY_TARGETS)) $(addsuffix _verify$(SUFFIX),$(TMA_COPY_TARGETS)): $(TMA_HEADERS)
 
-CAPTURE_TARGETS = baseline_copy_scalar optimized_copy_scalar_vectorized \
+CAPTURE_TARGETS = baseline_async_prefetch optimized_async_prefetch \
+	baseline_copy_scalar optimized_copy_scalar_vectorized \
 	baseline_copy_uncoalesced optimized_copy_uncoalesced_coalesced \
 	baseline_float4_vector optimized_float4_vector baseline_hbm_copy optimized_hbm_copy \
 	baseline_hbm_peak optimized_hbm_peak baseline_lookup optimized_lookup \

@@ -9,6 +9,7 @@
 #include <vector>
 #include <cmath>
 
+#include "../core/common/headers/cuda_capture.cuh"
 #include "../core/common/headers/cuda_verify.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
@@ -140,6 +141,9 @@ int main() {
     CUDA_CHECK(cudaEventCreate(&stop));
     
     constexpr int iterations = 20;
+    if (aisp_capture::enabled()) {
+        CUDA_CHECK(cudaMemset(d_out, 0xff, bytes));
+    }
     CUDA_CHECK(cudaEventRecord(start));
     for (int i = 0; i < iterations; i++) {
         NVTX_RANGE("compute_kernel:pipelined_kernel:smem");
@@ -161,7 +165,13 @@ int main() {
     }
     
     printf("Pipelined async prefetch (optimized): %.3f ms\n", avg_ms);
-    printf("TIME_MS: %.6f\n", avg_ms);
+    printf("TIME_MS: %.9f\n", avg_ms);
+    printf("AISP_TIMED_REPEATS: %d\n", iterations);
+    if (aisp_capture::enabled()) {
+        const std::string shape = std::to_string(N);
+        aisp_capture::write_host_tensor("input", "x", "float32", shape.c_str(), h_in.data(), bytes);
+        aisp_capture::write_host_tensor("output", "y", "float32", shape.c_str(), h_out.data(), bytes);
+    }
     printf("Checksum: %.6f\n", checksum);
 #ifdef VERIFY
     float verify_checksum = 0.0f;
