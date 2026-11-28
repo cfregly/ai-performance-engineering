@@ -44,6 +44,7 @@ class OptimizedTrainingSingleBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.optimizer: Optional[torch.optim.Optimizer] = None
         self.criterion: Optional[nn.Module] = None
         self.output: Optional[torch.Tensor] = None
+        self.loss: Optional[torch.Tensor] = None
         self._tf32_state: Optional[tuple[bool, bool]] = None
         self.batch_size = 32
         self.hidden_dim = 8192
@@ -74,12 +75,16 @@ class OptimizedTrainingSingleBenchmark(VerificationPayloadMixin, BaseBenchmark):
         except TypeError:
             self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=0.01)
         self.criterion = nn.MSELoss()
+        self.output = None
+        self.loss = None
         self._train_step_range = range(self.train_steps)
         self._synchronize()
     
     def benchmark_fn(self) -> None:
         assert self.model is not None and self.inputs is not None and self.targets is not None
         assert self.optimizer is not None and self.criterion is not None
+        self.output = None
+        self.loss = None
         with self._nvtx_range("training_optimized"):
             for _ in self._train_step_range:
                 self.optimizer.zero_grad(set_to_none=True)
@@ -87,18 +92,46 @@ class OptimizedTrainingSingleBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 loss = self.criterion(outputs, self.targets)
                 loss.backward()
                 self.optimizer.step()
+            self.output = outputs
+            self.loss = loss
 
     def capture_verification_payload(self) -> None:
-        if self.model is None or self.inputs is None or self.targets is None:
+        if (
+            self.model is None
+            or self.inputs is None
+            or self.targets is None
+            or self.output is None
+            or self.loss is None
+        ):
             raise RuntimeError("setup() and benchmark_fn() must be called before capture_verification_payload()")
-        output = self.model.fc1.weight[:16, :16].detach()
         self._set_verification_payload(
             inputs={"inputs": self.inputs, "targets": self.targets},
-            output=output,
+            output=self.output,
             batch_size=self.batch_size,
             parameter_count=self._payload_parameter_count,
             output_tolerance=(1e-2, 1e-2),
         )
+
+    def get_verify_output(self) -> dict[str, torch.Tensor]:
+        """Return predictions, loss, and every post-update model parameter."""
+        predictions = super().get_verify_output()
+        if self.model is None or self.loss is None:
+            raise RuntimeError("benchmark_fn() must retain its measured model and loss")
+        verification_model = getattr(self.model, "_orig_mod", self.model)
+        parameter_outputs = {
+            f"model.{name}": parameter.detach().clone()
+            for name, parameter in verification_model.named_parameters()
+        }
+        captured_parameter_count = sum(tensor.numel() for tensor in parameter_outputs.values())
+        if captured_parameter_count != self._payload_parameter_count:
+            raise RuntimeError(
+                "Verification parameter capture does not cover the complete measured model"
+            )
+        return {
+            "predictions": predictions,
+            "loss": self.loss.detach().clone(),
+            **parameter_outputs,
+        }
     
     def teardown(self) -> None:
         self.model = None
@@ -106,6 +139,8 @@ class OptimizedTrainingSingleBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.targets = None
         self.optimizer = None
         self.criterion = None
+        self.output = None
+        self.loss = None
         if self._tf32_state is not None:
             matmul_tf32, cudnn_tf32 = self._tf32_state
             torch.backends.cuda.matmul.allow_tf32 = matmul_tf32
@@ -139,6 +174,10 @@ class OptimizedTrainingSingleBenchmark(VerificationPayloadMixin, BaseBenchmark):
     def validate_result(self) -> Optional[str]:
         if self.model is None:
             return "Model not initialized"
+        if self.output is None or self.loss is None:
+            return "Measured training output not initialized"
+        if not torch.isfinite(self.output).all() or not torch.isfinite(self.loss).all():
+            return "Measured training output contains non-finite values"
         return None
 
 def get_benchmark() -> BaseBenchmark:
