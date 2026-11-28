@@ -600,6 +600,29 @@ def has_verified_comparison_summary(record: Dict[str, Any]) -> bool:
     })
 
 
+def comparison_summaries_are_advisory(records: List[Dict[str, Any]]) -> bool:
+    """Recognize earlier comparison contracts without accepting malformed current evidence."""
+    has_earlier_contract = False
+    for record in records:
+        if has_verified_comparison_summary(record):
+            continue
+        origin = record.get("comparison_origin")
+        version = record.get("comparison_verification_version")
+        if "comparison_origin" in record and not (
+            isinstance(origin, dict)
+            and type(version) is int
+            and 0 < version < COMPARISON_VERIFICATION_VERSION
+            and record.get("comparison_verified") is True
+            and all(
+                isinstance(origin.get(key), dict) and origin[key].get("passed") is True
+                for key in ("input_verification", "verification")
+            )
+        ):
+            return False
+        has_earlier_contract = True
+    return has_earlier_contract
+
+
 def select_best_optimization(
     optimizations: Optional[List[Dict[str, Any]]],
     *,

@@ -8,6 +8,7 @@ import pytest
 
 from tests.comparison_fixtures import comparison_receipts, comparison_summary
 from core.analysis.regressions import compare_suite_summaries
+from core.benchmark.expectations import COMPARISON_VERIFICATION_VERSION
 from core.scripts.benchmarks.merge_tier1_history import merge_tier1_history_evidence
 from core.scripts.benchmarks.promote_tier1_history import promote_tier1_history_anchor
 
@@ -521,14 +522,18 @@ def test_promote_tier1_history_merges_live_evidence_and_publishes_atomically(
     assert _tree_bytes(live_root) == live_before
 
 
-def test_promote_tier1_history_bootstraps_after_an_advisory_anchor(tmp_path: Path) -> None:
+@pytest.mark.parametrize("version", [None, COMPARISON_VERIFICATION_VERSION - 1])
+def test_promote_tier1_history_bootstraps_after_an_advisory_anchor(tmp_path: Path, version) -> None:
     suite_config, evidence_root = _write_candidate(tmp_path)
     candidate_root = tmp_path / "history"
     live_root = tmp_path / "live"
     _write_live_anchor(live_root, candidate_root)
     prior_path = live_root / "tier1_v1_anchor" / "summary.json"
     prior = json.loads(prior_path.read_text(encoding="utf-8"))
-    del prior["targets"][0]["comparison_origin"]
+    if version is None:
+        del prior["targets"][0]["comparison_origin"]
+    else:
+        prior["targets"][0]["comparison_verification_version"] = version
     prior_path.write_text(json.dumps(prior), encoding="utf-8")
     output_root = tmp_path / "ratified"
 

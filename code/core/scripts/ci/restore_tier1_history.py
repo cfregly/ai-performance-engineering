@@ -21,6 +21,8 @@ from urllib.error import HTTPError
 from urllib.parse import quote, urlencode, urljoin
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
+from core.benchmark.expectations import comparison_summaries_are_advisory, has_verified_comparison_summary
+
 API_VERSION = "2026-03-10"
 HISTORY_ARTIFACT_PREFIX = "tier1-history-"
 MAX_ARCHIVE_BYTES = 128 * 1024 * 1024
@@ -69,7 +71,7 @@ class HistoryCompatibilityError(HistoryRestoreError):
 
 
 class BaselineEvidenceUnavailableError(HistoryRestoreError):
-    """Raised when a valid history package references evidence that no longer exists."""
+    """Raised when validated history has no current baseline evidence."""
 
 
 class _NoRedirectHandler(HTTPRedirectHandler):
@@ -809,6 +811,7 @@ def _validate_restored_index(history_root: Path) -> tuple[str, str, str | None]:
     latest_baseline_git_commit: str | None = None
     latest_baseline_evidence_digest: str | None = None
     initial_anchor_claimed = False
+    has_advisory_anchors = False
     for entry in payload["runs"]:
         if not isinstance(entry, dict):
             raise HistoryRestoreError("Restored Tier-1 index contains a non-object run entry")
@@ -1016,19 +1019,27 @@ def _validate_restored_index(history_root: Path) -> tuple[str, str, str | None]:
                 raise HistoryCompatibilityError(
                     f"Restored Tier-1 baseline {run_id} has invalid evidence identity"
                 )
-            latest_baseline_evidence_name = evidence_artifact_name
             if not _summary_has_accepted_provenance(summary):
                 raise HistoryCompatibilityError(
                     f"Restored Tier-1 baseline {run_id} has invalid source provenance"
                 )
+            if regression.get("baseline_run_id") is None:
+                initial_anchor_claimed = True
+            if comparison_summaries_are_advisory(summary["targets"]):
+                has_advisory_anchors = True
+                continue
+            if not all(has_verified_comparison_summary(target) for target in summary["targets"]):
+                raise HistoryCompatibilityError(
+                    f"Restored Tier-1 baseline {run_id} has invalid comparison evidence"
+                )
+            latest_baseline_evidence_name = evidence_artifact_name
             latest_baseline_git_commit = source_git_commit.lower()
             latest_baseline_evidence_digest = (
                 evidence_digest.lower() if evidence_digest is not None else None
             )
-            if regression.get("baseline_run_id") is None:
-                initial_anchor_claimed = True
-
     if latest_baseline_evidence_name is None or latest_baseline_git_commit is None:
+        if has_advisory_anchors:
+            raise BaselineEvidenceUnavailableError("Tier-1 history contains only advisory comparison evidence")
         raise HistoryCompatibilityError("Restored Tier-1 history contains no eligible baseline")
 
     if payload.get("history_root") != ".":
@@ -1215,14 +1226,14 @@ def main() -> int:
                 if not args.allow_bootstrap:
                     raise HistoryRestoreError(
                         f"Tier-1 history artifact {artifact.get('name') or '<unknown>'} "
-                        "references unavailable or expired baseline evidence. Run a protected "
+                        f"has no current baseline evidence ({exc}). Run a protected "
                         "manual dispatch with bootstrap_history enabled."
                     ) from exc
                 rejection_reasons.append(rejection)
                 if discovery_truncated:
                     raise HistoryRestoreError(
-                        "The latest validated Tier-1 history references unavailable baseline "
-                        "evidence, but discovery reached its bounded limit. Refusing to reset "
+                        "The latest validated Tier-1 history has no current baseline "
+                        "evidence and discovery reached its bounded limit. Refusing to reset "
                         "canonical history."
                     ) from exc
                 print(
@@ -1238,7 +1249,7 @@ def main() -> int:
             if conclusion not in NON_SUCCESS_CONCLUSIONS:
                 raise HistoryRestoreError(
                     f"Tier-1 history artifact {artifact.get('name') or '<unknown>'} from an "
-                    "unverified workflow run references unavailable baseline evidence"
+                    "unverified workflow run has no current baseline evidence"
                 ) from exc
             rejection_reasons.append(rejection)
         except HistoryCompatibilityError as exc:

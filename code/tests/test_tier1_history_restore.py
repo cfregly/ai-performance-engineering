@@ -13,7 +13,9 @@ from urllib.error import HTTPError
 
 import pytest
 
+from core.benchmark.expectations import COMPARISON_VERIFICATION_VERSION
 from core.scripts.ci import restore_tier1_history as restore
+from tests.comparison_fixtures import comparison_summary
 
 
 def _paired_artifacts(run_id: str, *, created_at: str) -> list[dict[str, object]]:
@@ -45,6 +47,7 @@ def _history_zip(
     omit_summary: bool = False,
     history_warnings: list[str] | None = None,
     baseline_evidence_digest: object | None = None,
+    comparison_version: int = COMPARISON_VERIFICATION_VERSION,
 ) -> None:
     prefix = "code/artifacts/history/tier1"
     run_prefix = f"{prefix}/{run_id}"
@@ -88,6 +91,8 @@ def _history_zip(
                 "baseline_time_ms": 1.0,
                 "best_speedup": 2.0,
                 "best_optimized_time_ms": 0.5,
+                **comparison_summary(2.0, 0.5),
+                "comparison_verification_version": comparison_version,
                 "baseline_file": "/retired/runner/repo/ch01/baseline_demo.py",
                 "artifacts": {
                     "nsys_rep": (f"/retired/runner/artifacts/runs/{run_id}/profiles/demo.nsys-rep")
@@ -463,6 +468,34 @@ def test_restore_history_archive_is_portable(tmp_path: Path) -> None:
     assert (destination / "tier1_run_a" / "summary.json").is_file()
 
 
+def test_restore_retains_advisory_rows_but_selects_only_a_current_anchor(tmp_path: Path) -> None:
+    current_path = tmp_path / "current.zip"
+    previous_path = tmp_path / "previous.zip"
+    combined_path = tmp_path / "combined.zip"
+    _history_zip(current_path, run_id="current")
+    _history_zip(previous_path, run_id="previous", comparison_version=COMPARISON_VERIFICATION_VERSION - 1)
+    key = "code/artifacts/history/tier1/index.json"
+    with (
+        zipfile.ZipFile(current_path) as current,
+        zipfile.ZipFile(previous_path) as previous,
+        zipfile.ZipFile(combined_path, "w") as combined,
+    ):
+        index = json.loads(current.read(key))
+        index["runs"].extend(json.loads(previous.read(key))["runs"])
+        for source in (current, previous):
+            for name in source.namelist():
+                if name != key:
+                    combined.writestr(name, source.read(name))
+        combined.writestr(key, json.dumps(index))
+
+    destination = tmp_path / "restored"
+    evidence_name, _, _ = restore.restore_history_archive(combined_path, destination)
+
+    assert evidence_name == "tier1-evidence-current"
+    retained = json.loads((destination / "previous" / "summary.json").read_text(encoding="utf-8"))
+    assert retained["targets"][0]["comparison_verification_version"] == COMPARISON_VERIFICATION_VERSION - 1
+
+
 def test_restore_history_archive_returns_persisted_evidence_digest(tmp_path: Path) -> None:
     archive_path = tmp_path / "history.zip"
     digest = f"sha256:{'b' * 64}"
@@ -691,13 +724,17 @@ def test_main_can_explicitly_bootstrap_after_incompatible_legacy_history(
     assert not (tmp_path / "restored").exists()
 
 
+@pytest.mark.parametrize("comparison_version", [
+    COMPARISON_VERIFICATION_VERSION, COMPARISON_VERIFICATION_VERSION - 1,
+])
 def test_main_can_explicitly_bootstrap_after_successful_history_loses_anchor_evidence(
     tmp_path: Path,
     monkeypatch,
     capsys,
+    comparison_version,
 ) -> None:
     archive_path = tmp_path / "history.zip"
-    _history_zip(archive_path, run_id="20")
+    _history_zip(archive_path, run_id="20", comparison_version=comparison_version)
     artifact = {
         **_paired_artifacts("20", created_at="2026-08-16T02:00:00Z")[0],
         "evidence_artifact_id": 202,
@@ -742,10 +779,13 @@ def test_main_can_explicitly_bootstrap_after_successful_history_loses_anchor_evi
     payload = json.loads(capsys.readouterr().out)
     assert payload["status"] == "bootstrap"
     assert payload["history_restored"] is False
-    assert payload["rejections"] == [
-        "tier1-history-20: Tier-1 baseline evidence artifact is unavailable or expired: "
-        "tier1-evidence-20"
-    ]
+    if comparison_version == COMPARISON_VERIFICATION_VERSION:
+        assert payload["rejections"] == [
+            "tier1-history-20: Tier-1 baseline evidence artifact is unavailable or expired: "
+            "tier1-evidence-20"
+        ]
+    else:
+        assert payload["rejections"] == ["tier1-history-20: Tier-1 history contains only advisory comparison evidence"]
     assert not destination.exists()
 
 

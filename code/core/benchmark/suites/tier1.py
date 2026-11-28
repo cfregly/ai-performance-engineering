@@ -15,6 +15,7 @@ import yaml
 
 from core.analysis.performance_analyzer import measured_optimizations, qualified_speedup
 from core.benchmark.expectations import (
+    comparison_summaries_are_advisory,
     comparison_summary_evidence,
     has_verified_comparison_summary,
     select_best_optimization,
@@ -318,10 +319,8 @@ def _summary_has_baseline_metrics(summary: Dict[str, Any]) -> bool:
 
 
 def _summary_is_advisory_history(summary: Dict[str, Any]) -> bool:
-    """Recognize historical summaries that predate verified comparison origins."""
-    return _summary_has_finite_metrics(summary) and all(
-        "comparison_origin" not in target for target in summary["targets"]
-    )
+    """Keep finite results from earlier comparison contracts as history."""
+    return _summary_has_finite_metrics(summary) and comparison_summaries_are_advisory(summary["targets"])
 
 
 def _tier1_run_accepted(
