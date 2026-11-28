@@ -1019,29 +1019,34 @@ def test_gated_entrypoint_runs_nine_fresh_paired_generations_without_overlap(
         master_port_base=master_port_base,
     )
     combined_stdout: list[str] = []
-    active_processes: list[subprocess.Popen[str]] = []
+    active_processes: list[subprocess.Popen[bytes]] = []
 
     try:
         for generation in range(EXPECTED_APPLICATION_PASSES):
             active_processes = []
+            logs: list[tuple[Path, Path]] = []
             for rank in (0, 1):
-                active_processes.append(
-                    subprocess.Popen(
-                        [
-                            sys.executable,
-                            "-m",
-                            "core.profiling.ncu_torchrun_single_rank",
-                            "--generation",
-                            str(config_path),
-                        ],
-                        cwd=CODE_ROOT,
-                        env=_rank_environment(rank),
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        text=True,
-                        start_new_session=True,
+                stdout_path = tmp_path / f"generation-{generation}-rank-{rank}.stdout"
+                stderr_path = tmp_path / f"generation-{generation}-rank-{rank}.stderr"
+                logs.append((stdout_path, stderr_path))
+                # Workers must be able to emit provenance while the test waits at the gate.
+                with stdout_path.open("xb") as stdout, stderr_path.open("xb") as stderr:
+                    active_processes.append(
+                        subprocess.Popen(
+                            [
+                                sys.executable,
+                                "-m",
+                                "core.profiling.ncu_torchrun_single_rank",
+                                "--generation",
+                                str(config_path),
+                            ],
+                            cwd=CODE_ROOT,
+                            env=_rank_environment(rank),
+                            stdout=stdout,
+                            stderr=stderr,
+                            start_new_session=True,
+                        )
                     )
-                )
             if generation == 0:
                 _wait_for_path(
                     output_dir / "application-generation-gate-0-rank-0.json",
@@ -1049,13 +1054,10 @@ def test_gated_entrypoint_runs_nine_fresh_paired_generations_without_overlap(
                 )
                 assert active_processes[0].poll() is None
                 release_path.write_text("release\n", encoding="ascii")
-            completed = [
-                process.communicate(timeout=fixture_timeout_seconds)
-                for process in active_processes
-            ]
-            for rank, (stdout, stderr) in enumerate(completed):
-                assert active_processes[rank].returncode == 0, stderr
-                combined_stdout.append(stdout)
+            for process, (stdout_path, stderr_path) in zip(active_processes, logs, strict=True):
+                returncode = process.wait(timeout=fixture_timeout_seconds)
+                assert returncode == 0, stderr_path.read_text(encoding="utf-8")
+                combined_stdout.append(stdout_path.read_text(encoding="utf-8"))
             active_processes = []
     finally:
         for process in active_processes:
@@ -1065,13 +1067,13 @@ def test_gated_entrypoint_runs_nine_fresh_paired_generations_without_overlap(
                 pass
         for process in active_processes:
             try:
-                process.communicate(timeout=5)
+                process.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 try:
                     os.killpg(process.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-                process.communicate(timeout=5)
+                process.wait(timeout=5)
 
     assert (output_dir / "rank-0-generation.counter").read_text(
         encoding="ascii"
