@@ -33,10 +33,7 @@ $(addsuffix $(SUFFIX), $(BASE_TARGETS)): %$(SUFFIX): %.cu $(CUDA_NVTX_DEPS)
 
 test: all
 	@echo "Testing all Chapter 6 examples..."
-	@for exe in $(TARGETS); do \
-		echo "Testing $$exe..."; \
-		timeout 10s ./$$exe >/dev/null 2>&1 && echo "✓ $$exe runs successfully" || echo "✗ $$exe failed to run"; \
-	done
+	@set -e; for exe in $(TARGETS); do echo "Testing $$exe"; ./$$exe; done
 
 compare: clean
 	@echo "========================================"

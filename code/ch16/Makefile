@@ -26,7 +26,7 @@ all: $(TARGETS)
 	$(NVCC) $(NVCC_FLAGS) -o $@ $< $(NVCC_LIBS) $(CUDA_NVTX_LDFLAGS)
 
 test: all
-	@for exe in $(TARGETS); do timeout 10s ./$$exe >/dev/null 2>&1 && echo "✓ $$exe" || echo "✗ $$exe"; done
+	@set -e; for exe in $(TARGETS); do echo "Testing $$exe"; ./$$exe; done
 
 compare: clean
 	@set -e; for arch in $(ARCH_LIST); do $(MAKE) ARCH=$${arch} all; done

@@ -33,7 +33,7 @@ $(addsuffix _verify$(SUFFIX),baseline_gemm optimized_gemm_batched optimized_gemm
 
 test: all
 	@echo "Testing GEMM optimizations..."
-	./baseline_gemm$(SUFFIX) || echo "Note: Run baseline_gemm manually"
+	./baseline_gemm$(SUFFIX)
 
 compare: clean
 	@set -e; for arch in $(ARCH_LIST); do \

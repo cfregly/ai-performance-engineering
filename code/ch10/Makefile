@@ -170,11 +170,11 @@ compare: clean
 
 test: all
 	@echo "=== Testing Memory Pipeline (CUDA) ==="
-	./baseline_double_buffered_pipeline$(SUFFIX) 128 128 128 || true
+	./baseline_double_buffered_pipeline$(SUFFIX) 128 128 128
 
 test-gds:
 	@echo "=== Testing GPUDirect Storage (Python) ==="
-	python3 cufile_gds_example.py || true
+	python3 cufile_gds_example.py
 
 profile-nsys: all
 	@for exe in $(TARGETS); do nsys profile --force-overwrite=true -t cuda,nvtx -o nsys_$$exe ./$$exe 2>/dev/null || true; done
