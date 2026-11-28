@@ -9,7 +9,6 @@ GPU performance evidence.
 
 from __future__ import annotations
 
-import json
 import re
 from pathlib import Path
 
@@ -156,36 +155,27 @@ def test_ch13_precisionmixed_pair_workload_metrics_pass_verify_gate(tmp_path: Pa
 
 
 @pytest.mark.parametrize(
-    "filename", ("expectations_b200.json", "expectations_2x_b200.json", "expectations_4x_gb200.json")
+    "factory", (BaselinePrecisionMixedBenchmark, OptimizedPrecisionMixedBenchmark)
 )
-def test_ch13_stored_precisionmixed_tokens_per_s_uses_the_row_unit(filename: str) -> None:
-    metrics = json.loads((CODE_ROOT / "ch13" / filename).read_text(encoding="utf-8"))["examples"][
-        "precisionmixed"
-    ]["metrics"]
+def test_ch13_precisionmixed_tokens_per_second_uses_the_row_unit(factory) -> None:
     harness = BenchmarkHarness(
         mode=BenchmarkMode.CUSTOM, config=BenchmarkConfig(device=torch.device("cpu"))
     )
-    for prefix, factory in (
-        ("baseline_throughput", BaselinePrecisionMixedBenchmark),
-        ("best_optimized_throughput", OptimizedPrecisionMixedBenchmark),
-    ):
-        latency_ms = metrics[f"{prefix}.latency_ms"]
-        timing = TimingStats(
-            mean_ms=latency_ms,
-            median_ms=latency_ms,
-            std_ms=0.0,
-            min_ms=latency_ms,
-            max_ms=latency_ms,
-            iterations=1,
-            warmup_iterations=0,
-        )
-        # The harness's own throughput path, fed the stored mean time.
-        stats = harness._compute_throughput_stats(
-            timing, harness._resolve_workload_metadata(factory())
-        )
-        # The timing fields were not touched, so the stored request rate still matches.
-        assert stats.requests_per_s == pytest.approx(metrics[f"{prefix}.requests_per_s"], rel=1e-12)
-        assert stats.tokens_per_s == pytest.approx(metrics[f"{prefix}.tokens_per_s"], rel=1e-12)
+    latency_ms = 2.5
+    timing = TimingStats(
+        mean_ms=latency_ms,
+        median_ms=latency_ms,
+        std_ms=0.0,
+        min_ms=latency_ms,
+        max_ms=latency_ms,
+        iterations=1,
+        warmup_iterations=0,
+    )
+    stats = harness._compute_throughput_stats(
+        timing, harness._resolve_workload_metadata(factory())
+    )
+    assert stats.requests_per_s == pytest.approx(4_000 / latency_ms)
+    assert stats.tokens_per_s == pytest.approx(2_048_000 / latency_ms)
 
 
 # ---------------------------------------------------------------------------

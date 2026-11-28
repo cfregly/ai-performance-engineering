@@ -399,10 +399,10 @@ int main(int argc, char** argv) {
     
     float ms_dsmem;
     CUDA_CHECK(cudaEventElapsedTime(&ms_dsmem, start, stop));
-    float avg_dsmem = ms_dsmem / iterations;
+    float avg_dsmem_ms = ms_dsmem / iterations;
 
-    printf("  Time: %.9f ms\n", avg_dsmem);
-    printf("AISP_DSMEM_OPTIMIZED_TIME_MS: %.9f\n", avg_dsmem);
+    printf("  Time: %.9f ms\n", avg_dsmem_ms);
+    printf("AISP_DSMEM_OPTIMIZED_TIME_MS: %.9f\n", avg_dsmem_ms);
     printf("AISP_TIMED_REPEATS: %d\n", iterations);
 
     // Verify
@@ -423,7 +423,7 @@ int main(int argc, char** argv) {
     //========================================================================
     if (!dsmem_only) {
         printf("\nSummary:\n");
-        float speedup = avg_standard / avg_dsmem;
+        float speedup = avg_standard / avg_dsmem_ms;
         if (speedup > 1.0f) {
             printf("  DSMEM is %.2fx FASTER\n", speedup);
         } else {

@@ -117,10 +117,12 @@ def main():
     
     total_errors = 0
     total_warnings = 0
-    failed_files = []
+    files_with_errors = 0
+    files_with_warnings = 0
+    files_with_findings = []
     
     for file_path in sorted(benchmark_files):
-        is_valid, errors, file_warnings = check_benchmark_file(
+        _, errors, file_warnings = check_benchmark_file(
             file_path,
             run_setup=args.run_setup,
         )
@@ -138,20 +140,22 @@ def main():
             ]
             errors = relevant_errors
             file_warnings = relevant_warnings
-            is_valid = len(errors) == 0
         
         if errors or file_warnings:
-            print(f"❌ {_display_path(file_path)}")
+            status = "❌" if errors else "⚠"
+            print(f"{status} {_display_path(file_path)}")
             if errors:
+                files_with_errors += 1
                 total_errors += len(errors)
                 for error in errors:
                     print(f"   ERROR: {error}")
             if file_warnings:
+                files_with_warnings += 1
                 total_warnings += len(file_warnings)
                 if args.verbose or args.sync_only:
                     for warning in file_warnings:
                         print(f"   WARNING: {warning}")
-            failed_files.append(file_path)
+            files_with_findings.append(file_path)
         else:
             if args.verbose:
                 print(f"✓ {_display_path(file_path)}")
@@ -161,14 +165,15 @@ def main():
     print("SUMMARY")
     print("=" * 80)
     print(f"Files checked: {len(benchmark_files)}")
-    print(f"Files with errors: {len(failed_files)}")
+    print(f"Files with errors: {files_with_errors}")
+    print(f"Files with warnings: {files_with_warnings}")
     print(f"Total errors: {total_errors}")
     print(f"Total warnings: {total_warnings}")
     
-    if failed_files:
+    if files_with_findings:
         print()
-        print("Failed files:")
-        for file_path in failed_files:
+        print("Files with findings:")
+        for file_path in files_with_findings:
             print(f"  - {_display_path(file_path)}")
     
     return 1 if total_errors > 0 or (args.fail_on_warnings and total_warnings > 0) else 0
