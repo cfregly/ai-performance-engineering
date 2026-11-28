@@ -46,7 +46,6 @@ class OptimizedMatmulTCGen05Benchmark(VerificationPayloadMixin, BaseBenchmark):
         self._B_t: Optional[torch.Tensor] = None
         self.output: Optional[torch.Tensor] = None
         self._output_buffer: Optional[torch.Tensor] = None
-        self._verify_output_buffer: Optional[torch.Tensor] = None
         self.register_workload_metadata(bytes_per_iteration=float(self.n * self.n * 2 * 3))
 
     def setup(self) -> None:
@@ -57,12 +56,6 @@ class OptimizedMatmulTCGen05Benchmark(VerificationPayloadMixin, BaseBenchmark):
         self._B_t = self.B.transpose(0, 1)
         self._output_buffer = torch.empty(
             self.size, self.size, device=self.device, dtype=self.dtype
-        )
-        self._verify_output_buffer = torch.empty(
-            min(128, self.size),
-            min(256, self.size),
-            device=self.device,
-            dtype=torch.float32,
         )
         self._synchronize()
 
@@ -79,16 +72,11 @@ class OptimizedMatmulTCGen05Benchmark(VerificationPayloadMixin, BaseBenchmark):
             raise RuntimeError("benchmark_fn() must produce output for verification")
 
     def capture_verification_payload(self) -> None:
-        if self.A is None or self.B is None or self.output is None or self._verify_output_buffer is None:
+        if self.A is None or self.B is None or self.output is None:
             raise RuntimeError("benchmark_fn() must run before capture_verification_payload()")
-        output_slice = self.output[
-            : self._verify_output_buffer.shape[0],
-            : self._verify_output_buffer.shape[1],
-        ]
-        self._verify_output_buffer.copy_(output_slice)
         self._set_verification_payload(
             inputs={"A": self.A, "B": self.B},
-            output=self._verify_output_buffer,
+            output=self.output,
             batch_size=self.size,
             precision_flags={
                 "fp16": True,
@@ -105,7 +93,6 @@ class OptimizedMatmulTCGen05Benchmark(VerificationPayloadMixin, BaseBenchmark):
         self._B_t = None
         self.output = None
         self._output_buffer = None
-        self._verify_output_buffer = None
         super().teardown()
 
     def get_config(self) -> BenchmarkConfig:
