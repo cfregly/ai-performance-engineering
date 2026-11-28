@@ -11,6 +11,7 @@ from ch14.baseline_graph_break_control_flow import BaselineGraphBreakControlFlow
 from ch14.baseline_regional_triton import BaselineRegionalTritonBenchmark
 from ch14.optimized_graph_break_control_flow import OptimizedGraphBreakControlFlowBenchmark
 from ch14.optimized_regional_triton import OptimizedRegionalTritonBenchmark
+from core.benchmark.verify_runner import VerifyRunner
 
 
 REGIONAL_BENCHMARK_TYPES = (
@@ -54,6 +55,37 @@ def test_graph_break_compile_disables_cudagraph_output_reuse(
     assert compile_calls[0]["mode"] == "max-autotune-no-cudagraphs"
 
 
+@pytest.mark.parametrize("benchmark_module,benchmark_type", GRAPH_BREAK_BENCHMARKS)
+def test_graph_break_tolerance_rejects_zero_and_wrong_branch(
+    monkeypatch: pytest.MonkeyPatch, benchmark_module, benchmark_type
+) -> None:
+    monkeypatch.setattr(benchmark_module, "compile_model", lambda model, **_kwargs: model)
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: True)
+    benchmark = benchmark_type()
+    benchmark.allow_cpu = True
+    benchmark.batch_size = 4
+    benchmark.hidden_size = 8
+    benchmark.depth = 1
+    monkeypatch.setattr(benchmark, "_synchronize", lambda: None)
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(42)
+        try:
+            benchmark.setup()
+            benchmark.benchmark_fn()
+            benchmark.capture_verification_payload()
+            reference = benchmark.get_verify_output()
+            tolerance = benchmark.get_output_tolerance()
+        finally:
+            benchmark.teardown()
+
+    wrong_branch = reference.clone()
+    wrong_branch[1].neg_()
+    verifier = VerifyRunner()
+    assert verifier.compare_perf_outputs(reference, reference.clone(), tolerance).passed
+    assert not verifier.compare_perf_outputs(reference, wrong_branch, tolerance).passed
+    assert not verifier.compare_perf_outputs(reference, torch.zeros_like(reference), tolerance).passed
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 @pytest.mark.parametrize(
     "benchmark_type",
@@ -84,9 +116,10 @@ def test_graph_break_default_compiled_path_preserves_both_branch_outputs(
         positive, negative = benchmark.output
         assert positive.untyped_storage().data_ptr() != negative.untyped_storage().data_ptr()
         assert not torch.equal(positive, negative)
-        torch.testing.assert_close(positive, eager_positive, rtol=0.5, atol=5.0)
-        torch.testing.assert_close(negative, eager_negative, rtol=0.5, atol=5.0)
         benchmark.capture_verification_payload()
+        rtol, atol = benchmark.get_output_tolerance()
+        torch.testing.assert_close(positive, eager_positive, rtol=rtol, atol=atol)
+        torch.testing.assert_close(negative, eager_negative, rtol=rtol, atol=atol)
 
         output = benchmark.get_verify_output()
         assert output.shape == (2, 1024, 2048)

@@ -43,9 +43,6 @@ class TensorizedControlFlowBlock(nn.Module):
 class OptimizedGraphBreakControlFlowBenchmark(VerificationPayloadMixin, BaseBenchmark):
     """Optimized: tensorized control flow with full-graph capture."""
 
-    signature_equivalence_group = "ch14_graph_break_control_flow"
-    signature_equivalence_ignore_fields = ("precision_flags",)
-
     def __init__(self):
         super().__init__()
         self.batch_size = 1024
@@ -136,7 +133,7 @@ class OptimizedGraphBreakControlFlowBenchmark(VerificationPayloadMixin, BaseBenc
                 "fp8": False,
                 "tf32": torch.backends.cuda.matmul.allow_tf32,
             },
-            output_tolerance=(0.5, 5.0),
+            output_tolerance=(0.02, 0.002),
         )
 
     def teardown(self) -> None:
