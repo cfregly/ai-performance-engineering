@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "../core/common/headers/arch_detection.cuh"
+#include "../core/common/headers/cuda_capture.cuh"
 #include "../core/common/headers/cuda_verify.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
@@ -136,6 +137,18 @@ void run_warp_specialized_baseline(int tiles,
   CUDA_CHECK(cudaEventDestroy(start));
   CUDA_CHECK(cudaEventDestroy(stop));
   CUDA_CHECK(cudaMemcpy(h_C.data(), d_C, bytes, cudaMemcpyDeviceToHost));
+
+  if (aisp_capture::enabled()) {
+    const std::string shape = std::to_string(tiles) + "," +
+                              std::to_string(TILE) + "," +
+                              std::to_string(TILE);
+    aisp_capture::write_host_tensor(
+        "input", "A", "float32", shape.c_str(), h_A.data(), bytes);
+    aisp_capture::write_host_tensor(
+        "input", "B", "float32", shape.c_str(), h_B.data(), bytes);
+    aisp_capture::write_host_tensor(
+        "output", "C", "float32", shape.c_str(), h_C.data(), bytes);
+  }
 
 #ifdef VERIFY
   double checksum = 0.0;

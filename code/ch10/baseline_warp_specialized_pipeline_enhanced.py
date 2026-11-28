@@ -6,7 +6,11 @@ from typing import Optional
 from pathlib import Path
 
 from core.harness.benchmark_harness import BaseBenchmark
-from core.benchmark.cuda_binary_benchmark import CudaBinaryBenchmark
+from core.benchmark.cuda_binary_benchmark import (
+    CudaBinaryBenchmark,
+    NativeCaptureSpec,
+    NativeTensorCaptureSpec,
+)
 
 
 class BaselineWarpSpecializedPipelineEnhancedBenchmark(CudaBinaryBenchmark):
@@ -14,6 +18,10 @@ class BaselineWarpSpecializedPipelineEnhancedBenchmark(CudaBinaryBenchmark):
 
     def __init__(self) -> None:
         chapter_dir = Path(__file__).parent
+        # All architectures accepted by CudaBinaryBenchmark select this lane.
+        tile_size = 32
+        tiles = 4096
+        elements = tiles * tile_size * tile_size
         super().__init__(
             chapter_dir=chapter_dir,
             binary_name="baseline_warp_specialized_pipeline_enhanced",
@@ -30,7 +38,31 @@ class BaselineWarpSpecializedPipelineEnhancedBenchmark(CudaBinaryBenchmark):
                 "shared_tiles": 3,
                 "iterations": 10,
                 "batch_size": 1,
+                "selected_tile_size": tile_size,
+                "tiles": tiles,
+                "elements": elements,
             },
+            capture_spec=NativeCaptureSpec(
+                inputs=(
+                    NativeTensorCaptureSpec(
+                        "A", "float32", (tiles, tile_size, tile_size)
+                    ),
+                    NativeTensorCaptureSpec(
+                        "B", "float32", (tiles, tile_size, tile_size)
+                    ),
+                ),
+                outputs=(
+                    NativeTensorCaptureSpec(
+                        "C", "float32", (tiles, tile_size, tile_size)
+                    ),
+                ),
+            ),
+        )
+        # Each reported iteration reads A/B and writes one norm output per element.
+        self.register_workload_metadata(
+            bytes_per_iteration=float(3 * elements * 4),
+            custom_units_per_iteration=float(elements),
+            custom_unit_name="output_elements",
         )
 
     def get_custom_metrics(self) -> Optional[dict]:

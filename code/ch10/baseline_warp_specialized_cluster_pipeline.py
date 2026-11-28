@@ -6,7 +6,11 @@ from typing import Optional
 from pathlib import Path
 
 from core.harness.benchmark_harness import BaseBenchmark
-from core.benchmark.cuda_binary_benchmark import CudaBinaryBenchmark
+from core.benchmark.cuda_binary_benchmark import (
+    CudaBinaryBenchmark,
+    NativeCaptureSpec,
+    NativeTensorCaptureSpec,
+)
 
 
 class BaselineWarpSpecializedClusterPipelineBenchmark(CudaBinaryBenchmark):
@@ -14,6 +18,11 @@ class BaselineWarpSpecializedClusterPipelineBenchmark(CudaBinaryBenchmark):
 
     def __init__(self) -> None:
         chapter_dir = Path(__file__).parent
+        tile_size = 96
+        tiles = 8
+        compute_repeats = 4
+        elements = tiles * tile_size * tile_size
+        operations = elements * (2 * tile_size * compute_repeats + compute_repeats + 1)
         super().__init__(
             chapter_dir=chapter_dir,
             binary_name="baseline_warp_specialized_cluster_pipeline",
@@ -22,12 +31,34 @@ class BaselineWarpSpecializedClusterPipelineBenchmark(CudaBinaryBenchmark):
             warmup=5,
             timeout_seconds=180,
             workload_params={
-                "tile_size": 96,
-                "tiles": 8,
+                "tile_size": tile_size,
+                "tiles": tiles,
                 "cluster_blocks": 4,
+                "compute_repeats": compute_repeats,
+                "timed_iterations": 20,
                 "batch_size": 1,
-                "elements": 8 * 96 * 96,
+                "elements": elements,
             },
+            capture_spec=NativeCaptureSpec(
+                inputs=(
+                    NativeTensorCaptureSpec(
+                        "A", "float32", (tiles, tile_size, tile_size)
+                    ),
+                    NativeTensorCaptureSpec(
+                        "B", "float32", (tiles, tile_size, tile_size)
+                    ),
+                ),
+                outputs=(
+                    NativeTensorCaptureSpec(
+                        "C", "float32", (tiles, tile_size, tile_size)
+                    ),
+                ),
+            ),
+        )
+        self.register_workload_metadata(
+            bytes_per_iteration=float(3 * elements * 4),
+            custom_units_per_iteration=float(operations),
+            custom_unit_name="FLOPs",
         )
 
     def get_custom_metrics(self) -> Optional[dict]:

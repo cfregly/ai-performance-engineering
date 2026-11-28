@@ -5,6 +5,11 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Optional
 
+from ch09.native_gemm_workload import (
+    leaderboard_shape_params,
+    packed_nvfp4_capture_spec,
+    register_reported_gemm_workload,
+)
 from core.benchmark.cuda_binary_benchmark import CudaBinaryBenchmark
 from core.benchmark.verification import simple_signature
 from core.harness.benchmark_harness import BaseBenchmark, ExecutionMode
@@ -15,6 +20,7 @@ class BaselineNvfp4GemmBenchmark(CudaBinaryBenchmark):
 
     def __init__(self) -> None:
         lab_dir = Path(__file__).parent
+        shapes = ((128, 7168, 16384), (128, 4096, 7168), (128, 7168, 2048))
         super().__init__(
             chapter_dir=lab_dir,
             binary_name="baseline_nvfp4_gemm",
@@ -26,8 +32,11 @@ class BaselineNvfp4GemmBenchmark(CudaBinaryBenchmark):
                 "dtype": "nvfp4",
                 "shapes": "(128,7168,16384),(128,4096,7168),(128,7168,2048)",
                 "kIterations": 50,
+                **leaderboard_shape_params(shapes),
             },
+            capture_spec=packed_nvfp4_capture_spec(shapes),
         )
+        register_reported_gemm_workload(self, shapes=shapes)
 
     def get_custom_metrics(self) -> Optional[dict]:
         return None
@@ -38,9 +47,15 @@ class BaselineNvfp4GemmBenchmark(CudaBinaryBenchmark):
         return simple_signature(
             batch_size=3,
             dtype="nvfp4",
-            m0=128, n0=7168, k0=16384,
-            m1=128, n1=4096, k1=7168,
-            m2=128, n2=7168, k2=2048,
+            m0=128,
+            n0=7168,
+            k0=16384,
+            m1=128,
+            n1=4096,
+            k1=7168,
+            m2=128,
+            n2=7168,
+            k2=2048,
             iterations=50,
         )
 

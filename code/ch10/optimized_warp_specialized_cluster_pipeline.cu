@@ -23,6 +23,7 @@
 
 #include <cooperative_groups.h>
 #include <cuda/pipeline>
+#include "../core/common/headers/cuda_capture.cuh"
 #include "../core/common/headers/cuda_verify.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
@@ -409,6 +410,19 @@ int run_optimized(int num_tiles) {
     const float avg_ms = ms / BENCH_ITERS;
 
     CUDA_CHECK(cudaMemcpy(h_C.data(), d_C, bytes, cudaMemcpyDeviceToHost));
+
+    if (aisp_capture::enabled()) {
+        const std::string shape = std::to_string(num_tiles) + "," +
+                                  std::to_string(TILE_SIZE) + "," +
+                                  std::to_string(TILE_SIZE);
+        aisp_capture::write_host_tensor(
+            "input", "A", "float32", shape.c_str(), h_A.data(), bytes);
+        aisp_capture::write_host_tensor(
+            "input", "B", "float32", shape.c_str(), h_B.data(), bytes);
+        aisp_capture::write_host_tensor(
+            "output", "C", "float32", shape.c_str(), h_C.data(), bytes);
+    }
+
     const double max_err = verify_output(h_A, h_B, h_C, num_tiles);
 
     double checksum = 0.0;
