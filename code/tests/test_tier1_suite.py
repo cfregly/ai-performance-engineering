@@ -22,6 +22,9 @@ from core.benchmark.suites.tier1 import (
 from typer.testing import CliRunner
 
 
+VERIFIED = {"comparison_verified": True, "comparison_verification_version": 1}
+
+
 def _write_result_payload(
     path: Path,
     *,
@@ -134,6 +137,18 @@ def _write_result_payload(
             },
         ],
     }
+    for chapter in payload["results"]:
+        for bench in chapter["benchmarks"]:
+            if bench["best_speedup"] <= 0:
+                continue
+            bench["optimizations"] = [{
+                **VERIFIED,
+                "status": "succeeded",
+                "time_ms": bench["baseline_time_ms"] / bench["best_speedup"],
+                "speedup": bench["best_speedup"],
+                "technique": bench["best_optimization"],
+                "memory_mb": bench["baseline_memory_mb"] * (1 - bench["best_memory_savings_pct"] / 100),
+            }]
     path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
 
@@ -457,6 +472,7 @@ def test_compare_suite_summaries_detects_common_mode_optimized_latency_regressio
         "run_id": "tier1_anchor",
         "targets": [
             {
+                **VERIFIED,
                 "target": "ch01:demo",
                 "status": "succeeded",
                 "optimization_goal": "performance",
@@ -469,6 +485,7 @@ def test_compare_suite_summaries_detects_common_mode_optimized_latency_regressio
         "run_id": "tier1_slower",
         "targets": [
             {
+                **VERIFIED,
                 "target": "ch01:demo",
                 "status": "succeeded",
                 "optimization_goal": "performance",
@@ -486,12 +503,25 @@ def test_compare_suite_summaries_detects_common_mode_optimized_latency_regressio
     )
 
 
+def test_compare_suite_summaries_does_not_reuse_unversioned_timing() -> None:
+    old = {"target": "ch01:demo", "status": "succeeded", "best_speedup": 2.0, "best_optimized_time_ms": 1.0}
+    measured = {**old, **VERIFIED, "best_speedup": 1.0, "best_optimized_time_ms": 2.0}
+
+    comparison = compare_suite_summaries(
+        {"run_id": "measured", "targets": [measured]}, {"run_id": "old", "targets": [old]}
+    )
+
+    assert not comparison["regressions"]
+    assert not comparison["anchor_declines"]
+
+
 def test_subthreshold_decline_does_not_move_anchor_before_cumulative_regression() -> None:
     def _summary(run_id: str, speedup: float, optimized_ms: float) -> dict:
         return {
             "run_id": run_id,
             "targets": [
                 {
+                    **VERIFIED,
                     "target": "ch01:demo",
                     "status": "succeeded",
                     "optimization_goal": "performance",
@@ -524,6 +554,7 @@ def test_unratified_improvement_outlier_does_not_replace_anchor() -> None:
             "run_id": run_id,
             "targets": [
                 {
+                    **VERIFIED,
                     "target": "ch01:demo",
                     "status": "succeeded",
                     "optimization_goal": "performance",
@@ -654,6 +685,7 @@ def test_compare_suite_summaries_detects_common_mode_optimized_memory_regression
         "run_id": "tier1_memory_anchor",
         "targets": [
             {
+                **VERIFIED,
                 "target": "labs/kv_optimization:kv_standard",
                 "status": "succeeded",
                 "optimization_goal": "memory",
@@ -667,6 +699,7 @@ def test_compare_suite_summaries_detects_common_mode_optimized_memory_regression
         "run_id": "tier1_memory_slower",
         "targets": [
             {
+                **VERIFIED,
                 "target": "labs/kv_optimization:kv_standard",
                 "status": "succeeded",
                 "optimization_goal": "memory",

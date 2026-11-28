@@ -62,6 +62,8 @@ def _write_candidate(
                 "key": "demo",
                 "target": "ch01:demo",
                 "status": "succeeded",
+                "comparison_verified": True,
+                "comparison_verification_version": 1,
                 "optimization_goal": "performance",
                 "baseline_time_ms": 2.0,
                 "best_speedup": 2.0,
@@ -175,6 +177,13 @@ def _write_candidate(
                                 "optimization_goal": "performance",
                                 "baseline_time_ms": 2.0,
                                 "best_speedup": 2.0,
+                                "optimizations": [{
+                                    "status": "succeeded",
+                                    "time_ms": 1.0,
+                                    "speedup": 2.0,
+                                    "comparison_verified": True,
+                                    "comparison_verification_version": 1,
+                                }],
                             }
                         ],
                     }

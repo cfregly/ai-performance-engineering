@@ -24,6 +24,8 @@ from core.analysis.history_index import (
 )
 from core.analysis.regressions import compare_suite_summaries
 from core.analysis.trends import build_trend_snapshot
+from core.benchmark.expectations import COMPARISON_VERIFICATION_VERSION
+from core.benchmark.suites.tier1 import verified_tier1_comparison
 from core.scripts.ci.restore_tier1_history import (
     _comparison_has_valid_shape,
     _summary_has_accepted_provenance,
@@ -157,32 +159,6 @@ def _validated_workflow_run_url(value: str) -> str:
     return workflow_run
 
 
-def _best_optimization_name(benchmark: dict[str, Any]) -> str | None:
-    direct = benchmark.get("best_optimization")
-    if direct is not None and not isinstance(direct, str):
-        raise ValueError("Tier-1 immutable result has invalid best optimization")
-    if direct:
-        return direct
-    optimizations = benchmark.get("optimizations", [])
-    if not isinstance(optimizations, list) or any(
-        not isinstance(item, dict) for item in optimizations
-    ):
-        raise ValueError("Tier-1 immutable result has malformed optimizations")
-    if not optimizations:
-        return None
-    best_entry = max(
-        optimizations,
-        key=lambda item: _require_finite_number(
-            item.get("speedup"),
-            label="optimization speedup",
-        ),
-    )
-    name = best_entry.get("technique") or best_entry.get("file") or ""
-    if not isinstance(name, str):
-        raise ValueError("Tier-1 immutable result has invalid optimization name")
-    return name
-
-
 def _expected_target_from_result(
     benchmark: dict[str, Any],
     *,
@@ -198,7 +174,8 @@ def _expected_target_from_result(
     baseline_time = _optional_finite_number(
         benchmark.get("baseline_time_ms"), label="baseline_time_ms"
     )
-    best_speedup = _optional_finite_number(benchmark.get("best_speedup"), label="best_speedup")
+    _optional_finite_number(benchmark.get("best_speedup"), label="best_speedup")
+    best_speedup, best_optimization = verified_tier1_comparison(benchmark)
     baseline_memory = _optional_finite_number(
         benchmark.get("baseline_memory_mb"), label="baseline_memory_mb"
     )
@@ -213,6 +190,10 @@ def _expected_target_from_result(
         "key": key,
         "target": target_name,
         "status": status,
+        "comparison_verified": best_speedup is not None,
+        "comparison_verification_version": (
+            COMPARISON_VERIFICATION_VERSION if best_speedup is not None else None
+        ),
         "optimization_goal": optimization_goal,
         "baseline_time_ms": baseline_time,
         "best_speedup": best_speedup,
@@ -224,12 +205,15 @@ def _expected_target_from_result(
             and best_speedup > 0.0
             else None
         ),
-        "best_optimization": _best_optimization_name(benchmark),
+        "best_optimization": best_optimization,
         "baseline_memory_mb": baseline_memory,
-        "best_memory_savings_pct": memory_savings,
+        "best_memory_savings_pct": memory_savings if best_speedup is not None else None,
         "best_optimized_memory_mb": (
             baseline_memory * (1.0 - memory_savings / 100.0)
-            if baseline_memory is not None and memory_savings is not None and baseline_memory > 0.0
+            if best_speedup is not None
+            and baseline_memory is not None
+            and memory_savings is not None
+            and baseline_memory > 0.0
             else None
         ),
         "baseline_p75_ms": baseline_p75,
@@ -289,6 +273,8 @@ def _validate_summary_against_result(
         raise ValueError("Tier-1 candidate summary does not match the immutable result")
     metric_fields = (
         "status",
+        "comparison_verified",
+        "comparison_verification_version",
         "optimization_goal",
         "baseline_time_ms",
         "best_speedup",

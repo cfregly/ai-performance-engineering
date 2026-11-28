@@ -13,6 +13,13 @@ from typing import Any, Dict, Iterable, List, Optional
 
 import yaml
 
+from core.analysis.performance_analyzer import measured_optimizations, qualified_speedup
+from core.benchmark.expectations import (
+    COMPARISON_VERIFICATION_VERSION,
+    has_verified_comparison,
+    select_best_optimization,
+)
+
 
 def _repo_root() -> Path:
     return Path(__file__).resolve().parents[3]
@@ -145,23 +152,19 @@ def _example_from_target(target: str) -> Optional[str]:
     return target.split(":", 1)[1].strip() or None
 
 
-def _find_best_optimization_name(benchmark: Dict[str, Any]) -> Optional[str]:
-    best_speedup = float(benchmark.get("best_speedup", 0.0) or 0.0)
-    best_name = benchmark.get("best_optimization")
-    if best_name:
-        return str(best_name)
-    optimizations = benchmark.get("optimizations", []) or []
-    if not optimizations:
-        return None
-    best_entry = max(
-        optimizations,
-        key=lambda entry: float(entry.get("speedup", 0.0) or 0.0),
+def verified_tier1_comparison(benchmark: Dict[str, Any]) -> tuple[Optional[float], Optional[str]]:
+    """Return the qualified ratio and winning variant from the same source record."""
+    speedup = qualified_speedup(benchmark)
+    if speedup is None:
+        return None, None
+    best = select_best_optimization(
+        measured_optimizations(benchmark),
+        goal=benchmark.get("optimization_goal") or "speed",
     )
-    if math.isclose(
-        float(best_entry.get("speedup", 0.0) or 0.0), best_speedup, rel_tol=1e-6, abs_tol=1e-6
-    ):
-        return str(best_entry.get("technique") or best_entry.get("file") or "")
-    return str(best_entry.get("technique") or best_entry.get("file") or "")
+    name = (best.get("technique") or best.get("file")) if best is not None else None
+    if name is not None and not isinstance(name, str):
+        raise ValueError("Tier-1 result has invalid optimization name")
+    return speedup, name
 
 
 def _portable_relative_path(path: Path) -> Optional[str]:
@@ -268,7 +271,11 @@ def _summary_has_baseline_metrics(summary: Dict[str, Any]) -> bool:
     if not isinstance(targets, list) or not targets:
         return False
     for target in targets:
-        if not isinstance(target, dict) or target.get("status") != "succeeded":
+        if (
+            not isinstance(target, dict)
+            or target.get("status") != "succeeded"
+            or not has_verified_comparison(target)
+        ):
             return False
         try:
             baseline_time = float(target.get("baseline_time_ms", 0.0) or 0.0)
@@ -620,10 +627,11 @@ def build_tier1_suite_summary(
             bench.get("baseline_time_ms"),
             label=f"baseline_time_ms for {target.target}",
         )
-        best_speedup = _optional_finite_metric(
+        _optional_finite_metric(
             bench.get("best_speedup"),
             label=f"best_speedup for {target.target}",
         )
+        best_speedup, best_optimization = verified_tier1_comparison(bench)
         baseline_memory_mb = _optional_finite_metric(
             bench.get("baseline_memory_mb"),
             label=f"baseline_memory_mb for {target.target}",
@@ -644,6 +652,10 @@ def build_tier1_suite_summary(
                 "category": target.category,
                 "rationale": target.rationale,
                 "status": bench.get("status", "unknown"),
+                "comparison_verified": best_speedup is not None,
+                "comparison_verification_version": (
+                    COMPARISON_VERIFICATION_VERSION if best_speedup is not None else None
+                ),
                 "baseline_time_ms": baseline_time_ms,
                 "best_speedup": best_speedup,
                 "best_optimized_time_ms": (
@@ -654,13 +666,14 @@ def build_tier1_suite_summary(
                     and best_speedup > 0.0
                     else None
                 ),
-                "best_optimization": _find_best_optimization_name(bench),
+                "best_optimization": best_optimization,
                 "optimization_goal": bench.get("optimization_goal"),
                 "baseline_memory_mb": baseline_memory_mb,
-                "best_memory_savings_pct": best_memory_savings_pct,
+                "best_memory_savings_pct": best_memory_savings_pct if best_speedup is not None else None,
                 "best_optimized_memory_mb": (
                     baseline_memory_mb * (1.0 - best_memory_savings_pct / 100.0)
-                    if baseline_memory_mb is not None
+                    if best_speedup is not None
+                    and baseline_memory_mb is not None
                     and best_memory_savings_pct is not None
                     and baseline_memory_mb > 0.0
                     else None
