@@ -75,7 +75,6 @@ class DensePagedAttnBase(VerificationPayloadMixin, BaseBenchmark):
             tokens_per_iteration=float(self.batch_size * self.seq_len),
         )
         self._enable_nvtx = False
-        self._verify_input_buffers: dict[str, torch.Tensor] = {}
         self._verify_output_buffer: Optional[torch.Tensor] = None
 
     def _configure_backend(self) -> None:
@@ -98,9 +97,6 @@ class DensePagedAttnBase(VerificationPayloadMixin, BaseBenchmark):
         self._q_view = self.qkv[:, :, :, 0]
         self._k_view = self.qkv[:, :, :, 1]
         self._v_view = self.qkv[:, :, :, 2]
-        self._verify_input_buffers = {
-            "qkv": _empty_cpu_staging(self.qkv.shape, self.qkv.dtype),
-        }
         self._verify_output_buffer = _empty_cpu_staging(self._q_view.shape, self.qkv.dtype)
         for _ in range(8):
             _ = F.scaled_dot_product_attention(self._q_view, self._k_view, self._v_view)
@@ -119,14 +115,11 @@ class DensePagedAttnBase(VerificationPayloadMixin, BaseBenchmark):
     def capture_verification_payload(self) -> None:
         if self.qkv is None or self.output is None:
             raise RuntimeError("FAIL FAST: paged_attn verification requires setup() and benchmark_fn()")
-        if self._verify_output_buffer is None or "qkv" not in self._verify_input_buffers:
+        if self._verify_output_buffer is None:
             raise RuntimeError("FAIL FAST: paged_attn verification buffers are not initialized")
-        self._verify_input_buffers["qkv"].copy_(self.qkv, non_blocking=False)
         self._verify_output_buffer.copy_(self.output, non_blocking=False)
         self._set_verification_payload(
-            # Move verification tensors off GPU so the worker can release device
-            # memory before the next phase starts.
-            inputs=self._verify_input_buffers,
+            inputs={"qkv": self.qkv},
             output=self._verify_output_buffer,
             batch_size=self.qkv.shape[0],
             parameter_count=0,
@@ -151,7 +144,6 @@ class DensePagedAttnBase(VerificationPayloadMixin, BaseBenchmark):
         self._k_view = None
         self._v_view = None
         self.output = None
-        self._verify_input_buffers = {}
         self._verify_output_buffer = None
         torch.cuda.empty_cache()
 
@@ -204,7 +196,6 @@ class LayoutPagedAttnBase(VerificationPayloadMixin, BaseBenchmark):
             tokens_per_iteration=float(self.batch_size * self.decode_tokens),
         )
         self._enable_nvtx = False
-        self._verify_input_buffers: dict[str, torch.Tensor] = {}
         self._verify_output_buffer: Optional[torch.Tensor] = None
 
     def setup(self) -> None:
@@ -224,12 +215,6 @@ class LayoutPagedAttnBase(VerificationPayloadMixin, BaseBenchmark):
         self.v_dense = torch.randn(b, h, s, d, device=self.device, dtype=torch.bfloat16).contiguous()
         self.block_table = self._build_block_table()
         self.dense_mask = self._build_dense_mask_from_block_table()
-        self._verify_input_buffers = {
-            "q": _empty_cpu_staging(self.q.shape, self.q.dtype),
-            "k_dense": _empty_cpu_staging(self.k_dense.shape, self.k_dense.dtype),
-            "v_dense": _empty_cpu_staging(self.v_dense.shape, self.v_dense.dtype),
-            "block_table": _empty_cpu_staging(self.block_table.shape, self.block_table.dtype),
-        }
         self._verify_output_buffer = _empty_cpu_staging(self.q.shape, self.q.dtype)
         _set_math_backend()
         if self.uses_paged_kv:
@@ -333,18 +318,14 @@ class LayoutPagedAttnBase(VerificationPayloadMixin, BaseBenchmark):
             raise RuntimeError("FAIL FAST: paged_attn_layout verification requires setup() and benchmark_fn()")
         if self._verify_output_buffer is None:
             raise RuntimeError("FAIL FAST: paged_attn_layout verification output buffer is not initialized")
-        for name, tensor in (
-            ("q", self.q),
-            ("k_dense", self.k_dense),
-            ("v_dense", self.v_dense),
-            ("block_table", self.block_table),
-        ):
-            self._verify_input_buffers[name].copy_(tensor, non_blocking=False)
         self._verify_output_buffer.copy_(self.output, non_blocking=False)
         self._set_verification_payload(
-            # Move verification tensors off GPU so the worker can release device
-            # memory before the next phase starts.
-            inputs=self._verify_input_buffers,
+            inputs={
+                "q": self.q,
+                "k_dense": self.k_dense,
+                "v_dense": self.v_dense,
+                "block_table": self.block_table,
+            },
             output=self._verify_output_buffer,
             batch_size=self.q.shape[0],
             parameter_count=0,
@@ -372,7 +353,6 @@ class LayoutPagedAttnBase(VerificationPayloadMixin, BaseBenchmark):
         self.block_mask = None
         self._flex_attention_fn = None
         self.output = None
-        self._verify_input_buffers = {}
         self._verify_output_buffer = None
         torch.cuda.empty_cache()
 

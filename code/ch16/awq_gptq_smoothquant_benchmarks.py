@@ -248,7 +248,6 @@ class PTQQuantizationBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.optimized_model: Optional[nn.Module] = None
         self.inputs: Optional[torch.Tensor] = None
         self.output: Optional[torch.Tensor] = None
-        self._verify_input_buffer: Optional[torch.Tensor] = None
         self._verify_output_buffer: Optional[torch.Tensor] = None
         self._payload_parameter_count = 0
 
@@ -264,7 +263,6 @@ class PTQQuantizationBenchmark(VerificationPayloadMixin, BaseBenchmark):
             device=self.device,
             dtype=self.workload.dtype,
         )
-        self._verify_input_buffer = torch.empty_like(self.inputs, dtype=torch.float32)
         self._verify_output_buffer = torch.empty(
             (self.workload.batch_size, self.workload.out_features),
             device=self.device,
@@ -306,16 +304,14 @@ class PTQQuantizationBenchmark(VerificationPayloadMixin, BaseBenchmark):
         if (
             self.inputs is None
             or self.output is None
-            or self._verify_input_buffer is None
             or self._verify_output_buffer is None
         ):
             raise RuntimeError("benchmark_fn() must run before capture_verification_payload()")
         # Verification is baseline-bound in the harness, so the dense reference must
         # advertise the same bounded PTQ family tolerance as the optimized variants.
-        self._verify_input_buffer.copy_(self.inputs)
         self._verify_output_buffer.copy_(self.output)
         self._set_verification_payload(
-            inputs={"input": self._verify_input_buffer},
+            inputs={"input": self.inputs},
             output=self._verify_output_buffer,
             batch_size=self.inputs.shape[0],
             parameter_count=self._payload_parameter_count,
@@ -333,7 +329,6 @@ class PTQQuantizationBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.optimized_model = None
         self.inputs = None
         self.output = None
-        self._verify_input_buffer = None
         self._verify_output_buffer = None
         super().teardown()
 

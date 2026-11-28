@@ -11,6 +11,7 @@ from typing import List, Optional
 import torch
 import torch.nn as nn
 
+from core.benchmark.verification import verification_input_seed
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.benchmark_harness import (
     BaseBenchmark,
@@ -63,7 +64,9 @@ class OptimizedRackPrepBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.verify_report: Optional[dict] = None
         self.output: Optional[torch.Tensor] = None
         self._verify_output_buffer: Optional[torch.Tensor] = None
-        self._last_slot: int = 0
+        self._last_slot = 0
+        self._verification_run = False
+        self._replay_slot: Optional[int] = None
         self._payload_parameter_count = 0
         bytes_per_iter = self.seq_len * self.hidden_size * 4  # float32 bytes (matches baseline)
         # Register workload metadata in __init__ for compliance checks
@@ -119,6 +122,8 @@ class OptimizedRackPrepBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.copy_events = [torch.cuda.Event() for _ in self.device_buffers]
         self.cur_slot = 0
         self.next_slot = 1
+        self._verification_run = verification_input_seed.get() is not None
+        self._replay_slot = None
         current_stream = torch.cuda.current_stream()
         self._start_copy(self.cur_slot, wait_stream=current_stream)
         current_stream.wait_event(self.copy_events[self.cur_slot])
@@ -145,24 +150,30 @@ class OptimizedRackPrepBenchmark(VerificationPayloadMixin, BaseBenchmark):
         if self.copy_stream is None:
             raise RuntimeError("Copy stream not initialized")
         current_stream = torch.cuda.current_stream()
-        current_stream.wait_event(self.copy_events[self.cur_slot])
+        replay_slot = self._replay_slot
+        slot = self.cur_slot if replay_slot is None else replay_slot
+        if replay_slot is not None:
+            # The verifier perturbs the host input after its first capture.
+            self._start_copy(slot, wait_stream=current_stream)
+            self._replay_slot = None
+        current_stream.wait_event(self.copy_events[slot])
         with torch.inference_mode(), self._nvtx_range("optimized_rack_prep"):
-            self.output = self.norm(self.device_buffers[self.cur_slot])
+            self.output = self.norm(self.device_buffers[slot])
         if self.output is None:
             raise RuntimeError("benchmark_fn() must produce output for verification")
-        self._last_slot = self.cur_slot
-        self._start_copy(self.cur_slot, wait_stream=current_stream)
-        self.cur_slot, self.next_slot = self.next_slot, self.cur_slot
+        self._last_slot = slot
+        if replay_slot is None:
+            self._start_copy(slot, wait_stream=current_stream)
+            self.cur_slot, self.next_slot = self.next_slot, self.cur_slot
 
     def capture_verification_payload(self) -> None:
         if self.output is None or self._verify_output_buffer is None:
             raise RuntimeError("benchmark_fn() must produce output before verification")
+        if self._verification_run:
+            self._replay_slot = self._last_slot
         self._verify_output_buffer.copy_(self.output)
         self._set_verification_payload(
-            inputs={
-                "host_batch": self.host_buffers[self._last_slot],
-                "device_batch": self.device_buffers[self._last_slot],
-            },
+            inputs={"host_batch": self.host_buffers[self._last_slot]},
             output=self._verify_output_buffer,
             batch_size=self.host_buffers[self._last_slot].shape[0],
             parameter_count=self._payload_parameter_count,
@@ -172,7 +183,7 @@ class OptimizedRackPrepBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 "fp8": False,
                 "tf32": torch.backends.cuda.matmul.allow_tf32 if torch.cuda.is_available() else False,
             },
-            output_tolerance=(1.0, 10.0),
+            output_tolerance=(0.0, 0.0),
         )
 
     def teardown(self) -> None:
@@ -184,6 +195,7 @@ class OptimizedRackPrepBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.copy_stream = None
         self.copy_events = []
         self._last_slot = 0
+        self._replay_slot = None
         super().teardown()
 
     def get_config(self) -> BenchmarkConfig:

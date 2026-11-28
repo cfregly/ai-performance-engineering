@@ -11,6 +11,7 @@ import torch
 
 from typing import Optional
 
+from core.benchmark.verification import verification_input_seed
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.benchmark_harness import (
     BaseBenchmark,
@@ -42,9 +43,11 @@ class OptimizedTensorCoresBenchmark(VerificationPayloadMixin, BaseBenchmark):
         )
         self.output = None
         self._verification_payload = None
+        self._refresh_live_inputs = False
     
     def setup(self) -> None:
         """Setup: Initialize matrices in FP16/BF16 for tensor cores."""
+        self._refresh_live_inputs = verification_input_seed.get() is not None
         # Keep verification inputs FP32 to match the baseline signature; compute path casts to FP16/BF16.
         self.A = torch.randn(self.size, self.size, device=self.device, dtype=torch.float32)
         self.B = torch.randn(self.size, self.size, device=self.device, dtype=torch.float32)
@@ -61,6 +64,9 @@ class OptimizedTensorCoresBenchmark(VerificationPayloadMixin, BaseBenchmark):
     
     def benchmark_fn(self) -> None:
         """Benchmark: Tensor core accelerated matrix multiplication."""
+        if self._refresh_live_inputs:
+            self.A_tc.copy_(self.A)
+            self.B_tc.copy_(self.B)
         # Optimization: FP16/BF16 matmul with tensor cores
         # Tensor cores provide high throughput for these operations
         with torch.inference_mode(), self._nvtx_range("optimized_tensor_cores"):

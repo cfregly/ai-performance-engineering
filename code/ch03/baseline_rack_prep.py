@@ -119,7 +119,7 @@ class BaselineRackPrepBenchmark(VerificationPayloadMixin, BaseBenchmark):
             raise RuntimeError("benchmark_fn() must produce output before verification")
         self._verify_output_buffer.copy_(self.output)
         self._set_verification_payload(
-            inputs={"host_batch": self.host_batch, "device_batch": self.device_batch},
+            inputs={"host_batch": self.host_batch},
             output=self._verify_output_buffer,
             batch_size=self.host_batch.shape[0],
             parameter_count=self._payload_parameter_count,
@@ -129,7 +129,7 @@ class BaselineRackPrepBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 "fp8": False,
                 "tf32": torch.backends.cuda.matmul.allow_tf32 if torch.cuda.is_available() else False,
             },
-            output_tolerance=(1.0, 10.0),
+            output_tolerance=(0.0, 0.0),
         )
 
     def teardown(self) -> None:
@@ -141,7 +141,9 @@ class BaselineRackPrepBenchmark(VerificationPayloadMixin, BaseBenchmark):
         super().teardown()
 
     def get_config(self) -> BenchmarkConfig:
-        return BenchmarkConfig(iterations=12, warmup=10)
+        return BenchmarkConfig(
+            iterations=12, warmup=10, timing_method="wall_clock", full_device_sync=True,
+        )
 
     def validate_result(self) -> Optional[str]:
         if self.host_batch is None or self.norm is None:

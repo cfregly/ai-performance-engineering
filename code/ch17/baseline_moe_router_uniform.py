@@ -69,7 +69,7 @@ class BaselineMoERouterUniformBenchmark(VerificationPayloadMixin, BaseBenchmark)
         self._remote_buf_a: Optional[torch.Tensor] = None
         self._remote_buf_b: Optional[torch.Tensor] = None
         self.output: Optional[torch.Tensor] = None
-        self._verify_probe: Optional[torch.Tensor] = None
+        self._remote_payload_indices: Optional[torch.Tensor] = None
         self._verify_meta: Optional[torch.Tensor] = None
         self._verify_output_buffer: Optional[torch.Tensor] = None
         self._payload_parameter_count = 0
@@ -100,24 +100,19 @@ class BaselineMoERouterUniformBenchmark(VerificationPayloadMixin, BaseBenchmark)
         dest_island = torch.div(expert_ids_flat, self.experts_per_island, rounding_mode="floor")
         remote_mask = dest_island != local_island_flat
         self._remote_idx = remote_mask.nonzero(as_tuple=False).squeeze(-1)
-        if self._remote_idx.numel() > 0:
-            remote_tokens = int(self._remote_idx.numel())
-            payload_dim = int(self.hidden_size) * int(self.remote_round_trips)
-            self._remote_buf_a = torch.empty((remote_tokens, payload_dim), device=self.device, dtype=self.dtype)
-            self._remote_buf_b = torch.empty((remote_tokens, payload_dim), device=self.device, dtype=self.dtype)
+        self._remote_payload_indices = self._remote_idx.repeat_interleave(self.remote_round_trips)
+        if self._remote_payload_indices.numel() > 0:
+            self._remote_buf_a = torch.empty(
+                (self._remote_payload_indices.numel(), self.hidden_size), device=self.device, dtype=self.dtype,
+            )
+            self._remote_buf_b = torch.empty_like(self._remote_buf_a)
 
-        probe_cols = min(256, self.hidden_size)
-        self._verify_probe = torch.empty((1, 1, probe_cols), dtype=self.inputs.dtype, pin_memory=True)
-        self._verify_probe.copy_(
-            self.inputs[:1, :1, :probe_cols],
-            non_blocking=False,
-        )
         self._verify_meta = torch.tensor(
             [int(self.num_islands), int(self.experts_per_island), int(self.num_experts)],
             dtype=torch.int64,
         )
         self._verify_output_buffer = torch.empty(
-            (min(2, self.batch), min(2, self.seq), min(256, self.hidden_size)),
+            (self.batch, self.seq, self.hidden_size),
             dtype=torch.float32,
             device="cpu",
         )
@@ -134,7 +129,7 @@ class BaselineMoERouterUniformBenchmark(VerificationPayloadMixin, BaseBenchmark)
             or self._flat_inputs is None
             or self.expert_ids is None
             or self.local_island is None
-            or self._remote_idx is None
+            or self._remote_payload_indices is None
         ):
             raise RuntimeError("setup() must run before benchmark_fn()")
 
@@ -142,10 +137,10 @@ class BaselineMoERouterUniformBenchmark(VerificationPayloadMixin, BaseBenchmark)
 
         with self._nvtx_range("baseline_moe_router_uniform"):
             with torch.inference_mode():
-                if self._remote_idx.numel() > 0:
+                if self._remote_payload_indices.numel() > 0:
                     if self._remote_buf_a is None or self._remote_buf_b is None:
                         raise RuntimeError("Remote buffers not initialized")
-                    torch.index_select(flat, 0, self._remote_idx, out=self._remote_buf_a[:, : self.hidden_size])
+                    torch.index_select(flat, 0, self._remote_payload_indices, out=self._remote_buf_a)
                     self._remote_buf_b.copy_(self._remote_buf_a)
                     self._remote_buf_a.copy_(self._remote_buf_b)
 
@@ -156,16 +151,21 @@ class BaselineMoERouterUniformBenchmark(VerificationPayloadMixin, BaseBenchmark)
     def capture_verification_payload(self) -> None:
         if (
             self.output is None
-            or self._verify_probe is None
+            or self.inputs is None
+            or self._flat_inputs is None
+            or self._remote_payload_indices is None
             or self._verify_meta is None
             or self._verify_output_buffer is None
         ):
             raise RuntimeError("setup() and benchmark_fn() must run before capture_verification_payload()")
+        if self._remote_payload_indices.numel() > 0:
+            expected_payload = self._flat_inputs.index_select(0, self._remote_payload_indices)
+            if not torch.equal(self._remote_buf_a, expected_payload) or not torch.equal(self._remote_buf_b, expected_payload):
+                raise RuntimeError("Simulated remote copies changed token values")
         verify_output = self._verify_output_buffer
-        output_slice = self.output[: verify_output.shape[0], : verify_output.shape[1], : verify_output.shape[2]]
-        verify_output.copy_(output_slice)
+        verify_output.copy_(self.output)
         self._set_verification_payload(
-            inputs={"probe": self._verify_probe, "topology": self._verify_meta},
+            inputs={"tokens": self.inputs, "topology": self._verify_meta},
             output=verify_output,
             batch_size=int(self.batch),
             parameter_count=self._payload_parameter_count,
@@ -188,7 +188,7 @@ class BaselineMoERouterUniformBenchmark(VerificationPayloadMixin, BaseBenchmark)
         self._remote_buf_a = None
         self._remote_buf_b = None
         self.output = None
-        self._verify_probe = None
+        self._remote_payload_indices = None
         self._verify_meta = None
         self._verify_output_buffer = None
         super().teardown()

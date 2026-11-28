@@ -14,6 +14,7 @@ from core.harness.benchmark_harness import (  # noqa: E402
     BenchmarkConfig,
     WorkloadMetadata,
 )
+from core.benchmark.verification import resolve_verification_input_seed, verification_input_seed
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 
 
@@ -39,17 +40,12 @@ class BaselineDataParallelBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.target = None
         self._gpu_data: Optional[torch.Tensor] = None
         self._gpu_target: Optional[torch.Tensor] = None
-        self._last_input: Optional[torch.Tensor] = None
-        self._last_target: Optional[torch.Tensor] = None
-        self._verify_state: Optional[dict] = None
-        self._verify_input: Optional[torch.Tensor] = None
-        self._verify_target: Optional[torch.Tensor] = None
+        self._verify_state: Optional[dict[str, torch.Tensor]] = None
         self._payload_parameter_count = 0
         # Large input to make per-iteration H2D copies dominate.
         self.input_size = 4096
         self.batch_size = 4096
         self.output: Optional[torch.Tensor] = None
-        # Training benchmarks don't support jitter check
         tokens = self.batch_size * self.input_size
         self._workload = WorkloadMetadata(
             requests_per_iteration=float(self.batch_size),
@@ -69,53 +65,49 @@ class BaselineDataParallelBenchmark(VerificationPayloadMixin, BaseBenchmark):
         device_index = 0 if self.device.index is None else int(self.device.index)
         self.model = nn.DataParallel(model, device_ids=[device_index], output_device=device_index)
         self.optimizer = optim.SGD(self.model.parameters(), lr=0.01)
-        self._verify_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+        self._verify_state = None
+        if verification_input_seed.get() is not None:
+            self._verify_state = {name: tensor.detach().clone() for name, tensor in model.state_dict().items()}
 
-        data_gen = torch.Generator().manual_seed(1234)
-        self.data = torch.randn(self.batch_size, self.input_size, generator=data_gen)
-        self.target = torch.randn(self.batch_size, 1, generator=data_gen)
+        data_gen = torch.Generator(device="cpu").manual_seed(resolve_verification_input_seed(1234))
+        self.data = torch.randn(self.batch_size, self.input_size, dtype=torch.float32, device="cpu", generator=data_gen)
+        self.target = torch.randn(self.batch_size, 1, dtype=torch.float32, device="cpu", generator=data_gen)
         self._gpu_data = torch.empty(self.batch_size, self.input_size, device=self.device, dtype=torch.float32)
         self._gpu_target = torch.empty(self.batch_size, 1, device=self.device, dtype=torch.float32)
-        self._verify_input = self.data.clone()
-        self._verify_target = self.target.clone()
 
         torch.cuda.synchronize(self.device)
     
     def benchmark_fn(self) -> None:
         """Benchmark: DataParallel training step."""
+        assert self.model is not None and self.optimizer is not None
         assert self.data is not None and self.target is not None
         assert self._gpu_data is not None and self._gpu_target is not None
+        if self._verify_state is not None and self.output is not None:
+            self.model.module.load_state_dict(self._verify_state)
         with self._nvtx_range("dataparallel"):
             gpu_data = self._gpu_data
             gpu_target = self._gpu_target
             gpu_data.copy_(self.data, non_blocking=False)
             gpu_target.copy_(self.target, non_blocking=False)
-            self._last_input = gpu_data
-            self._last_target = gpu_target
             output = self.model(gpu_data)
             loss = nn.functional.mse_loss(output, gpu_target)
+            self.optimizer.zero_grad(set_to_none=True)
             loss.backward()
             self.optimizer.step()
-            self.optimizer.zero_grad()
         self.output = output.detach_()
 
     def capture_verification_payload(self) -> None:
         if (
-            self._verify_input is None
-            or self._verify_target is None
-            or self._verify_state is None
+            self.data is None
+            or self.target is None
+            or self.model is None
             or self.output is None
         ):
             raise RuntimeError("setup() and benchmark_fn() must be called before capture_verification_payload()")
-        verify_model = SimpleNet(self.input_size).to(self.device)
-        verify_model.load_state_dict(self._verify_state)
-        verify_model.eval()
-        with torch.no_grad():
-            verify_input = self._verify_input.to(self.device)
-            verify_target = self._verify_target.to(self.device)
-            output = verify_model(verify_input)
+        updated_parameters = [parameter.detach().reshape(-1) for parameter in self.model.parameters()]
+        output = torch.cat([self.output.reshape(-1), *updated_parameters])
         self._set_verification_payload(
-            inputs={"data": verify_input, "target": verify_target},
+            inputs={"data": self.data, "target": self.target},
             output=output,
             batch_size=int(self.batch_size),
             parameter_count=self._payload_parameter_count,
@@ -138,8 +130,7 @@ class BaselineDataParallelBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._gpu_data = None
         self._gpu_target = None
         self._verify_state = None
-        self._verify_input = None
-        self._verify_target = None
+        self.output = None
         torch.cuda.empty_cache()
     
     def get_config(self) -> BenchmarkConfig:
@@ -147,6 +138,7 @@ class BaselineDataParallelBenchmark(VerificationPayloadMixin, BaseBenchmark):
         return BenchmarkConfig(
             iterations=20,
             warmup=5,
+            adaptive_iterations=False,
             enable_memory_tracking=False,
             enable_profiling=False,
         )

@@ -84,7 +84,7 @@ class BaselineRegionalTritonBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._verification_payload = None
         self.register_workload_metadata(
             requests_per_iteration=1.0,
-            tokens_per_iteration=float(max_tokens),
+            tokens_per_iteration=float(tokens),
         )
 
     def setup(self) -> None:

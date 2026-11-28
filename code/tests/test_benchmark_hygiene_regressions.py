@@ -7936,7 +7936,6 @@ def test_ch18_paged_attention_uses_real_block_table_sparse_kernel() -> None:
     assert "return {}" not in layout_benchmark
     assert "def _empty_cpu_staging" in common_source
     assert "pin_memory=True" in common_source
-    assert "self._verify_input_buffers: dict[str, torch.Tensor] = {}" in dense_benchmark
     assert "self._verify_output_buffer: Optional[torch.Tensor] = None" in dense_benchmark
     assert "self._q_view: Optional[torch.Tensor] = None" in dense_benchmark
     assert "self._k_view: Optional[torch.Tensor] = None" in dense_benchmark
@@ -7944,32 +7943,27 @@ def test_ch18_paged_attention_uses_real_block_table_sparse_kernel() -> None:
     assert "self._q_view = self.qkv[:, :, :, 0]" in dense_benchmark
     assert "self._k_view = self.qkv[:, :, :, 1]" in dense_benchmark
     assert "self._v_view = self.qkv[:, :, :, 2]" in dense_benchmark
-    assert '"qkv": _empty_cpu_staging(self.qkv.shape, self.qkv.dtype)' in dense_benchmark
     assert "self._verify_output_buffer = _empty_cpu_staging(self._q_view.shape, self.qkv.dtype)" in dense_benchmark
     assert "F.scaled_dot_product_attention(self._q_view, self._k_view, self._v_view)" in dense_benchmark
     assert "self.qkv[:, :, :, 0]" not in dense_hot
     assert "self.qkv[:, :, :, 1]" not in dense_hot
     assert "self.qkv[:, :, :, 2]" not in dense_hot
     assert "or self._q_view is None or self._k_view is None or self._v_view is None" in dense_hot
-    assert 'self._verify_input_buffers["qkv"].copy_(self.qkv, non_blocking=False)' in dense_capture
     assert "self._verify_output_buffer.copy_(self.output, non_blocking=False)" in dense_capture
-    assert "inputs=self._verify_input_buffers" in dense_capture
+    assert 'inputs={"qkv": self.qkv}' in dense_capture
     assert "output=self._verify_output_buffer" in dense_capture
     assert ".detach().cpu()" not in dense_capture
     assert "self._q_view = None" in dense_benchmark
     assert "self._k_view = None" in dense_benchmark
     assert "self._v_view = None" in dense_benchmark
-    assert "self._verify_input_buffers: dict[str, torch.Tensor] = {}" in layout_benchmark
     assert "self._verify_output_buffer: Optional[torch.Tensor] = None" in layout_benchmark
-    assert '"q": _empty_cpu_staging(self.q.shape, self.q.dtype)' in layout_benchmark
-    assert '"block_table": _empty_cpu_staging(self.block_table.shape, self.block_table.dtype)' in layout_benchmark
     assert "self._verify_output_buffer = _empty_cpu_staging(self.q.shape, self.q.dtype)" in layout_benchmark
-    assert '("block_table", self.block_table)' in layout_capture
-    assert "self._verify_input_buffers[name].copy_(tensor, non_blocking=False)" in layout_capture
+    assert '"block_table": self.block_table' in layout_capture
     assert "self._verify_output_buffer.copy_(self.output, non_blocking=False)" in layout_capture
-    assert "inputs=self._verify_input_buffers" in layout_capture
     assert "output=self._verify_output_buffer" in layout_capture
     assert ".detach().cpu()" not in layout_capture
+    for name in ("q", "k_dense", "v_dense"):
+        assert f'"{name}": self.{name}' in layout_capture
 
 
 def test_ch18_tiny_gemm_fused_accumulates_split_views_in_place() -> None:
@@ -9283,13 +9277,10 @@ def test_remaining_benchmark_wrappers_cache_verification_parameter_count() -> No
         assert "parameter_count=self._payload_parameter_count" in capture_section
         assert "sum(p.numel()" not in capture_section
         if relative == "ch16/awq_gptq_smoothquant_benchmarks.py":
-            assert "self._verify_input_buffer: Optional[torch.Tensor] = None" in source
             assert "self._verify_output_buffer: Optional[torch.Tensor] = None" in source
-            assert "self._verify_input_buffer = torch.empty_like(self.inputs, dtype=torch.float32)" in setup_section
             assert "self._verify_output_buffer = torch.empty(" in setup_section
-            assert "self._verify_input_buffer.copy_(self.inputs)" in capture_section
             assert "self._verify_output_buffer.copy_(self.output)" in capture_section
-            assert 'inputs={"input": self._verify_input_buffer}' in capture_section
+            assert 'inputs={"input": self.inputs}' in capture_section
             assert "output=self._verify_output_buffer" in capture_section
             assert "self.inputs.detach().float().clone()" not in capture_section
             assert "self.output.detach().float().clone()" not in capture_section
@@ -17199,7 +17190,7 @@ def test_ch17_moe_router_remote_buffers_avoid_zero_fill() -> None:
         )[0]
 
         assert "self._remote_buf_a = torch.empty(" in setup_section
-        assert "self._remote_buf_b = torch.empty(" in setup_section
+        assert "self._remote_buf_b = torch.empty_like(self._remote_buf_a)" in setup_section
         assert "self._flat_inputs: Optional[torch.Tensor] = None" in source
         assert "self._flat_inputs = self.inputs.view(-1, self.hidden_size)" in setup_section
         assert "flat = self._flat_inputs" in benchmark_section
@@ -17221,23 +17212,22 @@ def test_ch17_moe_router_remote_buffers_avoid_zero_fill() -> None:
             assert '"moe.remote_tokens": remote_tokens' in source
             assert '"moe.spill_period": float(self.spill_period)' in source
         assert "self._verify_output_buffer: Optional[torch.Tensor] = None" in source
-        assert "probe_cols = min(256, self.hidden_size)" in setup_section
-        assert "self._verify_probe = torch.empty((1, 1, probe_cols), dtype=self.inputs.dtype, pin_memory=True)" in setup_section
-        assert "self._verify_probe.copy_(" in setup_section
-        assert "self.inputs[:1, :1, :probe_cols]" in setup_section
         assert ".detach().cpu()" not in setup_section
         assert "self._verify_output_buffer = torch.empty(" in setup_section
-        assert "self._verify_probe = None" in source
         assert "self._verify_meta = None" in source
         assert "param_count = sum(" not in capture_section
         assert "parameter_count=self._payload_parameter_count" in capture_section
         assert "verify_output = self._verify_output_buffer" in capture_section
-        assert "verify_output.copy_(output_slice)" in capture_section
+        assert "verify_output.copy_(self.output)" in capture_section
         assert "output=verify_output" in capture_section
         assert ".detach().cpu().float().clone()" not in capture_section
-        assert "torch.index_select(flat, 0, self._remote_idx, out=self._remote_buf_a[:, : self.hidden_size])" in benchmark_section
+        assert "torch.index_select(flat, 0, self._remote_payload_indices, out=self._remote_buf_a)" in benchmark_section
         assert "self._remote_buf_b.copy_(self._remote_buf_a)" in benchmark_section
         assert "self._remote_buf_a.copy_(self._remote_buf_b)" in benchmark_section
+        assert "self._remote_idx.repeat_interleave(self.remote_round_trips)" in setup_section
+        assert 'inputs={"tokens": self.inputs, "topology": self._verify_meta}' in capture_section
+        assert "torch.equal(self._remote_buf_a, expected_payload)" in capture_section
+        assert "torch.equal(self._remote_buf_b, expected_payload)" in capture_section
 
 
 def test_ch17_moe_router_local_capacity_wrappers_configure_spill_policy() -> None:
@@ -20724,34 +20714,26 @@ def test_ch04_multigpu_symmetric_memory_reuses_verification_buffer() -> None:
         assert "self._verify_output_buffer = None" in teardown_section
 
 
-def test_ch04_symmetric_memory_perf_reuses_verification_buffer() -> None:
-    for filename in (
-        "baseline_symmetric_memory_perf.py",
-        "optimized_symmetric_memory_perf.py",
+def test_ch04_symmetric_memory_perf_captures_the_complete_copy() -> None:
+    for filename, input_tensor, output_tensor in (
+        ("baseline_symmetric_memory_perf.py", "self.tensor", "self.output"),
+        ("optimized_symmetric_memory_perf.py", "self.local_tensor", "self.peer_buffer"),
     ):
         source = (REPO_ROOT / "ch04" / filename).read_text(encoding="utf-8")
-        setup_section = source.split("def benchmark_fn", maxsplit=1)[0]
         capture_section = source.split("def capture_verification_payload", maxsplit=1)[
             1
         ].split(
             "def teardown",
             maxsplit=1,
         )[0]
-        teardown_section = source.split("def teardown", maxsplit=1)[1].split(
-            "def get_config",
-            maxsplit=1,
-        )[0]
-
-        assert "self._verify_output_buffer: Optional[torch.Tensor] = None" in source
-        assert "self._verify_output_buffer = torch.empty_like(self._verify_input, dtype=torch.float32)" in setup_section
-        assert "self._verify_output_buffer.copy_(probe)" in capture_section
-        assert "output=self._verify_output_buffer" in capture_section
-        assert "Verification buffers not initialized" in capture_section
+        assert f'torch.equal({input_tensor}, {output_tensor})' in capture_section
+        assert f'inputs={{"tensor": {input_tensor}}}' in capture_section
+        assert f"output={output_tensor}" in capture_section
+        assert "No device copy completed" in capture_section
         assert "torch.empty_like(" not in capture_section
         assert "torch.randn(128, 128" not in capture_section
         assert "output = probe.clone()" not in capture_section
         assert "self._verify_input.detach().clone()" not in capture_section
-        assert "self._verify_output_buffer = None" in teardown_section
 
 
 def test_ch04_symmetric_queue_batches_head_tail_reads() -> None:
@@ -21095,14 +21077,9 @@ def test_ch17_single_prefill_decode_host_handoff_copies_into_existing_kv_cache()
     assert "self._request_output_counts: tuple[int, int] = (0, 0)" in base_section
     assert "self._expected_request_output_counts: tuple[int, int] = (0, 0)" in base_section
     assert "self._output_stack: Optional[torch.Tensor] = None" in base_section
-    assert "self._metadata_inputs: Dict[str, torch.Tensor] = {}" in base_section
-    assert "self._verify_prompt_buffer: Optional[torch.Tensor] = None" in base_section
     assert "self._flat_prompts: Optional[torch.Tensor] = None" in base_section
     assert "self._optimized_kv_buffer: Optional[torch.Tensor] = None" in base_section
     assert "self._optimized_seed_buffer: Optional[torch.Tensor] = None" in base_section
-    assert "self._verify_prompt_buffer = self._allocate_host_staging(" in base_section
-    assert "self.prompts[0].shape" in base_section
-    assert "self._verify_prompt_buffer.copy_(self.prompts[0], non_blocking=False)" in base_section
     assert "self._flat_prompts = self.prompts.view(" in base_section
     assert "flat_batch = self.cfg.requests_per_rank * self.cfg.batch_size" in base_section
     assert "self._optimized_kv_buffer = torch.empty(" in base_section
@@ -21114,11 +21091,9 @@ def test_ch17_single_prefill_decode_host_handoff_copies_into_existing_kv_cache()
     assert "self._request_output_counts = (" in base_section
     assert "self._expected_request_output_counts = (" in base_section
     assert "self._output_stack = torch.empty(" in base_section
-    assert '"decode_tokens": torch.zeros((self.cfg.decode_tokens,), dtype=meta_dtype)' in base_section
     assert "torch.stack(self._pending_outputs, dim=0, out=self._output_stack)" not in base_section
     assert "self._output = self._output_stack" in base_section
-    assert '"prompt": self._verify_prompt_buffer' in base_section
-    assert '"decode_tokens": self._metadata_inputs["decode_tokens"]' in base_section
+    assert 'inputs={"prompts": self.prompts}' in base_section
     assert "self._request_prompt_outputs = []" in base_section
     assert "self._optimized_kv_buffer = None" in base_section
     assert "self._optimized_seed_buffer = None" in base_section
@@ -21160,6 +21135,7 @@ def test_ch17_single_prefill_decode_host_handoff_copies_into_existing_kv_cache()
     assert "self._pending_outputs = []" not in optimized_benchmark
     assert "with torch.inference_mode():" in optimized_benchmark
     assert "list(" not in optimized_benchmark
+
 
 
 def test_ch15_inference_placement_compares_completed_requests_and_reports_policy_costs(tmp_path) -> None:

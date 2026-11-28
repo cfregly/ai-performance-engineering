@@ -9,7 +9,6 @@ from typing import Dict, Optional
 
 import torch
 
-from ch04.symmetric_memory_perf_common import build_square_verification_probe
 from core.benchmark.cuda_event_timing import elapsed_ms
 from core.benchmark.metrics import compute_memory_transfer_metrics
 from core.benchmark.verification_mixin import VerificationPayloadMixin
@@ -40,16 +39,13 @@ class BaselineSymmetricMemoryPerfBenchmark(VerificationPayloadMixin, BaseBenchma
         self._timing_pair: Optional[tuple[torch.cuda.Event, torch.cuda.Event]] = None
         self._pending_timing_pair: Optional[tuple[torch.cuda.Event, torch.cuda.Event]] = None
         self.register_workload_metadata(requests_per_iteration=1.0)
-        self._verify_input: Optional[torch.Tensor] = None
-        self._verify_output_buffer: Optional[torch.Tensor] = None
-        self._verify_numel = 0
 
     def setup(self) -> None:
         if not torch.cuda.is_available():
             raise RuntimeError("SKIPPED: requires CUDA")
         self.tensor = torch.randn(self.numel, device=self.device, dtype=torch.float32)
-        self._verify_input, self._verify_numel = build_square_verification_probe(self.tensor)
-        self._verify_output_buffer = torch.empty_like(self._verify_input, dtype=torch.float32)
+        self._bytes_transferred = 0.0
+        self.register_workload_metadata(bytes_per_iteration=float(self.tensor.numel() * self.tensor.element_size()))
         self._timing_pair = (
             torch.cuda.Event(enable_timing=True),
             torch.cuda.Event(enable_timing=True),
@@ -91,18 +87,15 @@ class BaselineSymmetricMemoryPerfBenchmark(VerificationPayloadMixin, BaseBenchma
 
     def capture_verification_payload(self) -> None:
         self.finalize_iteration_metrics()
-        if self._verify_input is None or self._verify_output_buffer is None:
-            raise RuntimeError("Verification buffers not initialized")
-        if self.output is None:
-            probe = self._verify_input
-        else:
-            probe = self.output[: self._verify_numel].view_as(self._verify_input).detach()
-        self._verify_output_buffer.copy_(probe)
+        if self.tensor is None or self.output is None or self._bytes_transferred <= 0:
+            raise RuntimeError("No device copy completed")
+        if not torch.equal(self.tensor, self.output):
+            raise RuntimeError("Device copy changed input values")
 
         self._set_verification_payload(
-            inputs={"tensor": probe},
-            output=self._verify_output_buffer,
-            batch_size=int(probe.shape[0]),
+            inputs={"tensor": self.tensor},
+            output=self.output,
+            batch_size=self.numel,
             parameter_count=0,
             precision_flags={
                 "fp16": False,
@@ -110,7 +103,7 @@ class BaselineSymmetricMemoryPerfBenchmark(VerificationPayloadMixin, BaseBenchma
                 "fp8": False,
                 "tf32": torch.backends.cuda.matmul.allow_tf32 if torch.cuda.is_available() else False,
             },
-            output_tolerance=(1e-5, 1e-5),
+            output_tolerance=(0.0, 0.0),
             signature_overrides={"world_size": 1},
         )
 
@@ -119,7 +112,6 @@ class BaselineSymmetricMemoryPerfBenchmark(VerificationPayloadMixin, BaseBenchma
         self.output = None
         self._timing_pair = None
         self._pending_timing_pair = None
-        self._verify_output_buffer = None
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 

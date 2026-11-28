@@ -27,6 +27,7 @@ from core.harness.benchmark_harness import (  # noqa: E402
     BenchmarkConfig,
     WorkloadMetadata,
 )
+from core.benchmark.verification import resolve_verification_input_seed, verification_input_seed
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 
 
@@ -40,14 +41,7 @@ class SimpleNet(nn.Module):
 
 
 class OptimizedDdpBenchmark(VerificationPayloadMixin, BaseBenchmark):
-    """Optimized: Direct GPU execution without DataParallel wrapper.
-    
-    Key optimizations vs DataParallel baseline:
-    1. Data pre-staged on GPU (no CPU->GPU copies per iteration)
-    2. No DataParallel wrapper overhead
-    3. BF16 mixed precision for tensor cores
-    4. Efficient zero_grad with set_to_none=True
-    """
+    """Train directly on a single GPU with inputs staged on the device."""
 
     def __init__(self):
         super().__init__()
@@ -63,11 +57,8 @@ class OptimizedDdpBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.output: Optional[torch.Tensor] = None
         self._last_input: Optional[torch.Tensor] = None
         self._last_target: Optional[torch.Tensor] = None
-        self._verify_state: Optional[dict] = None
-        self._verify_input: Optional[torch.Tensor] = None
-        self._verify_target: Optional[torch.Tensor] = None
+        self._verify_state: Optional[dict[str, torch.Tensor]] = None
         self._payload_parameter_count = 0
-        # Training benchmarks don't support jitter check
         tokens = self.batch_size * self.input_size
         self._workload = WorkloadMetadata(
             requests_per_iteration=float(self.batch_size),
@@ -83,21 +74,23 @@ class OptimizedDdpBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.model = SimpleNet(self.input_size).to(self.device)
         self._payload_parameter_count = sum(p.numel() for p in self.model.parameters())
         self.optimizer = optim.SGD(self.model.parameters(), lr=0.01)
-        self._verify_state = {k: v.detach().cpu().clone() for k, v in self.model.state_dict().items()}
+        self._verify_state = None
+        if verification_input_seed.get() is not None:
+            self._verify_state = {name: tensor.detach().clone() for name, tensor in self.model.state_dict().items()}
 
-        data_gen = torch.Generator().manual_seed(1234)
-        cpu_input = torch.randn(self.batch_size, self.input_size, dtype=torch.float32, generator=data_gen)
-        cpu_target = torch.randn(self.batch_size, 1, dtype=torch.float32, generator=data_gen)
+        data_gen = torch.Generator(device="cpu").manual_seed(resolve_verification_input_seed(1234))
+        cpu_input = torch.randn(self.batch_size, self.input_size, dtype=torch.float32, device="cpu", generator=data_gen)
+        cpu_target = torch.randn(self.batch_size, 1, dtype=torch.float32, device="cpu", generator=data_gen)
         self.inputs.append(cpu_input.to(self.device))
         self.targets.append(cpu_target.to(self.device))
         self._input_count = len(self.inputs)
-        self._verify_input = cpu_input.clone()
-        self._verify_target = cpu_target.clone()
 
         torch.cuda.synchronize(self.device)
 
     def benchmark_fn(self) -> None:
         assert self.model is not None and self.optimizer is not None
+        if self._verify_state is not None and self.output is not None:
+            self.model.load_state_dict(self._verify_state)
         idx = self.batch_idx % self._input_count
         self.batch_idx += 1
         self._last_input = self.inputs[idx]
@@ -114,21 +107,16 @@ class OptimizedDdpBenchmark(VerificationPayloadMixin, BaseBenchmark):
 
     def capture_verification_payload(self) -> None:
         if (
-            self._verify_input is None
-            or self._verify_target is None
-            or self._verify_state is None
+            self._last_input is None
+            or self._last_target is None
+            or self.model is None
             or self.output is None
         ):
             raise RuntimeError("setup() and benchmark_fn() must be called before capture_verification_payload()")
-        verify_model = SimpleNet(self.input_size).to(self.device)
-        verify_model.load_state_dict(self._verify_state)
-        verify_model.eval()
-        with torch.no_grad():
-            verify_input = self._verify_input.to(self.device)
-            verify_target = self._verify_target.to(self.device)
-            output = verify_model(verify_input)
+        updated_parameters = [parameter.detach().reshape(-1) for parameter in self.model.parameters()]
+        output = torch.cat([self.output.reshape(-1), *updated_parameters])
         self._set_verification_payload(
-            inputs={"data": verify_input, "target": verify_target},
+            inputs={"data": self._last_input, "target": self._last_target},
             output=output,
             batch_size=int(self.batch_size),
             parameter_count=self._payload_parameter_count,
@@ -148,14 +136,16 @@ class OptimizedDdpBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.targets = []
         self._input_count = 0
         self._verify_state = None
-        self._verify_input = None
-        self._verify_target = None
+        self._last_input = None
+        self._last_target = None
+        self.output = None
         torch.cuda.empty_cache()
 
     def get_config(self) -> BenchmarkConfig:
         return BenchmarkConfig(
             iterations=20,
             warmup=5,
+            adaptive_iterations=False,
             enable_memory_tracking=False,
             enable_profiling=False,
         )

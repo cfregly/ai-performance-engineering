@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional
+from typing import List, Optional
 
 import torch
 
@@ -48,8 +48,6 @@ class _PrefillDecodeSingleGPUBase(VerificationPayloadMixin, BaseBenchmark):
         self._request_prompt_outputs: List[tuple[int, torch.Tensor, torch.Tensor]] = []
         self._request_output_counts: tuple[int, int] = (0, 0)
         self._expected_request_output_counts: tuple[int, int] = (0, 0)
-        self._metadata_inputs: Dict[str, torch.Tensor] = {}
-        self._verify_prompt_buffer: Optional[torch.Tensor] = None
         self._param_count = 0
 
     def setup(self) -> None:
@@ -69,11 +67,6 @@ class _PrefillDecodeSingleGPUBase(VerificationPayloadMixin, BaseBenchmark):
             device=self.device,
             dtype=self.cfg.dtype,
         )
-        self._verify_prompt_buffer = self._allocate_host_staging(
-            self.prompts[0].shape,
-            self.prompts.dtype,
-        )
-        self._verify_prompt_buffer.copy_(self.prompts[0], non_blocking=False)
         self._flat_prompts = self.prompts.view(
             self.cfg.requests_per_rank * self.cfg.batch_size,
             self.cfg.context_window,
@@ -113,12 +106,6 @@ class _PrefillDecodeSingleGPUBase(VerificationPayloadMixin, BaseBenchmark):
             self.cfg.requests_per_rank,
             self.cfg.requests_per_rank,
         )
-        meta_dtype = torch.float32
-        self._metadata_inputs = {
-            "decode_tokens": torch.zeros((self.cfg.decode_tokens,), dtype=meta_dtype),
-            "hidden_size": torch.zeros((self.cfg.hidden_size,), dtype=meta_dtype),
-            "num_layers": torch.zeros((self.cfg.num_layers,), dtype=meta_dtype),
-        }
         self._output = None
         torch.cuda.synchronize(self.device)
 
@@ -137,21 +124,16 @@ class _PrefillDecodeSingleGPUBase(VerificationPayloadMixin, BaseBenchmark):
         if self._output is None or self.prompts is None:
             raise RuntimeError("benchmark_fn() must run before capture_verification_payload()")
         tf32_enabled = torch.cuda.is_available() and bool(torch.backends.cuda.matmul.allow_tf32)
-        if not self._metadata_inputs:
-            raise RuntimeError("setup() must initialize verification metadata tensors")
-        if self._verify_prompt_buffer is None:
-            raise RuntimeError("setup() must initialize verification prompt buffer")
         self._set_verification_payload(
-            inputs={
-                "prompt": self._verify_prompt_buffer,
-                "decode_tokens": self._metadata_inputs["decode_tokens"],
-                "hidden_size": self._metadata_inputs["hidden_size"],
-                "num_layers": self._metadata_inputs["num_layers"],
-            },
+            inputs={"prompts": self.prompts},
             output=self._output,
             batch_size=int(self._output.shape[0]),
             parameter_count=int(self._param_count),
-            precision_flags=PrecisionFlags(bf16=True, tf32=tf32_enabled),
+            precision_flags=PrecisionFlags(
+                fp16=self.prompts.dtype == torch.float16,
+                bf16=self.prompts.dtype == torch.bfloat16,
+                tf32=tf32_enabled,
+            ),
             output_tolerance=(0.0, 0.0),
             signature_overrides={
                 "world_size": 1,
@@ -177,8 +159,6 @@ class _PrefillDecodeSingleGPUBase(VerificationPayloadMixin, BaseBenchmark):
         self._request_prompt_outputs = []
         self._request_output_counts = (0, 0)
         self._expected_request_output_counts = (0, 0)
-        self._metadata_inputs = {}
-        self._verify_prompt_buffer = None
         torch.cuda.empty_cache()
 
     def get_config(self) -> BenchmarkConfig:
