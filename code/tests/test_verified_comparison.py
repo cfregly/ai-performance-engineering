@@ -11,6 +11,7 @@ from core.benchmark.verified_comparison import (
     VerifiedComparisonError,
     _compare_outputs,
     calculate_speed_metrics,
+    compare_verified_benchmark_runs,
 )
 from core.harness.benchmark_harness import (
     BaseBenchmark,
@@ -30,6 +31,7 @@ class _CpuComparisonBenchmark(VerificationPayloadMixin, BaseBenchmark):
         output_tolerance: tuple[float, float] = (0.0, 0.0),
         output_tolerances: dict[str, tuple[float, float]] | None = None,
         reshape_output: bool = False,
+        square_input_sign: int | None = None,
     ) -> None:
         super().__init__()
         self.device = torch.device("cpu")
@@ -37,13 +39,18 @@ class _CpuComparisonBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.output_tolerance = output_tolerance
         self.output_tolerances = output_tolerances
         self.reshape_output = reshape_output
+        self.square_input_sign = square_input_sign
         self.fail = fail
         self.benchmark_calls = 0
         self.input_tensor: torch.Tensor | None = None
         self.output: torch.Tensor | None = None
 
     def setup(self) -> None:
-        self.input_tensor = torch.arange(32, dtype=torch.float32, device=self.device)
+        if self.square_input_sign is None:
+            self.input_tensor = torch.arange(32, dtype=torch.float32, device=self.device)
+        else:
+            generator = torch.Generator(device=self.device).manual_seed(42)
+            self.input_tensor = (torch.rand(32, generator=generator, device=self.device) + 0.25) * self.square_input_sign
 
     def benchmark_fn(self) -> torch.Tensor:
         self.benchmark_calls += 1
@@ -51,7 +58,10 @@ class _CpuComparisonBenchmark(VerificationPayloadMixin, BaseBenchmark):
             raise RuntimeError("intentional comparison execution failure")
         if self.input_tensor is None:  # pragma: no cover - lifecycle guard
             raise RuntimeError("setup() must initialize input_tensor")
-        self.output = self.input_tensor * 2.0 + self.output_offset
+        if self.square_input_sign is None:
+            self.output = self.input_tensor * 2.0 + self.output_offset
+        else:
+            self.output = self.input_tensor.square()
         if self.reshape_output:
             self.output = self.output.reshape(4, 8)
         return self.output
@@ -108,12 +118,43 @@ def test_public_compare_benchmarks_returns_verified_real_cpu_results() -> None:
     assert not comparison["optimized_result"].errors
     assert comparison["runtime_comparison"]["matches"] is True
     assert comparison["input_verification"]["passed"] is True
+    assert comparison["input_verification"]["input_values_match"] is True
+    assert set(comparison["input_verification"]["input_hashes"]) == {"input"}
     assert comparison["verification"]["passed"] is True
     assert comparison["speedup"] == pytest.approx(
         comparison["baseline"]["mean_ms"] / comparison["optimized"]["mean_ms"]
     )
     assert baseline.benchmark_calls > 5
     assert optimized.benchmark_calls > 5
+
+
+def test_public_compare_rejects_different_inputs_with_equal_outputs() -> None:
+    baseline = _CpuComparisonBenchmark(square_input_sign=1)
+    optimized = _CpuComparisonBenchmark(square_input_sign=-1)
+
+    with pytest.raises(VerifiedComparisonError, match="input_values_mismatch") as error:
+        compare_benchmarks(baseline, optimized, harness=_cpu_harness())
+
+    assert error.value.evidence == {"mismatched_inputs": ["input"]}
+    assert not torch.equal(baseline.input_tensor, optimized.input_tensor)
+    assert torch.equal(baseline.output, optimized.output)
+    assert baseline.output.unique().numel() == 32
+
+
+def test_bare_harness_run_clears_a_previous_measured_input_receipt() -> None:
+    harness = _cpu_harness()
+    baseline = _CpuComparisonBenchmark()
+    optimized = _CpuComparisonBenchmark()
+    harness.benchmark_with_manifest(baseline, capture_input_hashes=True)
+    assert getattr(baseline, "_verification_input_hashes", None)
+
+    baseline_run = harness.benchmark_with_manifest(baseline)
+    optimized_run = harness.benchmark_with_manifest(optimized)
+
+    assert not baseline_run.result.errors and not optimized_run.result.errors
+    assert not hasattr(baseline, "_verification_input_hashes")
+    with pytest.raises(VerifiedComparisonError, match="input_values_missing"):
+        compare_verified_benchmark_runs(baseline, optimized, baseline_run, optimized_run)
 
 
 def test_public_compare_benchmarks_rejects_real_execution_failure() -> None:

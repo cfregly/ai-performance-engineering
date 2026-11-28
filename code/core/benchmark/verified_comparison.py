@@ -163,6 +163,36 @@ def _compare_signatures(baseline: Any, optimized: Any) -> dict[str, Any]:
     }
 
 
+def require_matching_python_inputs(baseline: Any, optimized: Any) -> dict[str, Any]:
+    """Require input-value evidence from both measured Python executions."""
+    hashes_by_side: dict[str, dict[str, str]] = {}
+    for side, benchmark in (("baseline", baseline), ("optimized", optimized)):
+        hashes = getattr(benchmark, "_verification_input_hashes", None)
+        if not isinstance(hashes, dict) or not hashes or any(
+            not isinstance(name, str) or not isinstance(digest, str) or len(digest) != 64
+            for name, digest in hashes.items()
+        ):
+            raise VerifiedComparisonError(
+                "input_values_missing",
+                f"{side.title()} is missing a valid measured Python input receipt.",
+            )
+        hashes_by_side[side] = hashes
+
+    baseline_hashes = hashes_by_side["baseline"]
+    optimized_hashes = hashes_by_side["optimized"]
+    if baseline_hashes != optimized_hashes:
+        mismatched_inputs = sorted(
+            name for name in baseline_hashes.keys() | optimized_hashes.keys()
+            if baseline_hashes.get(name) != optimized_hashes.get(name)
+        )
+        raise VerifiedComparisonError(
+            "input_values_mismatch",
+            f"Measured Python input values differ for {', '.join(mismatched_inputs)}.",
+            evidence={"mismatched_inputs": mismatched_inputs},
+        )
+    return {"input_values_match": True, "input_hashes": dict(baseline_hashes)}
+
+
 def _require_tolerance(benchmark: Any, *, side: str) -> ToleranceSpec:
     try:
         tolerance = get_output_tolerance(benchmark)
@@ -390,6 +420,8 @@ def compare_verified_benchmark_runs(
         raise ExecutedRuntimeComparisonError(runtime_comparison)
 
     input_verification = _compare_signatures(baseline, optimized)
+    if all(getattr(benchmark, "capture_spec", None) is None for benchmark in (baseline, optimized)):
+        input_verification.update(require_matching_python_inputs(baseline, optimized))
     output_verification = _compare_outputs(
         baseline,
         optimized,

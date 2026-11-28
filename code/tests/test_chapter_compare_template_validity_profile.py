@@ -75,6 +75,7 @@ def test_chapter_comparison_requires_a_verified_ratio(monkeypatch, tmp_path, ver
     class Harness:
         def __init__(self, *, mode, config):
             assert config.seed == 42
+            assert config.capture_input_hashes is True
 
         def benchmark_with_manifest(self, path):
             elapsed = 4.0 if path == baseline else 2.0

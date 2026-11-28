@@ -502,6 +502,9 @@ def run_benchmark(input_data: Dict[str, Any]) -> Dict[str, Any]:
             native_capture = capture_state.get("native_capture")
             if native_capture is not None:
                 result_payload["native_capture"] = native_capture
+            input_hashes = getattr(benchmark, "_verification_input_hashes", None)
+            if input_hashes is not None:
+                result_payload["input_hashes"] = input_hashes
             return result_payload
 
         except Exception as e:

@@ -421,7 +421,9 @@ def test_torchrun_config_receipt_is_labeled_launcher_only(
     assert provenance.warmup_iterations == 2
 
 
-def _write_chapter_pair(chapter_dir: Path, *, use_subprocess: bool) -> None:
+def _write_chapter_pair(
+    chapter_dir: Path, *, use_subprocess: bool, optimized_input_sign: int = 1
+) -> None:
     source = textwrap.dedent(
         f"""\
         from __future__ import annotations
@@ -438,11 +440,11 @@ def _write_chapter_pair(chapter_dir: Path, *, use_subprocess: bool) -> None:
             signature_equivalence_group = "chapter_config_receipt"
             signature_equivalence_ignore_fields = ("precision_flags",)
 
-            def __init__(self):
+            def __init__(self, input_sign=1):
                 super().__init__()
                 self.device = torch.device("cpu")
                 self.mode = "forward"
-                self.input = torch.arange(4, dtype=torch.float32)
+                self.input_sign = input_sign
                 self.output = None
                 self.register_workload_metadata(samples_per_iteration=4.0)
 
@@ -452,10 +454,12 @@ def _write_chapter_pair(chapter_dir: Path, *, use_subprocess: bool) -> None:
                 self.mode = parser.parse_args(argv).mode
 
             def setup(self):
+                generator = torch.Generator(device=self.device).manual_seed(42)
+                self.input = (torch.rand(4, generator=generator) + 0.25) * self.input_sign
                 self.output = None
 
             def benchmark_fn(self):
-                self.output = self.input + 1.0
+                self.output = self.input.square()
 
             def capture_verification_payload(self):
                 if self.output is None:
@@ -468,7 +472,7 @@ def _write_chapter_pair(chapter_dir: Path, *, use_subprocess: bool) -> None:
                 )
 
             def validate_result(self):
-                expected = self.input + 1.0
+                expected = self.input.square()
                 if self.output is None or not torch.equal(self.output, expected):
                     return "CPU config receipt output mismatch"
                 return None
@@ -512,7 +516,10 @@ def _write_chapter_pair(chapter_dir: Path, *, use_subprocess: bool) -> None:
         """
     )
     (chapter_dir / "baseline_config_receipt.py").write_text(source, encoding="utf-8")
-    (chapter_dir / "optimized_config_receipt.py").write_text(source, encoding="utf-8")
+    optimized_source = source.replace(
+        "return CpuConfigReceiptBenchmark()", f"return CpuConfigReceiptBenchmark(input_sign={optimized_input_sign})"
+    )
+    (chapter_dir / "optimized_config_receipt.py").write_text(optimized_source, encoding="utf-8")
 
 
 def _open_cpu_control_gate(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -593,6 +600,7 @@ def test_chapter_runner_preserves_explicit_settings_and_effective_receipts(
     assert result["status"] == "completed"
     benchmark_result = result["benchmarks"][0]
     assert benchmark_result["status"] == "succeeded"
+    assert benchmark_result["optimizations"][0]["input_verification"]["input_values_match"]
     expected_metrics = {
         "probe.mode_fwd_bwd": 1.0,
         "probe.iterations": 3.0,
@@ -640,3 +648,35 @@ def test_chapter_runner_preserves_explicit_settings_and_effective_receipts(
     )
     assert baseline_manifest["config"]["configured_config"] == configured
     assert baseline_manifest["config"]["applied_config"] == applied
+
+
+@pytest.mark.parametrize("use_subprocess", [False, True], ids=["thread", "subprocess"])
+def test_chapter_rejects_sign_flipped_input_with_the_same_square_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_subprocess: bool
+) -> None:
+    chapter = tmp_path / "ch99"
+    chapter.mkdir()
+    _write_chapter_pair(chapter, use_subprocess=use_subprocess, optimized_input_sign=-1)
+    _open_cpu_control_gate(monkeypatch)
+
+    result = run_benchmarks_module.test_chapter(
+        chapter,
+        reproducible=True,
+        iterations=3,
+        warmup=5,
+        validity_profile="portable",
+        enforce_environment_validation=False,
+        only_examples=["config_receipt"],
+        only_python=True,
+        fail_on_no_benchmarks=True,
+    )
+
+    (row,) = result["benchmarks"]
+    (optimization,) = row["optimizations"]
+    assert row["status"] == "failed_verification"
+    assert optimization["comparison_verified"] is False
+    receipt = optimization["input_verification"]
+    assert receipt["passed"] is False
+    assert receipt["mismatches"] == []
+    assert receipt["input_value_error"] == "input_values_mismatch"
+    assert receipt["mismatched_inputs"] == ["input"]

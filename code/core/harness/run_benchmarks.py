@@ -135,6 +135,7 @@ from core.utils.python_entrypoints import build_python_entry_command, build_repo
 # Import verification system for mandatory correctness checks
 try:
     from core.benchmark.verify_runner import VerifyRunner, VerifyConfig
+    from core.benchmark.verified_comparison import VerifiedComparisonError, require_matching_python_inputs
     from core.benchmark.verification import (
         EnforcementPhase,
         get_enforcement_phase,
@@ -6164,6 +6165,7 @@ def _test_chapter_impl(
             ):
                 merged.single_gpu = True
                 merged.locked_fields = sorted(set(merged.locked_fields) | {"single_gpu"})
+        merged.capture_input_hashes = verify_input
         logger.info("merged config launch_via=%s execution_mode=%s", merged.launch_via, merged.execution_mode)
         local_harness = BenchmarkHarness(mode=BenchmarkMode.CUSTOM, config=merged)
         return local_harness.benchmark_with_manifest(benchmark_obj, run_id=run_id), merged
@@ -7564,6 +7566,21 @@ def _test_chapter_impl(
                                 opt_result["input_verification"]["optimized_workload"] = optimized_workload
                             if mismatches:
                                 raise RuntimeError(f"Input signature mismatch: {mismatches[0]}")
+                            if all(
+                                getattr(benchmark, "capture_spec", None) is None
+                                for benchmark in (baseline_benchmark, optimized_benchmark)
+                            ):
+                                try:
+                                    input_values = require_matching_python_inputs(baseline_benchmark, optimized_benchmark)
+                                except VerifiedComparisonError as exc:
+                                    opt_result["input_verification"].update({
+                                        "passed": False,
+                                        "input_values_match": False,
+                                        "input_value_error": exc.code,
+                                        **(exc.evidence or {}),
+                                    })
+                                    raise
+                                opt_result["input_verification"].update(input_values)
                         except Exception as exc:
                             opt_result["status"] = "failed_verification"
                             opt_result["error"] = f"Input verification failed: {exc}"

@@ -61,6 +61,7 @@ from core.benchmark.evaluation_provenance import (
 from core.benchmark.verification import (
     OutputToleranceMap,
     get_output_tolerances,
+    hash_verification_inputs,
     output_tolerances_from_dict,
     output_tolerances_to_dict,
 )
@@ -953,6 +954,8 @@ class BenchmarkConfig:
     enable_memory_tracking: bool = field(default_factory=lambda: _get_default_value("enable_memory_tracking", False))
     deterministic: bool = field(default_factory=lambda: _get_default_value("deterministic", False))
     seed: Optional[int] = field(default_factory=lambda: _get_default_value("seed", None))
+    capture_input_hashes: bool = False
+    """Capture Python input values outside timing for a measured comparison."""
     device: Optional[torch.device] = None  # Not in BenchmarkDefaults (runtime-specific)
     expected_device_uuid: Optional[str] = None
     """Expected full-device GPU UUID. Configure together with expected_compute_capability."""
@@ -3272,7 +3275,9 @@ class BenchmarkHarness:
     def benchmark(
         self,
         benchmark: Union[BaseBenchmark, Callable[[], Any]],
-        name: Optional[str] = None
+        name: Optional[str] = None,
+        *,
+        capture_input_hashes: bool = False,
     ) -> PydanticBenchmarkResult:
         """Run benchmark and return statistical results.
         
@@ -3316,6 +3321,7 @@ class BenchmarkHarness:
             "_subprocess_output_tolerances",
             "_subprocess_input_signature",
             "_subprocess_native_capture_receipt",
+            "_verification_input_hashes",
             "_applied_config_receipt",
         ):
             vars(benchmark).pop(transport_attr, None)
@@ -3324,6 +3330,7 @@ class BenchmarkHarness:
         # Clone config to avoid mutating shared instance; deepcopy prevents
         # dataclasses.replace from re-running __post_init__ (which re-applies multipliers)
         config = copy.deepcopy(self.config)
+        config.capture_input_hashes = config.capture_input_hashes or capture_input_hashes
         print(f"[harness] initial launch_via={config.launch_via} execution_mode={config.execution_mode}", flush=True)
         if callable_wrapped:
             # Callable benchmarks run in-process to avoid JSON parsing of custom stdout
@@ -3352,7 +3359,7 @@ class BenchmarkHarness:
 
                 # The lock set is run-level authority. A benchmark config must
                 # neither replace it nor replace any field named by it.
-                if key == "locked_fields" or key in locked_fields:
+                if key in {"locked_fields", "capture_input_hashes"} or key in locked_fields:
                     continue
 
                 # Never allow benchmarks to re-enable subprocess mode when we're already
@@ -3561,7 +3568,9 @@ class BenchmarkHarness:
     def benchmark_with_manifest(
         self, 
         benchmark: BaseBenchmark,
-        run_id: Optional[str] = None
+        run_id: Optional[str] = None,
+        *,
+        capture_input_hashes: bool = False,
     ) -> BenchmarkRun:
         """Run benchmark with manifest and return BenchmarkRun.
         
@@ -3571,6 +3580,7 @@ class BenchmarkHarness:
         Args:
             benchmark: BaseBenchmark instance to run
             run_id: Optional run identifier (defaults to timestamp)
+            capture_input_hashes: Record Python input values for a measured comparison.
         
         Returns:
             BenchmarkRun with manifest and result
@@ -3604,6 +3614,7 @@ class BenchmarkHarness:
             )
 
         config_dict = {k: _serialize_manifest_value(v) for k, v in self.config.__dict__.items()}
+        config_dict["capture_input_hashes"] = self.config.capture_input_hashes or capture_input_hashes
         config_dict["configured_config"] = _benchmark_config_receipt(
             self.config,
             source="configured",
@@ -3642,7 +3653,10 @@ class BenchmarkHarness:
             )
         
         # Run benchmark
-        result = self.benchmark(benchmark)
+        result = (
+            self.benchmark(benchmark, capture_input_hashes=True)
+            if capture_input_hashes else self.benchmark(benchmark)
+        )
 
         execution_config_receipt = getattr(benchmark, "_applied_config_receipt", None)
         if isinstance(execution_config_receipt, dict) and manifest.config is not None:
@@ -4268,6 +4282,11 @@ class BenchmarkHarness:
                             if not isinstance(native_capture, dict):
                                 raise TypeError("Native capture receipt from worker must be a dictionary")
                             benchmark._subprocess_native_capture_receipt = native_capture
+                        input_hashes = result_dict.get("input_hashes")
+                        if input_hashes is not None:
+                            if not isinstance(input_hashes, dict):
+                                raise TypeError("Python input hashes from worker must be a dictionary")
+                            benchmark._verification_input_hashes = input_hashes
                         if stderr:
                             _maybe_write_subprocess_stderr(stderr, benchmark_name, config)
                     else:
@@ -5106,6 +5125,11 @@ class BenchmarkHarness:
                                 f"{benchmark.__class__.__name__}.mark_execution_complete() failed during benchmark run",
                                 exc=exc,
                             )
+
+                    if config.capture_input_hashes and getattr(benchmark, "capture_spec", None) is None:
+                        benchmark._verification_input_hashes = hash_verification_inputs(
+                            benchmark.get_verify_inputs()
+                        )
 
                     # Capture benchmark-specific metrics before teardown mutates benchmark state.
                     captured_custom_metrics = self._resolve_custom_metrics(benchmark)
@@ -6910,8 +6934,8 @@ def compare_benchmarks(
     
     from core.benchmark.verified_comparison import compare_verified_benchmark_runs
 
-    baseline_run = harness.benchmark_with_manifest(baseline)
-    optimized_run = harness.benchmark_with_manifest(optimized)
+    baseline_run = harness.benchmark_with_manifest(baseline, capture_input_hashes=True)
+    optimized_run = harness.benchmark_with_manifest(optimized, capture_input_hashes=True)
     return compare_verified_benchmark_runs(
         baseline, optimized, baseline_run, optimized_run,
         name=name, regression_threshold_pct=regression_threshold_pct,

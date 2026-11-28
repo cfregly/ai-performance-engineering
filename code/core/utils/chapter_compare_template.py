@@ -527,6 +527,7 @@ def profile_template(
         )
     if config.seed is None:
         config = replace(config, seed=42)
+    config = replace(config, capture_input_hashes=True)
     
     all_metrics: Dict[str, Any] = {
         'chapter': chapter,
