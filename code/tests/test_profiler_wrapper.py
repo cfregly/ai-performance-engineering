@@ -90,7 +90,9 @@ def test_render_nsys_wrapper_contains_expected_config() -> None:
     assert "_target_override_argv = ['--mode', 'fwd_bwd']" in wrapper
     assert "_apply_overrides(list(_target_override_argv))" in wrapper
     assert "target_extra_args={_target_label: list(_target_override_argv)}" in wrapper
-    assert 'with nvtx_range("compute_kernel:profile", enable=True):' in wrapper
+    assert 'workload_range="compute_kernel:profile"' in wrapper
+    assert '"prepare_timed_iteration:profile"' in wrapper
+    assert '"finalize_iteration_metrics:profile"' in wrapper
     assert "for _ in range(1):" in wrapper
     assert 'if getattr(benchmark, "profile_require_teardown", False):' in wrapper
     assert "_os._exit(0)" in wrapper
@@ -141,7 +143,9 @@ def test_render_ncu_wrapper_contains_expected_config() -> None:
     assert "_target_label = 'labs/moe_cuda_ptx:moe_layer'" in wrapper
     assert "_target_override_argv = ['--mode', 'fwd_bwd']" in wrapper
     assert "_apply_overrides(list(_target_override_argv))" in wrapper
-    assert "with nvtx_range('capture', enable=True):" in wrapper
+    assert "workload_range='capture'" in wrapper
+    assert '"prepare_timed_iteration:profile"' in wrapper
+    assert '"finalize_iteration_metrics:profile"' in wrapper
     assert 'if getattr(benchmark, "profile_require_teardown", False):' in wrapper
     assert "_os._exit(0)" in wrapper
     assert "raise SystemExit(0)" not in wrapper

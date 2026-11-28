@@ -5616,7 +5616,8 @@ class BenchmarkHarness:
                     
                     for _ in range(config.iterations):
                         if prepare is not None:
-                            prepare()
+                            with torch.profiler.record_function("prepare_timed_iteration:profile"):
+                                prepare()
                         wall_start = time.perf_counter()
                         start_event.record()
                         result = fn()
@@ -5625,19 +5626,22 @@ class BenchmarkHarness:
                         wall_ms = (time.perf_counter() - wall_start) * 1000
                         elapsed_ms = start_event.elapsed_time(end_event)
                         times_ms.append(elapsed_ms)
-                        self._finalize_timed_iteration(benchmark, result, elapsed_ms, wall_ms)
+                        with torch.profiler.record_function("finalize_iteration_metrics:profile"):
+                            self._finalize_timed_iteration(benchmark, result, elapsed_ms, wall_ms)
                         prof.step()  # Record each iteration in profiling trace
                 else:
                     # CPU: use high-resolution timer
                     for _ in range(config.iterations):
                         if prepare is not None:
-                            prepare()
+                            with torch.profiler.record_function("prepare_timed_iteration:profile"):
+                                prepare()
                         start_time = time.perf_counter()
                         result = fn()
                         end_time = time.perf_counter()
                         elapsed_ms = (end_time - start_time) * 1000
                         times_ms.append(elapsed_ms)
-                        self._finalize_timed_iteration(benchmark, result, elapsed_ms, elapsed_ms)
+                        with torch.profiler.record_function("finalize_iteration_metrics:profile"):
+                            self._finalize_timed_iteration(benchmark, result, elapsed_ms, elapsed_ms)
                         prof.step()  # Record each iteration in profiling trace
             
             # Export profiling data

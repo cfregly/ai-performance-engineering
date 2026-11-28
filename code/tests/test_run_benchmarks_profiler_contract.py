@@ -13,6 +13,7 @@ import os.path
 import pytest
 
 from core.benchmark.expectations import (
+    COMPARISON_VERIFICATION_VERSION,
     ExpectationEntry,
     ExpectationsStore,
     RunProvenance,
@@ -294,6 +295,7 @@ def test_required_profiler_failure_does_not_mutate_expectation_store(tmp_path: P
         best_optimized_time_ms=36.56,
         baseline_memory_mb=100.0,
         best_optimized_memory_mb=50.0,
+        comparison_verification_version=COMPARISON_VERIFICATION_VERSION,
         provenance=RunProvenance(
             git_commit="candidate",
             hardware_key="test_hw",
@@ -328,6 +330,7 @@ def test_profiler_success_preserves_expectation_update_path(tmp_path: Path) -> N
         optimization_goal="speed",
         baseline_time_ms=2.0,
         best_optimized_time_ms=1.0,
+        comparison_verification_version=COMPARISON_VERIFICATION_VERSION,
         provenance=RunProvenance(
             git_commit="candidate",
             hardware_key="test_hw",

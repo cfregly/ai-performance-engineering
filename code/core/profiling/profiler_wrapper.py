@@ -59,6 +59,64 @@ def _validate_wrapper_loop_budget(
     return profiling_warmup, profiling_iterations
 
 
+_PROFILE_ITERATION_HELPER_SOURCE = r'''
+def _run_profile_iteration(
+    benchmark,
+    *,
+    workload_range,
+    start_event=None,
+    end_event=None,
+):
+    """Mirror one harness measurement while keeping hooks outside timed work."""
+    import time as _time
+
+    _nvtx_enabled = torch.version.cuda is not None
+    _prepare = getattr(benchmark, "prepare_timed_iteration", None)
+    if callable(_prepare):
+        with nvtx_range(
+            "prepare_timed_iteration:profile",
+            enable=_nvtx_enabled,
+        ):
+            _prepare()
+
+    _wall_start = _time.perf_counter()
+    if start_event is not None:
+        start_event.record()
+    with nvtx_range(workload_range, enable=_nvtx_enabled):
+        _result = benchmark.benchmark_fn()
+    if end_event is not None:
+        end_event.record()
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+    _wall_elapsed_ms = (_time.perf_counter() - _wall_start) * 1000.0
+    _elapsed_ms = (
+        start_event.elapsed_time(end_event)
+        if start_event is not None and end_event is not None
+        else _wall_elapsed_ms
+    )
+    if getattr(benchmark, "use_reported_time", False):
+        _reported_ms = getattr(benchmark, "last_time_ms", None)
+        if _reported_ms is not None:
+            _elapsed_ms = _reported_ms
+
+    benchmark._last_elapsed_ms = _elapsed_ms
+    benchmark._last_wall_elapsed_ms = _wall_elapsed_ms
+    _finalize = getattr(benchmark, "finalize_iteration_metrics", None)
+    if callable(_finalize):
+        with nvtx_range(
+            "finalize_iteration_metrics:profile",
+            enable=_nvtx_enabled,
+        ):
+            _metrics = _finalize()
+        if _metrics is not None:
+            if _result is None:
+                _result = _metrics
+            elif isinstance(_result, dict):
+                _result = {**_result, **_metrics}
+    return _result
+'''
+
+
 @contextmanager
 def temporary_python_profile_wrapper(wrapper_source: str) -> Iterator[Path]:
     """Materialize a temporary Python wrapper script and clean it up on exit."""
@@ -113,6 +171,9 @@ from core.harness.benchmark_harness import (
     ramp_gpu_clocks,
 )
 from core.profiling.nvtx_helper import nvtx_range
+import torch
+
+{_PROFILE_ITERATION_HELPER_SOURCE}
 
 def _run_profile() -> None:
     import sys
@@ -166,9 +227,18 @@ def _run_profile() -> None:
         # Profile the configured steady-state executions. Nsight Systems defers CUDA activity
         # buffer flushing until cudaProfilerStop(); calling it explicitly is
         # required before the successful hard exit below.
-        import torch
         if torch.cuda.is_available():
             torch.cuda.synchronize()
+
+        _profile_cuda_timing = (
+            torch.cuda.is_available() and torch.version.cuda is not None
+        )
+        _profile_start_event = (
+            torch.cuda.Event(enable_timing=True) if _profile_cuda_timing else None
+        )
+        _profile_end_event = (
+            torch.cuda.Event(enable_timing=True) if _profile_cuda_timing else None
+        )
 
         _cudart = None
         _profiler_started = False
@@ -183,11 +253,13 @@ def _run_profile() -> None:
                     )
                 _profiler_started = True
 
-            with nvtx_range("compute_kernel:profile", enable=True):
-                for _ in range({profiling_iterations}):
-                    benchmark.benchmark_fn()
-            if torch.cuda.is_available():
-                torch.cuda.synchronize()
+            for _ in range({profiling_iterations}):
+                _run_profile_iteration(
+                    benchmark,
+                    workload_range="compute_kernel:profile",
+                    start_event=_profile_start_event,
+                    end_event=_profile_end_event,
+                )
         except BaseException as exc:
             _profile_error = exc
             raise
@@ -271,6 +343,9 @@ from core.harness.benchmark_harness import (
     ramp_gpu_clocks,
 )
 from core.profiling.nvtx_helper import nvtx_range
+import torch
+
+{_PROFILE_ITERATION_HELPER_SOURCE}
 
 def _run_profile() -> None:
     import sys
@@ -324,14 +399,24 @@ def _run_profile() -> None:
         benchmark.benchmark_fn()
 
         # Profile execution
-        import torch
         if torch.cuda.is_available():
             torch.cuda.synchronize()
 
-        with nvtx_range({profile_nvtx_label!r}, enable=True):
-            benchmark.benchmark_fn()
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
+        _profile_cuda_timing = (
+            torch.cuda.is_available() and torch.version.cuda is not None
+        )
+        _profile_start_event = (
+            torch.cuda.Event(enable_timing=True) if _profile_cuda_timing else None
+        )
+        _profile_end_event = (
+            torch.cuda.Event(enable_timing=True) if _profile_cuda_timing else None
+        )
+        _run_profile_iteration(
+            benchmark,
+            workload_range={profile_nvtx_label!r},
+            start_event=_profile_start_event,
+            end_event=_profile_end_event,
+        )
 
         # Some benchmarks launch worker processes (e.g., vLLM) and need
         # graceful teardown so Nsight can exit cleanly. Others prefer hard-exit
@@ -380,9 +465,12 @@ from core.harness.benchmark_harness import (
     lock_gpu_clocks,
     ramp_gpu_clocks,
 )
+from core.profiling.nvtx_helper import nvtx_range
 from core.profiling.torch_profiler_compat import prepare_torch_cuda_profiler
 import torch
 import torch.profiler
+
+{_PROFILE_ITERATION_HELPER_SOURCE}
 
 
 def _run_profile() -> None:
@@ -434,6 +522,15 @@ def _run_profile() -> None:
         prepare_torch_cuda_profiler(
             cuda_profile_requested=cuda_profile_requested
         )
+        _profile_cuda_timing = (
+            cuda_profile_requested and torch.version.cuda is not None
+        )
+        _profile_start_event = (
+            torch.cuda.Event(enable_timing=True) if _profile_cuda_timing else None
+        )
+        _profile_end_event = (
+            torch.cuda.Event(enable_timing=True) if _profile_cuda_timing else None
+        )
         with torch.profiler.profile(
             activities=activities,
             record_shapes=False,
@@ -442,10 +539,13 @@ def _run_profile() -> None:
             with_flops=False,
             with_modules=False,
         ) as prof:
-            benchmark.benchmark_fn()
+            _run_profile_iteration(
+                benchmark,
+                workload_range="compute_kernel:profile",
+                start_event=_profile_start_event,
+                end_event=_profile_end_event,
+            )
             prof.step()
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
         benchmark.teardown()
     prof.export_chrome_trace(r"{torch_output}")
     print(r"{torch_output}")
@@ -545,6 +645,10 @@ benchmark._config = ReadOnlyBenchmarkConfigView.from_config(_profiling_config)
         wrapper_content = f'''import importlib.util
 from pathlib import Path
 from core.utils.python_entrypoints import load_module_from_path
+from core.profiling.nvtx_helper import nvtx_range
+import torch
+
+{_PROFILE_ITERATION_HELPER_SOURCE}
 
 _MODULE_PATH = Path(r"{module_path}")
 _benchmark_module = load_module_from_path("{module_name}", _MODULE_PATH)
@@ -560,16 +664,27 @@ try:
         benchmark.benchmark_fn()
     
     # Synchronize before profiling
-    import torch
     if torch.cuda.is_available():
         torch.cuda.synchronize()
+
+    _profile_cuda_timing = (
+        torch.cuda.is_available() and torch.version.cuda is not None
+    )
+    _profile_start_event = (
+        torch.cuda.Event(enable_timing=True) if _profile_cuda_timing else None
+    )
+    _profile_end_event = (
+        torch.cuda.Event(enable_timing=True) if _profile_cuda_timing else None
+    )
     
     # Run benchmark iterations for profiling (limited for profiling overhead)
     for _ in range({profiling_iterations}):
-        benchmark.benchmark_fn()
-    
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
+        _run_profile_iteration(
+            benchmark,
+            workload_range="compute_kernel:profile",
+            start_event=_profile_start_event,
+            end_event=_profile_end_event,
+        )
     
     benchmark.teardown()
 except Exception as e:
