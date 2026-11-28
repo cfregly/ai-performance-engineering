@@ -12,6 +12,9 @@ import torch.nn.functional as F
 from core.common.device_utils import resolve_local_rank
 
 
+POWERSGD_ORTHOGONALIZATION_EPSILON = 1e-8
+
+
 def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument("--steps", type=int, default=50, help="Number of optimization steps.")
@@ -139,6 +142,48 @@ def _int8_allreduce_hook(
     fut = torch.futures.Future()
     fut.set_result(dequant)
     return fut
+
+
+def _register_distributed_compression_hook(
+    ddp_model,
+    *,
+    args: argparse.Namespace,
+    world_size: int,
+    active_seed: int,
+    power_sgd_module,
+) -> bool:
+    """Install a real collective hook only when multiple ranks participate."""
+
+    if world_size < 2:
+        return False
+    if args.compression == "int8":
+        state = _Int8AllReduceState(
+            dist.group.WORLD,
+            use_local_scale=args.int8_local_scale,
+        )
+        ddp_model.register_comm_hook(state, _int8_allreduce_hook)
+        return True
+    if args.compression == "powersgd":
+        state = power_sgd_module.PowerSGDState(
+            process_group=dist.group.WORLD,
+            matrix_approximation_rank=args.powersgd_rank,
+            start_powerSGD_iter=args.powersgd_start_iter,
+            min_compression_rate=args.powersgd_min_compression_rate,
+            use_error_feedback=not args.powersgd_disable_error_feedback,
+            warm_start=not args.powersgd_disable_warm_start,
+            orthogonalization_epsilon=POWERSGD_ORTHOGONALIZATION_EPSILON,
+            batch_tensors_with_same_shape=args.powersgd_batch_same_shape,
+            random_seed=active_seed,
+        )
+        ddp_model.register_comm_hook(state, power_sgd_module.powerSGD_hook)
+        return True
+    return False
+
+
+def _losses_are_finite(finite_flag: torch.Tensor) -> bool:
+    """Read the post-timing sampled-and-final finite-loss reduction."""
+
+    return bool(finite_flag.detach().cpu().item())
 
 
 def main():
@@ -360,24 +405,13 @@ def main():
             bucket_cap_mb=args.bucket_cap_mb,
         )
 
-        if args.compression == "int8":
-            state = _Int8AllReduceState(
-                dist.group.WORLD if dist.is_initialized() else None,
-                use_local_scale=args.int8_local_scale,
-            )
-            ddp_model.register_comm_hook(state, _int8_allreduce_hook)
-        elif args.compression == "powersgd":
-            state = powerSGD.PowerSGDState(
-                process_group=dist.group.WORLD,
-                matrix_approximation_rank=args.powersgd_rank,
-                start_powerSGD_iter=args.powersgd_start_iter,
-                min_compression_rate=args.powersgd_min_compression_rate,
-                use_error_feedback=not args.powersgd_disable_error_feedback,
-                warm_start=not args.powersgd_disable_warm_start,
-                batch_tensors_with_same_shape=args.powersgd_batch_same_shape,
-                random_seed=active_seed,
-            )
-            ddp_model.register_comm_hook(state, powerSGD.powerSGD_hook)
+        _register_distributed_compression_hook(
+            ddp_model,
+            args=args,
+            world_size=world_size,
+            active_seed=active_seed,
+            power_sgd_module=powerSGD,
+        )
 
     optimizer = torch.optim.AdamW(ddp_model.parameters(), lr=args.learning_rate)
     # Setup differs across compression modes. Reset the training RNG after setup
@@ -388,6 +422,8 @@ def main():
     start = perf_counter()
     total_tokens = 0
     loss_value_buffer = torch.empty(1, dtype=torch.float64, device=device)
+    finite_loss_flag = torch.ones((), dtype=torch.int32, device=device)
+    last_loss = None
 
     for step, batch in enumerate(dataloader):
         if step >= num_steps:
@@ -400,6 +436,7 @@ def main():
         )
         outputs = ddp_model(**batch)
         loss = outputs.loss
+        last_loss = loss.detach()
         if extra_param is not None:
             loss = loss + extra_param.sum() * 0.0
         loss.backward()
@@ -417,25 +454,50 @@ def main():
 
         total_tokens += batch["input_ids"].numel()
 
-        if is_main and step % 10 == 0:
-            loss_value_buffer[0].copy_(loss.detach())
-            loss_value = float(loss_value_buffer.detach().cpu()[0])
-            print(
-                f"[ddp-compression:{args.compression}] step {step}/{num_steps} | loss={loss_value:.4f}"
-            )
+        if step % 10 == 0:
+            finite_loss_flag.mul_(torch.isfinite(last_loss).to(dtype=torch.int32))
+            if is_main:
+                loss_value_buffer[0].copy_(last_loss)
+                loss_value = float(loss_value_buffer.detach().cpu()[0])
+                print(
+                    f"[ddp-compression:{args.compression}] step {step}/{num_steps} | "
+                    f"loss={loss_value:.4f}"
+                )
 
     if device.type == "cuda":
         torch.cuda.synchronize(device)
     elapsed = perf_counter() - start
+    final_loss_value = float("nan")
+    if last_loss is None:
+        finite_loss_flag.zero_()
+    else:
+        finite_loss_flag.mul_(torch.isfinite(last_loss).to(dtype=torch.int32))
+        if is_main:
+            loss_value_buffer[0].copy_(last_loss)
+            final_loss_value = float(loss_value_buffer.detach().cpu()[0])
+    if dist.is_initialized() and world_size > 1:
+        dist.all_reduce(finite_loss_flag, op=dist.ReduceOp.MIN)
+    losses_are_finite = _losses_are_finite(finite_loss_flag)
     if is_main:
         toks_per_sec = total_tokens / elapsed if elapsed > 0 else 0.0
-        print(
-            f"[ddp-compression:{args.compression}] finished {num_steps} steps in {elapsed:.1f}s "
-            f"({toks_per_sec:,.0f} toks/s per rank)"
-        )
+        if losses_are_finite:
+            print(
+                f"[ddp-compression:{args.compression}] finished {num_steps} steps in "
+                f"{elapsed:.1f}s ({toks_per_sec:,.0f} toks/s per rank) | "
+                f"final_loss={final_loss_value:.4f}"
+            )
+        else:
+            print(
+                f"[ddp-compression:{args.compression}] ERROR: sampled or final loss "
+                f"was nonfinite after {num_steps} steps"
+            )
 
     if dist.is_initialized():
         dist.destroy_process_group()
+    if not losses_are_finite:
+        raise FloatingPointError(
+            f"ddp-compression:{args.compression} produced a nonfinite sampled or final loss"
+        )
 
 if __name__ == "__main__":
     main()

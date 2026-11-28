@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -14,6 +15,7 @@ from labs.train_distributed.training_utils.utils import (
     build_dataloader,
     initialize_comparison_seed,
 )
+from labs.train_distributed import ddp_compression
 
 
 LAB_DIR = Path(__file__).resolve().parents[1] / "labs" / "train_distributed"
@@ -134,6 +136,83 @@ def test_ddp_compression_seeds_corpus_sampler_training_and_powersgd() -> None:
     assert "seed=active_seed" in source
     assert "random_seed=active_seed" in source
     assert "set_seed(active_seed)" in source
+
+
+def _powersgd_args() -> SimpleNamespace:
+    return SimpleNamespace(
+        compression="powersgd",
+        int8_local_scale=False,
+        powersgd_rank=1,
+        powersgd_start_iter=2,
+        powersgd_min_compression_rate=2,
+        powersgd_disable_error_feedback=True,
+        powersgd_disable_warm_start=True,
+        powersgd_batch_same_shape=True,
+    )
+
+
+def test_single_rank_simulation_does_not_install_real_powersgd_hook() -> None:
+    class RejectHook:
+        def register_comm_hook(self, _state, _hook) -> None:
+            raise AssertionError("single-rank simulation installed a distributed hook")
+
+    class RejectPowerSGD:
+        powerSGD_hook = object()
+
+        @staticmethod
+        def PowerSGDState(**_kwargs):
+            raise AssertionError("single-rank simulation constructed PowerSGD state")
+
+    installed = ddp_compression._register_distributed_compression_hook(
+        RejectHook(),
+        args=_powersgd_args(),
+        world_size=1,
+        active_seed=1337,
+        power_sgd_module=RejectPowerSGD,
+    )
+
+    assert installed is False
+
+
+def test_multirank_powersgd_hook_uses_zero_column_stabilization() -> None:
+    captured: dict[str, object] = {}
+
+    class RecordHook:
+        def register_comm_hook(self, state, hook) -> None:
+            captured["registered_state"] = state
+            captured["registered_hook"] = hook
+
+    class RecordPowerSGD:
+        powerSGD_hook = object()
+
+        @staticmethod
+        def PowerSGDState(**kwargs):
+            captured["state_kwargs"] = kwargs
+            return kwargs
+
+    installed = ddp_compression._register_distributed_compression_hook(
+        RecordHook(),
+        args=_powersgd_args(),
+        world_size=2,
+        active_seed=1337,
+        power_sgd_module=RecordPowerSGD,
+    )
+
+    assert installed is True
+    state_kwargs = captured["state_kwargs"]
+    assert isinstance(state_kwargs, dict)
+    assert state_kwargs["orthogonalization_epsilon"] == 1e-8
+    assert state_kwargs["random_seed"] == 1337
+    assert captured["registered_state"] is state_kwargs
+    assert captured["registered_hook"] is RecordPowerSGD.powerSGD_hook
+
+
+@pytest.mark.parametrize(
+    ("finite_flag", "expected"),
+    [(torch.tensor(1, dtype=torch.int32), True), (torch.tensor(0, dtype=torch.int32), False)],
+)
+def test_compression_finite_loss_gate(finite_flag: torch.Tensor, expected: bool) -> None:
+    assert ddp_compression._losses_are_finite(finite_flag) is expected
 
 
 @pytest.mark.parametrize(
