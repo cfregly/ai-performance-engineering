@@ -14,7 +14,7 @@ A **workload** specifies the inputs, work performed, and output requirements for
 
 A **validity profile** specifies the measurement conditions a run must satisfy and the limitations that accompany its results.
 
-**Verification** checks workload equivalence and agreement of full outputs under the applicable tolerance. Post-timing verification uses outputs captured during timing. Fresh-run verification can also check dependence on live inputs.
+**Verification** checks workload equivalence and agreement of full outputs under the applicable tolerance. Post-timing verification checks outputs produced by the measured invocation. Fresh-run verification executes the workload again and can check whether the outputs depend on live inputs.
 
 An **expectation** is a stored performance reference for a target and hardware profile, used to detect regressions.
 
