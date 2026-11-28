@@ -10,6 +10,7 @@
 
 #include "../core/common/headers/cuda_verify.cuh"
 #include "../core/common/nvtx_utils.cuh"
+#include "fp32_gemm_workload.cuh"
 
 #define CUDA_CHECK(call)                                                         \
   do {                                                                           \
@@ -17,16 +18,6 @@
     if (status != cudaSuccess) {                                                 \
       std::cerr << "CUDA error " << __FILE__ << ":" << __LINE__ << " "           \
                 << cudaGetErrorString(status) << std::endl;                      \
-      std::exit(EXIT_FAILURE);                                                   \
-    }                                                                            \
-  } while (0)
-
-#define CUBLAS_CHECK(call)                                                       \
-  do {                                                                           \
-    cublasStatus_t status = (call);                                              \
-    if (status != CUBLAS_STATUS_SUCCESS) {                                       \
-      std::cerr << "cuBLAS error " << __FILE__ << ":" << __LINE__ << " code "    \
-                << status << std::endl;                                          \
       std::exit(EXIT_FAILURE);                                                   \
     }                                                                            \
   } while (0)
@@ -64,16 +55,7 @@ int main() {
     CUDA_CHECK(cudaMallocHost(&h_B, size_B));
     CUDA_CHECK(cudaMallocHost(&h_C, size_C));
 
-    std::mt19937 gen(42);
-    std::uniform_real_distribution<float> dis(-1.0f, 1.0f);
-    for (size_t i = 0; i < elems_A * batch_count; ++i) {
-        NVTX_RANGE("batch");
-        h_A[i] = dis(gen);
-    }
-    for (size_t i = 0; i < elems_B * batch_count; ++i) {
-        NVTX_RANGE("batch");
-        h_B[i] = dis(gen);
-    }
+    fp32_gemm_workload::initialize_inputs(h_A, elems_A * batch_count, h_B, elems_B * batch_count);
     std::fill(h_C, h_C + (elems_C * batch_count), 0.0f);
 
     float *d_A = nullptr, *d_B = nullptr, *d_C = nullptr;
@@ -86,9 +68,6 @@ int main() {
 
     cublasLtHandle_t ltHandle;
     CUBLASLT_CHECK(cublasLtCreate(&ltHandle));
-    cublasHandle_t fallbackHandle;
-    CUBLAS_CHECK(cublasCreate(&fallbackHandle));
-    CUBLAS_CHECK(cublasSetMathMode(fallbackHandle, CUBLAS_DEFAULT_MATH));
 
     cublasLtMatmulDesc_t operationDesc;
     CUBLASLT_CHECK(cublasLtMatmulDescCreate(&operationDesc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
@@ -155,14 +134,18 @@ int main() {
     const float alpha = 1.0f;
     const float beta = 0.0f;
 
-    // Auto-tune over the returned candidates (rank-0 is not always fastest); this also supplies the
-    // warmup this lab lacked (baseline_cublaslt_gemm warms up, so the optimized was timed cold).
+    if (returnedResults == 0) {
+        std::fprintf(stderr, "SKIPPED: No cuBLASLt FP32 batched GEMM algorithm for this device and layout\n");
+        return 3;
+    }
+    auto run_lt = [&](const cublasLtMatmulAlgo_t* algo) {
+        CUBLASLT_CHECK(cublasLtMatmul(ltHandle, operationDesc, &alpha, d_A, Adesc, d_B, Bdesc,
+                                      &beta, d_C, Cdesc, d_C, Cdesc, algo, workspace, workspace_bytes, 0));
+    };
+
+    // Select an algorithm outside the reported interval.
     const cublasLtMatmulAlgo_t* bestAlgo = &heuristics[0].algo;
     if (returnedResults > 1) {
-        auto run_lt = [&](const cublasLtMatmulAlgo_t* algo) {
-            CUBLASLT_CHECK(cublasLtMatmul(ltHandle, operationDesc, &alpha, d_A, Adesc, d_B, Bdesc,
-                                          &beta, d_C, Cdesc, d_C, Cdesc, algo, workspace, workspace_bytes, 0));
-        };
         cudaEvent_t ts, te;
         CUDA_CHECK(cudaEventCreate(&ts));
         CUDA_CHECK(cudaEventCreate(&te));
@@ -190,48 +173,15 @@ int main() {
     CUDA_CHECK(cudaEventCreate(&start));
     CUDA_CHECK(cudaEventCreate(&stop));
 
+    run_lt(bestAlgo);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    if (aisp_capture::enabled()) {
+        CUDA_CHECK(cudaMemset(d_C, 0xff, size_C));
+    }
     CUDA_CHECK(cudaEventRecord(start));
     for (int i = 0; i < iterations; ++i) {
         NVTX_RANGE("compute_math:ltmatmul");
-        if (returnedResults > 0) {
-            CUBLASLT_CHECK(cublasLtMatmul(
-                ltHandle,
-                operationDesc,
-                &alpha,
-                d_A,
-                Adesc,
-                d_B,
-                Bdesc,
-                &beta,
-                d_C,
-                Cdesc,
-                d_C,
-                Cdesc,
-                bestAlgo,
-                workspace,
-                workspace_bytes,
-                0));
-        } else {
-            CUBLAS_CHECK(cublasSgemmStridedBatched(
-                fallbackHandle,
-                CUBLAS_OP_N,
-                CUBLAS_OP_N,
-                N,
-                M,
-                K,
-                &alpha,
-                d_B,
-                N,
-                strideB,
-                d_A,
-                K,
-                strideA,
-                &beta,
-                d_C,
-                N,
-                strideC,
-                batch_count));
-        }
+        run_lt(bestAlgo);
     }
     CUDA_CHECK(cudaEventRecord(stop));
     CUDA_CHECK(cudaEventSynchronize(stop));
@@ -243,6 +193,10 @@ int main() {
 
     CUDA_CHECK(cudaMemcpy(h_C, d_C, size_C, cudaMemcpyDeviceToHost));
     std::cout << "Checksum sample: " << h_C[0] << std::endl;
+
+    std::printf("TIME_MS: %.9f\n", avg_ms);
+    std::printf("AISP_TIMED_REPEATS: %d\n", iterations * batch_count);
+    fp32_gemm_workload::capture(h_A, h_B, h_C, M, N, K, batch_count);
 
 #ifdef VERIFY
     double checksum = 0.0;
@@ -262,7 +216,6 @@ int main() {
     CUBLASLT_CHECK(cublasLtMatrixLayoutDestroy(Cdesc));
     CUBLASLT_CHECK(cublasLtMatmulDescDestroy(operationDesc));
     CUBLASLT_CHECK(cublasLtDestroy(ltHandle));
-    CUBLAS_CHECK(cublasDestroy(fallbackHandle));
     CUDA_CHECK(cudaFree(d_A));
     CUDA_CHECK(cudaFree(d_B));
     CUDA_CHECK(cudaFree(d_C));

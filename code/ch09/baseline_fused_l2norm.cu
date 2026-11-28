@@ -5,6 +5,8 @@
 #include <chrono>
 
 #include "../core/common/headers/cuda_verify.cuh"
+#include "../core/common/headers/cuda_capture.cuh"
+#include "../core/common/headers/cuda_helpers.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
 // Naive implementation: separate kernels (low arithmetic intensity)
@@ -39,8 +41,7 @@ void naiveL2Norm(const float* a, const float* b, float* out, int N,
     squareKernel<<<gridSize, blockSize>>>(b, temp2, N);
     addKernel<<<gridSize, blockSize>>>(temp1, temp2, temp3, N);
     sqrtKernel<<<gridSize, blockSize>>>(temp3, out, N);
-    
-    cudaDeviceSynchronize();
+
 }
 
 int main() {
@@ -65,28 +66,34 @@ int main() {
     float* d_temp2 = nullptr;
     float* d_temp3 = nullptr;
     
-    cudaMalloc(&d_a, bytes);
-    cudaMalloc(&d_b, bytes);
-    cudaMalloc(&d_out, bytes);
-    cudaMalloc(&d_temp1, bytes);
-    cudaMalloc(&d_temp2, bytes);
-    cudaMalloc(&d_temp3, bytes);
+    CUDA_CHECK(cudaMalloc(&d_a, bytes));
+    CUDA_CHECK(cudaMalloc(&d_b, bytes));
+    CUDA_CHECK(cudaMalloc(&d_out, bytes));
+    CUDA_CHECK(cudaMalloc(&d_temp1, bytes));
+    CUDA_CHECK(cudaMalloc(&d_temp2, bytes));
+    CUDA_CHECK(cudaMalloc(&d_temp3, bytes));
     
-    cudaMemcpy(d_a, h_a, bytes, cudaMemcpyHostToDevice);
-    cudaMemcpy(d_b, h_b, bytes, cudaMemcpyHostToDevice);
+    CUDA_CHECK(cudaMemcpy(d_a, h_a, bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_b, h_b, bytes, cudaMemcpyHostToDevice));
     
     cudaEvent_t start, stop;
     cudaEventCreate(&start);
     cudaEventCreate(&stop);
     
+    naiveL2Norm(d_a, d_b, d_out, N, d_temp1, d_temp2, d_temp3);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    if (aisp_capture::enabled()) {
+        CUDA_CHECK(cudaMemset(d_out, 0xff, bytes));
+    }
     const int iterations = 100;
-    cudaEventRecord(start);
+    CUDA_CHECK(cudaEventRecord(start));
     for (int i = 0; i < iterations; i++) {
         NVTX_RANGE("iteration");
         naiveL2Norm(d_a, d_b, d_out, N, d_temp1, d_temp2, d_temp3);
     }
-    cudaEventRecord(stop);
-    cudaEventSynchronize(stop);
+    CUDA_CHECK(cudaEventRecord(stop));
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaEventSynchronize(stop));
     
     float time_total;
     cudaEventElapsedTime(&time_total, start, stop);
@@ -94,8 +101,18 @@ int main() {
     
     printf("Naive L2 norm (4 kernels, baseline): %.3f ms\n", time_avg);
 
+    std::printf("TIME_MS: %.9f\n", time_avg);
+    std::printf("AISP_TIMED_REPEATS: %d\n", iterations);
+    if (aisp_capture::enabled()) {
+        const std::string shape = std::to_string(N);
+        aisp_capture::write_host_tensor("input", "A", "float32", shape.c_str(), h_a, bytes);
+        aisp_capture::write_host_tensor("input", "B", "float32", shape.c_str(), h_b, bytes);
+        aisp_capture::copy_device_tensor_to_host_and_write(
+            "output", "C", "float32", shape.c_str(), h_out, d_out, bytes);
+    }
+
 #ifdef VERIFY
-    cudaMemcpy(h_out, d_out, bytes, cudaMemcpyDeviceToHost);
+    CUDA_CHECK(cudaMemcpy(h_out, d_out, bytes, cudaMemcpyDeviceToHost));
     double checksum = 0.0;
     for (int i = 0; i < N; ++i) {
         NVTX_RANGE("verify");

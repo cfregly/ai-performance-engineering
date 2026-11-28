@@ -13,6 +13,7 @@
 
 #include "../core/common/headers/cuda_verify.cuh"
 #include "../core/common/nvtx_utils.cuh"
+#include "fp32_gemm_workload.cuh"
 
 #define CUDA_CHECK(call)                                                         \
   do {                                                                           \
@@ -69,16 +70,7 @@ int main() {
     CUDA_CHECK(cudaMallocHost(&h_B, size_B));
     CUDA_CHECK(cudaMallocHost(&h_C, size_C));
 
-    std::mt19937 gen(42);
-    std::uniform_real_distribution<float> dis(-1.0f, 1.0f);
-    for (size_t i = 0; i < elements_A; ++i) {
-        NVTX_RANGE("setup");
-        h_A[i] = static_cast<Element>(dis(gen));
-    }
-    for (size_t i = 0; i < elements_B; ++i) {
-        NVTX_RANGE("setup");
-        h_B[i] = static_cast<Element>(dis(gen));
-    }
+    fp32_gemm_workload::initialize_inputs(h_A, elements_A, h_B, elements_B);
     std::fill(h_C, h_C + elements_C, Element(0));
 
     Element *d_A = nullptr, *d_B = nullptr, *d_C = nullptr;
@@ -128,6 +120,9 @@ int main() {
     CUDA_CHECK(cudaEventCreate(&start));
     CUDA_CHECK(cudaEventCreate(&stop));
 
+    if (aisp_capture::enabled()) {
+        CUDA_CHECK(cudaMemsetAsync(d_C, 0xff, size_C, stream));
+    }
     CUDA_CHECK(cudaEventRecord(start, stream));
     for (int iter = 0; iter < kIterations; ++iter) {
         NVTX_RANGE("compute_math:cutlass");
@@ -145,6 +140,10 @@ int main() {
 
     CUDA_CHECK(cudaMemcpy(h_C, d_C, size_C, cudaMemcpyDeviceToHost));
     std::cout << "Checksum sample: " << h_C[0] << std::endl;
+
+    std::printf("TIME_MS: %.9f\n", avg_ms);
+    std::printf("AISP_TIMED_REPEATS: %d\n", kIterations * kRepeats);
+    fp32_gemm_workload::capture(h_A, h_B, h_C, M, N, K);
 
 #ifdef VERIFY
     double checksum = 0.0;

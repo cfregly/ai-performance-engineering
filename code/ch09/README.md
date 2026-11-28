@@ -86,6 +86,9 @@ evidence. Source: [online normalizer](https://arxiv.org/abs/1805.02867).
 
 ## Running the Benchmarks
 Use the benchmark harness for quick comparisons or drive the Typer CLI when you need repeatable artifact capture.
+The FP32 cuBLASLt pair performs 32 GEMMs with the same input matrices per batch
+and reports device time per matrix. The candidate selects a cuBLASLt algorithm
+before timing. Both arms retain the complete batch output for verification.
 ```bash
 python -m ch09.compare
 python -m cli.aisp bench list-targets --chapter ch09

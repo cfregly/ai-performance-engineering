@@ -9,6 +9,7 @@
 
 #include "../core/common/headers/cuda_verify.cuh"
 #include "../core/common/nvtx_utils.cuh"
+#include "fp32_gemm_workload.cuh"
 
 #define CUDA_CHECK(call)                                                         \
   do {                                                                           \
@@ -35,24 +36,20 @@ __global__ void simple_gemm_kernel(const float* __restrict__ A,
                                    float* __restrict__ C,
                                    int M,
                                    int N,
-                                   int K,
-                                   float alpha,
-                                   float beta) {
+                                   int K) {
     const int row = blockIdx.y * blockDim.y + threadIdx.y;
     const int col = blockIdx.x * blockDim.x + threadIdx.x;
     if (row >= M || col >= N) {
         return;
     }
 
-    const volatile float* A_volatile = reinterpret_cast<const volatile float*>(A);
-    const volatile float* B_volatile = reinterpret_cast<const volatile float*>(B);
     float sum = 0.0f;
     for (int k = 0; k < K; ++k) {
-        float a = A_volatile[row * K + k];
-        float b = B_volatile[k * N + col];
+        float a = A[row * K + k];
+        float b = B[k * N + col];
         sum = fmaf(a, b, sum);
     }
-    C[row * N + col] = alpha * sum + beta * C[row * N + col];
+    C[row * N + col] = sum;
 }
 
 int main() {
@@ -68,44 +65,38 @@ int main() {
     const size_t elements_C = static_cast<size_t>(M) * N;
     const size_t size_A = elements_A * sizeof(float) * kBatchCount;
     const size_t size_B = elements_B * sizeof(float) * kBatchCount;
-    const size_t size_C = elements_C * sizeof(float);
+    const size_t size_C = elements_C * sizeof(float) * kBatchCount;
 
     float* h_A = nullptr;
     float* h_B = nullptr;
-    float* h_C0 = nullptr;
+    float* h_C = nullptr;
     CUDA_CHECK(cudaMallocHost(&h_A, size_A));
     CUDA_CHECK(cudaMallocHost(&h_B, size_B));
-    CUDA_CHECK(cudaMallocHost(&h_C0, size_C));
+    CUDA_CHECK(cudaMallocHost(&h_C, size_C));
 
-    std::mt19937 gen(42);
-    std::uniform_real_distribution<float> dis(-1.0f, 1.0f);
-    for (size_t i = 0; i < elements_A * kBatchCount; ++i) {
-        NVTX_RANGE("setup");
-        h_A[i] = dis(gen);
-    }
-    for (size_t i = 0; i < elements_B * kBatchCount; ++i) {
-        NVTX_RANGE("setup");
-        h_B[i] = dis(gen);
-    }
+    fp32_gemm_workload::initialize_inputs(h_A, elements_A * kBatchCount, h_B, elements_B * kBatchCount);
 
     float *d_A = nullptr, *d_B = nullptr, *d_C = nullptr;
     CUDA_CHECK(cudaMalloc(&d_A, size_A));
     CUDA_CHECK(cudaMalloc(&d_B, size_B));
-    CUDA_CHECK(cudaMalloc(&d_C, size_C * kBatchCount));
+    CUDA_CHECK(cudaMalloc(&d_C, size_C));
 
     cudaStream_t stream;
     CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     CUDA_CHECK(cudaMemcpyAsync(d_A, h_A, size_A, cudaMemcpyHostToDevice, stream));
     CUDA_CHECK(cudaMemcpyAsync(d_B, h_B, size_B, cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(cudaMemsetAsync(d_C, 0, size_C * kBatchCount, stream));
+    CUDA_CHECK(cudaMemsetAsync(d_C, 0, size_C, stream));
 
     dim3 block_size(16, 8);
     dim3 grid_size((N + block_size.x - 1) / block_size.x,
                    (M + block_size.y - 1) / block_size.y);
 
-    // Warmup (single batch).
-    simple_gemm_kernel<<<grid_size, block_size, 0, stream>>>(
-        d_A, d_B, d_C, M, N, K, 1.0f, 0.0f);
+    // Warm all batch members before timing.
+    for (int batch = 0; batch < kBatchCount; ++batch) {
+        simple_gemm_kernel<<<grid_size, block_size, 0, stream>>>(
+            d_A + batch * elements_A, d_B + batch * elements_B,
+            d_C + batch * elements_C, M, N, K);
+    }
     CUDA_CHECK_LAST_ERROR();
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
@@ -113,6 +104,9 @@ int main() {
     CUDA_CHECK(cudaEventCreate(&start));
     CUDA_CHECK(cudaEventCreate(&stop));
 
+    if (aisp_capture::enabled()) {
+        CUDA_CHECK(cudaMemsetAsync(d_C, 0xff, size_C, stream));
+    }
     CUDA_CHECK(cudaEventRecord(start, stream));
     for (int iter = 0; iter < kIterations; ++iter) {
         NVTX_RANGE("batch");
@@ -127,9 +121,7 @@ int main() {
                 d_C + c_off,
                 M,
                 N,
-                K,
-                1.0f,
-                0.0f);
+                K);
             CUDA_CHECK_LAST_ERROR();
         }
     }
@@ -141,15 +133,19 @@ int main() {
     const float time_avg = time_total / static_cast<float>(kIterations * kBatchCount);
     std::cout << "Naive batched GEMM (baseline): " << time_avg << " ms" << std::endl;
 
-    CUDA_CHECK(cudaMemcpyAsync(h_C0, d_C, size_C, cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(h_C, d_C, size_C, cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
-    std::cout << "Checksum sample: " << h_C0[0] << std::endl;
+    std::cout << "Checksum sample: " << h_C[0] << std::endl;
+
+    std::printf("TIME_MS: %.9f\n", time_avg);
+    std::printf("AISP_TIMED_REPEATS: %d\n", kIterations * kBatchCount);
+    fp32_gemm_workload::capture(h_A, h_B, h_C, M, N, K, kBatchCount);
 
 #ifdef VERIFY
     double checksum = 0.0;
     for (size_t i = 0; i < elements_C; ++i) {
         NVTX_RANGE("verify");
-        checksum += std::abs(static_cast<double>(h_C0[i]));
+        checksum += std::abs(static_cast<double>(h_C[i]));
     }
     VERIFY_PRINT_CHECKSUM(static_cast<float>(checksum));
 #endif
@@ -162,7 +158,7 @@ int main() {
     CUDA_CHECK(cudaFree(d_C));
     CUDA_CHECK(cudaFreeHost(h_A));
     CUDA_CHECK(cudaFreeHost(h_B));
-    CUDA_CHECK(cudaFreeHost(h_C0));
+    CUDA_CHECK(cudaFreeHost(h_C));
 
     return 0;
 }

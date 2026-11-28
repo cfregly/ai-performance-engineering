@@ -5,6 +5,8 @@
 #include <chrono>
 
 #include "../core/common/headers/cuda_verify.cuh"
+#include "../core/common/headers/cuda_capture.cuh"
+#include "../core/common/headers/cuda_helpers.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
 // Fused implementation: single kernel (higher arithmetic intensity)
@@ -55,7 +57,6 @@ void fusedL2NormWrapper(const float* a, const float* b, float* out, int N) {
         dim3 gridSize((N + blockSize.x - 1) / blockSize.x);
         fusedL2NormScalar<<<gridSize, blockSize>>>(a, b, out, N);
     }
-    cudaDeviceSynchronize();
 }
 
 int main() {
@@ -77,25 +78,31 @@ int main() {
     float* d_b = nullptr;
     float* d_out = nullptr;
     
-    cudaMalloc(&d_a, bytes);
-    cudaMalloc(&d_b, bytes);
-    cudaMalloc(&d_out, bytes);
+    CUDA_CHECK(cudaMalloc(&d_a, bytes));
+    CUDA_CHECK(cudaMalloc(&d_b, bytes));
+    CUDA_CHECK(cudaMalloc(&d_out, bytes));
     
-    cudaMemcpy(d_a, h_a, bytes, cudaMemcpyHostToDevice);
-    cudaMemcpy(d_b, h_b, bytes, cudaMemcpyHostToDevice);
+    CUDA_CHECK(cudaMemcpy(d_a, h_a, bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_b, h_b, bytes, cudaMemcpyHostToDevice));
     
     cudaEvent_t start, stop;
     cudaEventCreate(&start);
     cudaEventCreate(&stop);
     
+    fusedL2NormWrapper(d_a, d_b, d_out, N);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    if (aisp_capture::enabled()) {
+        CUDA_CHECK(cudaMemset(d_out, 0xff, bytes));
+    }
     const int iterations = 100;
-    cudaEventRecord(start);
+    CUDA_CHECK(cudaEventRecord(start));
     for (int i = 0; i < iterations; i++) {
         NVTX_RANGE("iteration");
         fusedL2NormWrapper(d_a, d_b, d_out, N);
     }
-    cudaEventRecord(stop);
-    cudaEventSynchronize(stop);
+    CUDA_CHECK(cudaEventRecord(stop));
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaEventSynchronize(stop));
     
     float time_total;
     cudaEventElapsedTime(&time_total, start, stop);
@@ -103,8 +110,18 @@ int main() {
     
     printf("Fused L2 norm (single kernel, optimized): %.3f ms\n", time_avg);
 
+    std::printf("TIME_MS: %.9f\n", time_avg);
+    std::printf("AISP_TIMED_REPEATS: %d\n", iterations);
+    if (aisp_capture::enabled()) {
+        const std::string shape = std::to_string(N);
+        aisp_capture::write_host_tensor("input", "A", "float32", shape.c_str(), h_a, bytes);
+        aisp_capture::write_host_tensor("input", "B", "float32", shape.c_str(), h_b, bytes);
+        aisp_capture::copy_device_tensor_to_host_and_write(
+            "output", "C", "float32", shape.c_str(), h_out, d_out, bytes);
+    }
+
 #ifdef VERIFY
-    cudaMemcpy(h_out, d_out, bytes, cudaMemcpyDeviceToHost);
+    CUDA_CHECK(cudaMemcpy(h_out, d_out, bytes, cudaMemcpyDeviceToHost));
     double checksum = 0.0;
     for (int i = 0; i < N; ++i) {
         NVTX_RANGE("verify");

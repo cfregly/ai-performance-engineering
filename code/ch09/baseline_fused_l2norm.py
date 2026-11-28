@@ -6,7 +6,11 @@ from typing import Optional
 from pathlib import Path
 
 from core.harness.benchmark_harness import BaseBenchmark
-from core.benchmark.cuda_binary_benchmark import CudaBinaryBenchmark
+from core.benchmark.cuda_binary_benchmark import (
+    CudaBinaryBenchmark,
+    NativeCaptureSpec,
+    NativeTensorCaptureSpec,
+)
 
 
 class BaselineFusedL2NormBenchmark(CudaBinaryBenchmark):
@@ -15,8 +19,7 @@ class BaselineFusedL2NormBenchmark(CudaBinaryBenchmark):
     def __init__(self) -> None:
         chapter_dir = Path(__file__).parent
         n_elems = 1 << 20
-        iterations=1
-        bytes_per_elem = 12  # two reads + one write (float32)
+        bytes_per_elem = 12  # Logical input and output bytes per element.
         super().__init__(
             chapter_dir=chapter_dir,
             binary_name="baseline_fused_l2norm",
@@ -24,11 +27,19 @@ class BaselineFusedL2NormBenchmark(CudaBinaryBenchmark):
             iterations=1,
             warmup=5,
             timeout_seconds=90,
+            time_regex=r"(?m)^TIME_MS: ([0-9.]+)$",
             workload_params={
                 "N": n_elems,
-                "iterations": iterations,
+                "timed_iterations": 100,
                 "dtype": "float32",
             },
+            capture_spec=NativeCaptureSpec(
+                inputs=(
+                    NativeTensorCaptureSpec("A", "float32", (n_elems,)),
+                    NativeTensorCaptureSpec("B", "float32", (n_elems,)),
+                ),
+                outputs=(NativeTensorCaptureSpec("C", "float32", (n_elems,)),),
+            ),
         )
         self.register_workload_metadata(
             bytes_per_iteration=float(n_elems * bytes_per_elem),

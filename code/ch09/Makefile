@@ -7,6 +7,7 @@ SUFFIX = $(TARGET_SUFFIX)
 CUTLASS_ROOT := ../third_party/cutlass
 CUTLASS_INCLUDES := -I$(CUTLASS_ROOT)/include -I$(CUTLASS_ROOT)/tools/util/include -I$(CUTLASS_ROOT)/examples/common
 NATIVE_CAPTURE_HEADER := ../core/common/headers/cuda_capture.cuh
+FP32_GEMM_TARGETS = baseline_cublaslt_gemm optimized_cublaslt_gemm baseline_cutlass_gemm optimized_cutlass_gemm
 
 # Build NVCC binaries for all CUDA sources (exclude PyTorch extension sources)
 CUDA_SOURCES = $(filter-out tcgen05_basic.cu tcgen05_pipelined.cu, $(wildcard *.cu))
@@ -122,3 +123,5 @@ profile-all: $(TARGETS)
 clean:
 	rm -f *_sm100 *_sm103 *_sm120 *_sm121 *_sm122 *_sm123 *.o *.so *.a
 	rm -f nsys_profile_* ncu_profile_* hta_profile_* perf.data_* comprehensive_*
+
+$(addsuffix $(SUFFIX),$(FP32_GEMM_TARGETS)) $(addsuffix _verify$(SUFFIX),$(FP32_GEMM_TARGETS)): fp32_gemm_workload.cuh

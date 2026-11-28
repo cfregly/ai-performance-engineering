@@ -6,7 +6,11 @@ from typing import Optional
 from pathlib import Path
 
 from core.harness.benchmark_harness import BaseBenchmark
-from core.benchmark.cuda_binary_benchmark import CudaBinaryBenchmark
+from core.benchmark.cuda_binary_benchmark import (
+    CudaBinaryBenchmark,
+    NativeCaptureSpec,
+    NativeTensorCaptureSpec,
+)
 
 
 class OptimizedCutlassGemmBenchmark(CudaBinaryBenchmark):
@@ -15,7 +19,6 @@ class OptimizedCutlassGemmBenchmark(CudaBinaryBenchmark):
     def __init__(self) -> None:
         chapter_dir = Path(__file__).parent
         m = n = k = 1024
-        iterations=1
         repeats = 32
         bytes_a = m * k * 4
         bytes_b = k * n * 4
@@ -27,14 +30,21 @@ class OptimizedCutlassGemmBenchmark(CudaBinaryBenchmark):
             iterations=1,
             warmup=5,
             timeout_seconds=120,
+            time_regex=r"(?m)^TIME_MS: ([0-9.]+)$",
             workload_params={
                 "M": m,
                 "N": n,
                 "K": k,
-                "kIterations": iterations,
-                "kRepeats": repeats,
-                "dtype": "tf32",
+                "timed_iterations": 5 * repeats,
+                "dtype": "float32",
             },
+            capture_spec=NativeCaptureSpec(
+                inputs=(
+                    NativeTensorCaptureSpec("A", "float32", (m, k)),
+                    NativeTensorCaptureSpec("B", "float32", (k, n)),
+                ),
+                outputs=(NativeTensorCaptureSpec("C", "float32", (m, n)),),
+            ),
         )
         self.register_workload_metadata(
             bytes_per_iteration=float(bytes_a + bytes_b + bytes_c),
@@ -44,6 +54,11 @@ class OptimizedCutlassGemmBenchmark(CudaBinaryBenchmark):
         """Return roofline metrics for cutlass_gemm."""
         return None  # Metrics computed by CUDA binary
 
+
+
+    def get_output_tolerance(self) -> tuple[float, float]:
+        # The dyadic operands and all products and FP32 sums are exact.
+        return (0.0, 0.0)
 
 
 def get_benchmark() -> OptimizedCutlassGemmBenchmark:
