@@ -17,6 +17,8 @@ from pathlib import Path
 
 import torch
 
+from ch10 import cufile_gds_example as storage
+
 
 def _ensure_test_file(path: Path, size: int) -> None:
     """Create a test file filled with random bytes if missing or undersized."""
@@ -31,27 +33,50 @@ def _ensure_test_file(path: Path, size: int) -> None:
 def _require_gds_support() -> str:
     if not torch.cuda.is_available():
         raise RuntimeError("SKIPPED: gds_cufile_minimal requires CUDA")
+
+    demo = storage.GPUDirectStorageDemo()
     try:
-        from cuda.bindings import cufile  # type: ignore
-    except (ImportError, OSError) as exc:
-        raise RuntimeError("SKIPPED: gds_cufile_minimal requires usable cuFile/GDS support") from exc
+        try:
+            demo.require_direct_gds()
+        except storage.GDSUnavailable as exc:
+            raise RuntimeError(
+                "SKIPPED: gds_cufile_minimal requires usable cuFile/GDS support: "
+                f"{exc}"
+            ) from exc
+        if storage.cufile is None:
+            raise RuntimeError(
+                "SKIPPED: gds_cufile_minimal requires usable cuFile/GDS support"
+            )
+        return str(storage.cufile.get_version())
+    finally:
+        demo.cleanup()
 
+
+def run_gds_probe(path: Path, num_bytes: int, *, version: str | None = None) -> None:
+    """Read and verify exactly the requested bytes through the cuFile path."""
+    if num_bytes <= 0:
+        raise ValueError("num_bytes must be positive")
+    if version is None:
+        version = _require_gds_support()
+
+    demo = storage.GPUDirectStorageDemo()
     try:
-        version = str(cufile.get_version())
-    except Exception as exc:  # pragma: no cover - driver/library specific
-        raise RuntimeError("SKIPPED: gds_cufile_minimal requires usable cuFile/GDS support") from exc
+        try:
+            demo.read_gds(str(path), device=0, num_bytes=num_bytes)
+        except storage.GDSUnavailable as exc:
+            raise RuntimeError(
+                "SKIPPED: gds_cufile_minimal requires usable cuFile/GDS support: "
+                f"{exc}"
+            ) from exc
+    finally:
+        demo.cleanup()
 
-    if not Path("/etc/cufile.json").exists():
-        raise RuntimeError("SKIPPED: gds_cufile_minimal requires usable cuFile/GDS support")
-    return version
-
-
-def run_gds_probe(path: Path, num_bytes: int) -> None:
-    """Verify that cuFile/GDS prerequisites are present for the target file."""
-    version = _require_gds_support()
     print(f"[OK] cuFile bindings detected (version: {version})")
-    print(f"[OK] GDS probe target: {path} ({num_bytes} bytes requested)")
-    print("[OK] Capability probe passed; use a real cuFile benchmark on a supported host for throughput numbers.")
+    print(f"[OK] GDS read verified: {path} ({num_bytes} bytes)")
+    print(
+        "[OK] Capability probe passed after a real cuFile read. "
+        "Use a timed cuFile benchmark on this mount for throughput numbers."
+    )
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -88,22 +113,37 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
     path = args.path
 
-    # Auto-generate test file if it doesn't exist or is smaller than requested.
     try:
-        need_generate = args.generate or not path.exists()
-        if not need_generate:
-            try:
-                need_generate = path.stat().st_size < args.num_bytes
-            except OSError:
-                need_generate = True
-        if need_generate:
-            _ensure_test_file(path, args.num_bytes)
-    except OSError as exc:
-        print(f"SKIPPED: Unable to prepare file '{path}': {exc}")
-        return 3
+        if args.num_bytes <= 0:
+            raise ValueError("num_bytes must be positive")
+        if not args.generate:
+            size = path.stat().st_size
+            if size < args.num_bytes:
+                raise ValueError(
+                    f"File '{path}' has {size} bytes, but {args.num_bytes} were requested"
+                )
+    except (OSError, ValueError) as exc:
+        print(f"ERROR: Unable to prepare file '{path}': {exc}")
+        return 2
 
     try:
-        run_gds_probe(path, args.num_bytes)
+        version = _require_gds_support()
+    except RuntimeError as exc:
+        message = str(exc).strip()
+        if message.startswith("SKIPPED:"):
+            print(message)
+            return 3
+        raise
+
+    try:
+        if args.generate:
+            _ensure_test_file(path, args.num_bytes)
+    except (OSError, ValueError) as exc:
+        print(f"ERROR: Unable to prepare file '{path}': {exc}")
+        return 2
+
+    try:
+        run_gds_probe(path, args.num_bytes, version=version)
     except RuntimeError as exc:
         message = str(exc).strip()
         if message.startswith("SKIPPED:"):

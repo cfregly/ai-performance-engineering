@@ -42,9 +42,30 @@ def _require_complete_transfer(transferred: int, expected: int, operation: str) 
         raise CuFileError(f"{operation} transferred {transferred} of {expected} bytes")
 
 
-def _file_digest(filepath: str | Path) -> bytes:
+def _resolve_num_bytes(filepath: str | Path, num_bytes: int | None) -> int:
+    file_size = os.path.getsize(filepath)
+    if num_bytes is None:
+        return file_size
+    if num_bytes <= 0:
+        raise ValueError("num_bytes must be positive")
+    if num_bytes > file_size:
+        raise ValueError(
+            f"num_bytes ({num_bytes}) exceeds the input file size ({file_size})"
+        )
+    return num_bytes
+
+
+def _file_digest(filepath: str | Path, num_bytes: int | None = None) -> bytes:
+    remaining = _resolve_num_bytes(filepath, num_bytes)
+    digest = hashlib.sha256()
     with open(filepath, "rb") as source:
-        return hashlib.file_digest(source, "sha256").digest()
+        while remaining:
+            block = source.read(min(remaining, 1024 * 1024))
+            if not block:
+                raise CuFileError("The input file ended before the requested prefix")
+            digest.update(block)
+            remaining -= len(block)
+    return digest.digest()
 
 
 def _tensor_digest(buffer: torch.Tensor) -> bytes:
@@ -67,7 +88,8 @@ class GPUDirectStorageDemo:
         self.use_gds = use_gds
         self.driver_initialized = False
 
-    def _require_direct_gds(self) -> None:
+    def require_direct_gds(self) -> None:
+        """Require an effective direct cuFile route without compatibility I/O."""
         if not self.use_gds:
             raise GDSUnavailable("The cuFile path is disabled")
         if cufile is None:
@@ -85,6 +107,10 @@ class GPUDirectStorageDemo:
             config.PROPERTIES_ALLOW_COMPAT_MODE, config.FORCE_COMPAT_MODE,
         )):
             raise GDSUnavailable("The effective cuFile configuration allows CPU compatibility I/O")
+
+    def _require_direct_gds(self) -> None:
+        """Backward-compatible alias for the public capability check."""
+        self.require_direct_gds()
 
     @contextmanager
     def _file_handle(self, fd: int):
@@ -149,11 +175,16 @@ class GPUDirectStorageDemo:
         finally:
             os.close(fd)
 
-    def _read_gds(self, filepath: str, device: int) -> tuple[torch.Tensor, float]:
+    def _read_gds(
+        self,
+        filepath: str,
+        device: int,
+        num_bytes: int | None = None,
+    ) -> tuple[torch.Tensor, float]:
+        size = _resolve_num_bytes(filepath, num_bytes)
         cuda_device = torch.device("cuda", device)
         with torch.cuda.device(cuda_device):
-            self._require_direct_gds()
-            size = os.path.getsize(filepath)
+            self.require_direct_gds()
             target = torch.empty(size, dtype=torch.uint8, device=cuda_device)
             fd = os.open(filepath, os.O_RDONLY | os.O_DIRECT)
             try:
@@ -173,9 +204,15 @@ class GPUDirectStorageDemo:
         _verify_read(output, _file_digest(filepath))
         return _timing(output.numel(), elapsed)
 
-    def read_gds(self, filepath: str, device: int = 0) -> tuple[float, float]:
-        output, elapsed = self._read_gds(filepath, device)
-        _verify_read(output, _file_digest(filepath))
+    def read_gds(
+        self,
+        filepath: str,
+        device: int = 0,
+        num_bytes: int | None = None,
+    ) -> tuple[float, float]:
+        """Read and verify the whole file or an exact requested prefix."""
+        output, elapsed = self._read_gds(filepath, device, num_bytes)
+        _verify_read(output, _file_digest(filepath, num_bytes))
         return _timing(output.numel(), elapsed)
 
     def write_gds(self, filepath: str, data: torch.Tensor) -> tuple[float, float]:
