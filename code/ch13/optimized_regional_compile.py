@@ -108,8 +108,6 @@ class OptimizedRegionalCompileBenchmark(VerificationPayloadMixin, BaseBenchmark)
 
         self.model: Optional[nn.Module] = None
         self.inputs: Dict[int, torch.Tensor] = {}
-        self._verify_x: Optional[torch.Tensor] = None
-        self._verify_output: Optional[torch.Tensor] = None
         self._verify_outputs: Dict[int, torch.Tensor] = {}
         self._verify_sequence_lengths: List[int] = []
         self._measured_sequence_lengths: List[int] = []
@@ -192,8 +190,6 @@ class OptimizedRegionalCompileBenchmark(VerificationPayloadMixin, BaseBenchmark)
         self._verify_outputs.clear()
         self._verify_sequence_lengths.clear()
         self._measured_sequence_lengths.clear()
-        self._verify_x = None
-        self._verify_output = None
         self._measured_capture_started = True
 
     def finalize_iteration_metrics(self) -> None:
@@ -231,8 +227,6 @@ class OptimizedRegionalCompileBenchmark(VerificationPayloadMixin, BaseBenchmark)
             self.output = self.model(x)
         if self.output is None:
             raise RuntimeError("benchmark_fn() must produce output for verification")
-        self._verify_x = x
-        self._verify_output = self.output
 
     def capture_verification_payload(self) -> None:
         if self._verify_output_buffer is None:
@@ -262,29 +256,19 @@ class OptimizedRegionalCompileBenchmark(VerificationPayloadMixin, BaseBenchmark)
                 tokens_per_iteration=self._workload.tokens_per_iteration,
             )
         else:
-            packed_sequence_lengths = []
+            raise RuntimeError("Timing hooks did not capture a measured sequence bucket")
 
-        if packed_sequence_lengths:
-            offset = 0
-            for seq_len in packed_sequence_lengths:
-                output = self._verify_outputs[seq_len]
-                next_offset = offset + output.numel()
-                output_buffer[offset:next_offset].copy_(output.reshape(-1))
-                offset = next_offset
-            verify_output = output_buffer[:offset]
-            verify_inputs = {
-                f"input_{seq_len}": self.inputs[seq_len]
-                for seq_len in packed_sequence_lengths
-            }
-        else:
-            if self._verify_x is not None and self._verify_output is not None:
-                x = self._verify_x
-                output = self._verify_output
-            else:
-                raise RuntimeError("benchmark_fn() must run before capture_verification_payload()")
-            verify_output = output_buffer[: output.numel()].view(output.shape)
-            verify_output.copy_(output)
-            verify_inputs = {"input": x}
+        offset = 0
+        for seq_len in packed_sequence_lengths:
+            output = self._verify_outputs[seq_len]
+            next_offset = offset + output.numel()
+            output_buffer[offset:next_offset].copy_(output.reshape(-1))
+            offset = next_offset
+        verify_output = output_buffer[:offset]
+        verify_inputs = {
+            f"input_{seq_len}": self.inputs[seq_len]
+            for seq_len in packed_sequence_lengths
+        }
         self._set_verification_payload(
             inputs=verify_inputs,
             output=verify_output,
@@ -302,8 +286,6 @@ class OptimizedRegionalCompileBenchmark(VerificationPayloadMixin, BaseBenchmark)
         self.model = None
         self.inputs.clear()
         self.output = None
-        self._verify_x = None
-        self._verify_output = None
         self._verify_outputs.clear()
         self._verify_sequence_lengths.clear()
         self._measured_sequence_lengths.clear()

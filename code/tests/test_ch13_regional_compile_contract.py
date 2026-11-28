@@ -262,6 +262,26 @@ def test_regional_compile_verification_captures_every_sequence_bucket(
         optimized_module.OptimizedRegionalCompileBenchmark,
     ),
 )
+def test_regional_compile_rejects_capture_without_measured_buckets(
+    benchmark_type, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(torch, "compile", lambda target, **_kwargs: target)
+    benchmark = _setup_normal_benchmark(benchmark_type, seed=20261128)
+    try:
+        benchmark.benchmark_fn()
+        with pytest.raises(RuntimeError, match="did not capture a measured sequence bucket"):
+            benchmark.capture_verification_payload()
+    finally:
+        benchmark.teardown()
+
+
+@pytest.mark.parametrize(
+    "benchmark_type",
+    (
+        baseline_module.BaselineFullGraphCompileBenchmark,
+        optimized_module.OptimizedRegionalCompileBenchmark,
+    ),
+)
 def test_regional_compile_normal_capture_retains_every_measured_bucket(
     benchmark_type,
     monkeypatch: pytest.MonkeyPatch,
