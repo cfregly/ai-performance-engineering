@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include "../core/common/headers/cuda_verify.cuh"
+#include "../core/common/headers/cuda_capture.cuh"
 #include "../core/common/nvtx_utils.cuh"
 
 constexpr int N = 1'000'000;
@@ -68,15 +69,29 @@ int main() {
     return 1;
   }
 
-  cudaMemcpyAsync(h_C, d_C, N * sizeof(float), cudaMemcpyDeviceToHost, stream);
-  cudaStreamSynchronize(stream);
+  cudaError_t copy_status = cudaMemcpyAsync(h_C, d_C, N * sizeof(float), cudaMemcpyDeviceToHost, stream);
+  if (copy_status == cudaSuccess) {
+    copy_status = cudaStreamSynchronize(stream);
+  }
+  if (copy_status != cudaSuccess) {
+    std::fprintf(stderr, "Output readback failed: %s\n", cudaGetErrorString(copy_status));
+    return 1;
+  }
   
   // Calculate elapsed time
   float elapsed_ms = 0.0f;
   cudaEventElapsedTime(&elapsed_ms, start, stop);
   
   printf("C[0]=%.1f, C[N-1]=%.1f\n", h_C[0], h_C[N - 1]);
-  printf("TIME_MS: %.4f\n", elapsed_ms);
+  printf("TIME_MS: %.9f\n", elapsed_ms);
+
+  if (aisp_capture::enabled()) {
+    const std::string shape = std::to_string(N);
+    const size_t bytes = N * sizeof(float);
+    aisp_capture::write_host_tensor("input", "A", "float32", shape.c_str(), h_A, bytes);
+    aisp_capture::write_host_tensor("input", "B", "float32", shape.c_str(), h_B, bytes);
+    aisp_capture::write_host_tensor("output", "C", "float32", shape.c_str(), h_C, bytes);
+  }
 
 #ifdef VERIFY
   double checksum = 0.0;

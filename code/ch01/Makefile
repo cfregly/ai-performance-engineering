@@ -28,6 +28,9 @@ all: $(TARGETS)
 %_verify$(SUFFIX): %.cu $(CUDA_NVTX_DEPS)
 	$(NVCC) $(NVCC_FLAGS) -DVERIFY=1 $(NVCC_LIBS) -o $@ $< $(CUDA_NVTX_LDFLAGS)
 
+$(addsuffix $(SUFFIX),baseline_gemm optimized_gemm_batched optimized_gemm_strided): gemm_batch_workload.cuh ../core/common/headers/cuda_capture.cuh
+$(addsuffix _verify$(SUFFIX),baseline_gemm optimized_gemm_batched optimized_gemm_strided): gemm_batch_workload.cuh ../core/common/headers/cuda_capture.cuh
+
 test: all
 	@echo "Testing GEMM optimizations..."
 	./baseline_gemm$(SUFFIX) || echo "Note: Run baseline_gemm manually"

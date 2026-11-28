@@ -9,6 +9,7 @@
 #include <vector>
 #include "../core/common/headers/cuda_verify.cuh"
 #include "../core/common/nvtx_utils.cuh"
+#include "gemm_batch_workload.cuh"
 
 #define CUDA_CHECK(call)                                                     \
   do {                                                                       \
@@ -30,54 +31,16 @@
     }                                                                        \
   } while (0)
 
-struct alignas(32) Float8 {
-    float v[8];
-};
-static_assert(sizeof(Float8) == 32, "Float8 must pack eight floats");
-static_assert(alignof(Float8) == 32, "Float8 must be 32-byte aligned");
-
-__global__ void fill_matrix_kernel(float* data, int elements, float value) {
-    const int thread_id = blockIdx.x * blockDim.x + threadIdx.x;
-    const int stride = blockDim.x * gridDim.x;
-    const int vec_elems = elements / 8;
-    Float8 vec_value;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        vec_value.v[i] = value;
-    }
-    Float8* vec_ptr = reinterpret_cast<Float8*>(data);
-    for (int idx = thread_id; idx < vec_elems; idx += stride) {
-        vec_ptr[idx] = vec_value;
-    }
-    const int tail_start = vec_elems * 8;
-    for (int idx = tail_start + thread_id; idx < elements; idx += stride) {
-        data[idx] = value;
-    }
-}
-
-void fill_matrix(float* data, int elements, float value) {
-    if (elements <= 0) {
-        return;
-    }
-    const int threads = 256;
-    int blocks = (elements + threads * 8 - 1) / (threads * 8);
-    if (blocks <= 0) {
-        blocks = 1;
-    }
-    fill_matrix_kernel<<<blocks, threads>>>(data, elements, value);
-    CUDA_CHECK(cudaGetLastError());
-}
-
 int main() {
     NVTX_RANGE("main");
     cublasHandle_t handle;
     CUBLAS_CHECK(cublasCreate(&handle));
     CUBLAS_CHECK(cublasSetMathMode(handle, CUBLAS_TF32_TENSOR_OP_MATH));
     
-    int m = 32;
-    int n = 256;
-    int k = 256;
-    int batch_count = 40;
+    constexpr int m = gemm_batch::rows;
+    constexpr int n = gemm_batch::columns;
+    constexpr int k = gemm_batch::inner;
+    constexpr int batch_count = gemm_batch::batches;
     
     // Allocate contiguous memory for all matrices
     float *d_A, *d_B, *d_C;
@@ -89,8 +52,8 @@ int main() {
     CUDA_CHECK(cudaMalloc(&d_B, stride_B * batch_count * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_C, stride_C * batch_count * sizeof(float)));
     
-    fill_matrix(d_A, stride_A * batch_count, 1.0f);
-    fill_matrix(d_B, stride_B * batch_count, 1.0f);
+    CUDA_CHECK(gemm_batch::initialize(d_A, stride_A * batch_count, 0, gemm_batch::a_salt));
+    CUDA_CHECK(gemm_batch::initialize(d_B, stride_B * batch_count, 0, gemm_batch::b_salt));
     CUDA_CHECK(cudaDeviceSynchronize());
     
     // Warmup
@@ -116,8 +79,11 @@ int main() {
     CUDA_CHECK(cudaEventCreate(&start));
     CUDA_CHECK(cudaEventCreate(&stop));
     
+    if (aisp_capture::enabled()) {
+        CUDA_CHECK(cudaMemsetAsync(d_C, 0xff, stride_C * batch_count * sizeof(float)));
+    }
     CUDA_CHECK(cudaEventRecord(start));
-    for (int iter = 0; iter < 100; ++iter) {
+    for (int iter = 0; iter < gemm_batch::timed_iterations; ++iter) {
         NVTX_RANGE("compute_math:gemmstridedbatched");
         CUBLAS_CHECK(cublasGemmStridedBatchedEx(
             handle,
@@ -138,14 +104,20 @@ int main() {
     float ms = 0.0f;
     CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
     
-    float time_strided = ms / 100.0f;
+    float time_strided = ms / gemm_batch::timed_iterations;
     float tflops_strided = (2.0f * m * n * k * batch_count) / (time_strided * 1e9);
     
     std::printf("=== Optimized: Strided Batched GEMM (cublasGemmStridedBatchedEx) ===\n");
     std::printf("Matrix dimensions: M=%d, N=%d, K=%d, Batch=%d\n", m, n, k, batch_count);
     std::printf("Time: %.3f ms\n", time_strided);
     std::printf("Performance: %.2f TFLOPS\n", tflops_strided);
-    std::printf("Kernel launches: 1 per iteration (strided, contiguous memory)\n");
+    std::printf("cuBLAS calls: 1 per iteration (strided, contiguous memory)\n");
+
+    std::printf("TIME_MS: %.9f\n", time_strided);
+    std::printf("AISP_TIMED_REPEATS: %d\n", gemm_batch::timed_iterations);
+    gemm_batch::capture_tensor("input", "A", m, k, [&](int batch) { return d_A + batch * stride_A; });
+    gemm_batch::capture_tensor("input", "B", k, n, [&](int batch) { return d_B + batch * stride_B; });
+    gemm_batch::capture_tensor("output", "C", m, n, [&](int batch) { return d_C + batch * stride_C; });
 
 #ifdef VERIFY
     const size_t total_elements = stride_C * batch_count;

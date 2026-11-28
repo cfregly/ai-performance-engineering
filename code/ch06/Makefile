@@ -110,5 +110,7 @@ clean:
 	rm -f nsys_profile_* ncu_profile_* hta_profile_* perf.data_* comprehensive_*
 
 # Rebuild the benchmark binaries when their native capture contract changes.
+baseline_add_cuda$(SUFFIX) baseline_add_cuda_verify$(SUFFIX): ../core/common/headers/cuda_capture.cuh
+optimized_add_cuda_parallel$(SUFFIX) optimized_add_cuda_parallel_verify$(SUFFIX): ../core/common/headers/cuda_capture.cuh
 baseline_launch_bounds_cuda$(SUFFIX) baseline_launch_bounds_cuda_verify$(SUFFIX): ../core/common/headers/cuda_capture.cuh
 optimized_launch_bounds_cuda$(SUFFIX) optimized_launch_bounds_cuda_verify$(SUFFIX): ../core/common/headers/cuda_capture.cuh

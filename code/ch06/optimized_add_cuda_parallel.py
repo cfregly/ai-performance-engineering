@@ -4,7 +4,11 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Optional
 
-from core.benchmark.cuda_binary_benchmark import CudaBinaryBenchmark
+from core.benchmark.cuda_binary_benchmark import (
+    CudaBinaryBenchmark,
+    NativeCaptureSpec,
+    NativeTensorCaptureSpec,
+)
 from core.harness.benchmark_harness import BaseBenchmark
 
 
@@ -27,11 +31,21 @@ class OptimizedAddCudaParallelBenchmark(CudaBinaryBenchmark):
                 "N": n,
                 "dtype": "float32",
             },
+            capture_spec=NativeCaptureSpec(
+                inputs=(
+                    NativeTensorCaptureSpec("A", "float32", (n,)),
+                    NativeTensorCaptureSpec("B", "float32", (n,)),
+                ),
+                outputs=(NativeTensorCaptureSpec("C", "float32", (n,)),),
+            ),
         )
         self.register_workload_metadata(bytes_per_iteration=float(bytes_per_iter))
 
     def get_custom_metrics(self) -> Optional[dict]:
         return None
+
+    def get_output_tolerance(self) -> tuple[float, float]:
+        return (0.0, 0.0)
 
 
 def get_benchmark() -> BaseBenchmark:
