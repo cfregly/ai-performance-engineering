@@ -294,7 +294,7 @@ class OptimizedTmaPrefillDecodeBenchmark(VerificationPayloadMixin, BaseBenchmark
         # (multi-stream >2 triggers a timing violation to prevent under-timing exploits).
         self.prefill_streams = [torch.cuda.Stream(priority=self._prio_low)]
         self.decode_stream = torch.cuda.Stream(priority=self._prio_high)
-        self.decode_graph = torch.cuda.CUDAGraph()
+        self.decode_graph: torch.cuda.CUDAGraph | None = None
         self.full_graph: torch.cuda.CUDAGraph | None = None
         self.graph_q = None
         self.graph_k = None
@@ -384,6 +384,7 @@ class OptimizedTmaPrefillDecodeBenchmark(VerificationPayloadMixin, BaseBenchmark
             )
         ]
 
+        self.decode_graph = torch.cuda.CUDAGraph()
         torch.cuda.synchronize()
         with torch.cuda.graph(self.decode_graph, stream=self.decode_stream):
             self._decode_body(self.graph_q, self.graph_k, self.graph_v, self.graph_out)
@@ -441,6 +442,8 @@ class OptimizedTmaPrefillDecodeBenchmark(VerificationPayloadMixin, BaseBenchmark
 
     def _decode_graph(self) -> None:
         assert self.inputs is not None
+        if self.decode_graph is None:
+            raise RuntimeError("Decode graph not initialized")
         # Refresh graph inputs to show a realistic copy-before-replay pattern.
         with torch.cuda.stream(self.decode_stream):
             self.graph_q.copy_(self.inputs.q)
@@ -576,9 +579,13 @@ class OptimizedTmaPrefillDecodeBenchmark(VerificationPayloadMixin, BaseBenchmark
         return streams
 
     def teardown(self) -> None:
-        torch.cuda.empty_cache()
-        self.inputs = None
+        self.decode_graph = None
         self.full_graph = None
+        self.inputs = None
+        self.graph_q = None
+        self.graph_k = None
+        self.graph_v = None
+        self.graph_out = None
         self.output = None
         self._output_view = None
         self._verify_output_buffer = None
@@ -591,6 +598,7 @@ class OptimizedTmaPrefillDecodeBenchmark(VerificationPayloadMixin, BaseBenchmark
         self._pending_prefill_end = None
         self._pending_decode_start = None
         self._pending_decode_end = None
+        torch.cuda.empty_cache()
 
     def get_config(self) -> BenchmarkConfig:
         return BenchmarkConfig(

@@ -1,8 +1,8 @@
-"""Baseline paged KV-cache benchmark without fusion checks or async copies.
+"""Baseline paged KV-cache benchmark with pageable, blocking FP16 copies.
 
 - Stores cold KV pages in a memmap-backed cache (simulated NVMe).
-- Tries FP8 KV even when no fused attention path is present (may fall back).
-- Uses blocking H2D copies and no prefetch, so TTFT-style latency is higher.
+- Uses the same FP16 attention workload as the optimized pair.
+- Uses blocking H2D copies and no prefetch.
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ def get_benchmark() -> PagedKVOffloadBenchmark:
         use_pinned_stage=False,
         use_async_stream=False,
         use_memmap=True,
-        prefer_fp8=False,  # baseline keeps FP16 KV to show FP8 gains in optimized
+        prefer_fp8=False,
         require_fused_fp8=False,
         fallback_dtype=torch.float16,
         prefetch_next_page=False,

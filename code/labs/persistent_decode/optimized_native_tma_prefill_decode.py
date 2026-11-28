@@ -46,7 +46,7 @@ class OptimizedNativeTmaPrefillDecodeBenchmark(VerificationPayloadMixin, BaseBen
         self.prefill_streams = [torch.cuda.Stream(priority=self._prio_low)]
         self.decode_stream = torch.cuda.Stream(priority=self._prio_high)
         self.register_workload_metadata(tokens_per_iteration=float(self.batch * self.seq_len))
-        self.decode_graph = torch.cuda.CUDAGraph()
+        self.decode_graph: Optional[torch.cuda.CUDAGraph] = None
         self.graph_q = None
         self.graph_k = None
         self.graph_v = None
@@ -103,6 +103,7 @@ class OptimizedNativeTmaPrefillDecodeBenchmark(VerificationPayloadMixin, BaseBen
         self.graph_out = self.inputs.out
 
         torch.cuda.synchronize()
+        self.decode_graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(self.decode_graph, stream=self.decode_stream):
             self._decode_body(self.graph_q, self.graph_k, self.graph_v, self.graph_out)
         torch.cuda.synchronize()
@@ -140,6 +141,8 @@ class OptimizedNativeTmaPrefillDecodeBenchmark(VerificationPayloadMixin, BaseBen
 
     def _decode_graph(self) -> None:
         assert self.inputs is not None
+        if self.decode_graph is None:
+            raise RuntimeError("Decode graph not initialized")
         with torch.cuda.stream(self.decode_stream):
             self.graph_q.copy_(self.inputs.q)
             self.graph_k.copy_(self.inputs.k)
@@ -194,9 +197,17 @@ class OptimizedNativeTmaPrefillDecodeBenchmark(VerificationPayloadMixin, BaseBen
             output_tolerance=(0.1, 1.0),
         )
 
+    def get_custom_streams(self) -> list[torch.cuda.Stream]:
+        """Declare the prefill and decode streams used by the timed path."""
+        return [*self.prefill_streams, self.decode_stream]
+
     def teardown(self) -> None:
-        torch.cuda.empty_cache()
+        self.decode_graph = None
         self.inputs = None
+        self.graph_q = None
+        self.graph_k = None
+        self.graph_v = None
+        self.graph_out = None
         self.output = None
         self._output_view = None
         self._verify_output_buffer = None
@@ -204,6 +215,7 @@ class OptimizedNativeTmaPrefillDecodeBenchmark(VerificationPayloadMixin, BaseBen
         self._verify_prefill_view = None
         self._prefill_events = []
         self._prefill_work = []
+        torch.cuda.empty_cache()
 
     def get_config(self) -> BenchmarkConfig:
         return BenchmarkConfig(

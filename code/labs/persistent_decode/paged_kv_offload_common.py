@@ -31,7 +31,6 @@ import torch
 import torch.nn.functional as F
 
 from core.benchmark.numerical_accuracy import assert_low_precision_attention_accuracy
-from core.benchmark.verification import PrecisionFlags, simple_signature
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.arch_config import prefer_sdpa_backends
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig
@@ -149,7 +148,10 @@ class PagedKVOffloadBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._bytes_per_iteration: float = 0.0
         self.output: Optional[torch.Tensor] = None
         self._verify_output_buffer: Optional[torch.Tensor] = None
-        self._verify_head_dim = min(8, self.cfg.head_dim)
+        self._payload_fp8_enabled = False
+        self._payload_k: Optional[torch.Tensor] = None
+        self._payload_q: Optional[torch.Tensor] = None
+        self._payload_v: Optional[torch.Tensor] = None
         self.register_workload_metadata(requests_per_iteration=1.0)
 
     # -------------------- Setup helpers --------------------
@@ -329,8 +331,21 @@ class PagedKVOffloadBenchmark(VerificationPayloadMixin, BaseBenchmark):
                     record_event.record(torch.cuda.current_stream())
 
     def setup(self) -> None:
+        # Verification reuses the object for original, fresh-input, and live
+        # jitter lifecycles. No page or prefetched-buffer state may leak from a
+        # previous run into newly allocated storage.
+        self.page_cursor = 0
+        self.prefetched_range = None
+        self._payload_fp8_enabled = False
+        self._payload_k = None
+        self._payload_q = None
+        self._payload_v = None
+        self.output = None
         self.runtime_dtype = self._select_runtime_dtype()
-        self.enable_flash = _supports_fused_fp8_attention() or self.runtime_dtype in (torch.float16, torch.bfloat16)
+        self.enable_flash = self.runtime_dtype in (
+            torch.float16,
+            torch.bfloat16,
+        ) or _supports_fused_fp8_attention()
 
         head_shape = (
             self.cfg.batch_size,
@@ -431,7 +446,12 @@ class PagedKVOffloadBenchmark(VerificationPayloadMixin, BaseBenchmark):
             q = q.to(dtype=q_dtype)
         self.q = q
         self._verify_output_buffer = torch.empty(
-            (self.cfg.batch_size, self.cfg.num_heads, 1, self._verify_head_dim),
+            (
+                self.cfg.batch_size,
+                self.cfg.num_heads,
+                self.cfg.decode_tokens,
+                self.cfg.head_dim,
+            ),
             device=self.device,
             dtype=torch.float32,
         )
@@ -626,8 +646,13 @@ class PagedKVOffloadBenchmark(VerificationPayloadMixin, BaseBenchmark):
 
         if attn_out is None:
             raise RuntimeError("benchmark_fn() did not produce output")
-        # Capture a slice of attention output for verification
-        self.output = attn_out[:, :, :1, : self._verify_head_dim]
+        # The final async prefetch supplies the next invocation. Join it to the
+        # current stream so its transfer time cannot escape the timed call.
+        if self.copy_stream is not None:
+            if current_stream is None:
+                raise RuntimeError("Async copy stream requires a current CUDA stream")
+            current_stream.wait_stream(self.copy_stream)
+        self.output = attn_out
         fp8_enabled = _FLOAT8_E4M3FN is not None and self.runtime_dtype == _FLOAT8_E4M3FN
         self._payload_fp8_enabled = fp8_enabled
         self._payload_k = k
@@ -652,7 +677,7 @@ class PagedKVOffloadBenchmark(VerificationPayloadMixin, BaseBenchmark):
         ):
             reference = F.scaled_dot_product_attention(
                 q.double(), k.double(), v.double()
-            )[:, :, :1, : self._verify_head_dim]
+            )
         assert_low_precision_attention_accuracy(self.output, reference)
         self._verify_output_buffer.copy_(self.output)
         self._set_verification_payload(
@@ -700,6 +725,12 @@ class PagedKVOffloadBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.host_cache = None
         self._host_cache_is_pinned = False
         self._verify_output_buffer = None
+        self._payload_fp8_enabled = False
+        self._payload_k = None
+        self._payload_q = None
+        self._payload_v = None
+        self.page_cursor = 0
+        self.prefetched_range = None
         if self.host_memmap is not None:
             self.host_memmap._mmap.close()  # type: ignore[attr-defined]
         self.host_memmap = None
@@ -728,18 +759,9 @@ class PagedKVOffloadBenchmark(VerificationPayloadMixin, BaseBenchmark):
         config.single_gpu = True
         return config
 
-    def get_input_signature(self) -> dict:
-        return simple_signature(
-            batch_size=self.cfg.batch_size,
-            dtype="float16",
-            num_heads=self.cfg.num_heads,
-            head_dim=self.cfg.head_dim,
-            max_seq_len=self.cfg.max_seq_len,
-            page_tokens=self.cfg.page_tokens,
-            decode_tokens=self.cfg.decode_tokens,
-            repeat_pages=self.cfg.repeat_pages,
-            precision_flags=PrecisionFlags(fp16=True, tf32=False),
-        ).to_dict()
+    def get_custom_streams(self) -> list[torch.cuda.Stream]:
+        """Declare the asynchronous H2D stream when this variant uses one."""
+        return [self.copy_stream] if self.copy_stream is not None else []
 
     def validate_result(self) -> Optional[str]:
         if self._fp8_reason and self.cfg.prefer_fp8:

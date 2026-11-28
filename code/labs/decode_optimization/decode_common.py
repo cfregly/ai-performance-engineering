@@ -24,7 +24,6 @@ except Exception:  # pragma: no cover - defensive import
     prefer_sdpa_backends = None  # type: ignore
     enable_tf32 = None  # type: ignore
 
-from core.benchmark.verification import InputSignature, PrecisionFlags
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.benchmark.wrapper_utils import attach_benchmark_metadata as attach_benchmark_metadata
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig
@@ -185,15 +184,19 @@ class DecodeBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.gpu_payload: Optional[torch.Tensor] = None
         self.gpu_prompt_last_token: Optional[torch.Tensor] = None
         self.state_buffer: Optional[torch.Tensor] = None
+        self._last_prefill_state: Optional[torch.Tensor] = None
         self._resident_prefill_states: list[torch.Tensor] = []
         self._resident_prefill_state: Optional[torch.Tensor] = None
-        self._summary_buffer: Optional[torch.Tensor] = None
-        self._config_tensor: Optional[torch.Tensor] = None
+        self._verification_output_buffer: Optional[torch.Tensor] = None
         self._copy_done_events: list[torch.cuda.Event] = []
         self._timing_events: dict[str, torch.cuda.Event] = {}
         self._nvtx = None
         self._nvtx_labels: dict[str, str] = {}
         self._payload_bytes = 0
+        self.input_jitter_bounds = {
+            "prompt": (0, int(self.cfg.vocab_size)),
+            "decode_seed_token": (0, int(self.cfg.vocab_size)),
+        }
 
         if self.cfg.prefetch_batches < 1:
             raise ValueError("prefetch_batches must be >= 1")
@@ -260,9 +263,29 @@ class DecodeBenchmark(VerificationPayloadMixin, BaseBenchmark):
             ),
         )
 
+    def _reset_lifecycle_collections(self) -> None:
+        """Restore collection state before or after a reusable benchmark lifecycle."""
+        self.host_prompts = []
+        self.gpu_prompts = []
+        self.gpu_prompt_last_tokens = []
+        self.host_payloads = []
+        self.gpu_payloads = []
+        self._resident_prefill_states = []
+        self._copy_done_events = []
+        self._timing_events = {}
+        self._timing_event_tuple = None
+        self._pending_iteration_events = None
+
     def setup(self) -> None:
         setup_seed = int(torch.initial_seed())
         import gc
+
+        # VerifyRunner intentionally reuses one benchmark object across seeded
+        # lifecycles. Rebuild every mutable collection before setup appends to
+        # it, including after teardown released the previous CUDA allocations.
+        self._reset_lifecycle_collections()
+        self._last_prefill_state = None
+        self.output = None
 
         # CRITICAL: Clean up CUDA state from previous benchmarks
         # This prevents "Offset increment outside graph capture" errors
@@ -544,6 +567,10 @@ class DecodeBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.host_prompts = []
         self.gpu_prompts = []
         self.gpu_prompt_last_tokens = []
+        self.host_payloads = []
+        self.gpu_payloads = []
+        self.host_payload = None
+        self.gpu_payload = None
         for _ in range(self.cfg.prefetch_batches):
             host_prompt = torch.randint(
                 0, self.cfg.vocab_size, (bsz, prompt), dtype=torch.long, device="cpu"
@@ -575,8 +602,8 @@ class DecodeBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.current_tokens = torch.empty((bsz,), device=self.device, dtype=torch.long)
         self._decode_next_token_values = torch.empty((bsz,), device=self.device, dtype=self.dtype)
         self._decode_next_token = torch.empty((bsz,), device=self.device, dtype=torch.long)
-        self._summary_buffer = torch.empty(
-            (1, min(8, self.cfg.hidden_size)),
+        self._verification_output_buffer = torch.empty(
+            (2, bsz, self.cfg.hidden_size),
             device=self.device,
             dtype=torch.float32,
         )
@@ -622,17 +649,6 @@ class DecodeBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 device=self.device,
                 dtype=self.dtype,
             )
-        self._config_tensor = torch.tensor(
-            [
-                self.cfg.batch_size,
-                self.cfg.prompt_tokens,
-                self.cfg.decode_tokens,
-                self.cfg.prefetch_batches,
-                self.cfg.host_payload_mb,
-            ],
-            device="cpu",
-            dtype=torch.int64,
-        )
         if self.cfg.reuse_device_prompt:
             self._populate_device_resident_inputs()
 
@@ -693,6 +709,7 @@ class DecodeBenchmark(VerificationPayloadMixin, BaseBenchmark):
 
         def _prime_decode_state() -> None:
             prefill_state = self.prefill_fn(self.gpu_prompt)
+            self._last_prefill_state = prefill_state
             self.state_buffer.copy_(prefill_state)
             self.current_tokens.copy_(self.gpu_prompt_last_token)
 
@@ -889,6 +906,7 @@ class DecodeBenchmark(VerificationPayloadMixin, BaseBenchmark):
             prefill_state = cached_prefill_state
             if prefill_state is None:
                 prefill_state = self.prefill_fn(prompt)
+            self._last_prefill_state = prefill_state
             self.state_buffer.copy_(prefill_state)
             self.current_tokens.copy_(prompt_last_token)
             self._run_decode_loop()
@@ -1002,6 +1020,7 @@ class DecodeBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 prefill_state = self._resident_prefill_state
                 if prefill_state is None:
                     prefill_state = self.prefill_fn(self.gpu_prompt)
+                self._last_prefill_state = prefill_state
                 self.state_buffer.copy_(prefill_state)
                 self.current_tokens.copy_(self.gpu_prompt_last_token)
             prefill_end.record(prefill_stream)
@@ -1076,15 +1095,18 @@ class DecodeBenchmark(VerificationPayloadMixin, BaseBenchmark):
         return self._iteration_metric_payload
 
     def _finalize_output(self) -> None:
-        """Capture a slice of model state for verification."""
-        if self._summary_buffer is None:
-            self._summary_buffer = torch.empty(
-                (1, min(8, self.state_buffer.shape[1])),
+        """Copy complete prefill and final decode states after timed execution."""
+        if self._last_prefill_state is None or self.state_buffer is None:
+            raise RuntimeError("Prefill and decode states are not initialized")
+        if self._verification_output_buffer is None:
+            self._verification_output_buffer = torch.empty(
+                (2, *self.state_buffer.shape),
                 device=self.state_buffer.device,
                 dtype=torch.float32,
             )
-        self._summary_buffer.copy_(self.state_buffer[:1, : self._summary_buffer.shape[1]])
-        self.output = self._summary_buffer
+        self._verification_output_buffer[0].copy_(self._last_prefill_state)
+        self._verification_output_buffer[1].copy_(self.state_buffer)
+        self.output = self._verification_output_buffer
 
     def capture_verification_payload(self) -> None:
         if self.gpu_prompt is None or self.state_buffer is None:
@@ -1096,19 +1118,27 @@ class DecodeBenchmark(VerificationPayloadMixin, BaseBenchmark):
             raise RuntimeError(
                 "benchmark_fn() must populate output before capture_verification_payload()"
             )
-        if self._config_tensor is None:
-            raise RuntimeError("setup() must initialize config tensor before verification capture")
+        prompt_index = self.cfg.prefetch_batches - 1
+        prompt_source = (
+            self.gpu_prompts[prompt_index]
+            if self.cfg.reuse_device_prompt
+            else self.host_prompts[prompt_index]
+        )
         inputs = {
-            "gpu_prompt": self.gpu_prompt,
-            "state_buffer": self.state_buffer,
-            "config": self._config_tensor,
+            # Every path consumes this prompt. Prefix-state reuse skips prompt
+            # prefill but still reads its last-token view to seed decode.
+            "prompt": prompt_source,
+            "decode_seed_token": prompt_source[:, -1:],
         }
-        if self.gpu_payload is not None:
-            inputs["host_payload"] = self.gpu_payload
+        payload_sources = (
+            self.gpu_payloads if self.cfg.reuse_device_prompt else self.host_payloads
+        )
+        if payload_sources:
+            inputs["payload"] = payload_sources[prompt_index]
         self._set_verification_payload(
             inputs=inputs,
             output=self.output,
-            batch_size=int(self.cfg.batch_size),
+            batch_size=int(self.cfg.batch_size * self.cfg.prefetch_batches),
             parameter_count=int(self.parameter_count),
             precision_flags={
                 "fp16": self.dtype == torch.float16,
@@ -1119,44 +1149,13 @@ class DecodeBenchmark(VerificationPayloadMixin, BaseBenchmark):
             output_tolerance=(0.1, 1.0),
         )
 
-    def _signature_parameter_count(self) -> int:
-        hs = int(self.cfg.hidden_size)
-        vs = int(self.cfg.vocab_size)
-        # embedding + lm_head + prefill/decode MLPs (+ layernorm/bias terms)
-        return int((2 * vs * hs) + (6 * hs * hs) + (9 * hs))
-
-    def get_input_signature(self) -> InputSignature:
-        """Return the exact verification signature for strict input equivalence."""
-        shapes = {
-            "gpu_prompt": (int(self.cfg.batch_size), int(self.cfg.prompt_tokens)),
-            "state_buffer": (int(self.cfg.batch_size), int(self.cfg.hidden_size)),
-            "config": (5,),
-            "output": (1, min(8, int(self.cfg.hidden_size))),
-        }
-        dtypes = {
-            "gpu_prompt": str(torch.int64),
-            "state_buffer": str(self.dtype),
-            "config": str(torch.int64),
-            "output": str(torch.float32),
-        }
-        if self.cfg.host_payload_mb:
-            payload_bytes = int(self.cfg.host_payload_mb * 1024 * 1024)
-            shapes["host_payload"] = (payload_bytes,)
-            dtypes["host_payload"] = str(torch.uint8)
-        return InputSignature(
-            shapes=shapes,
-            dtypes=dtypes,
-            batch_size=int(self.cfg.batch_size * self.cfg.prefetch_batches),
-            parameter_count=int(self.parameter_count)
-            if self.parameter_count
-            else self._signature_parameter_count(),
-            precision_flags=PrecisionFlags(
-                fp16=bool(self.dtype == torch.float16),
-                bf16=bool(self.dtype == torch.bfloat16),
-                fp8=bool(self._fp8_enabled),
-                tf32=True,
-            ),
-        )
+    def get_custom_streams(self) -> list[torch.cuda.Stream]:
+        """Declare every side stream used by the timed decode path."""
+        return [
+            stream
+            for stream in (self.copy_stream, self.compute_stream, self.graph_stream)
+            if stream is not None
+        ]
 
     def validate_result(self) -> Optional[str]:
         if torch.isnan(self.state_buffer).any():
@@ -1195,6 +1194,7 @@ class DecodeBenchmark(VerificationPayloadMixin, BaseBenchmark):
             "host_payloads",
             "gpu_payloads",
             "state_buffer",
+            "_last_prefill_state",
             "_decode_token_hidden",
             "_decode_combined",
             "_logits_buffer",
@@ -1208,8 +1208,7 @@ class DecodeBenchmark(VerificationPayloadMixin, BaseBenchmark):
             "_candidate_scores",
             "_candidate_positions",
             "_forced_candidate_tokens",
-            "_summary_buffer",
-            "_config_tensor",
+            "_verification_output_buffer",
             "next_token_out",
             "_copy_done_events",
             "_timing_events",
@@ -1218,6 +1217,7 @@ class DecodeBenchmark(VerificationPayloadMixin, BaseBenchmark):
         ):
             if hasattr(self, attr):
                 setattr(self, attr, None)
+        self._reset_lifecycle_collections()
         if torch.cuda.is_available():
             try:
                 if _GRAPH_POOL_TRIM is not None:
