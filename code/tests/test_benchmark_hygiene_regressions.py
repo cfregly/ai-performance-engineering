@@ -5464,7 +5464,7 @@ def test_attention_baselines_cache_causal_masks_outside_forward() -> None:
         encoding="utf-8"
     )
     ch20_reference = ch20_source.split("def _reference_attention", maxsplit=1)[1].split(
-        "def _compiled_flex_attention",
+        "def _flex_attention_callable",
         maxsplit=1,
     )[0]
     ch20_benchmark = ch20_source.split("def benchmark", maxsplit=1)[1].split(
@@ -5482,7 +5482,7 @@ def test_attention_baselines_cache_causal_masks_outside_forward() -> None:
     assert "def _reference_position_views" in ch20_source
     assert "def _reference_causal_mask" in ch20_source
     assert "def _attention_case" in ch20_source
-    assert "def _run_fused_attention" in ch20_source
+    assert "def _run_attention" in ch20_source
     assert "q_pos, kv_pos = _reference_position_views(q_len, kv_len, q.device)" in ch20_reference
     assert "logits.add_(q_pos, alpha=1.44269504)" in ch20_reference
     assert "logits.add_(kv_pos, alpha=-1.44269504)" in ch20_reference
@@ -5491,14 +5491,14 @@ def test_attention_baselines_cache_causal_masks_outside_forward() -> None:
     assert "torch.arange(q_len, device=q.device)" not in ch20_reference
     assert "mask = kv_pos > q_pos" not in ch20_reference
     assert "from core.benchmark.utils import scalar_tensor_to_float" in ch20_source
-    assert "scalar_tensor_to_float((out_fused - out_ref).abs().max())" in ch20_run_once
+    assert "scalar_tensor_to_float((output - out_ref).abs().max())" in ch20_run_once
     assert ".abs().max().item()" not in ch20_source
     assert "torch.cuda.synchronize()" not in ch20_run_once
     assert ch20_benchmark.count("torch.cuda.Event(enable_timing=True)") == 2
     assert "run_once(" not in ch20_benchmark
     assert "out_ref = _reference_attention" not in ch20_benchmark
     assert "torch.randn" not in ch20_benchmark
-    assert ch20_benchmark.count("_run_fused_attention(") == 3
+    assert ch20_benchmark.count("_run_attention(attention, q, k, v, scale, block_mask)") == 3
     assert "current_stream = torch.cuda.current_stream(_DEVICE)" in ch20_benchmark
     assert "start.record(current_stream)" in ch20_benchmark
     assert "end.record(current_stream)" in ch20_benchmark

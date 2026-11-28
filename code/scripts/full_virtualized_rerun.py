@@ -11,6 +11,7 @@ import os
 import re
 import subprocess
 import sys
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -19,7 +20,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from core.analysis.performance_analyzer import measured_optimizations
+from core.analysis.performance_analyzer import is_finite_measurement, measured_optimizations
 from core.benchmark.expectations import (
     ABSOLUTE_TOLERANCE,
     RELATIVE_TOLERANCE,
@@ -503,6 +504,7 @@ def _initialize_state(
         "profile": profile,
         "suite_timeout": suite_timeout,
         "targets_total": 0,
+        # Queue status reports the visible inventory. Writes use each measured row.
         "hardware_key": detect_expectation_key(),
         "tolerance_relative": RELATIVE_TOLERANCE,
         "tolerance_absolute": ABSOLUTE_TOLERANCE,
@@ -711,6 +713,18 @@ def _best_optimization(bench: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     )
 
 
+def _measured_expectation_cohort(bench: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
+    # Queue operations only need the harness when processing measured results.
+    from core.harness.run_benchmarks import _expectation_cohort
+
+    key, error = _expectation_cohort(bench, measured_optimizations(bench))
+    if key in {"unknown", "unavailable"}:
+        return None, "The baseline has no measured hardware cohort"
+    if key is not None and bench.get("hardware_key") not in (None, key):
+        return None, "The recorded hardware key disagrees with the measured device assignment"
+    return key, error
+
+
 def _build_entry(
     *,
     bench: Dict[str, Any],
@@ -801,29 +815,16 @@ def _write_eligible_expectation(
     target: str,
     bench: Dict[str, Any],
     entry: ExpectationEntry,
-    hardware_key: str,
     allow_portable_expectations_update: bool,
 ) -> Tuple[str, List[str], Dict[str, Any]]:
-    target_root = target.split(":", 1)[0]
-    chapter_dir = repo_root / target_root
-    store = ExpectationsStore(
-        chapter_dir,
-        hardware_key,
-        accept_regressions=False,
-        allow_mixed_provenance=True,
-    )
-    example_key = _expectation_example_key(bench)
     new_score = _score(entry)
     details: Dict[str, Any] = {
-        "expectation_path": str(store.path),
         "new_score": new_score,
         "goal": str(entry.optimization_goal or "speed"),
         "allow_portable_expectations_update": bool(allow_portable_expectations_update),
     }
-    reasons: List[str] = []
     if not allow_portable_expectations_update:
-        reasons.append("portable_expectation_write_not_allowed")
-        return "queued", reasons, details
+        return "queued", ["portable_expectation_write_not_allowed"], details
     best_opt = _best_optimization(bench)
     preview = bench.get("expectation")
     if (
@@ -834,6 +835,11 @@ def _write_eligible_expectation(
         or not entry.has_current_comparison
     ):
         return "queued", ["missing_current_comparison_evidence"], details
+    hardware_key, attribution_error = _measured_expectation_cohort(bench)
+    if hardware_key is None:
+        details["hardware_attribution_error"] = attribution_error
+        return "queued", ["hardware_cohort_unavailable"], details
+    details["measured_hardware_key"] = hardware_key
     if (
         entry.example != bench["example"]
         or entry.type != bench["type"]
@@ -846,6 +852,16 @@ def _write_eligible_expectation(
         or entry.best_optimized_memory_mb != best_opt.get("memory_mb")
     ):
         return "queued", ["expectation_measurement_mismatch"], details
+    example_key = _expectation_example_key(bench)
+    chapter_dir = repo_root / target.split(":", 1)[0]
+    store = ExpectationsStore(
+        chapter_dir,
+        hardware_key,
+        accept_regressions=False,
+        allow_mixed_provenance=True,
+    )
+    details["expectation_path"] = str(store.path)
+    reasons: List[str] = []
     existing_entry = store.get_entry(example_key)
     if existing_entry is None:
         reasons.append("missing_expectation")
@@ -864,6 +880,12 @@ def _write_eligible_expectation(
         reasons.append("non_speedup")
     if reasons:
         return "queued", reasons, details
+    speedup_floor = bench.get("minimum_required_speedup")
+    if speedup_floor is None and existing_entry is not None:
+        speedup_floor = existing_entry.minimum_required_speedup
+    if speedup_floor is not None and (not is_finite_measurement(speedup_floor) or speedup_floor <= 0):
+        return "queued", ["invalid_minimum_required_speedup"], details
+    entry = replace(entry, minimum_required_speedup=speedup_floor)
     update_result = store.update_entry(example_key, entry)
     details["update_result"] = update_result.to_dict()
     if update_result.status == "rejected":
@@ -1192,8 +1214,6 @@ def _run_target(
         "expected_unsupported_count": 0,
         "written_expectation_count": 0,
     }
-    hardware_key = str(state.get("hardware_key") or detect_expectation_key())
-
     if not results_json.exists():
         problem = _summarize_problem(
             target=target,
@@ -1279,7 +1299,14 @@ def _run_target(
         if best_opt is None:
             bench_reasons.append("missing_verified_optimization")
 
+        hardware_key = None
         if best_opt is not None and not bench_reasons:
+            hardware_key, attribution_error = _measured_expectation_cohort(bench)
+            if hardware_key is None:
+                bench_reasons.append("hardware_cohort_unavailable")
+                bench_extra["hardware_attribution_error"] = attribution_error
+
+        if best_opt is not None and hardware_key is not None and not bench_reasons:
             baseline_record, optimized_record = _load_manifest_record(
                 manifest_path,
                 target,
@@ -1307,7 +1334,6 @@ def _run_target(
                 target=target,
                 bench=bench,
                 entry=entry,
-                hardware_key=hardware_key,
                 allow_portable_expectations_update=bool(state.get("allow_portable_expectations_update", False)),
             )
             bench_extra.update(details)

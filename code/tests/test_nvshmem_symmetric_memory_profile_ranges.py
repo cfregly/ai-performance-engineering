@@ -367,6 +367,7 @@ def test_symmetric_memory_perf_worker_profiles_only_measured_iterations() -> Non
         "measured_times_ms.append",
         "measured_inner_repetitions.append",
         "benchmark.capture_verification_payload",
+        "record_torchrun_measured_devices",
         "measured_outputs.append",
     ]
     sample_range = measured.body[1]

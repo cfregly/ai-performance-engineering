@@ -22,6 +22,7 @@ from ch04.distributed_helper import run_main_with_skip_status, setup_single_gpu_
 from ch04.gradient_fusion_result import write_gradient_fusion_child_result
 from core.benchmark.gpu_requirements import require_min_gpus
 from core.common.device_utils import resolve_local_rank
+from core.harness.torchrun_runtime_provenance import record_torchrun_measured_devices
 from core.profiling.nvtx_helper import nvtx_range
 
 FLOAT16_BYTES = torch.finfo(torch.float16).bits // 8
@@ -186,6 +187,10 @@ def run_benchmark(
     verify_output = torch.cat(tensors) if mode == "baseline" else fused
     if verify_output is None:
         raise RuntimeError("Gradient-fusion timed output is missing")
+    if mode == "baseline":
+        record_torchrun_measured_devices(*tensors)
+    else:
+        record_torchrun_measured_devices(fused)
     write_gradient_fusion_child_result(
         variant=mode,
         rank=rank,

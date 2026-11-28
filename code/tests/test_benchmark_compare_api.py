@@ -210,3 +210,19 @@ def test_compare_matches_each_measured_hardware_and_validity_cohort(tmp_path: Pa
     assert result["overlap"] == {
         "common": 1, "comparable": 1, "added": 2, "removed": 2, "baseline_total": 3, "candidate_total": 3,
     }
+
+
+def test_compare_leaves_unattributed_rows_in_diagnostics_only(tmp_path: Path) -> None:
+    baseline, candidate = tmp_path / "baseline.json", tmp_path / "candidate.json"
+    unknown = {**_measured_row("unknown", 2.0), "hardware_key": None}
+    _write_measured_run(baseline, "baseline", [_measured_row("known", 2.0), unknown, unknown.copy()])
+    _write_measured_run(candidate, "candidate", [_measured_row("known", 3.0), unknown.copy()])
+
+    result = get_engine().benchmark.compare({"baseline": str(baseline), "candidate": str(candidate)})
+
+    assert result["overlap"] == {
+        "common": 1, "comparable": 1, "added": 0, "removed": 0, "baseline_total": 1, "candidate_total": 1,
+    }
+    assert result["baseline"]["summary"]["unattributed_history_count"] == 2
+    assert [row["name"] for row in result["diagnostics"]["baseline"]] == ["unknown", "unknown"]
+    assert [row["name"] for row in result["diagnostics"]["candidate"]] == ["unknown"]

@@ -181,7 +181,7 @@ phase receipts.
 | Setup | `setup_timeout_seconds` | Worker startup in subprocess mode, model loading, compilation, and post-setup preparation before warmup or measurement |
 | Warmup | `warmup_timeout_seconds` | Warmup iterations, autotuning, and preparation before measurement |
 | Measurement | `measurement_timeout_seconds` | Measured iterations, output checks, teardown, result serialization, stdout delivery, and worker exit |
-| Profiling | `profiling_timeout_seconds` | Profile-only activity. This pauses the measurement budget. |
+| Profiling | `profiling_timeout_seconds` | External capture after the reported timing loop. This profile-only work pauses the measurement budget. An in-process profiler loop that supplies reported timing keeps both budgets active. |
 | Runtime provenance | Harness runtime-provenance budget | Runtime receipt collection. This pauses the measurement budget. |
 
 The [benchmark defaults](../core/benchmark/defaults.py) define the starting values.

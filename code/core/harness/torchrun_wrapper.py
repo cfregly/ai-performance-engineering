@@ -31,7 +31,10 @@ from core.benchmark.skip_reason import (
     extract_benchmark_skip_reason,
 )
 from core.harness.backend_policy import BackendPolicyName, apply_backend_policy
-from core.harness.torchrun_runtime_provenance import emit_torchrun_runtime_provenance
+from core.harness.torchrun_runtime_provenance import (
+    collect_torchrun_measured_devices,
+    emit_torchrun_runtime_provenance,
+)
 from core.utils.python_entrypoints import temporary_sys_path
 
 
@@ -192,20 +195,21 @@ def main(argv: list[str] | None = None) -> None:
     if torch.cuda.is_available():
         torch.cuda.set_device(local_rank)
 
-    if lock_requested and torch.cuda.is_available():
-        from core.harness.benchmark_harness import lock_gpu_clocks, ramp_gpu_clocks
+    with collect_torchrun_measured_devices(enabled=args.aisp_emit_runtime_provenance) as measured_devices:
+        if lock_requested and torch.cuda.is_available():
+            from core.harness.benchmark_harness import lock_gpu_clocks, ramp_gpu_clocks
 
-        lock_ctx = lock_gpu_clocks(
-            device=local_rank,
-            sm_clock_mhz=_parse_int_env("AISP_GPU_SM_CLOCK_MHZ"),
-            mem_clock_mhz=_parse_int_env("AISP_GPU_MEM_CLOCK_MHZ"),
-        )
-        with lock_ctx:
-            if ramp_requested:
-                ramp_gpu_clocks(device=local_rank)
+            lock_ctx = lock_gpu_clocks(
+                device=local_rank,
+                sm_clock_mhz=_parse_int_env("AISP_GPU_SM_CLOCK_MHZ"),
+                mem_clock_mhz=_parse_int_env("AISP_GPU_MEM_CLOCK_MHZ"),
+            )
+            with lock_ctx:
+                if ramp_requested:
+                    ramp_gpu_clocks(device=local_rank)
+                _run_profiled_target(script_path, module_name, remainder)
+        else:
             _run_profiled_target(script_path, module_name, remainder)
-    else:
-        _run_profiled_target(script_path, module_name, remainder)
 
     current_torch_seed = int(torch.initial_seed())
     if current_torch_seed != expected_torch_seed:
@@ -229,7 +233,7 @@ def main(argv: list[str] | None = None) -> None:
             )
 
     if args.aisp_emit_runtime_provenance:
-        emit_torchrun_runtime_provenance(local_rank=local_rank)
+        emit_torchrun_runtime_provenance(local_rank=local_rank, measured_devices=measured_devices)
 
 
 if __name__ == "__main__":

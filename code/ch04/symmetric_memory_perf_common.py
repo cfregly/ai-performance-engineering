@@ -72,9 +72,7 @@ class SymmetricMemoryPerfChildResultMixin:
         if variant not in {"baseline", "optimized"}:
             raise ValueError(f"Unsupported symmetric-memory perf variant: {variant!r}")
         if world_size < 2:
-            raise RuntimeError(
-                "SKIPPED: symmetric_memory_perf child results require world_size >= 2"
-            )
+            raise ValueError("Symmetric-memory perf requires world_size >= 2. Set --nproc-per-node to at least 2.")
         if measured_iterations <= 0:
             raise ValueError("Symmetric-memory perf requires measured iterations")
 

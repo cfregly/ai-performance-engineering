@@ -5,7 +5,7 @@ from __future__ import annotations
 import threading
 import time
 from contextlib import ExitStack, contextmanager
-from typing import Callable, Dict, Iterable, Iterator, List, Literal, Optional
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Literal, Optional, Tuple
 
 import torch
 
@@ -66,6 +66,24 @@ def resolve_cuda_nvml_handle(nvml_module, logical_index: int):
         return resolve_nvml_device_handle(
             nvml_module, logical_index, cuda_device_uuid=f"MIG-{normalized[4:]}",
         )
+
+
+def resolve_full_cuda_nvml_device(
+    nvml_module,
+    logical_index: int,
+) -> Tuple[Any, str]:
+    """Resolve a CUDA device to its full-GPU NVML handle and canonical UUID."""
+
+    handle = resolve_cuda_nvml_handle(nvml_module, logical_index)
+    nvml_uuid = normalize_gpu_uuid(nvml_module.nvmlDeviceGetUUID(handle))
+    if nvml_uuid is None:
+        raise RuntimeError("NVML returned an empty UUID for the selected CUDA device")
+    if nvml_uuid.startswith("MIG-"):
+        raise RuntimeError(
+            "The selected CUDA device is a MIG instance. This operation requires "
+            "a full CUDA GPU."
+        )
+    return handle, nvml_uuid
 
 
 class PowerSampler:

@@ -20,6 +20,7 @@ from core.benchmark.verification import (
     PrecisionFlags,
     coerce_input_signature,
 )
+from core.harness.torchrun_runtime_provenance import record_torchrun_measured_devices
 
 NVSHMEM_CHILD_RESULT_CALLBACK = "consume_nvshmem_child_results"
 NVSHMEM_CHILD_RESULT_DIR_ENV = "AISP_NVSHMEM_CHILD_RESULT_DIR"
@@ -430,6 +431,7 @@ def write_nvshmem_child_result(
     result_dir = Path(cast(str, result_dir_value))
     if result_dir.is_symlink() or not result_dir.is_dir():
         raise RuntimeError("NVSHMEM child-result directory must be the prepared directory")
+    record_torchrun_measured_devices(*result.verify_inputs.values(), result.verify_output)
     verify_inputs = {
         name: tensor.detach().to(device="cpu").contiguous()
         for name, tensor in result.verify_inputs.items()

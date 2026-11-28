@@ -52,7 +52,7 @@ def _clean_git_provenance(monkeypatch) -> None:
 def _resume_provenance(tmp_path: Path, *, gpu_count: int = 0) -> dict[str, object]:
     return {
         "git": e2e_sweep.get_git_info(),
-        "expectation_hardware_key": "test_gpu",
+        "visible_hardware_key": "test_gpu",
         "execution_environment": {
             "kind": "bare_metal",
             "virtualized": False,
@@ -1152,6 +1152,17 @@ def test_resume_provenance_rejects_changed_git_or_hardware(tmp_path: Path) -> No
     assert "gpu_count changed" in error
 
 
+def test_resume_checks_visible_inventory_in_new_and_legacy_provenance(tmp_path: Path) -> None:
+    current = _resume_provenance(tmp_path, gpu_count=1)
+    legacy = dict(current)
+    legacy["expectation_hardware_key"] = legacy.pop("visible_hardware_key")
+    assert e2e_sweep._validate_resume_provenance(current=current, stored=legacy) is None
+
+    legacy["expectation_hardware_key"] = "different_gpu"
+    error = e2e_sweep._validate_resume_provenance(current=current, stored=legacy)
+    assert error is not None and "visible_hardware_key changed" in error
+
+
 @pytest.mark.parametrize(
     "failure_mode",
     [
@@ -1586,6 +1597,8 @@ def test_custom_bench_root_resume_restores_locator_only_after_validation(
     )
 
     assert result["overall_status"] == "dry_run"
+    assert result["provenance"]["visible_hardware_key"] == "test_gpu"
+    assert "expectation_hardware_key" not in result["provenance"]
     assert restored_probe["value"] == str(bench_root / "suite")
     assert result["frozen_plan"]["locator_probe"] == "<bench-root>/suite"
     assert str(bench_root) not in json.dumps(result)

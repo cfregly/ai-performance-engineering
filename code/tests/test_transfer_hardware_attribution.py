@@ -12,6 +12,7 @@ import torch
 from ch04.transfer_verification import CompleteTransferVerificationMixin
 from core.analysis.performance_analyzer import load_benchmark_data
 from core.harness.run_benchmarks import _append_benchmark_result
+from core.profiling import gpu_telemetry
 from tests.comparison_fixtures import comparison_receipts, comparison_summary
 
 
@@ -56,15 +57,41 @@ def test_capture_queries_only_the_devices_used_by_transfer_tensors(monkeypatch):
 
     monkeypatch.setattr(torch.cuda, "get_device_properties", properties)
     monkeypatch.setattr(torch.cuda, "device_count", unexpected_visibility_query)
+    monkeypatch.setattr(gpu_telemetry, "pynvml", None)
     selected = {torch.device("cuda:2"), torch.device("cuda:5")}
 
     observed = CompleteTransferVerificationMixin._describe_transfer_cuda_devices(selected)
 
     assert requests == [2, 5]
     assert observed == [
-        {"ordinal": 2, "uuid": GPU_0, "model": "NVIDIA B200"},
+        {"ordinal": 2, "uuid": GPU_0[4:], "model": "NVIDIA B200"},
         {"ordinal": 5},
     ]
+
+
+@pytest.mark.parametrize("nvml_identity", [GPU_0, "MIG-" + GPU_0[4:], None])
+def test_capture_requires_a_full_gpu_nvml_identity(monkeypatch, nvml_identity):
+    class MissingDevice(Exception):
+        pass
+
+    def find_uuid(uuid):
+        if uuid != nvml_identity:
+            raise MissingDevice(uuid)
+        return uuid
+
+    nvml = SimpleNamespace(
+        NVMLError=MissingDevice, NVMLError_NotFound=MissingDevice,
+        nvmlDeviceGetHandleByUUID=find_uuid, nvmlDeviceGetUUID=lambda handle: handle,
+    )
+    monkeypatch.setattr(gpu_telemetry, "pynvml", nvml)
+    monkeypatch.setattr(gpu_telemetry, "_ensure_nvml_initialized", lambda: None)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _device: SimpleNamespace(
+        name="NVIDIA B200", uuid=GPU_0[4:],
+    ))
+
+    (record,) = CompleteTransferVerificationMixin._describe_transfer_cuda_devices({torch.device("cuda:2")})
+
+    assert record["uuid"] == (GPU_0 if nvml_identity == GPU_0 else GPU_0[4:])
 
 
 def test_baseline_identity_and_verified_summary_cannot_replace_an_optimized_device_receipt():
@@ -170,3 +197,60 @@ def test_report_uses_only_matching_measured_transfer_receipts(tmp_path, case, di
     assert GPU_0 not in json.dumps(report)
     if case != "no_receipt":
         assert GPU_0 in source.read_text()
+
+
+@pytest.mark.parametrize(
+    ("attempt", "supersedes"),
+    [("same", True), ("no_baseline_receipt", False), ("other_device_assignment", False), ("portable", False)],
+)
+def test_newer_transfer_failure_retires_only_the_matching_measured_cohort(tmp_path, attempt, supersedes):
+    row = {
+        "example": "nvlink_multigpu",
+        "status": "succeeded",
+        "baseline_device": "cuda:0",
+        "hardware_key": None,
+        "validity_profile": "strict",
+        "baseline_time_ms": 10.0,
+        "best_speedup": 2.0,
+        "baseline_transfer_cuda_devices": copy.deepcopy(MEASURED),
+        "optimizations": [{
+            "status": "succeeded", "speedup": 2.0, "time_ms": 5.0,
+            "transfer_cuda_devices": copy.deepcopy(MEASURED), **comparison_receipts(),
+        }],
+    }
+    failure = {
+        **row, "status": "failed_verification", "error": "Timed transfer output failed verification",
+        "optimizations": [{"status": "failed_verification"}],
+    }
+    if attempt == "no_baseline_receipt":
+        failure.pop("baseline_transfer_cuda_devices")
+    elif attempt == "other_device_assignment":
+        other = copy.deepcopy(MEASURED)
+        other[1]["uuid"] = GPU_2
+        failure["optimizations"][0]["transfer_cuda_devices"] = other
+    elif attempt == "portable":
+        failure["validity_profile"] = "portable"
+
+    for date, run_id, result in (("2026-11-27", "earlier", row), ("2026-11-28", "later", failure)):
+        rows = []
+        _append_benchmark_result(rows, result)
+        source = tmp_path / "artifacts" / run_id / "benchmark_test_results.json"
+        source.parent.mkdir(parents=True)
+        source.write_text(json.dumps({
+            "timestamp": date, "run_id": run_id, "results": [{"chapter": "ch04", "benchmarks": rows}],
+        }))
+
+    report = load_benchmark_data(bench_roots=[tmp_path])
+
+    if supersedes:
+        assert report["benchmarks"] == []
+        (earlier,) = report["superseded_benchmarks"]
+        assert earlier["newer_diagnostic"]["run_id"] == "later"
+        (current,) = report["current_outcomes"]
+        assert (current["hardware_key"], current["status"]) == ("2x_b200", "failed_verification")
+        assert current["hardware_attribution_scope"] == "measured_baseline"
+    else:
+        (earlier,) = report["benchmarks"]
+        assert earlier["run_id"] == "earlier"
+        assert report["superseded_benchmarks"] == []
+    assert any(row["run_id"] == "later" for row in report["diagnostics"])

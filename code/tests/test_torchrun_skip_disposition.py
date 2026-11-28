@@ -55,11 +55,11 @@ def test_single_process_skip_requires_its_exit_code():
         "ch04.optimized_gradient_fusion_multigpu",
     ],
 )
-def test_chapter4_receipt_uses_the_worker_count_the_launcher_will_use(module_name, monkeypatch):
+def test_chapter4_one_rank_request_is_an_invalid_configuration(module_name, monkeypatch):
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
     benchmark = importlib.import_module(module_name).get_benchmark()
 
-    with pytest.raises(RuntimeError, match="world_size >= 2"):
+    with pytest.raises(ValueError, match="world_size >= 2"):
         benchmark.get_torchrun_spec(BenchmarkConfig(nproc_per_node=None))
 
 

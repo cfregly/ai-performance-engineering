@@ -15,28 +15,41 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import select
 import sys
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 
+import torch
 from pydantic import ValidationError
 
+from core.benchmark.expectations import _slugify
 from core.benchmark.run_manifest import (
     RunManifest,
     RuntimeParityTarget,
     RuntimeProvenance,
     RuntimeProvenanceParityError,
+    TorchrunHardwareAttribution,
+    TorchrunMeasuredDevice,
     capture_runtime_provenance,
     require_runtime_provenance_parity,
 )
+from core.profiling import gpu_telemetry
+from core.utils.power_sampling import resolve_full_cuda_nvml_device
 
 TORCHRUN_RUNTIME_PROVENANCE_SCHEMA = "aisp.torchrun-runtime-provenance.v1"
 TORCHRUN_RUNTIME_PROVENANCE_PREFIX = "__AISP_TORCHRUN_RUNTIME_PROVENANCE_V1__="
 
 _FRAME_KEYS = frozenset({"s", "r", "lr", "ws", "lws", "p", "i", "n", "h", "d"})
 _SHA256_HEX_LENGTH = 64
+_GPU_UUID = re.compile(r"GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+_MEASURED_DEVICES: ContextVar[set[torch.device | None] | None] = (
+    ContextVar("_MEASURED_DEVICES", default=None)
+)
 
 
 class TorchrunRuntimeProvenanceError(RuntimeError):
@@ -51,6 +64,8 @@ class TorchrunRuntimeProvenanceParseResult:
     clean_stdout: str
     snapshots_by_local_rank: dict[int, RuntimeProvenance]
     execution_process_ids: dict[int, int]
+    rank_by_local_rank: dict[int, int]
+    world_size: int
 
     @property
     def primary_snapshot(self) -> RuntimeProvenance:
@@ -62,6 +77,87 @@ class TorchrunRuntimeProvenanceParseResult:
             raise TorchrunRuntimeProvenanceError(
                 "Torchrun runtime provenance has no local-rank-zero snapshot"
             ) from exc
+
+    def measured_hardware(self) -> TorchrunHardwareAttribution:
+        """Resolve a cohort only from a full, single-node rank roster."""
+        devices = {
+            self.rank_by_local_rank[local_rank]: snapshot.torchrun_measured_device
+            for local_rank, snapshot in self.snapshots_by_local_rank.items()
+            if snapshot.torchrun_measured_device is not None
+        }
+        evidence = TorchrunHardwareAttribution(world_size=self.world_size, devices_by_rank=devices)
+        if len(self.rank_by_local_rank) != self.world_size:
+            evidence.error = "Torchrun hardware attribution requires all measured ranks on one node"
+        elif len(devices) != self.world_size:
+            evidence.error = "One or more torchrun ranks lack a measured device receipt"
+        elif all(device.device_type == "cpu" for device in devices.values()):
+            evidence.hardware_key = "cpu"
+        elif any(
+            device.device_type != "cuda"
+            or device.ordinal is None
+            or not _is_full_gpu_uuid(device.uuid)
+            or not device.model
+            for device in devices.values()
+        ):
+            evidence.error = "Torchrun ranks do not have complete full-GPU identities"
+        elif len({device.uuid for device in devices.values()}) != self.world_size:
+            evidence.error = "Multiple torchrun ranks used the same GPU UUID"
+        elif len({device.model for device in devices.values()}) != 1:
+            evidence.error = "Torchrun ranks used different GPU models"
+        else:
+            model = next(iter(devices.values())).model
+            model_key = _slugify(model or "").removeprefix("nvidia_")
+            if model_key in {"", "unknown", "nvidia"}:
+                evidence.error = "The GPU model used by torchrun ranks could not be identified"
+            else:
+                evidence.hardware_key = f"{self.world_size}x_{model_key}" if self.world_size > 1 else model_key
+        return evidence
+
+
+def _is_full_gpu_uuid(value: str | None) -> bool:
+    return bool(value and _GPU_UUID.fullmatch(value) and value != "GPU-00000000-0000-0000-0000-000000000000")
+
+
+def _observe_measured_device(device: torch.device) -> TorchrunMeasuredDevice | None:
+    if device.type == "cpu":
+        return TorchrunMeasuredDevice(device_type="cpu")
+    nvml = gpu_telemetry.pynvml
+    if device.type != "cuda" or device.index is None or nvml is None:
+        return None
+    try:
+        properties = torch.cuda.get_device_properties(device)
+        uuid = gpu_telemetry.normalize_gpu_uuid(getattr(properties, "uuid", None))
+        model = properties.name.strip()
+        if not _is_full_gpu_uuid(uuid) or not model.isprintable():
+            return None
+        gpu_telemetry._ensure_nvml_initialized()
+        _, full_uuid = resolve_full_cuda_nvml_device(nvml, device.index)
+    except (AssertionError, AttributeError, RuntimeError, ValueError, nvml.NVMLError):
+        return None
+    if full_uuid != uuid:
+        return None
+    return TorchrunMeasuredDevice(device_type="cuda", ordinal=device.index, uuid=uuid, model=model)
+
+
+@contextmanager
+def collect_torchrun_measured_devices(
+    *, enabled: bool,
+) -> Iterator[set[torch.device | None]]:
+    """Scope measured tensor observations to one target invocation."""
+    devices: set[torch.device | None] = set()
+    token = _MEASURED_DEVICES.set(devices if enabled else None)
+    try:
+        yield devices
+    finally:
+        _MEASURED_DEVICES.reset(token)
+
+
+def record_torchrun_measured_devices(*tensors: torch.Tensor | None) -> None:
+    """Record devices of live workload tensors outside the measured interval."""
+    devices = _MEASURED_DEVICES.get()
+    if devices is None:
+        return
+    devices.update(tensor.device if isinstance(tensor, torch.Tensor) else None for tensor in tensors)
 
 
 @dataclass(frozen=True)
@@ -250,7 +346,9 @@ def format_torchrun_runtime_provenance_frames(
     return tuple(frames)
 
 
-def emit_torchrun_runtime_provenance(*, local_rank: int) -> RuntimeProvenance:
+def emit_torchrun_runtime_provenance(
+    *, local_rank: int, measured_devices: set[torch.device | None] | None = None,
+) -> RuntimeProvenance:
     """Capture and atomically emit this worker's complete runtime provenance."""
 
     local_rank = _require_plain_int(local_rank, field_name="local_rank", minimum=0)
@@ -259,6 +357,12 @@ def emit_torchrun_runtime_provenance(*, local_rank: int) -> RuntimeProvenance:
     local_world_size = _environment_int("LOCAL_WORLD_SIZE", default=1, minimum=1)
 
     snapshot = capture_runtime_provenance()
+    if measured_devices and len(measured_devices) == 1:
+        device = next(iter(measured_devices))
+        if device is not None:
+            # Resolve the ordinal in the same CUDA process after the target's
+            # timed work, without relying on its current/default device.
+            snapshot.torchrun_measured_device = _observe_measured_device(device)
     actual_process_id = os.getpid()
     if snapshot.process_id != actual_process_id:
         raise TorchrunRuntimeProvenanceError(
@@ -556,6 +660,10 @@ def parse_torchrun_runtime_provenance_stdout(
         execution_process_ids={
             local_rank: records[local_rank][0].process_id for local_rank in sorted(records)
         },
+        rank_by_local_rank={
+            local_rank: records[local_rank][0].rank for local_rank in sorted(records)
+        },
+        world_size=next(iter(declared_world_sizes)),
     )
 
 

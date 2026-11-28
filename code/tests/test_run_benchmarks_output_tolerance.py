@@ -11,6 +11,20 @@ from core.harness import run_benchmarks
 from tests.test_e2e_failure_isolation_resume import _write_real_cpu_pair
 
 
+def _allow_cpu_chapter(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Open only the chapter gate. Isolated workers still execute on CPU tensors.
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    actual_is_available = run_benchmarks.torch.cuda.is_available
+
+    def chapter_cuda_gate() -> bool:
+        if sys._getframe(1).f_code is run_benchmarks._test_chapter_impl.__code__:
+            return True
+        return actual_is_available()
+
+    monkeypatch.setattr(run_benchmarks.torch.cuda, "is_available", chapter_cuda_gate)
+    monkeypatch.setattr(run_benchmarks, "dump_environment_and_capabilities", lambda: None)
+
+
 @pytest.mark.parametrize("policy", ["write", "preview", "portable-disabled", "unattributed"])
 def test_chapter_uses_expectations_for_the_measured_cohort(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, policy: str,
@@ -44,18 +58,8 @@ def test_chapter_uses_expectations_for_the_measured_cohort(
             "    def get_optimization_goal(self):",
         ))
 
-    # Open the chapter gate only. Both isolated workers still measure real CPU tensors.
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
-    actual_is_available = run_benchmarks.torch.cuda.is_available
-
-    def chapter_cuda_gate() -> bool:
-        if sys._getframe(1).f_code is run_benchmarks._test_chapter_impl.__code__:
-            return True
-        return actual_is_available()
-
-    monkeypatch.setattr(run_benchmarks.torch.cuda, "is_available", chapter_cuda_gate)
+    _allow_cpu_chapter(monkeypatch)
     monkeypatch.setattr(run_benchmarks, "detect_expectation_key", lambda: "2x_b200", raising=False)
-    monkeypatch.setattr(run_benchmarks, "dump_environment_and_capabilities", lambda: None)
     if policy == "unattributed":
         record_device = run_benchmarks._record_baseline_device
 
@@ -104,6 +108,97 @@ def test_chapter_uses_expectations_for_the_measured_cohort(
         assert outcome["status"] == "unavailable"
         assert outcome["persisted"] is False
         assert "no measured hardware cohort" in outcome["message"]
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["fast-first", "slow-first"])
+@pytest.mark.parametrize(
+    ("winner_floor", "other_goal", "other_offset"),
+    [(1.02, "speed", 0), (None, "speed", 0), (1.02, "comparison", 0), (1.02, "comparison", 1)],
+    ids=["winner-explicit", "cohort-fallback", "conflicting-goals", "rejected-conflict"],
+)
+def test_chapter_variant_policy_uses_the_selected_measured_candidate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reverse: bool,
+    winner_floor: float | None, other_goal: str, other_offset: int,
+) -> None:
+    _allow_cpu_chapter(monkeypatch)
+    chapter = tmp_path / "ch92"
+    chapter.mkdir()
+    _write_real_cpu_pair(chapter)
+    baseline = chapter / "baseline_real_cpu.py"
+    slower_body = "        self.output = (self.input + 1.0).square()\n        for _ in range(512):\n            self.output = self.output + 0.0"
+    expression = "        self.output = (self.input + 1.0).square()"
+    baseline.write_text(baseline.read_text().replace(expression, slower_body))
+
+    fast = chapter / "optimized_real_cpu.py"
+    fast_variant = chapter / "optimized_real_cpu_alpha.py"
+    fast.rename(fast_variant)
+    template = fast_variant.read_text()
+    fast_code = template.replace('return "comparison"', 'return "speed"')
+    if winner_floor is not None:
+        fast_code = fast_code.replace(
+            "    def get_optimization_goal(self):",
+            f"    def get_min_speedup_for_success(self):\n        return {winner_floor}\n\n    def get_optimization_goal(self):",
+        )
+    fast_variant.write_text(fast_code)
+    slow = chapter / "optimized_real_cpu_beta.py"
+    slow.write_text(
+        template.replace('return "comparison"', f'return "{other_goal}"')
+        .replace(expression, slower_body + f"\n        self.output = self.output + {other_offset}.0")
+        .replace("expected = (self.input + 1.0).square()", f"expected = (self.input + 1.0).square() + {other_offset}.0")
+        .replace(
+            "    def get_optimization_goal(self):",
+            "    def get_min_speedup_for_success(self):\n        return 1000000.0\n\n    def get_optimization_goal(self):",
+        )
+    )
+    expectations = chapter / "expectations_cpu.json"
+    stored = json.dumps({
+        "hardware_key": "cpu",
+        "examples": {"real_cpu": {
+            "metrics": {"baseline_time_ms": 0.01, "best_optimized_time_ms": 10.0},
+            "metadata": {"optimization_goal": "speed", "minimum_required_speedup": 1.005},
+        }},
+    })
+    expectations.write_text(stored)
+
+    discover = run_benchmarks.discover_benchmarks
+
+    def ordered_discovery(*args, **kwargs):
+        return [(path, sorted(variants, reverse=reverse), name) for path, variants, name in discover(*args, **kwargs)]
+
+    monkeypatch.setattr(run_benchmarks, "discover_benchmarks", ordered_discovery)
+    conflicting_goals = other_goal != "speed" and not other_offset
+    result = run_benchmarks.test_chapter(
+        chapter, only_examples=["real_cpu"], iterations=1, warmup=5,
+        enforce_environment_validation=False, validity_profile="portable",
+        allow_portable_expectations_update=True, update_expectations=conflicting_goals,
+    )
+
+    entry, = result["benchmarks"]
+    variants = entry["optimizations"]
+    assert [variant["file"] for variant in variants] == [path.name for path in sorted([fast_variant, slow], reverse=reverse)]
+    by_file = {variant["file"]: variant for variant in variants}
+    assert by_file[fast_variant.name]["comparison_verified"] is True
+    assert expectations.read_text() == stored
+    if other_offset:
+        assert by_file[slow.name]["status"] == "failed_verification"
+    else:
+        assert by_file[slow.name]["comparison_verified"] is True
+        assert by_file[fast_variant.name]["speedup"] > by_file[slow.name]["speedup"]
+
+    if conflicting_goals:
+        assert entry["status"] == "comparison_unavailable"
+        assert "conflicting optimization goals" in entry["error"]
+        assert fast_variant.name in entry["error"] and slow.name in entry["error"]
+        assert entry["best_speedup"] is None
+        assert "entry" not in entry["expectation"]
+        return
+    assert entry["status"] == "succeeded"
+    assert entry["optimization_goal"] == "speed"
+    expected_floor = winner_floor if winner_floor is not None else 1.005
+    assert entry["minimum_required_speedup"] == expected_floor
+    preview = entry["expectation"]["entry"]["metadata"]
+    assert preview["best_optimization_file"] == fast_variant.name
+    assert preview["minimum_required_speedup"] == expected_floor
 
 
 @pytest.mark.parametrize(

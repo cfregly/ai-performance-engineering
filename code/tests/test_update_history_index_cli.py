@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from core.analysis.regressions import TIER1_COHORT_SCHEMA_VERSION
 from tests.comparison_fixtures import comparison_summary
 
 TEST_REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -14,12 +15,15 @@ TEST_REPO_ROOT = Path(__file__).resolve().parents[1]
 def _valid_summary_payload(run_id: str) -> dict[str, object]:
     return {
         "run_id": run_id,
+        "cohort_schema_version": TIER1_COHORT_SCHEMA_VERSION,
         "generated_at": "2026-08-16T00:00:00Z",
         "source_git_commit": "a" * 40,
         "targets": [
             {
                 "target": "ch01:demo",
                 "status": "succeeded",
+                "hardware_key": "b200",
+                "validity_profile": "strict",
                 "optimization_goal": "performance",
                 "baseline_time_ms": 1.0,
                 "best_speedup": 2.0,
@@ -349,8 +353,9 @@ def test_update_history_index_cli_rejects_mismatched_target_count(tmp_path: Path
     assert not history_root.exists()
 
 
+@pytest.mark.parametrize("hardware_key", ["b200", "h100"])
 def test_update_history_index_cli_derives_regression_against_eligible_anchor(
-    tmp_path: Path,
+    tmp_path: Path, hardware_key: str,
 ) -> None:
     history_root = tmp_path / "history"
     anchor_dir = history_root / "tier1_anchor"
@@ -388,6 +393,7 @@ def test_update_history_index_cli_derives_regression_against_eligible_anchor(
     current_target = current_summary["targets"][0]
     current_target["best_speedup"] = 1.0
     current_target["best_optimized_time_ms"] = 1.0
+    current_target["hardware_key"] = hardware_key
     current_target.update(comparison_summary(1.0, 1.0))
     summary_json = tmp_path / "summary.json"
     summary_json.write_text(json.dumps(current_summary), encoding="utf-8")
@@ -427,7 +433,14 @@ def test_update_history_index_cli_derives_regression_against_eligible_anchor(
         (history_root / "tier1_slower" / "regression_summary.json").read_text(encoding="utf-8")
     )
     assert derived["baseline_run_id"] == "tier1_anchor"
-    assert [row["target"] for row in derived["regressions"]] == ["ch01:demo"]
+    if hardware_key == "b200":
+        assert [row["target"] for row in derived["regressions"]] == ["ch01:demo"]
+        assert not derived["incomparable_targets"]
+    else:
+        assert not derived["regressions"]
+        incompatible, = derived["incomparable_targets"]
+        assert incompatible["target"] == "ch01:demo"
+        assert incompatible["reason"] == "cohort_mismatch"
     index = json.loads((history_root / "index.json").read_text(encoding="utf-8"))
     current_entry = next(row for row in index["runs"] if row["run_id"] == "tier1_slower")
     assert current_entry["baseline_eligible"] is False

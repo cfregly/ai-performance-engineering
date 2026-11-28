@@ -457,6 +457,26 @@ class SoftwareInfo(BaseModel):
     schemaVersion: str = Field(SCHEMA_VERSION, description="Schema version for forward compatibility")
 
 
+class TorchrunMeasuredDevice(BaseModel):
+    """Device of a live tensor that participated in a timed rank workload."""
+
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    device_type: Literal["cpu", "cuda"]
+    ordinal: Optional[int] = Field(None, ge=0)
+    uuid: Optional[str] = None
+    model: Optional[str] = None
+
+
+class TorchrunHardwareAttribution(BaseModel):
+    """Cohort and rank device evidence from the same torchrun invocation."""
+
+    world_size: int
+    devices_by_rank: Dict[int, TorchrunMeasuredDevice]
+    hardware_key: Optional[str] = None
+    error: Optional[str] = None
+
+
 class RuntimeProvenance(BaseModel):
     """Runtime versions captured inside the process that executes a benchmark."""
 
@@ -500,6 +520,10 @@ class RuntimeProvenance(BaseModel):
     collection_warnings: list[str] = Field(
         default_factory=list,
         description="Runtime provenance fields that could not be captured reliably",
+    )
+    torchrun_measured_device: Optional[TorchrunMeasuredDevice] = Field(
+        None,
+        description="Measured rank tensor device when the torchrun target recorded it",
     )
 
     schemaVersion: str = Field(

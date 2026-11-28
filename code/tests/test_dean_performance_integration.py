@@ -21,6 +21,7 @@ from ch04.optimized_nvshmem_vs_nccl_benchmark_multigpu import (
     OptimizedNVSHMEMVsNCCLBenchmarkMultiGPU,
 )
 from core.harness.benchmark_harness import BenchmarkConfig, TorchrunLaunchSpec
+from core.harness.torchrun_runtime_provenance import collect_torchrun_measured_devices
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CODE_ROOT = REPO_ROOT / "code"
@@ -144,22 +145,15 @@ def test_nvshmem_wrappers_consume_actual_full_rank_receipts(
                 str(launch_wall_ns),
             )
             configuration = dict(context["configuration"])
-            assert write_nvshmem_child_result(
-                _cpu_collective_result(
-                    rank=0,
-                    configuration=configuration,
-                    time_per_iter_ms=0.011,
-                ),
-                variant=variant,
-            )
-            assert write_nvshmem_child_result(
-                _cpu_collective_result(
-                    rank=1,
-                    configuration=configuration,
-                    time_per_iter_ms=0.013,
-                ),
-                variant=variant,
-            )
+            for rank, timing in enumerate((0.011, 0.013)):
+                with collect_torchrun_measured_devices(enabled=True) as devices:
+                    assert write_nvshmem_child_result(
+                        _cpu_collective_result(
+                            rank=rank, configuration=configuration, time_per_iter_ms=timing,
+                        ),
+                        variant=variant,
+                    )
+                    assert devices == {torch.device("cpu")}
             benchmark.consume_nvshmem_child_results(
                 launch_wall_ns=launch_wall_ns,
                 finish_wall_ns=time.time_ns(),

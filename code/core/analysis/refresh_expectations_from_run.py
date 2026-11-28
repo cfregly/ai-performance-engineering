@@ -203,6 +203,23 @@ def _ineligible_reason(bench: dict, expectation: dict, *, accept_regressions: bo
     return None
 
 
+def _saved_measured_hardware(bench: dict, admitted: List[dict]) -> str:
+    from core.harness.run_benchmarks import _expectation_cohort
+
+    has_transfer_receipt = "baseline_transfer_cuda_devices" in bench or any(
+        "transfer_cuda_devices" in opt for opt in admitted
+    )
+    # Older saved rows recorded the measured key only on the baseline. Every
+    # recorded variant key must agree, and transfer rows require both receipts.
+    variants = admitted if has_transfer_receipt else [opt for opt in admitted if "hardware_key" in opt]
+    hardware_key, attribution_error = _expectation_cohort(bench, variants)
+    if hardware_key in {None, "unknown", "unavailable"}:
+        raise ValueError(attribution_error or "The benchmark has no measured hardware cohort")
+    if bench.get("hardware_key") not in (None, hardware_key):
+        raise ValueError("The recorded hardware key disagrees with the measured hardware cohort")
+    return hardware_key
+
+
 def _prepare_entry(
     entry_dict: Dict,
     *,
@@ -228,12 +245,16 @@ def _prepare_entry(
     optimizations = bench.get("optimizations")
     if not isinstance(optimizations, list) or any(not isinstance(opt, dict) for opt in optimizations):
         raise ValueError("Expectation preview requires optimization records")
-    if not any(
-        has_success_status(opt.get("status"))
+    admitted = [
+        opt for opt in optimizations
+        if has_success_status(opt.get("status"))
         and has_verified_comparison(opt)
-        and opt.get("time_ms") == entry.best_optimized_time_ms
+        and is_finite_measurement(opt.get("time_ms")) and opt["time_ms"] > 0
+    ]
+    if not any(
+        opt["time_ms"] == entry.best_optimized_time_ms
         and (not entry.best_optimization_file or opt.get("file") == entry.best_optimization_file)
-        for opt in optimizations
+        for opt in admitted
     ):
         raise ValueError("Expectation preview has no matching verified optimization measurement")
     entry.comparison_verification_version = COMPARISON_VERIFICATION_VERSION
@@ -243,6 +264,12 @@ def _prepare_entry(
         r"[a-z0-9]+(?:_[a-z0-9]+)*", provenance.hardware_key
     ):
         raise ValueError("Expectation preview needs a valid recorded hardware key")
+    measured_hardware = _saved_measured_hardware(bench, admitted)
+    if provenance.hardware_key != measured_hardware:
+        raise ValueError(
+            f"Expectation preview hardware key {provenance.hardware_key!r} disagrees with "
+            f"the measured hardware cohort {measured_hardware!r}"
+        )
     if provenance.execution_environment not in (None, "", "unknown", "virtualized", "bare_metal"):
         raise ValueError("Expectation preview has an invalid measuring-host execution environment")
     if provenance.dmi_product_name is not None and not isinstance(provenance.dmi_product_name, str):

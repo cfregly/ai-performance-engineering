@@ -22,7 +22,7 @@ from core.analysis.history_index import (
     load_history_index_with_warnings,
     resolve_history_entry_path,
 )
-from core.analysis.regressions import compare_suite_summaries
+from core.analysis.regressions import compare_suite_summaries, tier1_cohort
 from core.analysis.trends import build_trend_snapshot
 from core.benchmark.expectations import has_verified_comparison_summary
 from core.benchmark.suites.tier1 import (
@@ -167,6 +167,7 @@ def _expected_target_from_result(
     *,
     key: str,
     target_name: str,
+    run_validity_profile: Any,
 ) -> dict[str, Any]:
     status = benchmark.get("status", "unknown")
     optimization_goal = benchmark.get("optimization_goal")
@@ -188,6 +189,7 @@ def _expected_target_from_result(
         "key": key,
         "target": target_name,
         "status": status,
+        **tier1_cohort(benchmark, run_validity_profile=run_validity_profile),
         **verified_tier1_comparison(benchmark),
         "optimization_goal": optimization_goal,
         "baseline_time_ms": baseline_time,
@@ -241,6 +243,7 @@ def _validate_summary_against_result(
                     benchmark,
                     key=key,
                     target_name=target_name,
+                    run_validity_profile=result.get("validity_profile"),
                 )
             )
 
@@ -249,6 +252,8 @@ def _validate_summary_against_result(
         raise ValueError("Tier-1 candidate summary does not match the immutable result")
     metric_fields = (
         "status",
+        "hardware_key",
+        "validity_profile",
         "comparison_verified",
         "comparison_verification_version",
         "comparison_origin",
@@ -489,7 +494,7 @@ def promote_tier1_history_anchor(
     ):
         raise ValueError("Tier-1 candidate target set does not match the checked-out suite")
     if not _summary_has_baseline_metrics(summary):
-        raise ValueError("Tier-1 candidate is incomplete or has invalid benchmark metrics")
+        raise ValueError("Tier-1 candidate is incomplete or has invalid benchmark metrics or measured cohort evidence")
     if not _summary_has_accepted_provenance(summary):
         raise ValueError("Tier-1 candidate does not have clean manifest-bound Git provenance")
     source_git_commit = summary.get("source_git_commit")
@@ -594,12 +599,15 @@ def promote_tier1_history_anchor(
         summary,
         compatible_prior_entries[-1][1] if compatible_prior_entries else None,
     )
+    if expected_comparison["incomparable_targets"]:
+        raise ValueError("Tier-1 candidate measured cohort does not match the canonical anchor")
     comparison_fields = (
         "baseline_run_id",
         "current_run_id",
         "regressions",
         "improvements",
         "anchor_declines",
+        "incomparable_targets",
         "new_targets",
         "missing_targets",
     )

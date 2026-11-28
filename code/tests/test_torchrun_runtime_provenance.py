@@ -9,13 +9,15 @@ import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
 
 import core.harness.torchrun_runtime_provenance as runtime_transport
+from core.harness.run_benchmarks import _record_baseline_device, _record_torchrun_hardware
 from core.benchmark.models import BenchmarkRun
-from core.benchmark.run_manifest import RuntimeProvenance, capture_runtime_provenance
+from core.benchmark.run_manifest import RuntimeProvenance, TorchrunMeasuredDevice, capture_runtime_provenance
 from core.benchmark.runtime_comparison import compare_executed_runtime_provenance
 from core.harness.benchmark_harness import (
     BaseBenchmark,
@@ -195,6 +197,9 @@ def test_real_cpu_wrapper_emits_child_snapshot_and_parser_cleans_stdout(tmp_path
     assert parsed.primary_snapshot.process_id != os.getpid()
     assert parsed.primary_snapshot.python_executable == sys.executable
     assert parsed.execution_process_ids == {0: parsed.primary_snapshot.process_id}
+    unattributed = parsed.measured_hardware()
+    assert unattributed.hardware_key is None
+    assert "lack a measured device receipt" in unattributed.error
     record_lines = [
         line
         for line in completed.stdout.splitlines()
@@ -251,6 +256,92 @@ def test_large_complete_inventory_round_trips_over_bounded_atomic_frames() -> No
     assert parsed.clean_stdout == "before receipt\nordinary diagnostic\nafter receipt\n"
     assert parsed.primary_snapshot.model_dump(mode="json") == large_snapshot.model_dump(mode="json")
     assert parsed.execution_process_ids == {0: large_snapshot.process_id}
+
+
+@pytest.mark.parametrize(
+    ("ordinals", "uuids", "models", "world_size", "key", "error"),
+    [
+        ((1, 0), (1, 2), ("NVIDIA B200", "NVIDIA B200"), 2, "2x_b200", None),
+        ((0, 0), (1, 2), ("NVIDIA B200", "NVIDIA B200"), 2, "2x_b200", None),
+        ((0, 1), (1, 1), ("NVIDIA B200", "NVIDIA B200"), 2, None, "same GPU UUID"),
+        ((0, 1), (1, 2), ("NVIDIA B200", "NVIDIA H100"), 2, None, "different GPU models"),
+        ((0, 1), (1, 2), ("NVIDIA B200", "NVIDIA B200"), 4, None, "one node"),
+    ],
+    ids=["rank-remap", "same-logical-ordinal", "duplicate-physical-device", "mixed-model", "partial-node"],
+)
+def test_torchrun_hardware_uses_the_checksum_framed_rank_device_roster(
+    ordinals, uuids, models, world_size, key, error,
+) -> None:
+    # These are serialized GPU identity fixtures. No CUDA operations are run.
+    snapshot = capture_runtime_provenance()
+    stdout = ""
+    for local_rank, (ordinal, uuid, model) in enumerate(zip(ordinals, uuids, models, strict=True)):
+        device = TorchrunMeasuredDevice(
+            device_type="cuda",
+            ordinal=ordinal,
+            uuid=f"GPU-00000000-0000-0000-0000-{uuid:012x}",
+            model=model,
+        )
+        runtime = snapshot.model_copy(update={
+            "process_id": snapshot.process_id + local_rank,
+            "torchrun_measured_device": device,
+        })
+        stdout += _record(
+            runtime, local_rank=local_rank, rank=world_size - 2 + local_rank,
+            world_size=world_size, local_world_size=2,
+        )
+    parsed = parse_torchrun_runtime_provenance_stdout(
+        stdout, expected_local_ranks={0, 1}, target="cpu",
+    )
+    hardware = parsed.measured_hardware()
+    assert hardware.hardware_key == key
+    assert [device.ordinal for device in hardware.devices_by_rank.values()] == list(ordinals)
+    if error is None:
+        assert hardware.error is None
+    else:
+        assert error in hardware.error
+
+
+@pytest.mark.parametrize("mig", [False, True], ids=["full-gpu", "mig-instance"])
+def test_torchrun_device_identity_resolves_the_measured_ordinal(monkeypatch, mig) -> None:
+    # Exercise real UUID resolution against test data without initializing CUDA.
+    uuid = "00000000-0000-0000-0000-000000000001"
+    requested_ordinals = []
+    looked_up_uuids = []
+
+    class NoMatchingHandle(RuntimeError):
+        pass
+
+    def properties(device):
+        requested_ordinals.append(device)
+        return SimpleNamespace(uuid=uuid, name="NVIDIA B200")
+
+    def handle_for_uuid(value):
+        looked_up_uuids.append(value)
+        if mig and value.startswith("GPU-"):
+            raise NoMatchingHandle
+        return value
+
+    nvml = SimpleNamespace(
+        NVMLError=RuntimeError,
+        NVMLError_NotFound=NoMatchingHandle,
+        nvmlDeviceGetHandleByUUID=handle_for_uuid,
+        nvmlDeviceGetUUID=lambda handle: handle,
+    )
+    monkeypatch.setattr(torch.cuda, "get_device_properties", properties)
+    monkeypatch.setattr(runtime_transport.gpu_telemetry, "pynvml", nvml)
+    monkeypatch.setattr(runtime_transport.gpu_telemetry, "_ensure_nvml_initialized", lambda: None)
+
+    selected_device = torch.device("cuda:1")
+    observed = runtime_transport._observe_measured_device(selected_device)
+    assert requested_ordinals == [selected_device, 1]
+    assert looked_up_uuids == ([f"GPU-{uuid}", f"MIG-{uuid}"] if mig else [f"GPU-{uuid}"])
+    if mig:
+        assert observed is None
+    else:
+        assert observed == TorchrunMeasuredDevice(
+            device_type="cuda", ordinal=1, uuid=f"GPU-{uuid}", model="NVIDIA B200",
+        )
 
 
 def test_emitter_rejects_snapshot_for_a_different_process(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -371,7 +462,10 @@ def test_real_two_rank_torchrun_emits_consistent_distinct_worker_snapshots(
     not torch.distributed.is_available() or not torch.distributed.is_gloo_available(),
     reason="real two-rank CPU test requires torch.distributed Gloo",
 )
-def test_benchmark_with_manifest_uses_actual_torchrun_worker_receipts(tmp_path: Path) -> None:
+@pytest.mark.parametrize("missing_device_rank", [None, 1])
+def test_benchmark_with_manifest_uses_actual_torchrun_worker_receipts(
+    tmp_path: Path, missing_device_rank: int | None,
+) -> None:
     marker_dir = tmp_path / "worker-markers"
     marker_dir.mkdir()
     target = tmp_path / "harness_two_rank_gloo_target.py"
@@ -383,10 +477,13 @@ def test_benchmark_with_manifest_uses_actual_torchrun_worker_receipts(tmp_path: 
         "from pathlib import Path\n"
         "import torch\n"
         "import torch.distributed as dist\n"
+        "from core.harness.torchrun_runtime_provenance import record_torchrun_measured_devices\n"
         "dist.init_process_group('gloo')\n"
         "rank = int(os.environ['LOCAL_RANK'])\n"
         "value = torch.tensor([rank + 1], dtype=torch.int64)\n"
         "dist.all_reduce(value)\n"
+        f"if rank != {missing_device_rank!r}:\n"
+        "    record_torchrun_measured_devices(value)\n"
         "dist.destroy_process_group()\n"
         "marker = {\n"
         "    'pid': os.getpid(),\n"
@@ -446,9 +543,31 @@ def test_benchmark_with_manifest_uses_actual_torchrun_worker_receipts(tmp_path: 
     assert raw_receipts.execution_process_ids == run.result.execution_process_ids
     assert raw_receipts.snapshots_by_local_rank == run.result.runtime_provenance_by_local_rank
     assert run.result.local_world_size == 2
+    hardware = run.result.torchrun_hardware
+    assert hardware is not None
+    assert hardware.world_size == 2
+    assert hardware.devices_by_rank == {
+        rank: TorchrunMeasuredDevice(device_type="cpu")
+        for rank in range(2) if rank != missing_device_rank
+    }
+    assert hardware.hardware_key == ("cpu" if missing_device_rank is None else None)
+    if missing_device_rank is None:
+        assert hardware.error is None
+    else:
+        assert "lack a measured device receipt" in hardware.error
+    row = {}
+    _record_baseline_device(row, benchmark, torch.device("cpu"), config, single_device=False)
+    assert row["hardware_key"] is None
+    _record_torchrun_hardware(row, hardware)
+    assert row["hardware_key"] == hardware.hardware_key
+    assert row.get("hardware_attribution_error") == hardware.error
+    assert row["torchrun_hardware"]["devices_by_rank"] == {
+        str(rank): device.model_dump(mode="json") for rank, device in hardware.devices_by_rank.items()
+    }
 
     round_tripped = BenchmarkRun.model_validate_json(run.model_dump_json())
     assert round_tripped.result.local_world_size == 2
+    assert round_tripped.result.torchrun_hardware == hardware
 
     assert run.result.validation_message is not None
     assert run.result.validation_message.count("all_reduce=3") == 2

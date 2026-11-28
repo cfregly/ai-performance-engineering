@@ -14,6 +14,7 @@ from typing import Any, Dict, Iterable, List, Optional
 import yaml
 
 from core.analysis.performance_analyzer import measured_optimizations, qualified_speedup
+from core.analysis.regressions import TIER1_COHORT_SCHEMA_VERSION, tier1_cohort
 from core.benchmark.expectations import (
     comparison_summaries_are_advisory,
     comparison_summary_evidence,
@@ -313,14 +314,31 @@ def _summary_has_finite_metrics(summary: Dict[str, Any]) -> bool:
 
 
 def _summary_has_baseline_metrics(summary: Dict[str, Any]) -> bool:
-    return _summary_has_finite_metrics(summary) and all(
-        has_verified_comparison_summary(target) for target in summary["targets"]
+    return (
+        _summary_has_finite_metrics(summary)
+        and type(summary.get("cohort_schema_version")) is int
+        and summary["cohort_schema_version"] == TIER1_COHORT_SCHEMA_VERSION
+        and all(
+            has_verified_comparison_summary(target) and all(tier1_cohort(target).values())
+            for target in summary["targets"]
+        )
     )
 
 
 def _summary_is_advisory_history(summary: Dict[str, Any]) -> bool:
-    """Keep finite results from earlier comparison contracts as history."""
-    return _summary_has_finite_metrics(summary) and comparison_summaries_are_advisory(summary["targets"])
+    """Recognize earlier comparison records while keeping current invalid evidence ineligible."""
+    if not _summary_has_finite_metrics(summary):
+        return False
+    targets = summary["targets"]
+    return comparison_summaries_are_advisory(targets) or (
+        "cohort_schema_version" not in summary
+        and all(
+            "hardware_key" not in target
+            and "validity_profile" not in target
+            and has_verified_comparison_summary(target)
+            for target in targets
+        )
+    )
 
 
 def _tier1_run_accepted(
@@ -338,6 +356,7 @@ def _tier1_run_accepted(
         and source_manifest_git_commit == source_git_commit
         and summary.get("source_git_dirty") is False
         and not list(history_warnings)
+        and not comparison.get("incomparable_targets")
         and (
             accept_comparison
             or (not comparison.get("regressions") and not comparison.get("missing_targets"))
@@ -352,7 +371,7 @@ def _tier1_baseline_eligible(
     accept_comparison: bool,
     allow_initial_anchor: bool = True,
 ) -> bool:
-    if not run_accepted:
+    if not run_accepted or comparison.get("incomparable_targets"):
         return False
     if accept_comparison:
         return not comparison.get("suppressed_regressions")
@@ -539,6 +558,7 @@ def _confirm_speedup_regressions(
             if row.get("target") == target_name
         ]
         recheck_succeeded = recheck_target.get("status") == "succeeded"
+        recheck_incomparable = bool(recheck_comparison.get("incomparable_targets"))
         try:
             recheck_speedup = float(recheck_target.get("best_speedup", 0.0) or 0.0)
             recheck_optimized_time_ms = float(
@@ -561,9 +581,10 @@ def _confirm_speedup_regressions(
             ),
             "recheck_summary": recheck_target,
             "recheck_regressions": recheck_regressions,
+            "recheck_incomparable": recheck_incomparable,
             "recheck_metrics_valid": recheck_metrics_valid,
             "confirmed_regression": (
-                not recheck_succeeded or not recheck_metrics_valid or bool(recheck_regressions)
+                not recheck_succeeded or not recheck_metrics_valid or recheck_incomparable or bool(recheck_regressions)
             ),
         }
         rechecks.append(recheck_record)
@@ -662,6 +683,7 @@ def build_tier1_suite_summary(
                 "category": target.category,
                 "rationale": target.rationale,
                 "status": bench.get("status", "unknown"),
+                **tier1_cohort(bench, run_validity_profile=payload.get("validity_profile")),
                 **verified_tier1_comparison(bench),
                 "baseline_time_ms": baseline_time_ms,
                 "optimization_goal": bench.get("optimization_goal"),
@@ -688,6 +710,7 @@ def build_tier1_suite_summary(
     return {
         "suite_name": suite.name,
         "suite_version": suite.version,
+        "cohort_schema_version": TIER1_COHORT_SCHEMA_VERSION,
         "description": suite.description,
         "run_id": run_id,
         "generated_at": payload.get("timestamp"),
@@ -896,7 +919,7 @@ def run_tier1_suite(
     history_warnings.extend(index_warnings)
     previous_summary = None
     suite_identity_reset = False
-    advisory_history = False
+    advisory_history = []
     for entry in reversed(previous_index.get("runs", [])):
         entry_run_id = str(entry.get("run_id") or "").strip() or None
         if entry_run_id == execution["run_id"]:
@@ -945,13 +968,13 @@ def run_tier1_suite(
                 )
             continue
         if candidate_summary is not None and _summary_is_advisory_history(candidate_summary):
-            advisory_history = True
+            advisory_history.append(entry_run_id or "<unknown>")
             continue
         if candidate_summary is None or not _summary_has_baseline_metrics(candidate_summary):
             if entry.get("baseline_eligible") is True:
                 history_warnings.append(
                     f"Indexed Tier-1 baseline {entry_run_id or '<unknown>'} is missing "
-                    "complete finite metrics"
+                    "complete finite metrics or measured cohort evidence"
                 )
             continue
 
@@ -989,6 +1012,7 @@ def run_tier1_suite(
             isinstance(candidate_comparison.get(key, []), list)
             for key in (
                 "anchor_declines",
+                "incomparable_targets",
                 "missing_targets",
                 "regressions",
                 "suppressed_regressions",
@@ -1004,6 +1028,11 @@ def run_tier1_suite(
                     f"Indexed Tier-1 baseline {entry_run_id or '<unknown>'} contains "
                     "suppressed regressions and cannot be an anchor"
                 )
+            continue
+        if candidate_comparison.get("incomparable_targets"):
+            history_warnings.append(
+                f"Indexed Tier-1 baseline {entry_run_id or '<unknown>'} has incomparable cohorts"
+            )
             continue
         comparison_has_anchor_changes = any(
             candidate_comparison.get(key)
@@ -1073,6 +1102,8 @@ def run_tier1_suite(
 
     regression_summary_path = suite_run_dir / "regression_summary.md"
     comparison = compare_suite_summaries(summary, previous_summary)
+    if advisory_history:
+        comparison["advisory_history_run_ids"] = advisory_history
     if history_warnings:
         comparison.setdefault("warnings", []).extend(history_warnings)
     comparison = _confirm_speedup_regressions(

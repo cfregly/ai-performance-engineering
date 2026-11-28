@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import ctypes
 import inspect
+import json
 import math
 import os
 from pathlib import Path
+import selectors
 import signal
 import subprocess
 import sys
@@ -315,6 +317,7 @@ def _write_worker_probe(
     warmup_delay: float = 0.0,
     benchmark_unbounded_warmup: bool = False,
     provenance_delay: float = 0.0,
+    external_profile_delay: float = 0.0,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(dedent("""
@@ -334,6 +337,17 @@ def _write_worker_probe(
                 return _capture_runtime_provenance()
 
             run_manifest.capture_runtime_provenance = _delayed_runtime_provenance
+
+        if __external_profile_delay__:
+            import core.profiling.profiling_runner as profiling_runner
+
+            profiling_runner.check_nsys_available = lambda: True
+
+            def _delayed_nsys_capture(*args, **kwargs):
+                time.sleep(__external_profile_delay__)
+                return None
+
+            profiling_runner.run_nsys_profiling = _delayed_nsys_capture
 
         from core.benchmark.verification_mixin import VerificationPayloadMixin
         from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig
@@ -376,7 +390,9 @@ def _write_worker_probe(
         "__setup_delay__", repr(setup_delay)
     ).replace("__warmup_delay__", repr(warmup_delay)).replace(
         "__benchmark_unbounded_warmup__", repr(benchmark_unbounded_warmup)
-    ).replace("__provenance_delay__", repr(provenance_delay)))
+    ).replace("__provenance_delay__", repr(provenance_delay)).replace(
+        "__external_profile_delay__", repr(external_profile_delay)
+    ))
 
 
 def test_isolated_subprocess_loads_the_selected_factory_path_when_module_names_match(tmp_path):
@@ -456,6 +472,96 @@ def test_terminal_setup_receipt_cannot_hide_bootstrap_overrun():
     assert timeout.duration == pytest.approx(1.1)
     assert timeout.limit == 1.0
     assert watchdog["setup"]["status"] == "timeout"
+
+
+def test_completed_worker_uses_exit_observation_not_delayed_parent_time(monkeypatch):
+    real_selector = selectors.DefaultSelector
+
+    class DelayedExitSelector:
+        def __init__(self):
+            self._selector = real_selector()
+
+        def register(self, *args, **kwargs):
+            return self._selector.register(*args, **kwargs)
+
+        def unregister(self, *args, **kwargs):
+            return self._selector.unregister(*args, **kwargs)
+
+        def select(self, timeout=None):
+            ready = self._selector.select(timeout)
+            if any(key.data == "exit" for key, _ in ready):
+                time.sleep(0.35)
+            return ready
+
+        def close(self):
+            self._selector.close()
+
+    monkeypatch.setattr(
+        harness_module.selectors,
+        "DefaultSelector",
+        DelayedExitSelector,
+    )
+    progress_read_fd, progress_write_fd = os.pipe()
+    launched = time.monotonic()
+    process = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(0.05)"],
+        text=True,
+    )
+    events = [
+        {
+            "stage": "measurement",
+            "status": "running",
+            "started_monotonic": launched + 0.01,
+        },
+        {
+            "stage": "client_exit",
+            "status": "running",
+            "started_monotonic": launched + 0.02,
+        },
+    ]
+    os.write(
+        progress_write_fd,
+        "".join(f"{json.dumps(event)}\n" for event in events).encode("utf-8"),
+    )
+    os.close(progress_write_fd)
+    _, config = _cpu_harness(
+        setup_timeout_seconds=None,
+        measurement_timeout_seconds=0.2,
+    )
+    watchdog = {
+        stage: {"status": "pending"}
+        for stage in (
+            "setup",
+            "warmup",
+            "measurement",
+            "profiling",
+            "runtime_provenance",
+            "finalization",
+            "serialization",
+            "client_exit",
+        )
+    }
+
+    try:
+        timeout = harness_module._supervise_benchmark_subprocess(
+            process,
+            progress_read_fd,
+            config=config,
+            measurement_timeout=0.2,
+            watchdog=watchdog,
+            launched_monotonic=launched,
+        )
+    finally:
+        try:
+            os.close(progress_read_fd)
+        except OSError:
+            pass
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+
+    assert timeout is None
+    assert process.returncode == 0
 
 
 def test_independent_profile_pauses_measurement_until_delivery_resumes():
@@ -600,6 +706,8 @@ def test_subprocess_preserves_child_warmup_timeout_receipt(tmp_path, monkeypatch
     assert result.timeout_duration_seconds is not None
     assert result.timeout_duration_seconds >= 1.0
     assert '"warmup": {"status": "timeout"' in (result.validation_message or "")
+    watchdog = json.loads(result.validation_message or "{}")
+    assert watchdog["warmup"]["budget_stage"] == "warmup"
 
 
 @pytest.mark.parametrize("isolated", [False, True])
@@ -647,7 +755,7 @@ def test_benchmark_declared_unbounded_warmup_survives_config_merge(tmp_path, iso
     assert path.with_suffix(".warmup").read_text() == "None"
 
 
-def test_long_profile_uses_profile_budget_not_measurement_budget(tmp_path):
+def test_profiled_timing_loop_spends_measurement_budget(tmp_path):
     benchmark = _SlowProfileBenchmark()
     harness, config = _cpu_harness(
         measurement_timeout_seconds=2,
@@ -658,9 +766,78 @@ def test_long_profile_uses_profile_budget_not_measurement_budget(tmp_path):
 
     result = harness._benchmark_with_subprocess(benchmark, config)
 
+    assert result.timeout_stage == "measurement"
+    assert result.timeout_limit_seconds == 2
+
+
+def test_external_profile_capture_uses_its_independent_budget(tmp_path):
+    path = tmp_path / "worker_slow_external_profile.py"
+    _write_worker_probe(path, external_profile_delay=2.5)
+    benchmark = load_benchmark(path)
+    assert benchmark is not None
+    harness, config = _cpu_harness(
+        setup_timeout_seconds=None,
+        measurement_timeout_seconds=2,
+        profiling_timeout_seconds=5,
+        locked_fields=[
+            "setup_timeout_seconds",
+            "measurement_timeout_seconds",
+            "profiling_timeout_seconds",
+        ],
+    )
+    config.enable_profiling = True
+    config.enable_nsys = True
+    config.profiling_output_dir = str(tmp_path / "profile")
+
+    started = time.monotonic()
+    result = harness._benchmark_with_subprocess(benchmark, config)
+    elapsed = time.monotonic() - started
+
+    assert elapsed >= 2.5
     assert not result.errors, result.errors
     assert result.timeout_stage is None
-    assert result.timing.mean_ms >= 2400
+    assert result.timing.mean_ms < 100
+
+
+def test_external_profile_capture_expires_its_own_budget(tmp_path):
+    path = tmp_path / "worker_profile_timeout.py"
+    _write_worker_probe(path, external_profile_delay=1.25)
+    benchmark = load_benchmark(path)
+    assert benchmark is not None
+    harness, config = _cpu_harness(
+        setup_timeout_seconds=None,
+        measurement_timeout_seconds=5,
+        profiling_timeout_seconds=1,
+        locked_fields=[
+            "setup_timeout_seconds",
+            "measurement_timeout_seconds",
+            "profiling_timeout_seconds",
+        ],
+    )
+    config.enable_profiling = True
+    config.enable_nsys = True
+    config.profiling_output_dir = str(tmp_path / "profile")
+
+    result = harness._benchmark_with_subprocess(benchmark, config)
+
+    assert result.timeout_stage == "profiling"
+    assert result.timeout_limit_seconds == 1
+    watchdog = json.loads(result.validation_message or "{}")
+    assert watchdog["profiling"]["budget_stage"] == "profiling"
+
+
+def test_external_profile_cannot_hide_timing_with_unbounded_profile_budget(tmp_path):
+    benchmark = _SlowProfileBenchmark()
+    harness, config = _cpu_harness(measurement_timeout_seconds=2)
+    config.enable_profiling = True
+    config.enable_nsys = True
+    config.profiling_timeout_seconds = None
+    config.profiling_output_dir = str(tmp_path / "profile")
+
+    result = harness._benchmark_with_subprocess(benchmark, config)
+
+    assert result.timeout_stage == "measurement"
+    assert result.timeout_limit_seconds == 2
 
 
 def test_long_runtime_provenance_does_not_spend_measurement_budget(tmp_path):

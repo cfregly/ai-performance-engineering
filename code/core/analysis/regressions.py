@@ -4,7 +4,25 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
+from core.analysis.performance_analyzer import _recorded_hardware_key, _recorded_validity_profile
 from core.benchmark.expectations import has_verified_comparison_summary
+
+
+TIER1_COHORT_SCHEMA_VERSION = 1
+
+
+def tier1_cohort(
+    target: Dict[str, Any], *, run_validity_profile: Any = None,
+) -> Dict[str, Optional[str]]:
+    """Read a target's recorded cohort without borrowing the visible inventory."""
+    run_profile = _recorded_validity_profile(run_validity_profile)
+    profile = _recorded_validity_profile(target.get("validity_profile", run_profile))
+    if run_validity_profile is not None and run_profile != profile:
+        profile = None
+    return {
+        "hardware_key": _recorded_hardware_key(target.get("hardware_key")),
+        "validity_profile": profile,
+    }
 
 
 def _target_map(summary: Optional[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
@@ -55,6 +73,7 @@ def compare_suite_summaries(
             "regressions": [],
             "improvements": [],
             "anchor_declines": [],
+            "incomparable_targets": [],
             "new_targets": list(current.get("targets", [])),
             "missing_targets": [],
         }
@@ -64,10 +83,24 @@ def compare_suite_summaries(
     regressions: List[Dict[str, Any]] = []
     improvements: List[Dict[str, Any]] = []
     anchor_declines: List[Dict[str, Any]] = []
+    incomparable_targets: List[Dict[str, Any]] = []
 
     for target_name, current_target in current_map.items():
         previous = baseline_map.get(target_name)
         if previous is None:
+            continue
+        baseline_cohort = tier1_cohort(previous)
+        current_cohort = tier1_cohort(current_target)
+        cohort_available = all(baseline_cohort.values()) and all(current_cohort.values())
+        if not cohort_available or baseline_cohort != current_cohort:
+            incomparable_targets.append(
+                {
+                    "target": target_name,
+                    "reason": "cohort_mismatch" if cohort_available else "cohort_unavailable",
+                    "baseline_cohort": baseline_cohort,
+                    "current_cohort": current_cohort,
+                }
+            )
             continue
         optimization_goal = _normalized_optimization_goal(current_target, previous)
 
@@ -225,6 +258,7 @@ def compare_suite_summaries(
         "regressions": regressions,
         "improvements": improvements,
         "anchor_declines": anchor_declines,
+        "incomparable_targets": incomparable_targets,
         "new_targets": [
             current_map[name] for name in sorted(current_map.keys() - baseline_map.keys())
         ],
@@ -252,6 +286,7 @@ def render_regression_summary(
         f"- Improvements: {len(comparison.get('improvements', []))}",
         f"- Suppressed regressions after recheck: {len(comparison.get('suppressed_regressions', []))}",
         f"- Baseline advancement holds: {len(comparison.get('anchor_declines', []))}",
+        f"- Targets with unmatched or unavailable cohorts: {len(comparison.get('incomparable_targets', []))}",
         f"- New targets: {len(comparison.get('new_targets', []))}",
         f"- Missing targets: {len(comparison.get('missing_targets', []))}",
         "",
@@ -261,6 +296,27 @@ def render_regression_summary(
         lines.extend(["## Warnings", ""])
         for warning in comparison["warnings"]:
             lines.append(f"- {warning}")
+        lines.append("")
+
+    if comparison.get("incomparable_targets"):
+        lines.extend([
+            "## Unmatched or Unavailable Cohorts",
+            "",
+            "| Target | Baseline hardware and validity | Current hardware and validity |",
+            "| --- | --- | --- |",
+        ])
+        for row in comparison["incomparable_targets"]:
+            baseline_cohort = row["baseline_cohort"]
+            current_cohort = row["current_cohort"]
+            baseline_label = ", ".join(value or "unavailable" for value in baseline_cohort.values())
+            current_label = ", ".join(value or "unavailable" for value in current_cohort.values())
+            lines.append(f"| `{row['target']}` | {baseline_label} | {current_label} |")
+        lines.append("")
+
+    if comparison.get("advisory_history_run_ids"):
+        lines.extend(["## Earlier Evidence", ""])
+        for run_id in comparison["advisory_history_run_ids"]:
+            lines.append(f"- `{run_id}` is retained as advisory evidence.")
         lines.append("")
 
     def _render_rows(title: str, rows: List[Dict[str, Any]]) -> None:

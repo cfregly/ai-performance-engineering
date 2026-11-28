@@ -965,6 +965,7 @@ def test_top_k_reports_one_refined_row_and_the_full_dense_work(backend, monkeypa
         head_dim=8, top_k=2, selection_block_size=1,
     )
     benchmark = TopKKernelBenchmark(backend=backend, label="cpu_refinement_receipt")
+    benchmark.story_metadata = {"pair_role": "comparison"}
     benchmark.workload = workload
     q = torch.zeros((2, 4, 2, 8), dtype=torch.float16)
     k = torch.zeros((2, 2, 4, 8), dtype=torch.float16)
@@ -1000,7 +1001,7 @@ def test_top_k_reports_one_refined_row_and_the_full_dense_work(backend, monkeypa
     monkeypatch.setattr(torch, "count_nonzero", track_count)
 
     benchmark.benchmark_fn()
-    assert benchmark.get_story_metadata() is None
+    assert benchmark.get_story_metadata() == {"pair_role": "comparison"}
 
     for ambiguous in (False, True, False):
         q[1, 2:, 1, 0] = 0 if ambiguous else 1
@@ -1015,8 +1016,13 @@ def test_top_k_reports_one_refined_row_and_the_full_dense_work(backend, monkeypa
 
     assert dense_calls == [(q.shape, k.shape)]
     assert count_calls == [torch.Size((2, 2, 2))]
+    benchmark.capture_verification_payload()
+    benchmark.prepare_timed_iteration()
+    benchmark.benchmark_fn()
+    benchmark.finalize_iteration_metrics()
     benchmark.teardown()
     assert benchmark.get_story_metadata() == {
+        "pair_role": "comparison",
         "topk.refined_grouped_rows_per_sample": [0, 1, 0],
         "topk.dense_query_rows_per_sample": [0, 16, 0],
     }

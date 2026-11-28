@@ -75,6 +75,7 @@ from core.harness.device_identity_contract import (
     build_device_identity_expectation,
 )
 from core.harness.verify_output_codec import deserialize_verify_tensor, snapshot_verify_output
+from core.utils.power_sampling import resolve_full_cuda_nvml_device
 
 if TYPE_CHECKING:
     from core.benchmark.evaluation_provenance import EvaluationContract
@@ -520,9 +521,33 @@ def lock_gpu_clocks(device: int = 0, sm_clock_mhz: Optional[int] = None, mem_clo
         raise RuntimeError("lock_gpu_clocks requires CUDA")
     props = torch.cuda.get_device_properties(device)
     cuda_uuid = normalize_gpu_uuid(getattr(props, "uuid", None))
-    if cuda_uuid is not None and cuda_uuid.startswith("MIG-"):
-        raise RuntimeError("Application clock controls require a full CUDA GPU.")
-    gpu_selector = cuda_uuid if cuda_uuid is not None else str(_resolve_physical_device_index(device))
+    if cuda_uuid is None:
+        gpu_selector = str(_resolve_physical_device_index(device))
+    else:
+        try:
+            import pynvml
+        except ImportError as exc:
+            raise RuntimeError("lock_gpu_clocks requires pynvml for clock verification") from exc
+        initialized = False
+        try:
+            pynvml.nvmlInit()
+            initialized = True
+            _, gpu_selector = resolve_full_cuda_nvml_device(pynvml, device)
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            raise RuntimeError(
+                f"Failed to resolve the selected CUDA device through NVML: {exc}"
+            ) from exc
+        finally:
+            if initialized:
+                try:
+                    pynvml.nvmlShutdown()
+                except Exception as exc:
+                    _emit_harness_warning(
+                        "Failed to shut down NVML after resolving the clock-control device",
+                        exc=exc,
+                    )
 
     def _query_nvml_state() -> _GpuClockControlState:
         """Return the application-clock and persistence state visible via NVML."""
@@ -534,8 +559,12 @@ def lock_gpu_clocks(device: int = 0, sm_clock_mhz: Optional[int] = None, mem_clo
         try:
             pynvml.nvmlInit()
             initialized = True
-            if cuda_uuid is not None:
-                handle = resolve_nvml_device_handle(pynvml, device, cuda_device_uuid=cuda_uuid)
+            if gpu_selector.startswith("GPU-"):
+                handle = resolve_nvml_device_handle(
+                    pynvml,
+                    device,
+                    cuda_device_uuid=gpu_selector,
+                )
             else:
                 handle = pynvml.nvmlDeviceGetHandleByIndex(int(gpu_selector))
             app_sm = int(pynvml.nvmlDeviceGetApplicationsClock(handle, pynvml.NVML_CLOCK_SM))
@@ -885,8 +914,10 @@ class _PhaseDeadlineTracker:
     Setup, warmup, and measurement are sequential budget owners. A completed
     receipt does not stop its owner because preparation, finalization, and result
     delivery still belong to that configured budget. Profiling and runtime
-    provenance are independent phases. They pause the current lifecycle owner
-    while their own configured deadline is active.
+    provenance are independent phases. They normally pause the current lifecycle
+    owner while their own configured deadline is active. A profiler loop that
+    supplies reported timing keeps the measurement and profiling budgets active
+    together.
     """
 
     _LIFECYCLE_STAGES = frozenset({"setup", "warmup", "measurement"})
@@ -906,7 +937,7 @@ class _PhaseDeadlineTracker:
         self._owner_started: Optional[float] = None
         self._owner_elapsed = 0.0
         self._label_started: Optional[float] = None
-        self._independent_active: Dict[str, float] = {}
+        self._independent_active: Dict[str, Tuple[float, bool]] = {}
         self._observed_timeout: Optional[_StageTimeoutReceipt] = None
 
     def _owner_duration(self, now: float) -> float:
@@ -972,7 +1003,11 @@ class _PhaseDeadlineTracker:
         self._owner_stage = stage
         self._owner_label = stage
         self._owner_elapsed = 0.0
-        self._owner_started = None if self._independent_active else started
+        self._owner_started = (
+            None
+            if any(pauses_owner for _, pauses_owner in self._independent_active.values())
+            else started
+        )
         self._label_started = started
         self._watchdog[stage] = {"status": "running"}
 
@@ -1012,10 +1047,14 @@ class _PhaseDeadlineTracker:
                 self._transition_owner(stage, started)
             elif stage in self._INDEPENDENT_STAGES:
                 if stage not in self._independent_active:
+                    pauses_owner = bool(event.get("pauses_owner", True))
                     self._observe_owner_timeout(started)
-                    if not self._independent_active:
+                    if pauses_owner and not any(
+                        active_pauses
+                        for _, active_pauses in self._independent_active.values()
+                    ):
                         self._pause_owner(started)
-                    self._independent_active[stage] = started
+                    self._independent_active[stage] = (started, pauses_owner)
                 self._watchdog[stage] = {"status": "running"}
             elif stage in self._DELIVERY_STAGES:
                 self._transition_label(stage, started)
@@ -1041,7 +1080,9 @@ class _PhaseDeadlineTracker:
             return
 
         if stage in self._INDEPENDENT_STAGES:
-            started = self._independent_active.pop(stage, None)
+            active = self._independent_active.pop(stage, None)
+            started = active[0] if active is not None else None
+            paused_owner = active[1] if active is not None else False
             duration = (
                 max(0.0, finished - started)
                 if started is not None
@@ -1056,7 +1097,10 @@ class _PhaseDeadlineTracker:
                     duration=duration,
                     limit=float(limit),
                 )
-            if started is not None and not self._independent_active:
+            if paused_owner and not any(
+                active_pauses
+                for _, active_pauses in self._independent_active.values()
+            ):
                 self._resume_owner(finished)
             return
 
@@ -1081,7 +1125,7 @@ class _PhaseDeadlineTracker:
         if self._observed_timeout is not None:
             return 0.0
         deadlines = []
-        for stage, started in self._independent_active.items():
+        for stage, (started, _) in self._independent_active.items():
             limit = self._limits.get(stage)
             if limit is not None:
                 deadlines.append(started + float(limit))
@@ -1099,7 +1143,7 @@ class _PhaseDeadlineTracker:
             return self._observed_timeout
         current = time.monotonic() if now is None else now
         expired: List[Tuple[float, str, float, float]] = []
-        for stage, started in self._independent_active.items():
+        for stage, (started, _) in self._independent_active.items():
             limit = self._limits.get(stage)
             if limit is None:
                 continue
@@ -1165,10 +1209,12 @@ def _supervise_benchmark_subprocess(
     os.set_blocking(progress_fd, False)
     exit_read_fd, exit_write_fd = os.pipe()
     os.set_blocking(exit_read_fd, False)
+    worker_exit_observed: List[Optional[float]] = [None]
 
     def _signal_worker_exit() -> None:
         try:
             process.wait()
+            worker_exit_observed[0] = time.monotonic()
             os.write(exit_write_fd, b"1")
         except (BrokenPipeError, OSError):
             pass
@@ -1191,7 +1237,7 @@ def _supervise_benchmark_subprocess(
         while True:
             ready = selector.select(tracker.seconds_until_deadline())
             if not ready:
-                timeout = tracker.expired()
+                timeout = tracker.expired(now=worker_exit_observed[0])
                 if timeout is not None:
                     return timeout
                 continue
@@ -1238,7 +1284,7 @@ def _supervise_benchmark_subprocess(
                     raise TypeError("Benchmark phase receipt must be a JSON object")
                 tracker.record(event)
 
-            timeout = tracker.expired()
+            timeout = tracker.expired(now=worker_exit_observed[0])
             if timeout is not None:
                 return timeout
             if worker_exited:
@@ -1247,7 +1293,7 @@ def _supervise_benchmark_subprocess(
                     if pending[end:].strip() or not isinstance(event, dict):
                         raise ValueError("Invalid final benchmark phase receipt")
                     tracker.record(event)
-                    timeout = tracker.expired()
+                    timeout = tracker.expired(now=worker_exit_observed[0])
                     if timeout is not None:
                         return timeout
                 return None
@@ -3602,6 +3648,7 @@ class BenchmarkHarness:
                 for rank, snapshot in worker_runtime_receipts.snapshots_by_local_rank.items()
             }
             result.execution_process_ids = dict(worker_runtime_receipts.execution_process_ids)
+            result.torchrun_hardware = worker_runtime_receipts.measured_hardware()
         result.local_world_size = int(nproc_per_node)
         if reported_iteration_mean:
             # The worker emitted one aggregate mean. Do not invent percentiles
@@ -4913,10 +4960,10 @@ class BenchmarkHarness:
             # Return a structured failure result without relabeling a child timeout.
             if child_timeout_stage is not None:
                 failure_stage = child_timeout_stage
-                stage_watchdog[failure_stage] = {
-                    "status": "timeout",
-                    "duration": child_timeout_duration or 0.0,
-                }
+                stage_watchdog.setdefault(failure_stage, {}).update(
+                    status="timeout",
+                    duration=child_timeout_duration or 0.0,
+                )
             else:
                 stage_watchdog["measurement"] = {"status": "error", "duration": 0.0}
                 failure_stage = next(
@@ -5219,7 +5266,7 @@ class BenchmarkHarness:
             if callback is not None:
                 callback(copy.deepcopy(event))
 
-        def start_stage(stage: str) -> None:
+        def start_stage(stage: str, *, pauses_owner: bool = True) -> None:
             started = time.monotonic()
             stage_start_times[stage] = started
             stage_watchdog[stage] = {'status': 'running'}
@@ -5228,6 +5275,7 @@ class BenchmarkHarness:
                     "stage": stage,
                     "status": "running",
                     "started_monotonic": started,
+                    "pauses_owner": pauses_owner,
                 }
             )
 
@@ -5557,19 +5605,26 @@ class BenchmarkHarness:
                         # Benchmark using selected mode
                         # Note: nsys/ncu profiling wraps the entire process, so it's handled separately
                         if config.enable_profiling and (config.enable_nsys or config.enable_ncu or config.enable_proton):
-                            if stage_watchdog['profiling']['status'] == 'pending':
-                                start_stage('profiling')
                             # Delegate to unified profiling orchestration with timeout enforcement
                             profiling_timeout = config.get_effective_timeout('profiling')
+                            profiling_start_time: List[float] = []
                             if PROFILING_RUNNER_AVAILABLE:
                                 try:
                                     from core.profiling.profiling_runner import run_profiling_orchestration
                                     import time
-                                    profiling_start_time = time.time()
 
-                                    # Wrap _benchmark_without_profiling to match expected signature
+                                    # The reported timing loop belongs to measurement.
+                                    # Only the external capture that follows it belongs
+                                    # to the independently configured profiling stage.
                                     def timing_wrapper(fn: Callable, cfg: BenchmarkConfig) -> List[float]:
-                                        times, _ = self._benchmark_without_profiling(fn, cfg)
+                                        nonlocal inference_timing_data
+                                        times, inference_timing_data = self._benchmark_without_profiling(
+                                            fn,
+                                            cfg,
+                                        )
+                                        if stage_watchdog['profiling']['status'] == 'pending':
+                                            start_stage('profiling')
+                                        profiling_start_time.append(time.monotonic())
                                         return times
 
                                     try:
@@ -5582,10 +5637,17 @@ class BenchmarkHarness:
                                             else None,
                                         )
                                     except Exception:
-                                        finish_stage('profiling', status='error')
+                                        if stage_watchdog['profiling']['status'] == 'running':
+                                            finish_stage('profiling', status='error')
+                                        else:
+                                            mark_stage('profiling', 'error')
                                         raise
 
-                                    profiling_time = time.time() - profiling_start_time
+                                    if not profiling_start_time:
+                                        raise RuntimeError(
+                                            "Profiling orchestration did not execute the measured timing loop"
+                                        )
+                                    profiling_time = time.monotonic() - profiling_start_time[0]
                                     if profiling_timeout is not None and profiling_time > profiling_timeout:
                                         # Thread-mode cannot safely preempt a hung profiler run without risking teardown
                                         # races. Treat profiling_timeout_seconds as a post-hoc gate once profiling returns.
@@ -5616,8 +5678,12 @@ class BenchmarkHarness:
                                         proton_metrics = prof_result.get("proton_metrics", {})
                                 except ImportError:
                                     # Fallback if orchestration function not available
+                                    if profiling_start_time:
+                                        if stage_watchdog['profiling']['status'] == 'running':
+                                            finish_stage('profiling', status='error')
+                                        raise
                                     if stage_watchdog['profiling']['status'] == 'pending':
-                                        start_stage('profiling')
+                                        start_stage('profiling', pauses_owner=False)
                                     times_ms, profiling_outputs = self._benchmark_with_profiling(
                                         benchmark.benchmark_fn, config
                                     )
@@ -5628,7 +5694,7 @@ class BenchmarkHarness:
                             else:
                                 # Fallback to PyTorch profiler if profiling runner not available
                                 if stage_watchdog['profiling']['status'] == 'pending':
-                                    start_stage('profiling')
+                                    start_stage('profiling', pauses_owner=False)
                                 times_ms, profiling_outputs = self._benchmark_with_profiling(
                                     benchmark.benchmark_fn, config
                                 )
@@ -5637,7 +5703,9 @@ class BenchmarkHarness:
                                 ncu_metrics = {}
                                 proton_metrics = {}
                         elif config.enable_profiling:
-                            start_stage('profiling')
+                            # This profiler loop supplies the reported timing, so
+                            # measurement and profiling deadlines both remain active.
+                            start_stage('profiling', pauses_owner=False)
                             times_ms, profiling_outputs = self._benchmark_with_profiling(
                                 benchmark.benchmark_fn, config
                             )

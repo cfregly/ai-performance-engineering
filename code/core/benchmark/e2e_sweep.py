@@ -5131,7 +5131,6 @@ def _validate_resume_provenance(
     stored: Dict[str, Any],
 ) -> Optional[str]:
     fields = (
-        "expectation_hardware_key",
         "execution_environment",
         "gpu_count",
         "bench_root_identity",
@@ -5151,6 +5150,11 @@ def _validate_resume_provenance(
                 current_git.get(field_name)
             ):
                 mismatches.append(f"git.{field_name} changed")
+    current_inventory = current.get("visible_hardware_key")
+    # Older checkpoints called this inventory value an expectation key.
+    stored_inventory = stored.get("visible_hardware_key", stored.get("expectation_hardware_key"))
+    if current_inventory is None or current_inventory != stored_inventory:
+        mismatches.append("visible_hardware_key changed")
     for field_name in fields:
         if field_name not in stored or _json_safe(stored.get(field_name)) != _json_safe(
             current.get(field_name)
@@ -5509,7 +5513,7 @@ def run_benchmark_e2e_sweep(
     provenance = {
         "generated_at": generated_at,
         "git": current_git_info,
-        "expectation_hardware_key": detect_expectation_key(),
+        "visible_hardware_key": detect_expectation_key(),
         "execution_environment": {
             "kind": environment.kind,
             "virtualized": environment.virtualized,

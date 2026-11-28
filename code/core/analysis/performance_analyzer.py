@@ -538,6 +538,8 @@ def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[
                 )
                 if hardware_key is not None:
                     row["hardware_key"] = hardware_key
+                    if bench.get("hardware_attribution_scope") == "measured_baseline":
+                        row["hardware_attribution_scope"] = "measured_baseline"
                 if validity_profile is not None:
                     row["validity_profile"] = validity_profile
                 qualified = is_qualified_benchmark(row)

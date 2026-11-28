@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from tests.comparison_fixtures import comparison_receipts, comparison_summary
-from core.analysis.regressions import compare_suite_summaries
+from core.analysis.regressions import TIER1_COHORT_SCHEMA_VERSION, compare_suite_summaries
 from core.benchmark.expectations import COMPARISON_VERIFICATION_VERSION
 from core.scripts.benchmarks.merge_tier1_history import merge_tier1_history_evidence
 from core.scripts.benchmarks.promote_tier1_history import promote_tier1_history_anchor
@@ -51,6 +51,7 @@ def _write_candidate(
         "run_id": RUN_ID,
         "suite_name": "tier1",
         "suite_version": suite_version,
+        "cohort_schema_version": TIER1_COHORT_SCHEMA_VERSION,
         "generated_at": "2026-08-16T00:00:00Z",
         "source_git_commit": COMMIT,
         "source_manifest_git_commit": COMMIT,
@@ -64,6 +65,8 @@ def _write_candidate(
                 "key": "demo",
                 "target": "ch01:demo",
                 "status": "succeeded",
+                "hardware_key": "b200",
+                "validity_profile": "strict",
                 **comparison_summary(2.0, 1.0),
                 "optimization_goal": "performance",
                 "baseline_time_ms": 2.0,
@@ -169,6 +172,7 @@ def _write_candidate(
             {
                 "run_id": RUN_ID,
                 "timestamp": summary["generated_at"],
+                "validity_profile": "strict",
                 "results": [
                     {
                         "chapter": "ch01",
@@ -176,6 +180,8 @@ def _write_candidate(
                             {
                                 "example": "demo",
                                 "status": "succeeded",
+                                "hardware_key": "b200",
+                                "validity_profile": "strict",
                                 "optimization_goal": "performance",
                                 "baseline_time_ms": 2.0,
                                 "best_speedup": 2.0,
@@ -522,7 +528,7 @@ def test_promote_tier1_history_merges_live_evidence_and_publishes_atomically(
     assert _tree_bytes(live_root) == live_before
 
 
-@pytest.mark.parametrize("version", [None, COMPARISON_VERIFICATION_VERSION - 1])
+@pytest.mark.parametrize("version", [None, COMPARISON_VERIFICATION_VERSION - 1, "pre-cohort"])
 def test_promote_tier1_history_bootstraps_after_an_advisory_anchor(tmp_path: Path, version) -> None:
     suite_config, evidence_root = _write_candidate(tmp_path)
     candidate_root = tmp_path / "history"
@@ -530,7 +536,11 @@ def test_promote_tier1_history_bootstraps_after_an_advisory_anchor(tmp_path: Pat
     _write_live_anchor(live_root, candidate_root)
     prior_path = live_root / "tier1_v1_anchor" / "summary.json"
     prior = json.loads(prior_path.read_text(encoding="utf-8"))
-    if version is None:
+    if version == "pre-cohort":
+        del prior["cohort_schema_version"]
+        del prior["targets"][0]["hardware_key"]
+        del prior["targets"][0]["validity_profile"]
+    elif version is None:
         target = prior["targets"][0]
         del target["comparison_origin"]
         del target["comparison_verification_version"]
@@ -550,6 +560,46 @@ def test_promote_tier1_history_bootstraps_after_an_advisory_anchor(tmp_path: Pat
     assert result["success"] is True
     archived_prior = output_root / "tier1_v1_anchor" / "summary.json"
     assert archived_prior.read_bytes() == prior_path.read_bytes()
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("hardware_key", "h100"), ("validity_profile", "portable")],
+)
+def test_promote_tier1_history_refuses_a_different_anchor_cohort(
+    tmp_path: Path, field: str, value: str,
+) -> None:
+    suite_config, evidence_root = _write_candidate(tmp_path, with_prior_anchor=True)
+    history_root = tmp_path / "history"
+    prior_path = history_root / "tier1_anchor" / "summary.json"
+    prior = json.loads(prior_path.read_text())
+    prior["targets"][0][field] = value
+    prior_path.write_text(json.dumps(prior))
+    before = _tree_bytes(history_root)
+
+    with pytest.raises(ValueError, match="measured cohort does not match the canonical anchor"):
+        _promote(tmp_path, suite_config, evidence_root, allow_bootstrap=True)
+
+    assert _tree_bytes(history_root) == before
+
+
+def test_promote_tier1_history_refuses_a_current_unproven_cohort(tmp_path: Path) -> None:
+    suite_config, evidence_root = _write_candidate(tmp_path)
+    history_root = tmp_path / "history"
+    candidate_path = history_root / RUN_ID / "summary.json"
+    candidate = json.loads(candidate_path.read_text())
+    candidate["targets"][0]["hardware_key"] = None
+    candidate_path.write_text(json.dumps(candidate))
+    evidence_path = evidence_root / RUN_ID / "results" / "benchmark_test_results.json"
+    evidence = json.loads(evidence_path.read_text())
+    evidence["results"][0]["benchmarks"][0]["hardware_key"] = None
+    evidence_path.write_text(json.dumps(evidence))
+    before = _tree_bytes(history_root)
+
+    with pytest.raises(ValueError, match="invalid benchmark metrics or measured cohort evidence"):
+        _promote(tmp_path, suite_config, evidence_root, allow_bootstrap=True)
+
+    assert _tree_bytes(history_root) == before
 
 
 @pytest.mark.parametrize("version", [COMPARISON_VERIFICATION_VERSION, COMPARISON_VERIFICATION_VERSION + 1])
@@ -880,6 +930,14 @@ def test_promote_tier1_history_rejects_primary_reference_outside_candidate_run(
         (
             lambda payload: payload["results"][0]["benchmarks"][0].update(best_speedup=True),
             "invalid best_speedup",
+        ),
+        (
+            lambda payload: payload["results"][0]["benchmarks"][0].update(hardware_key="h100"),
+            "immutable result",
+        ),
+        (
+            lambda payload: payload.update(validity_profile="portable"),
+            "immutable result",
         ),
     ],
 )

@@ -68,6 +68,31 @@ def test_cpu_and_cuda_attention_do_not_share_the_compiled_cache(monkeypatch):
     assert compile_calls == [(generator.flex_attention, {"fullgraph": True, "dynamic": True})]
 
 
+def test_timed_cpu_attention_reuses_the_prepared_block_mask(monkeypatch):
+    monkeypatch.setattr(generator, "_DEVICE", torch.device("cpu"))
+    original_create = generator.create_block_mask
+    original_run = generator._run_attention
+    created = []
+    used = []
+
+    def record_create(*args, **kwargs):
+        mask = original_create(*args, **kwargs)
+        created.append(mask)
+        return mask
+
+    def record_run(attention, q, k, v, scale, mask):
+        used.append(mask)
+        return original_run(attention, q, k, v, scale, mask)
+
+    monkeypatch.setattr(generator, "create_block_mask", record_create)
+    monkeypatch.setattr(generator, "_run_attention", record_run)
+    generator.benchmark(batch=1, heads=2, seqlen=64, head_dim=32, dtype=torch.float32, repeat=2)
+
+    (mask,) = created
+    assert len(used) == 5
+    assert all(used_mask is mask for used_mask in used)
+
+
 def test_proofwright_separates_simulation_from_sampled_gelu_evidence(monkeypatch):
     agent = ProofWrightAgent(device="cpu")
     spec = agent._generate_spec_from_kernel(workflow.KERNEL_SOURCE)

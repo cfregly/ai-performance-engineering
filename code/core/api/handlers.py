@@ -311,13 +311,13 @@ def _load_run_file(path: Path) -> Dict[str, Any]:
             record["run_id"] = row["run_id"]
         return record
 
-    outcomes = [comparison_record(row) for row in data["latest_outcomes"]]
+    outcomes = [comparison_record(row) for row in data["current_outcomes"]]
     return {
         "path": str(path),
         "timestamp": data["timestamp"],
         "outcomes": outcomes,
         "diagnostics": [comparison_record(row) for row in data["diagnostics"]],
-        "summary": _build_summary(outcomes, {}),
+        "summary": _build_summary(outcomes, data["summary"]),
     }
 
 
@@ -580,7 +580,7 @@ def compare_benchmark_files(baseline_path: Path, candidate_path: Path, *, top: i
     def cohort_key(row: dict) -> tuple[str, str, str, str, str]:
         return (
             row["chapter"], row["name"], row["type"],
-            row["hardware_key"] or "", row["validity_profile"] or "",
+            row["hardware_key"], row["validity_profile"],
         )
 
     base_map = {cohort_key(row): row for row in baseline["outcomes"]}

@@ -77,6 +77,7 @@ def test_refresh_expectations_from_run_updates_selected_target(tmp_path: Path):
                         {
                             "example": "gemm",
                             "type": "python",
+                            "hardware_key": "b200",
                             "optimizations": [_verified_optimization(4.0)],
                             "expectation": {
                                 "entry": {
@@ -217,6 +218,7 @@ def test_refresh_expectations_from_run_infers_validity_profile_from_run_events(t
                         {
                             "example": "gemm",
                             "type": "cuda",
+                            "hardware_key": "b200",
                             "optimizations": [_verified_optimization(5.0)],
                             "expectation": {
                                 "entry": {
@@ -320,6 +322,7 @@ def test_refresh_expectations_from_run_surfaces_event_log_parse_warnings(tmp_pat
                         {
                             "example": "gemm",
                             "type": "python",
+                            "hardware_key": "b200",
                             "optimizations": [_verified_optimization(4.0)],
                             "expectation": {
                                 "entry": {
@@ -422,6 +425,7 @@ def _preview_row(status: str, *, optimize_ms: float = 5.0) -> dict:
         "example": "gemm",
         "status": status,
         "type": "python",
+        "hardware_key": "b200",
         "baseline_time_ms": 10.0,
         "optimizations": [_verified_optimization(optimize_ms)],
         "expectation": {
@@ -457,6 +461,99 @@ def _write_preview(root: Path, row: dict, *, manifest: dict | None = None) -> Pa
     if manifest is not None:
         _write_json(run / "manifest.json", manifest)
     return results
+
+
+@pytest.mark.parametrize(
+    ("measured_key", "preview_key", "applied"),
+    [("b200", "2x_b200", False), ("2x_b200", "b200", False), ("2x_b200", "2x_b200", True), (None, "b200", False)],
+    ids=["single-gpu-preview-overstates-count", "dual-gpu-preview-understates-count", "matching-cohort", "unknown-cohort"],
+)
+def test_saved_run_cli_binds_preview_to_exact_measured_hardware(
+    tmp_path: Path, measured_key: str | None, preview_key: str, applied: bool,
+) -> None:
+    row = _preview_row("succeeded")
+    row["hardware_key"] = measured_key
+    entry = row["expectation"]["entry"]
+    entry["provenance"]["hardware_key"] = preview_key
+    entry["metadata"] = {"comparison_verification_version": COMPARISON_VERIFICATION_VERSION}
+    results = _write_preview(tmp_path, row, manifest={
+        "run_id": "measured", "git": {"commit": "runsha"},
+        "manifests": [
+            {"target_label": "ch01:gemm", "variant": variant, "manifest": {"hardware": {"gpu_model": "NVIDIA B200"}}}
+            for variant in ("baseline", "optimized")
+        ],
+    })
+
+    completed = subprocess.run(
+        [sys.executable, "-m", "core.analysis.refresh_expectations_from_run", "--repo-root", str(tmp_path),
+         "--results-json", str(results), "--target", "ch01:gemm"],
+        cwd=TEST_REPO_ROOT, capture_output=True, text=True, check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    summary = json.loads(completed.stdout)
+    file = tmp_path / "ch01" / f"expectations_{preview_key}.json"
+    if applied:
+        assert summary["counts"]["applied"] == 1
+        assert json.loads(file.read_bytes())["examples"]["gemm"]["provenance"]["hardware_key"] == measured_key
+    else:
+        assert not list((tmp_path / "ch01").glob("expectations_*.json")), "an unproven hardware cohort was written"
+        assert summary["counts"]["rejected"] == 1
+        assert summary["updated_files"] == []
+        assert "measured hardware cohort" in summary["records"][0]["message"]
+
+
+@pytest.mark.parametrize("hardware_key", [None, "2x_b200"])
+def test_refresh_rejects_a_conflicting_recorded_variant_cohort(tmp_path: Path, hardware_key: str | None) -> None:
+    row = _preview_row("succeeded")
+    row["optimizations"][0]["hardware_key"] = hardware_key
+    results = _write_preview(tmp_path, row)
+
+    summary = refresh_expectations_from_run(results_json=results, repo_root=tmp_path)
+
+    assert summary["counts"]["rejected"] == 1
+    assert "same measured hardware cohort" in summary["records"][0]["message"]
+    assert summary["updated_files"] == []
+
+
+@pytest.mark.parametrize(
+    ("case", "diagnostic"),
+    [
+        ("matched", None),
+        ("preview_count", "disagrees with the measured hardware cohort"),
+        ("row_count", "recorded hardware key disagrees"),
+        ("rank_swap", "same CUDA device identities"),
+    ],
+)
+def test_refresh_resolves_saved_transfer_rank_hardware(
+    tmp_path: Path, case: str, diagnostic: str | None,
+) -> None:
+    row = _preview_row("succeeded")
+    roster = [
+        {
+            "rank": rank, "ordinal": 0, "model": "NVIDIA B200", "single_node": True, "shared_group_size": 2,
+            "uuid": f"GPU-00000000-0000-0000-0000-0000000000{rank + 1:02d}",
+        }
+        for rank in range(2)
+    ]
+    row["baseline_transfer_cuda_devices"] = roster
+    row["hardware_key"] = "4x_b200" if case == "row_count" else None
+    optimized = [{**device} for device in roster]
+    if case == "rank_swap":
+        optimized[0]["uuid"], optimized[1]["uuid"] = optimized[1]["uuid"], optimized[0]["uuid"]
+    row["optimizations"][0]["transfer_cuda_devices"] = optimized
+    row["expectation"]["entry"]["provenance"]["hardware_key"] = "b200" if case == "preview_count" else "2x_b200"
+    results = _write_preview(tmp_path, row)
+
+    summary = refresh_expectations_from_run(results_json=results, repo_root=tmp_path)
+
+    if diagnostic is None:
+        assert summary["counts"]["applied"] == 1
+        assert summary["updated_files"] == ["ch01/expectations_2x_b200.json"]
+    else:
+        assert summary["counts"]["rejected"] == 1
+        assert diagnostic in summary["records"][0]["message"]
+        assert summary["updated_files"] == []
 
 
 def test_refresh_rejects_old_and_contradictory_verification(tmp_path: Path) -> None:
@@ -604,6 +701,7 @@ def test_refresh_reconciles_hardware_key_with_the_matched_measuring_gpu_model(
     tmp_path: Path, hardware_key: str, measured_model: str | None, applied: bool
 ) -> None:
     row = _preview_row("succeeded")
+    row["hardware_key"] = hardware_key
     row["expectation"]["entry"]["provenance"]["hardware_key"] = hardware_key
     manifest = {
         "run_id": "measured",

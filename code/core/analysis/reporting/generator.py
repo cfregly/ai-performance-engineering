@@ -401,7 +401,7 @@ class ReportGenerator:
             <div class="section">
                 <h2 class="section-title">Run Diagnostics</h2>
                 <table>
-                    <thead><tr><th>Benchmark</th><th>Status</th><th>Recorded Speedup</th><th>Details</th>"
+                    <thead><tr><th>Benchmark</th><th>Status</th><th>Recorded Speedup</th><th>Details</th>
                     <th>Hardware Key / Validity Profile</th></tr></thead>
                     <tbody>{"".join(diagnostic_rows)}</tbody>
                 </table>

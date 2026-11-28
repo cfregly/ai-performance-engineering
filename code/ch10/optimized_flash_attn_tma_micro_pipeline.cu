@@ -302,9 +302,9 @@ int main() {
     // Create TMA descriptors
     auto encode = load_cuTensorMapEncodeTiled();
     if (!encode) {
-        std::printf("SKIPPED: Failed to load cuTensorMapEncodeTiled\n");
+        std::fprintf(stderr, "ERROR: Failed to load cuTensorMapEncodeTiled on the selected TMA device\n");
         cudaFree(d_q); cudaFree(d_k); cudaFree(d_v); cudaFree(d_o);
-        return 3;
+        return 1;
     }
 
     CUtensorMap k_desc{}, v_desc{};
@@ -315,9 +315,9 @@ int main() {
                                     box_w, box_h, CU_TENSOR_MAP_SWIZZLE_NONE) ||
         !make_2d_tensor_map_col_row(v_desc, encode, d_v, d_head, seq_len, d_head,
                                     box_w, box_h, CU_TENSOR_MAP_SWIZZLE_NONE)) {
-        std::printf("SKIPPED: Failed to encode TMA descriptors\n");
+        std::fprintf(stderr, "ERROR: Failed to encode TMA descriptors on the selected TMA device\n");
         cudaFree(d_q); cudaFree(d_k); cudaFree(d_v); cudaFree(d_o);
-        return 3;
+        return 1;
     }
 
     cudaStream_t stream;

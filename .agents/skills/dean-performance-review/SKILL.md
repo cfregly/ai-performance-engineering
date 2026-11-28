@@ -179,6 +179,9 @@ under locked clocks and report their distributions.
 When a change invalidates a published comparison, trace the affected target through
 its expectations, README generator, and report readers. Retire superseded numbers
 until a matched rerun supplies replacement evidence.
+Exercise the normal, portable, and saved-run expectation writers and Tier-1
+promotion with mismatched measurements. Check the observed device count in the
+selected expectation file as well as the GPU model.
 
 When inputs, outputs, or admission semantics change, advance the comparison
 verification version. Feed a receipt from the previous contract to the report

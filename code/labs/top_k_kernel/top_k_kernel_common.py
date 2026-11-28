@@ -936,6 +936,7 @@ class TopKKernelBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._loss_weights_flat: Optional[torch.Tensor] = None
         self._refinement_sample: Optional[_DenseRefinementSample] = None
         self._refinement_counts: list[tuple[int, int]] = []
+        self._captured_refinement_counts: tuple[tuple[int, int], ...] = ()
         if backend in {"triton", "cuda"}:
             self.prepare_timed_iteration = self._prepare_refinement_sample
             self.finalize_iteration_metrics = self._finalize_refinement_sample
@@ -956,6 +957,7 @@ class TopKKernelBenchmark(VerificationPayloadMixin, BaseBenchmark):
     def setup(self) -> None:
         self._refinement_sample = None
         self._refinement_counts.clear()
+        self._captured_refinement_counts = ()
         self.inputs = build_inputs(self.workload, self.device)
         self._loss_weights_flat = self.inputs.loss_weights.reshape(-1)
         self.outputs = None
@@ -1105,6 +1107,9 @@ class TopKKernelBenchmark(VerificationPayloadMixin, BaseBenchmark):
             output_tolerance=(1e-2, 1e-2),
             output_tolerances=self.get_output_tolerances(),
         )
+        if self._refinement_counts:
+            self._captured_refinement_counts = tuple(self._refinement_counts)
+            self._refinement_counts.clear()
 
     def get_verify_output(self) -> dict[str, torch.Tensor]:
         if self._verify_outputs is None:
@@ -1158,11 +1163,14 @@ class TopKKernelBenchmark(VerificationPayloadMixin, BaseBenchmark):
         return dict(self._custom_metrics)
 
     def get_story_metadata(self) -> Optional[dict[str, object]]:
-        if not self._refinement_counts:
-            return None
+        story = super().get_story_metadata()
+        counts = self._captured_refinement_counts or self._refinement_counts
+        if not counts:
+            return story
         return {
-            "topk.refined_grouped_rows_per_sample": [refined for refined, _ in self._refinement_counts],
-            "topk.dense_query_rows_per_sample": [dense for _, dense in self._refinement_counts],
+            **(story or {}),
+            "topk.refined_grouped_rows_per_sample": [refined for refined, _ in counts],
+            "topk.dense_query_rows_per_sample": [dense for _, dense in counts],
         }
 
     def validate_result(self) -> Optional[str]:

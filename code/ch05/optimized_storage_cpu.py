@@ -9,6 +9,7 @@ from typing import Optional
 import numpy as np
 import torch
 
+from ch05.storage_cpu_common import verify_storage_delivery
 from core.benchmark.verification import resolve_verification_input_seed
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig, WorkloadMetadata
@@ -60,7 +61,11 @@ class OptimizedStorageCpuBenchmark(VerificationPayloadMixin, BaseBenchmark):
     
     def prepare_timed_iteration(self) -> None:
         assert self.device_buffer is not None
+        assert self._output_buffer is not None
+        self.data = None
+        self.output = None
         self.device_buffer.fill_(float("nan"))
+        self._output_buffer.fill_(float("nan"))
         self._synchronize()
 
     def benchmark_fn(self) -> None:
@@ -78,11 +83,18 @@ class OptimizedStorageCpuBenchmark(VerificationPayloadMixin, BaseBenchmark):
             torch.sum(self.device_buffer, dim=0, keepdim=True, out=self._output_buffer)
         self.output = self._output_buffer
 
+    def finalize_iteration_metrics(self) -> None:
+        if (
+            self._verify_input is None or self.data is None or self.output is None
+            or self.data is not self.device_buffer or self.output is not self._output_buffer
+        ):
+            raise RuntimeError("Timed storage read must produce its prepared data and reduction buffers")
+        verify_storage_delivery(self.data, self.output, self._verify_input)
+
     def capture_verification_payload(self) -> None:
         if self._verify_input is None or self.data is None or self.output is None or self._verify_output_buffer is None:
             raise RuntimeError("benchmark_fn() must run before capture_verification_payload()")
-        if torch.isnan(self.data).any().item():
-            raise RuntimeError("Timed storage read left unwritten device values")
+        self.finalize_iteration_metrics()
         self._verify_output_buffer.copy_(self.output)
         self._set_verification_payload(
             inputs={"data": self._verify_input},

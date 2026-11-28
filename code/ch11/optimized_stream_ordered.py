@@ -41,11 +41,14 @@ class OptimizedStreamOrderedBenchmark(VerificationPayloadMixin, BaseBenchmark):
         # Application replay is not stable for this allocator-heavy profile on NCU.
         self.preferred_ncu_replay_mode = "kernel"
         self.preferred_ncu_metric_set = "minimal"
+        self._register_active_workload()
 
-        bytes_per_buffer = float(self.elements * 4)
+    def _register_active_workload(self) -> None:
+        requests = float(self._active_inner_iterations_count)
+        bytes_per_request = self.num_streams * self.elements * 4 * 2
         self.register_workload_metadata(
-            bytes_per_iteration=float(self.num_streams) * float(self.inner_iterations) * bytes_per_buffer * 2.0,
-            requests_per_iteration=float(self.inner_iterations),
+            bytes_per_iteration=bytes_per_request * requests,
+            requests_per_iteration=requests,
         )
 
     def _active_inner_iterations(self) -> int:
@@ -56,6 +59,7 @@ class OptimizedStreamOrderedBenchmark(VerificationPayloadMixin, BaseBenchmark):
 
     def setup(self) -> None:
         self._active_inner_iterations_count = self._active_inner_iterations()
+        self._register_active_workload()
         module = load_stream_ordered_module()
         with torch.cuda.device(self.device):
             self._workspace = module.AllocationWorkspace(self.elements, stream_ordered=True)

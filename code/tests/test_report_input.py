@@ -243,13 +243,9 @@ def test_dispatched_hardware_uses_the_selected_device_index(monkeypatch) -> None
     assert result["hardware_key"] == "h100"
 
 
-@pytest.mark.parametrize(("models", "configured_workers", "expected"), [
-    (("NVIDIA B200", "NVIDIA B200", "NVIDIA B200"), None, "b200"),
-    (("NVIDIA B200", "NVIDIA B200", "NVIDIA B200"), 2, "2x_b200"),
-    (("NVIDIA B200", "NVIDIA H100", "NVIDIA B200"), 2, None),
-])
-def test_dispatched_torchrun_hardware_records_the_selected_gpu_count(
-    monkeypatch, models, configured_workers, expected
+@pytest.mark.parametrize("configured_workers", [None, 2])
+def test_dispatched_torchrun_hardware_keeps_attempt_separate_from_attribution(
+    monkeypatch, configured_workers,
 ) -> None:
     import torch
 
@@ -257,8 +253,11 @@ def test_dispatched_torchrun_hardware_records_the_selected_gpu_count(
     from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig, BenchmarkHarness, LaunchVia
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "device_count", lambda: len(models))
-    monkeypatch.setattr(run_benchmarks, "_observed_cuda_model", lambda index: models[index])
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 4)
+    monkeypatch.setattr(
+        run_benchmarks, "_observed_cuda_model",
+        lambda index: pytest.fail("Launcher GPU properties are not measured rank devices"),
+    )
     config = BenchmarkConfig(launch_via=LaunchVia.TORCHRUN, nnodes="1", nproc_per_node=configured_workers)
     assert BenchmarkHarness(config=config)._world_size_hint(config) == (configured_workers or 1)
     result = {}
@@ -267,7 +266,13 @@ def test_dispatched_torchrun_hardware_records_the_selected_gpu_count(
         result, BaseBenchmark(), torch.device("cuda:0"), config, single_device=False,
     )
 
-    assert result["hardware_key"] == expected
+    assert result["hardware_key"] is None
+    assert result["torchrun_attempt"] == {
+        "requested_local_world_size": configured_workers or 1,
+        "requested_nodes": "1",
+        "coordinator_device": "cuda:0",
+    }
+    assert "No measured torchrun rank device receipts" in result["hardware_attribution_error"]
 
 
 def test_report_rejection_preserves_success_at_a_different_gpu_count(tmp_path: Path) -> None:

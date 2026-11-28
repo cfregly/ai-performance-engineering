@@ -101,7 +101,7 @@ class GradientFusionChildResultMixin:
         if variant not in {"baseline", "optimized"}:
             raise ValueError(f"Unsupported gradient-fusion variant: {variant!r}")
         if world_size < 2:
-            raise RuntimeError("SKIPPED: gradient-fusion child results require world_size >= 2")
+            raise ValueError("Gradient fusion requires world_size >= 2. Set --nproc-per-node to at least 2.")
         if num_tensors <= 0 or tensor_kb <= 0 or iterations <= 0:
             raise ValueError("Gradient-fusion workload dimensions must be positive")
 

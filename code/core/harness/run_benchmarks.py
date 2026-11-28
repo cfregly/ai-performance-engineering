@@ -84,7 +84,7 @@ from core.harness.progress import ProgressEvent, ProgressRecorder
 from core.harness.triton_cache_utils import reset_triton_runtime_cache
 from core.benchmark.defaults import BenchmarkDefaults, set_defaults, get_defaults
 from core.benchmark.informational_benchmarks import INFORMATIONAL_BENCHMARKS, is_informational_example
-from core.benchmark.run_manifest import get_gpu_state
+from core.benchmark.run_manifest import TorchrunHardwareAttribution, get_gpu_state
 from core.benchmark.run_manifest import reset_gpu_state, get_git_info
 from core.benchmark.runtime_comparison import (
     compare_executed_runtime_provenance,
@@ -557,7 +557,7 @@ def _transfer_device_set(receipt: object) -> Optional[set[tuple[Optional[int], i
 
 
 def _verified_transfer_cohort(
-    result: Dict[str, Any], admitted: List[Dict[str, Any]],
+    result: Dict[str, Any], variants: List[Dict[str, Any]], *, require_optimizations: bool = True,
 ) -> tuple[Optional[str], Optional[str]]:
     raw_baseline = result.get("baseline_transfer_cuda_devices")
     if isinstance(raw_baseline, list) and any(
@@ -570,12 +570,12 @@ def _verified_transfer_cohort(
     models = {model for _, _, _, model in baseline}
     if len(models) != 1:
         return None, "The measured transfer devices have different GPU models"
-    if not admitted:
+    if not variants and require_optimizations:
         return None, "No admitted optimization retained transfer device identities"
-    for optimization in admitted:
+    for optimization in variants:
         if _transfer_device_set(optimization.get("transfer_cuda_devices")) != baseline:
             return None, (
-                "An admitted optimization lacks the same CUDA device identities as the baseline transfer"
+                "An optimized transfer lacks the same CUDA device identities as the baseline transfer"
             )
     model_key = _slugify(next(iter(models))).removeprefix("nvidia_")
     if model_key and model_key != "unknown":
@@ -584,13 +584,29 @@ def _verified_transfer_cohort(
 
 
 def _bind_verified_transfer_hardware(result: Dict[str, Any]) -> None:
-    """Attribute verified transfers to their captured device assignments."""
-    if "baseline_transfer_cuda_devices" not in result or result.get("status") != "succeeded":
+    """Attribute measured transfers and failures that follow a proven baseline."""
+    if "baseline_transfer_cuda_devices" not in result:
         return
-    result["hardware_key"] = None
-    if qualified_speedup(result) is None:
+    status = str(result.get("status") or "")
+    if status == "succeeded":
+        if qualified_speedup(result) is None:
+            result["hardware_key"] = None
+            return
+        variants = measured_optimizations(result)
+    elif status == "failed" or status.startswith("failed_"):
+        # A failed arm may stop before emitting a receipt. A complete receipt
+        # from different devices prevents attributing that failure to this cohort.
+        variants = [
+            variant for variant in result.get("optimizations", [])
+            if _transfer_device_set(variant.get("transfer_cuda_devices")) is not None
+        ]
+    else:
         return
-    result["hardware_key"], error = _verified_transfer_cohort(result, measured_optimizations(result))
+
+    hardware, error = _verified_transfer_cohort(result, variants, require_optimizations=status == "succeeded")
+    result["hardware_key"] = hardware
+    if hardware is not None and status != "succeeded":
+        result["hardware_attribution_scope"] = "measured_baseline"
     if error:
         result["hardware_attribution_error"] = error
 
@@ -5400,6 +5416,14 @@ def _record_baseline_device(
     result["baseline_device"] = str(device)
     result["validity_profile"] = config.validity_profile
     result["hardware_key"] = None
+    if config.launch_via == LaunchVia.TORCHRUN:
+        result["torchrun_attempt"] = {
+            "requested_local_world_size": resolve_torchrun_nproc_per_node(config.nproc_per_node),
+            "requested_nodes": config.nnodes or "1",
+            "coordinator_device": str(device),
+        }
+        result["hardware_attribution_error"] = "No measured torchrun rank device receipts were retained"
+        return
     if device.type == "cpu":
         result["hardware_key"] = "cpu"
     elif device.type == "cuda" and single_device and torch.cuda.is_available():
@@ -5415,17 +5439,19 @@ def _record_baseline_device(
                 return
         if model := _observed_cuda_model(index):
             result["hardware_key"] = _slugify(model).removeprefix("nvidia_")
-    elif device.type == "cuda" and config.launch_via == LaunchVia.TORCHRUN and torch.cuda.is_available():
-        if config.nnodes not in (None, 1, "1", "1:1"):
-            return
-        visible_count = torch.cuda.device_count()
-        count = resolve_torchrun_nproc_per_node(config.nproc_per_node)
-        if not 1 <= count <= visible_count:
-            return
-        models = {_observed_cuda_model(index) for index in range(visible_count)}
-        if len(models) == 1 and (model := next(iter(models))):
-            key = _slugify(model).removeprefix("nvidia_")
-            result["hardware_key"] = f"{count}x_{key}" if count > 1 else key
+
+
+def _record_torchrun_hardware(
+    result: Dict[str, Any], evidence: TorchrunHardwareAttribution | None,
+) -> None:
+    if evidence is None:
+        return
+    result["torchrun_hardware"] = evidence.model_dump(mode="json")
+    result["hardware_key"] = evidence.hardware_key
+    if evidence.error:
+        result["hardware_attribution_error"] = evidence.error
+    else:
+        result.pop("hardware_attribution_error", None)
 
 
 def _canonicalize_optimized_variants_for_full_sweep(
@@ -6239,13 +6265,16 @@ def _test_chapter_impl(
             device_observation, benchmark_obj, local_harness.device, merged, single_device=single_device,
         )
         try:
-            return local_harness.benchmark_with_manifest(benchmark_obj, run_id=run_id), merged
+            run = local_harness.benchmark_with_manifest(benchmark_obj, run_id=run_id)
         finally:
             setup_device = getattr(benchmark_obj, "_device", None)
-            if setup_device is not None and setup_device != declared_device:
+            if merged.launch_via != LaunchVia.TORCHRUN and setup_device is not None and setup_device != declared_device:
                 _record_baseline_device(
                     device_observation, benchmark_obj, local_harness.device, merged, single_device=single_device,
                 )
+        if merged.launch_via == LaunchVia.TORCHRUN:
+            _record_torchrun_hardware(device_observation, getattr(run.result, "torchrun_hardware", None))
+        return run, merged
 
     # ---------------------------------------------------------------------
     # Post-timing verification helpers (no re-execution)
@@ -7438,6 +7467,11 @@ def _test_chapter_impl(
                         target_label=f"{chapter_name}:{example_name}",
                     )
                     optimized_result = optimized_run.result
+                    torchrun_observation = {
+                        field: device_observation[field]
+                        for field in ("hardware_key", "hardware_attribution_error", "torchrun_attempt", "torchrun_hardware")
+                        if field in device_observation
+                    } if optimized_config.launch_via == LaunchVia.TORCHRUN else {}
                     optimized_errors = list(getattr(optimized_result, "errors", None) or [])
                     if optimized_errors:
                         error_message = optimized_errors[0].strip()
@@ -7445,6 +7479,7 @@ def _test_chapter_impl(
                         if skip_reason:
                             logger.warning(f"    Testing: {opt_name}... SKIPPED: {skip_reason}")
                             result_entry["optimizations"].append({
+                                **torchrun_observation,
                                 "file": opt_name,
                                 "technique": technique,
                                 "status": "skipped",
@@ -7480,6 +7515,7 @@ def _test_chapter_impl(
                         else:
                             logger.error(f"    Testing: {opt_name}... FAILED ({error_message})")
                             result_entry["optimizations"].append({
+                                **torchrun_observation,
                                 "file": opt_name,
                                 "technique": technique,
                                 "status": (
@@ -7569,6 +7605,7 @@ def _test_chapter_impl(
                     scenario_speedup = None
 
                     opt_result = {
+                        **torchrun_observation,
                         'file': opt_name,
                         'technique': technique,
                         'status': 'succeeded',
@@ -8402,8 +8439,33 @@ def _test_chapter_impl(
             ]
 
             update_result = None
-            if baseline_ok and has_success:
-                admitted = measured_optimizations(result_entry)
+            admitted = measured_optimizations(result_entry) if baseline_ok and has_success else []
+            admitted_contracts = {
+                opt["file"]: optimized_contracts.get(opt["file"], (None, None))
+                for opt in admitted
+            }
+            declared_goals = {
+                file: goal for file, (goal, _) in admitted_contracts.items() if goal is not None
+            }
+            goals = set(declared_goals.values())
+            if len(goals) > 1:
+                declarations = ", ".join(f"{file} ({goal})" for file, goal in sorted(declared_goals.items()))
+                message = f"The admitted variants declare conflicting optimization goals ({declarations})."
+                result_entry.update(
+                    status="comparison_unavailable",
+                    error=message,
+                    optimization_goal=None,
+                    best_speedup=None,
+                    best_memory_savings_pct=None,
+                    expectation={
+                        "status": "unavailable",
+                        "message": message,
+                        "validation_issues": [],
+                        "persisted": False,
+                    },
+                )
+                logger.warning("    %s", message)
+            elif baseline_ok and has_success:
                 expectations_store = None
                 old_entry = None
                 if admitted:
@@ -8423,17 +8485,15 @@ def _test_chapter_impl(
                         expectations_store = _expectations_store_for(hardware_key)
                         old_entry = expectations_store.get_entry(example_key)
 
-                executable_goal = None
-                executable_minimum = None
-                for opt in admitted:
-                    opt_goal, opt_minimum = optimized_contracts.get(opt["file"], (None, None))
-                    executable_goal = opt_goal or executable_goal
-                    executable_minimum = opt_minimum or executable_minimum
+                executable_goal = next(iter(goals), None)
                 expectation_goal, expectation_minimum = _resolve_local_contract_from_expectation(old_entry)
                 optimization_goal = _resolve_optimization_goal(executable_goal, expectation_goal)
                 result_entry["optimization_goal"] = optimization_goal
-                result_entry["minimum_required_speedup"] = executable_minimum or expectation_minimum
                 best_opt = select_best_optimization(admitted, goal=optimization_goal)
+                selected_minimum = admitted_contracts[best_opt["file"]][1] if best_opt is not None else None
+                result_entry["minimum_required_speedup"] = (
+                    selected_minimum if selected_minimum is not None else expectation_minimum
+                )
                 if (
                     enable_profiling
                     and profiling_output_dir

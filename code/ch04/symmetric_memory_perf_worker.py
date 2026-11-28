@@ -18,6 +18,7 @@ from ch04.symmetric_memory_perf_common import (
     SYMMETRIC_MEMORY_PERF_OPTIMIZED_NVTX_RANGE,
     write_symmetric_memory_perf_child_result,
 )
+from core.harness.torchrun_runtime_provenance import record_torchrun_measured_devices
 from core.profiling.nvtx_helper import nvtx_range
 
 _VARIANTS = {
@@ -85,6 +86,8 @@ def main() -> None:
                 measured_times_ms.append(float(benchmark._last_avg_ms))
                 measured_inner_repetitions.append(len(benchmark._inner_iteration_range))
                 benchmark.capture_verification_payload()
+                source = benchmark.tensor if args.variant == "baseline" else benchmark.local_tensor
+                record_torchrun_measured_devices(source, benchmark._verify_output)
                 measured_outputs.append(
                     benchmark.get_verify_output().detach().to(device="cpu", copy=True)
                 )

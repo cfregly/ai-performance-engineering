@@ -34,7 +34,7 @@ def parse_args() -> argparse.Namespace:
     )
 
     # GPU memory context
-    parser.add_argument("--gpu-mem-gb", type=float, default=None, help="Total GPU memory in GiB.")
+    parser.add_argument("--gpu-mem-gib", "--gpu-mem-gb", type=float, default=None, help="Total GPU memory in GiB.")
     parser.add_argument(
         "--kv-overhead-frac",
         type=float,
@@ -44,10 +44,10 @@ def parse_args() -> argparse.Namespace:
 
     # Reserve a chunk of GPU mem for activations etc.
     parser.add_argument(
-        "--reserve-activations-gb",
+        "--reserve-activations-gib", "--reserve-activations-gb",
         type=float,
         default=0.0,
-        help="GiB to keep free for other allocations. Requires --gpu-mem-gb.",
+        help="GiB to keep free for other allocations. Requires --gpu-mem-gib.",
     )
 
     return parser.parse_args()
@@ -108,8 +108,8 @@ def main() -> None:
     print(f"  KV total (N seq) : {kv_total_gib:8.3f} GiB")
     print()
 
-    if args.gpu_mem_gb is not None:
-        gpu_gib = args.gpu_mem_gb
+    if args.gpu_mem_gib is not None:
+        gpu_gib = args.gpu_mem_gib
         frac = kv_total_gib / gpu_gib
         leftover_gib = gpu_gib - kv_total_gib
 
@@ -125,8 +125,8 @@ def main() -> None:
             print(f"  Max N (concurrent sequences) ≈ {max_N}")
             print()
 
-        if args.reserve_activations_gb > 0.0:
-            reserve_gib = args.reserve_activations_gb
+        if args.reserve_activations_gib > 0.0:
+            reserve_gib = args.reserve_activations_gib
             budget_for_kv_gib = gpu_gib - reserve_gib
 
             print(f"Requested reserve for activations/other: {reserve_gib:.3f} GiB")

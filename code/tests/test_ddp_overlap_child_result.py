@@ -30,6 +30,7 @@ from ch04.ddp_overlap_result import (
     validate_workload_result,
     write_ddp_overlap_child_result,
 )
+from core.harness.torchrun_runtime_provenance import collect_torchrun_measured_devices
 
 
 def _tiny_contract(variant: str) -> DdpOverlapResultContract:
@@ -130,7 +131,9 @@ def _gloo_rank(
             time_per_iter_ms=float(elapsed.item()) / contract.iterations,
         )
         validate_workload_result(result)
-        assert write_ddp_overlap_child_result(result) is True
+        with collect_torchrun_measured_devices(enabled=True) as devices:
+            assert write_ddp_overlap_child_result(result) is True
+            assert devices == {torch.device("cpu")}
         dist.barrier()
     finally:
         dist.destroy_process_group()

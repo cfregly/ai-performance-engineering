@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field, ConfigDict, field_validator
 from core.benchmark.evaluation_provenance import EvaluationProvenance
-from core.benchmark.run_manifest import RunManifest, RuntimeProvenance
+from core.benchmark.run_manifest import RunManifest, RuntimeProvenance, TorchrunHardwareAttribution
 
 
 class MemoryStats(BaseModel):
@@ -402,6 +402,10 @@ class BenchmarkResult(BaseModel):
     execution_process_ids: Dict[int, int] = Field(
         default_factory=dict,
         description="Worker PIDs independently retained by the execution transport, keyed by local rank",
+    )
+    torchrun_hardware: Optional[TorchrunHardwareAttribution] = Field(
+        None,
+        description="Measured hardware provenance from the validated torchrun ranks",
     )
     gpu_metrics: Optional[Dict[str, Optional[float | str]]] = Field(
         None,

@@ -25,6 +25,9 @@ from typer.testing import CliRunner
 from tests.comparison_fixtures import comparison_receipts, comparison_summary
 
 
+MEASURED_COHORT = {"hardware_key": "b200", "validity_profile": "strict"}
+
+
 def _write_result_payload(
     path: Path,
     *,
@@ -33,9 +36,16 @@ def _write_result_payload(
     kv_speedup: float = 1.58,
     kv_memory_savings_pct: float = 49.7,
     llama_speedup: float = 2.49,
+    hardware_key: str | None = "b200",
+    validity_profile: str = "strict",
 ) -> None:
     payload = {
         "timestamp": "2026-03-08T00:00:00Z",
+        "validity_profile": validity_profile,
+        "hardware_inventory": {
+            "visible_cuda_device_count": 2,
+            "visible_cuda_models": ["NVIDIA B200", "NVIDIA B200"],
+        },
         "results": [
             {
                 "chapter": "labs_block_scaling",
@@ -139,6 +149,8 @@ def _write_result_payload(
     }
     for chapter in payload["results"]:
         for bench in chapter["benchmarks"]:
+            bench["hardware_key"] = hardware_key
+            bench["validity_profile"] = validity_profile
             if bench["best_speedup"] <= 0:
                 continue
             bench["optimizations"] = [{
@@ -150,6 +162,52 @@ def _write_result_payload(
                 "memory_mb": bench["baseline_memory_mb"] * (1 - bench["best_memory_savings_pct"] / 100),
             }]
     path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("hardware_key", "validity_profile", "reason"),
+    [
+        ("b200", "strict", None),
+        ("h100", "strict", "cohort_mismatch"),
+        ("b200", "portable", "cohort_mismatch"),
+        (None, "strict", "cohort_unavailable"),
+    ],
+    ids=["matched", "different-hardware", "different-validity", "unproven"],
+)
+def test_tier1_retained_comparison_requires_a_matched_cohort(
+    tmp_path: Path, hardware_key: str | None, validity_profile: str, reason: str | None,
+) -> None:
+    suite = load_tier1_suite()
+    previous_path = tmp_path / "previous.json"
+    current_path = tmp_path / "current.json"
+    _write_result_payload(previous_path, block_scaling_speedup=1.45, flash_speedup=5.0)
+    _write_result_payload(
+        current_path, block_scaling_speedup=1.45, flash_speedup=1.5,
+        validity_profile=validity_profile,
+    )
+    current_payload = json.loads(current_path.read_text())
+    flash_chapter = next(
+        chapter for chapter in current_payload["results"] if chapter["chapter"] == "labs_flashattention4"
+    )
+    flash_chapter["benchmarks"][0]["hardware_key"] = hardware_key
+    current_path.write_text(json.dumps(current_payload))
+    previous = build_tier1_suite_summary(previous_path, suite, run_id="tier1_previous")
+    current = build_tier1_suite_summary(current_path, suite, run_id="tier1_current")
+    comparison = compare_suite_summaries(current, previous)
+    target = "labs/flashattention4:flashattention4_alibi"
+    regressed_targets = {regression["target"] for regression in comparison["regressions"]}
+    if reason is None:
+        assert target in regressed_targets
+        assert not comparison.get("incomparable_targets")
+    else:
+        assert target not in regressed_targets
+        assert not comparison["anchor_declines"]
+        diagnostic = next(row for row in comparison["incomparable_targets"] if row["target"] == target)
+        assert diagnostic["reason"] == reason
+        assert diagnostic["baseline_cohort"] == {"hardware_key": "b200", "validity_profile": "strict"}
+        assert diagnostic["current_cohort"] == {"hardware_key": hardware_key, "validity_profile": validity_profile}
+        if validity_profile == "strict":
+            assert len(comparison["incomparable_targets"]) == 1
 
 
 def test_build_tier1_suite_summary_and_history_artifacts(tmp_path: Path) -> None:
@@ -475,6 +533,7 @@ def test_compare_suite_summaries_detects_common_mode_optimized_latency_regressio
         "targets": [
             {
                 **comparison_summary(2.0, 50.0),
+                **MEASURED_COHORT,
                 "target": "ch01:demo",
                 "status": "succeeded",
                 "optimization_goal": "performance",
@@ -489,6 +548,7 @@ def test_compare_suite_summaries_detects_common_mode_optimized_latency_regressio
         "targets": [
             {
                 **comparison_summary(2.0, 100.0),
+                **MEASURED_COHORT,
                 "target": "ch01:demo",
                 "status": "succeeded",
                 "optimization_goal": "performance",
@@ -531,7 +591,13 @@ def test_tier1_rollups_exclude_succeeded_rows_without_receipts(tmp_path: Path) -
 
 
 def test_compare_suite_summaries_does_not_reuse_unversioned_timing() -> None:
-    old = {"target": "ch01:demo", "status": "succeeded", "best_speedup": 2.0, "best_optimized_time_ms": 1.0}
+    old = {
+        "target": "ch01:demo",
+        "status": "succeeded",
+        "best_speedup": 2.0,
+        "best_optimized_time_ms": 1.0,
+        **MEASURED_COHORT,
+    }
     measured = {**old, **comparison_summary(1.0, 2.0), "baseline_time_ms": 2.0, "best_speedup": 1.0, "best_optimized_time_ms": 2.0}
 
     comparison = compare_suite_summaries(
@@ -549,6 +615,7 @@ def test_subthreshold_decline_does_not_move_anchor_before_cumulative_regression(
             "targets": [
                 {
                     **comparison_summary(speedup, optimized_ms),
+                    **MEASURED_COHORT,
                     "baseline_time_ms": speedup * optimized_ms,
                     "target": "ch01:demo",
                     "status": "succeeded",
@@ -583,6 +650,7 @@ def test_unratified_improvement_outlier_does_not_replace_anchor() -> None:
             "targets": [
                 {
                     **comparison_summary(speedup, optimized_ms),
+                    **MEASURED_COHORT,
                     "baseline_time_ms": speedup * optimized_ms,
                     "target": "ch01:demo",
                     "status": "succeeded",
@@ -715,6 +783,7 @@ def test_compare_suite_summaries_detects_common_mode_optimized_memory_regression
         "targets": [
             {
                 **comparison_summary(2.0, 2.0),
+                **MEASURED_COHORT,
                 "baseline_time_ms": 4.0,
                 "best_speedup": 2.0,
                 "best_optimized_time_ms": 2.0,
@@ -732,6 +801,7 @@ def test_compare_suite_summaries_detects_common_mode_optimized_memory_regression
         "targets": [
             {
                 **comparison_summary(2.0, 2.0),
+                **MEASURED_COHORT,
                 "baseline_time_ms": 4.0,
                 "best_speedup": 2.0,
                 "best_optimized_time_ms": 2.0,
@@ -760,6 +830,7 @@ def _run_llama_speedup_recheck(
     *,
     recheck_status: str | None,
     recheck_speedup: float = 2.55,
+    recheck_hardware: str = "b200",
 ) -> dict[str, object]:
     suite = load_tier1_suite()
     baseline_json = tmp_path / "baseline.json"
@@ -782,6 +853,7 @@ def _run_llama_speedup_recheck(
         block_scaling_speedup=1.62,
         flash_speedup=14.45,
         llama_speedup=recheck_speedup,
+        hardware_key=recheck_hardware,
     )
     recheck_payload = json.loads(recheck_json.read_text(encoding="utf-8"))
     llama_result = next(
@@ -903,6 +975,19 @@ def test_confirm_speedup_regressions_keeps_regression_when_recheck_fails(
     assert not updated["suppressed_regressions"]
     assert updated["rechecks"][0]["recheck_summary"]["status"] == "failed_runtime"
     assert updated["rechecks"][0]["confirmed_regression"] is True
+
+
+def test_confirm_speedup_regressions_keeps_regression_when_recheck_changes_cohort(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    updated = _run_llama_speedup_recheck(
+        tmp_path, monkeypatch, recheck_status="succeeded", recheck_hardware="h100",
+    )
+    assert updated["regressions"]
+    assert not updated["suppressed_regressions"]
+    recheck, = updated["rechecks"]
+    assert recheck["recheck_metrics_valid"] is True
+    assert recheck["recheck_incomparable"] is True
 
 
 def test_confirm_speedup_regressions_keeps_regression_when_recheck_target_is_missing(
@@ -1069,6 +1154,93 @@ def test_run_tier1_rejects_preexisting_suppressed_anchor(
     assert result["comparison"]["baseline_run_id"] is None
     assert result["history_integrity_failed"] is True
     assert any("suppressed regressions" in warning for warning in result["warnings"])
+
+
+@pytest.mark.parametrize(
+    ("prior_cohort", "current_hardware", "accepted", "eligible"),
+    [
+        ("fresh", "b200", True, True),
+        ("fresh", None, False, False),
+        ("matched", "b200", True, False),
+        ("matched", None, False, False),
+        ("different", "b200", False, False),
+        ("earlier", "b200", True, False),
+    ],
+)
+def test_run_tier1_retains_evidence_and_gates_anchor_on_cohort(
+    tmp_path: Path, monkeypatch, prior_cohort: str, current_hardware: str | None,
+    accepted: bool, eligible: bool,
+) -> None:
+    suite = load_tier1_suite()
+    history_root = tmp_path / "history"
+    current_result = tmp_path / "current_results.json"
+    _write_result_payload(
+        current_result, block_scaling_speedup=1.6, flash_speedup=12.0, hardware_key=current_hardware,
+    )
+    source_commit = "a" * 40
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"git": {"commit": source_commit, "dirty": False}}))
+    report = tmp_path / "report.md"
+    report.write_text("# CPU reader control\n")
+    monkeypatch.setenv("GITHUB_SHA", source_commit)
+    prior_path = history_root / "tier1_prior" / "summary.json"
+    if prior_cohort != "fresh":
+        prior_result = tmp_path / "prior_results.json"
+        _write_result_payload(
+            prior_result, block_scaling_speedup=1.6, flash_speedup=12.0,
+            hardware_key="h100" if prior_cohort == "different" else "b200",
+        )
+        prior = build_tier1_suite_summary(prior_result, suite, run_id="tier1_prior", manifest_path=manifest)
+        if prior_cohort == "earlier":
+            del prior["cohort_schema_version"]
+            for target in prior["targets"]:
+                del target["hardware_key"]
+                del target["validity_profile"]
+        prior_path.parent.mkdir(parents=True)
+        prior_path.write_text(json.dumps(prior))
+        prior_bytes = prior_path.read_bytes()
+        regression = prior_path.with_name("regression_summary.json")
+        regression.write_text(json.dumps(compare_suite_summaries(prior, None)))
+        (history_root / "index.json").write_text(json.dumps({
+            "suite_name": suite.name,
+            "suite_version": suite.version,
+            "history_root": ".",
+            "runs": [{
+                "run_id": "tier1_prior",
+                "summary_path": "tier1_prior/summary.json",
+                "regression_json_path": "tier1_prior/regression_summary.json",
+                "run_accepted": True,
+                "baseline_eligible": True,
+                "baseline_acceptance": "clean",
+            }],
+        }))
+    monkeypatch.setattr(bench_commands, "_execute_benchmarks", lambda **_: {
+        "run_id": "tier1_current",
+        "output_json": str(current_result),
+        "manifest_path": str(manifest),
+        "output_markdown": str(report),
+        "total_failed": 0,
+    })
+    result = run_tier1_suite(
+        history_root=history_root, bench_root=tmp_path, artifacts_dir=str(tmp_path / "artifacts"),
+        run_id="tier1_current",
+    )
+
+    assert result["run_accepted"] is accepted
+    assert result["baseline_eligible"] is eligible
+    comparison = result["comparison"]
+    assert comparison["baseline_run_id"] == (
+        "tier1_prior" if prior_cohort in {"matched", "different"} else None
+    )
+    assert not comparison["regressions"]
+    if prior_cohort in {"matched", "different"}:
+        unlike = prior_cohort == "different" or current_hardware is None
+        assert bool(comparison["incomparable_targets"]) is unlike
+    if prior_cohort != "fresh":
+        assert prior_path.read_bytes() == prior_bytes
+    if prior_cohort == "earlier":
+        assert comparison["advisory_history_run_ids"] == ["tier1_prior"]
+        assert "explicit promotion" in " ".join(result["warnings"])
 
 
 def test_run_tier1_suite_surfaces_history_warnings(tmp_path: Path, monkeypatch) -> None:

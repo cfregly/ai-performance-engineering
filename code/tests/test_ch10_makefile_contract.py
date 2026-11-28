@@ -251,5 +251,11 @@ def test_flash_attention_tma_pipeline_uses_the_cuda_skip_contract() -> None:
 
     assert '"SKIP:' not in source
     assert "TIME_MS: 0.0" not in source
-    assert source.count('"SKIPPED:') == 7
-    assert source.count("return 3;") == 7
+    assert source.count('"SKIPPED:') == 5
+    assert source.count("return 3;") == 5
+    descriptor_setup = source.split("auto encode = load_cuTensorMapEncodeTiled();", 1)[1].split(
+        "cudaStream_t stream;", 1
+    )[0]
+    assert '"ERROR: Failed to load cuTensorMapEncodeTiled' in descriptor_setup
+    assert '"ERROR: Failed to encode TMA descriptors' in descriptor_setup
+    assert descriptor_setup.count("return 1;") == 2

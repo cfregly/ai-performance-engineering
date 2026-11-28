@@ -549,6 +549,7 @@ def test_w2_133_refresh_from_run_refuses_outlier_skewed_preview(tmp_path: Path) 
                             {
                                 "example": "llama_3_1_8b",
                                 "type": "python",
+                                "hardware_key": "b200",
                                 "optimizations": [{
                                     "status": "succeeded",
                                     "time_ms": CORRUPTED_OPTIMIZED_MEAN_MS,

@@ -111,6 +111,55 @@ def _persistence_commands(control: _FakeGpuControlPlane) -> list[tuple[str, ...]
     return [command for command in control.commands if "-pm" in command]
 
 
+def test_bare_cuda_mig_uuid_is_rejected_before_clock_commands(monkeypatch) -> None:
+    raw_uuid = "00000000-0000-0000-0000-000000000030"
+    full_uuid = f"GPU-{raw_uuid}"
+    mig_uuid = f"MIG-{raw_uuid}"
+    events = []
+
+    class NvmlNotFound(Exception):
+        pass
+
+    def get_handle(uuid):
+        events.append(("uuid", uuid))
+        if uuid == full_uuid:
+            raise NvmlNotFound(uuid)
+        if uuid == mig_uuid:
+            return "mig0"
+        raise AssertionError(f"unexpected UUID lookup: {uuid}")
+
+    fake_pynvml = SimpleNamespace(
+        NVMLError_NotFound=NvmlNotFound,
+        nvmlInit=lambda: events.append(("init",)),
+        nvmlShutdown=lambda: events.append(("shutdown",)),
+        nvmlDeviceGetHandleByUUID=get_handle,
+        nvmlDeviceGetUUID=lambda handle: mig_uuid if handle == "mig0" else None,
+    )
+    monkeypatch.setitem(sys.modules, "pynvml", fake_pynvml)
+    monkeypatch.setattr(benchmark_harness.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        benchmark_harness.torch.cuda,
+        "get_device_properties",
+        lambda _device: SimpleNamespace(uuid=raw_uuid),
+    )
+    monkeypatch.setattr(
+        benchmark_harness,
+        "_nvidia_smi",
+        lambda args: pytest.fail(f"MIG rejection must precede nvidia-smi: {args}"),
+    )
+
+    with pytest.raises(RuntimeError, match="requires a full CUDA GPU"):
+        with benchmark_harness.lock_gpu_clocks(0, 1500, 3996):
+            pytest.fail("MIG clock-control workload must not start")
+
+    assert events == [
+        ("init",),
+        ("uuid", full_uuid),
+        ("uuid", mig_uuid),
+        ("shutdown",),
+    ]
+
+
 def test_nested_matching_clock_context_borrows_outer_state(gpu_control_plane) -> None:
     control = gpu_control_plane
     entry_clocks = control.application_clocks

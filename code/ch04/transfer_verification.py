@@ -7,7 +7,8 @@ from collections.abc import Callable, Sequence
 import torch
 
 from core.benchmark.verification import InputSignature, PrecisionFlags, coerce_input_signature
-from core.profiling.gpu_telemetry import normalize_gpu_uuid
+from core.profiling import gpu_telemetry
+from core.utils.power_sampling import resolve_full_cuda_nvml_device
 
 
 def create_device_distinct_transfer_source(
@@ -147,15 +148,28 @@ class CompleteTransferVerificationMixin:
     @staticmethod
     def _describe_transfer_cuda_devices(devices: set[torch.device]) -> list[dict]:
         records = []
+        nvml = gpu_telemetry.pynvml
         for device in sorted(devices, key=str):
             try:
                 properties = torch.cuda.get_device_properties(device)
             except (AssertionError, RuntimeError):
                 records.append({"ordinal": device.index})
                 continue
+            reported_uuid = gpu_telemetry.normalize_gpu_uuid(getattr(properties, "uuid", None))
+            device_uuid = reported_uuid.removeprefix("GPU-") if reported_uuid is not None else None
+            if nvml is not None and reported_uuid is not None and device.index is not None:
+                try:
+                    gpu_telemetry._ensure_nvml_initialized()
+                    _, full_uuid = resolve_full_cuda_nvml_device(nvml, device.index)
+                    if full_uuid == reported_uuid:
+                        device_uuid = full_uuid
+                except (AssertionError, RuntimeError, nvml.NVMLError):
+                    # Keep the raw CUDA identity for diagnostics when it cannot
+                    # establish a full-GPU hardware cohort.
+                    pass
             records.append({
                 "ordinal": device.index,
-                "uuid": normalize_gpu_uuid(getattr(properties, "uuid", None)),
+                "uuid": device_uuid,
                 "model": getattr(properties, "name", None),
             })
         return records

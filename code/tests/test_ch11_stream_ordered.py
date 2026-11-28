@@ -68,12 +68,13 @@ def test_stream_ordered_reduces_inner_iterations_only_during_profiling() -> None
 
 
 @pytest.mark.parametrize(
-    ("module", "benchmark_cls", "stream_ordered", "profile"),
+    ("module", "benchmark_cls", "stream_ordered"),
     (
-        (baseline_stream_ordered, BaselineStreamOrderedBenchmark, False, False),
-        (optimized_stream_ordered, OptimizedStreamOrderedBenchmark, True, True),
+        (baseline_stream_ordered, BaselineStreamOrderedBenchmark, False),
+        (optimized_stream_ordered, OptimizedStreamOrderedBenchmark, True),
     ),
 )
+@pytest.mark.parametrize("profile", (False, True))
 def test_stream_ordered_prepares_real_shape_before_timed_entry(
     monkeypatch, module, benchmark_cls, stream_ordered, profile
 ) -> None:
@@ -103,6 +104,11 @@ def test_stream_ordered_prepares_real_shape_before_timed_entry(
 
     expected_iterations = benchmark.profile_inner_iterations if profile else benchmark.inner_iterations
     assert workspace.calls == [1, "poison", "poison", expected_iterations]
+    workload = benchmark.get_workload_metadata()
+    assert workload is not None
+    assert workload.requests_per_iteration == expected_iterations
+    bytes_per_iteration = expected_iterations * workspace.input.numel() * workspace.input.element_size() * 2
+    assert workload.bytes_per_iteration == bytes_per_iteration
     inputs = benchmark.get_verify_inputs()
     assert inputs["input"] is workspace.input
     assert inputs["elements"].item() == benchmark.elements

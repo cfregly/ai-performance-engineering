@@ -264,10 +264,10 @@ def test_classify_entry_fails_every_failed_status_regardless_of_speedup(tmp_path
 
 def _rerun_entry(bench: dict[str, Any], best_opt: dict[str, Any]) -> ExpectationEntry:
     best_opt.update(
-        **comparison_receipts(), status="succeeded",
+        **comparison_receipts(), status="succeeded", hardware_key="b200",
         speedup=bench["baseline_time_ms"] / best_opt["time_ms"],
     )
-    bench.update(status="succeeded", optimizations=[best_opt])
+    bench.update(status="succeeded", hardware_key="b200", optimizations=[best_opt])
     return _build_entry(
         bench=bench,
         best_opt=best_opt,
@@ -309,7 +309,6 @@ def test_portable_rerun_refuses_a_mean_skewed_past_its_median(tmp_path: Path) ->
         target="ch01:performance",
         bench=bench,
         entry=entry,
-        hardware_key="b200",
         allow_portable_expectations_update=True,
     )
 

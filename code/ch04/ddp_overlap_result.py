@@ -18,6 +18,7 @@ import torch.distributed as dist
 import torch.nn.functional as functional
 
 from core.benchmark.verification import InputSignature, PrecisionFlags
+from core.harness.torchrun_runtime_provenance import record_torchrun_measured_devices
 
 RESULT_CALLBACK = "consume_ddp_overlap_child_results"
 RESULT_DIR_ENV = "AISP_DDP_OVERLAP_RESULT_DIR"
@@ -561,6 +562,7 @@ def write_ddp_overlap_child_result(result: DdpOverlapWorkloadResult) -> bool:
         raise RuntimeError(
             "DDP overlap child-result directory must be the prepared regular directory"
         )
+    record_torchrun_measured_devices(result.data, result.target, result.timed_output)
     payload = {
         "schema": RESULT_SCHEMA,
         "token": token,

@@ -331,6 +331,24 @@ def test_power_samplers_keep_independent_references_and_index_meanings(fake_cuda
     assert nvml.sessions == 0
 
 
+def test_full_cuda_nvml_resolution_returns_canonical_identity(fake_cuda, monkeypatch):
+    nvml = fake_cuda
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda index: SimpleNamespace(uuid=GPU_UUIDS[1][4:]),
+    )
+
+    nvml.nvmlInit()
+    try:
+        handle, nvml_uuid = power_sampling.resolve_full_cuda_nvml_device(nvml, 0)
+    finally:
+        nvml.nvmlShutdown()
+
+    assert handle == 1
+    assert nvml_uuid == GPU_UUIDS[1]
+
+
 def test_precision_sweep_samples_the_visible_logical_gpu(fake_cuda, monkeypatch):
     with monkeypatch.context() as cpu_import:
         cpu_import.setattr(torch.cuda, "is_available", lambda: False)
