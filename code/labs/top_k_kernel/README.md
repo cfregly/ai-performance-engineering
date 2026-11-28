@@ -42,8 +42,13 @@ This refactor makes that grouping explicit:
 - explicit grouped-query workload
 - pre-aggregate each selection block into one block-key vector
 - reduce each GQA query-head group before scoring
-- CUTLASS scores FP32 query reductions against FP32 block-key reductions to
-  preserve Top-K order and the rank-weighted backward objective
+- require strict IEEE FP32 and score FP32 query reductions against FP32
+  block-key reductions with CUTLASS
+- compute one ranked `K+1` result and a conservative FP32 association-error
+  interval that covers every selected rank and the first excluded candidate
+- publish the first `K` entries only for certified rows; recompute ambiguous
+  rows, including exact ties, with the dense formulation so rank and membership
+  follow the baseline's `torch.topk` semantics
 - grouped backward reuses the saved per-group `q_sum` and block-key reductions, then computes `dQ` / `dK` from the reduced block-score graph
 
 ## Targets
@@ -91,6 +96,13 @@ Direct Triton-vs-CUDA matrix runner:
 python -m labs.top_k_kernel.compare_top_k_matrix
 ```
 
+## Verification Contract
+
+The public CUDA pair verifies the complete logical output, not a sample or an
+unordered selected set. Ordered int64 indices must match exactly. Probabilities,
+and query and key gradients in `fwd_bwd` mode, retain the existing
+`rtol=1e-2, atol=1e-2` policy. The rank-weighted backward objective is unchanged.
+
 ## Performance Status
 
 The earlier CUDA timing table measured an FP16-rounded score path. That path
@@ -100,9 +112,30 @@ figures do not describe the repaired implementation and must not be reused.
 A locked-clock B200 score-stage diagnostic measured the verified FP32 CUTLASS
 path at `2.8892 ms` median and the superseded FP16-rounded path at `1.3571 ms`
 median for the default forward shape. The FP32 score stage was `2.129x` slower
-in that matched diagnostic. This is a score-stage result, not an updated
-end-to-end benchmark claim. Re-run the complete matched benchmark before
-publishing a repaired CUDA speedup.
+in that matched diagnostic.
+
+The exact-rank refinement is the remaining end-to-end cost. Its conservative
+bound sent `126,962` of `131,072` default-shape rows through dense refinement in
+the measured run. Reusing the required `K+1` ordering removed a duplicate
+Top-K operation. In a locked-clock, 20-sample interleaved diagnostic, the old
+repaired path measured `299.851 ms`, the shared `K+1` path measured
+`296.683 ms`, and the dense baseline measured `296.879 ms`. The shared result saved
+`3.168 ms` while preserving exact ordered indices. It remained at practical
+parity with the baseline.
+
+The normal public CUDA target measured `311.729 ms` for the baseline and
+`300.282 ms` for the repaired path on one B200, a `1.038x` speedup. Verification
+passed for the complete output, including exact ordered indices. The target
+correctly reported `failed_no_speedup` because `1.038x` is below its unchanged
+`1.05x` speed requirement. These are repaired-path results. Do not reuse the
+older FP16 timing as a result for this implementation.
+
+The documented `fwd_bwd` override measured `1.747 ms` for the baseline and
+`1.674 ms` for the repaired path, a `1.044x` speedup. Verification passed for
+exact ordered indices and the complete probability, query-gradient, and
+key-gradient outputs. The largest numerical difference was `0.001953125` under
+the unchanged `rtol=1e-2, atol=1e-2` policy. This target also reported
+`failed_no_speedup` against the same `1.05x` requirement.
 
 ## Notes
 - The optimized paths keep the reduced block-score interface explicit. This lab does **not** implement the full selected-attention `P @ V` stage yet; it isolates the grouped Top-K routing stage.

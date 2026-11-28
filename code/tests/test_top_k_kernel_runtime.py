@@ -403,6 +403,68 @@ def test_dense_rank_refinement_repairs_order_and_selection_boundary() -> None:
     torch.testing.assert_close(actual_probs, expected_probs, rtol=0.0, atol=0.0)
 
 
+def test_dense_rank_refinement_treats_ties_as_ambiguous() -> None:
+    ranked_values = torch.tensor(
+        [[[[4.0, 3.0, 3.0]], [[4.0, 3.0, 2.0]]]],
+        dtype=torch.float32,
+    )
+    score_error_bound = torch.zeros((1, 2, 1), dtype=torch.float64)
+
+    refine_rows = topk_common._rows_requiring_dense_rank_refinement(
+        ranked_values,
+        score_error_bound,
+    )
+
+    assert refine_rows.tolist() == [[[True], [False]]]
+
+
+def test_dense_rank_refinement_recovers_baseline_topk_tie_order() -> None:
+    workload = TopKKernelWorkload(
+        batch_size=1,
+        heads=2,
+        kv_heads=1,
+        q_len=1,
+        compressed_k_len=4,
+        head_dim=8,
+        top_k=2,
+        selection_block_size=1,
+        mode="forward",
+        dtype=torch.float16,
+    )
+    q = torch.zeros(
+        workload.batch_size,
+        workload.heads,
+        workload.q_len,
+        workload.head_dim,
+        dtype=torch.float16,
+    )
+    k = torch.zeros(
+        workload.batch_size,
+        workload.kv_heads,
+        workload.compressed_k_len,
+        workload.head_dim,
+        dtype=torch.float16,
+    )
+    reduced_scores = torch.zeros(
+        workload.batch_size,
+        workload.kv_heads,
+        workload.q_len,
+        workload.num_blocks,
+        dtype=torch.float32,
+    )
+    expected_probs, expected_indices = topk_common.baseline_top_k_select(q, k, workload)
+
+    actual_probs, actual_indices = topk_common._finalize_cuda_topk_with_dense_rank_refinement(
+        q,
+        k,
+        reduced_scores,
+        workload,
+    )
+
+    assert torch.equal(actual_indices, expected_indices)
+    torch.testing.assert_close(actual_probs, expected_probs, rtol=0.0, atol=0.0)
+
+
 def test_cuda_top_k_forward_scores_reduced_query_tiles(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -417,6 +479,10 @@ def test_cuda_top_k_forward_scores_reduced_query_tiles(
         "def backward",
         maxsplit=1,
     )[0]
+    refinement_section = source.split(
+        "def _finalize_cuda_topk_with_dense_rank_refinement",
+        maxsplit=1,
+    )[1].split("def _validate_cuda_backend_workload", maxsplit=1)[0]
 
     assert "q_groups = q_sum.reshape(" in cutlass_section
     assert ".to(dtype=torch.float16)" not in cutlass_section
@@ -427,6 +493,10 @@ def test_cuda_top_k_forward_scores_reduced_query_tiles(
     assert "use_cutlass=True" in forward_section
     assert "_run_cutlass_group_block_scores(q_group, block_k, workload)" not in forward_section
     assert "ctx.save_for_backward()" in forward_section
+    assert refinement_section.count("torch.topk(") == 1
+    assert "candidate_count = min(workload.top_k + 1, workload.num_blocks)" in refinement_section
+    assert "ranked_values[..., : workload.top_k]" in refinement_section
+    assert "ranked_indices[..., : workload.top_k]" in refinement_section
 
     workload = TopKKernelWorkload(
         batch_size=1,

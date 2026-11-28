@@ -645,13 +645,10 @@ def _dense_reduction_score_error_bound(
 
 
 def _rows_requiring_dense_rank_refinement(
-    block_scores: torch.Tensor,
+    ranked_values: torch.Tensor,
     score_error_bound: torch.Tensor,
-    workload: TopKKernelWorkload,
 ) -> torch.Tensor:
-    candidate_count = min(workload.top_k + 1, workload.num_blocks)
-    ranked_values = torch.topk(block_scores, candidate_count, dim=-1).values.double()
-    rank_gaps = ranked_values[..., :-1] - ranked_values[..., 1:]
+    rank_gaps = ranked_values[..., :-1].double() - ranked_values[..., 1:].double()
     if rank_gaps.shape[-1] == 0:
         return torch.zeros_like(score_error_bound, dtype=torch.bool)
     # The extra candidate covers the selection boundary. Earlier gaps cover
@@ -665,13 +662,24 @@ def _finalize_cuda_topk_with_dense_rank_refinement(
     block_scores: torch.Tensor,
     workload: TopKKernelWorkload,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    probs, topk_indices = _finalize_topk_from_block_scores(block_scores, workload)
+    candidate_count = min(workload.top_k + 1, workload.num_blocks)
+    ranked_values, ranked_indices = torch.topk(
+        block_scores,
+        candidate_count,
+        dim=-1,
+    )
     score_error_bound = _dense_reduction_score_error_bound(q, k, workload)
     refine_rows = _rows_requiring_dense_rank_refinement(
-        block_scores,
+        ranked_values,
         score_error_bound,
-        workload,
     )
+    # Certified rows have strict gaps between every published rank and, when
+    # available, the first excluded candidate. Therefore the first K entries
+    # of this K+1 result have the same order as a separate K-way torch.topk.
+    # Ambiguous rows, including exact ties, are overwritten by the dense path.
+    selected_values = ranked_values[..., : workload.top_k]
+    topk_indices = ranked_indices[..., : workload.top_k]
+    probs = torch.softmax(selected_values, dim=-1)
 
     for batch_idx in range(workload.batch_size):
         for kv_idx in range(workload.kv_heads):
