@@ -226,6 +226,7 @@ def test_w2_077_collector_keeps_every_fixed_unit_throughput_field() -> None:
                 "status": "succeeded",
                 "time_ms": 5.0,
                 "speedup": 2.0,
+                "comparison_verified": True,
                 "throughput": _throughput(5.0, bytes_per_iteration=4.0e9),
             }
         ],

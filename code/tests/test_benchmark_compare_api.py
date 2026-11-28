@@ -29,6 +29,7 @@ def test_compare_runs_python_api(tmp_path):
                         "best_speedup": 2.0,
                         "baseline_time_ms": 100.0,
                         "status": "succeeded",
+                        "comparison_verified": True,
                     },
                     {
                         "example": "mem",
@@ -53,6 +54,7 @@ def test_compare_runs_python_api(tmp_path):
                         "best_speedup": 3.0,
                         "baseline_time_ms": 100.0,
                         "status": "succeeded",
+                        "comparison_verified": True,
                     }
                 ],
             },
@@ -99,7 +101,10 @@ def _measured_row(name: str, speedup: float, *, status: str = "succeeded", kind:
         "status": status,
         "baseline_time_ms": 20.0,
         "best_speedup": speedup,
-        "optimizations": [{"status": "succeeded", "speedup": speedup, "time_ms": 20.0 / speedup}],
+        "optimizations": [{
+            "status": "succeeded", "speedup": speedup, "time_ms": 20.0 / speedup,
+            "comparison_verified": True,
+        }],
     }
 
 
@@ -146,13 +151,17 @@ def test_compare_excludes_rejected_candidate_and_keeps_observed_timings(tmp_path
     assert "candidate ch01:x (python): failed_expectation_invalid" in diagnostics
 
 
-def test_compare_keeps_legacy_name_alias_and_speedup_only_rows(tmp_path: Path) -> None:
+def test_compare_keeps_legacy_name_alias_for_verified_speedup_only_rows(tmp_path: Path) -> None:
     baseline, candidate = tmp_path / "baseline.json", tmp_path / "candidate.json"
     _write_run(baseline, "2025-01-01 00:00:00", [
-        {"chapter": "ch01", "benchmarks": [{"name": "legacy", "best_speedup": 2.0}]},
+        {"chapter": "ch01", "benchmarks": [
+            {"name": "legacy", "best_speedup": 2.0, "comparison_verified": True},
+        ]},
     ])
     _write_run(candidate, "2025-01-02 00:00:00", [
-        {"chapter": "ch01", "benchmarks": [{"example": "legacy", "best_speedup": 1.25, "status": "succeeded"}]},
+        {"chapter": "ch01", "benchmarks": [
+            {"example": "legacy", "best_speedup": 1.25, "status": "succeeded", "comparison_verified": True},
+        ]},
     ])
 
     result = get_engine().benchmark.compare({"baseline": str(baseline), "candidate": str(candidate)})

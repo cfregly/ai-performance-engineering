@@ -171,9 +171,9 @@ def classify_entry(
             opt.get("file") for opt in benchmark.get("optimizations", [])
             if opt.get("file")
         ]
-        if not opt_files:
+        if not opt_files and status != "comparison_unavailable":
             return None
-        if not any(_file_exists(repo_root, chapter_name, opt_file) for opt_file in opt_files):
+        if opt_files and not any(_file_exists(repo_root, chapter_name, opt_file) for opt_file in opt_files):
             return None
     # The harness counts every failed_* status as a failure (failed_verification,
     # failed_profiler, failed_expectation_invalid and the rest), so none of them

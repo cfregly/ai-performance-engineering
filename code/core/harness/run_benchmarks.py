@@ -124,6 +124,7 @@ from core.benchmark.expectations import (
     METRIC_DIRECTIONS,
     THROUGHPUT_METRIC_DIRECTIONS,
     detect_expectation_key,
+    has_verified_comparison,
     select_best_optimization,
     compute_speedup,
 )
@@ -11336,7 +11337,11 @@ def generate_markdown_report(
                     reason = bench.get('error') or bench.get('skip_reason') or "No qualified optimization measurement."
                     f.write(f"- {reason}\n")
                     recorded_speedup = _coerce_positive_float(bench.get("best_speedup"))
-                    if recorded_speedup is not None:
+                    has_evidence = has_verified_comparison(bench) or any(
+                        has_verified_comparison(variant)
+                        for variant in bench.get("optimizations", [])
+                    )
+                    if has_evidence and recorded_speedup is not None:
                         f.write(f"- Recorded speedup was {_format_speedup_ratio(recorded_speedup)}.\n")
                 else:
                     measured = measured_optimizations(bench)

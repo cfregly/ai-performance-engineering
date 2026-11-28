@@ -20,7 +20,7 @@ def _configure_with_sample_data(tmp_path, monkeypatch):
                         "best_speedup": 2.0,
                         "baseline_time_ms": 100.0,
                         "optimizations": [
-                            {"status": "succeeded", "speedup": 2.0, "time_ms": 50.0}
+                            {"status": "succeeded", "speedup": 2.0, "time_ms": 50.0, "comparison_verified": True}
                         ],
                         "status": "succeeded",
                     },
@@ -91,7 +91,7 @@ def test_benchmark_data_pagination_and_filters(tmp_path, monkeypatch):
     failures = benchmark_data({"status": "failed", "page_size": 2})
     assert failures["pagination"]["total"] == 4
     assert failures["pagination"]["total_pages"] == 2
-    assert [row["name"] for row in failures["benchmarks"]] == ["transfer", "flat_speed"]
+    assert [row["name"] for row in failures["benchmarks"]] == ["transfer", "verify_only"]
     assert failures["benchmarks"][0]["source_file"].endswith("benchmark_test_results.json")
     assert failures["summary"]["max_speedup"] == 2.0
     assert benchmark_data({"status": ["skipped", "succeeded"]})["pagination"]["total"] == 2

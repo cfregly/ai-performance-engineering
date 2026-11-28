@@ -431,9 +431,10 @@ def test_bench_verify_cli_defaults_bench_root_to_repo_root() -> None:
             return {}
 
     class _DummyVerifyRunner:
-        def __init__(self, cache_dir: Path, quarantine_manager: object) -> None:
+        def __init__(self, cache_dir: Path, quarantine_manager: object, *, persist_golden: bool) -> None:
             self.cache_dir = cache_dir
             self.quarantine_manager = quarantine_manager
+            captured["persist_golden"] = persist_golden
 
     def _fake_resolve_target_chapters(targets, *, bench_root, repo_root):
         captured["targets"] = list(targets)
@@ -465,4 +466,5 @@ def test_bench_verify_cli_defaults_bench_root_to_repo_root() -> None:
     assert Path(captured["bench_root"]) == expected_root
     assert Path(captured["repo_root"]) == expected_root
     assert captured["targets"] == ["ch99"]
+    assert captured["persist_golden"] is False
     assert "No benchmark pairs found" in result.stdout
