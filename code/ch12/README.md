@@ -103,7 +103,7 @@ to inspect capture dependencies, parity, flags, and evidence limits.
 | Path | Description |
 | --- | --- |
 | [`cuda_graph_lifecycle.md`](cuda_graph_lifecycle.md) | Graph operation families, template/executable lifecycle, capture fork/join, concurrency, flags, updates, and links to implemented examples. |
-| `baseline_cuda_graphs.py`, `optimized_cuda_graphs.py`, `baseline_cuda_graphs_conditional*.cu`, `optimized_cuda_graphs_conditional*.cu` | Graph capture demos that evolve from simple replay to conditional and DSM-aware execution, including a supplementary host-dispatch-versus-device-branching conditional graph demo. |
+| `baseline_cuda_graphs.py`, `optimized_cuda_graphs.py`, `baseline_cuda_graphs_conditional*.cu`, `optimized_cuda_graphs_conditional*.cu` | Graph capture demos that evolve from simple replay to conditional and DSM-aware execution. The enhanced conditional pair runs the same mixed device predicate and branch math for 5,000 decisions. It compares host dispatch with a CUDA Graph IF/ELSE node and retains the complete branch order. |
 | `baseline_graph_bandwidth.{py,cu}`, `optimized_graph_bandwidth.{py,cu}`, `baseline_kernel_launches.py`, `optimized_kernel_launches.py` | Launch- and bandwidth-focused studies illustrating how graphs reduce CPU overhead. |
 | `baseline_dynamic_parallelism_host.cu`, `baseline_dynamic_parallelism_device.cu`, `optimized_dynamic_parallelism_host.cu`, `optimized_dynamic_parallelism_device.cu`, generated `*_sm100` binaries | Device-side launch samples showing when dynamic parallelism helps or hurts. |
 | `baseline_work_queue.{py,cu}`, `optimized_work_queue.{py,cu}`, `work_queue_common.cuh` | GPU work queues for irregular batch sizes, including NVTX instrumentation. |
@@ -129,6 +129,7 @@ python -m cli.aisp bench run --targets ch12 --profile minimal
 
 ## Notes
 - `cuda_graphs_workload.cuh` holds the standalone graph example's stage parameters and scalar output reference.
+- `cuda_graphs_conditional_enhanced_workload.cuh` holds the public enhanced pair's input, predicate, branch kernels, warmup count, and 5,000-decision workload. Both arms reset after warmup and retain the full output, branch trace, and launch count.
 - `helper_*.cu` files contain host/device glue for the dynamic-parallelism case studies-copy them when bootstrapping new experiments.
 - `graph_conditional_runtime` is the canonical conditional-node benchmark. Keep `cuda_graphs_conditional` as a supplementary demo rather than a canonical speedup target.
 - For a smaller supporting lab that keeps Chapter 12's CUDA Graph story primary while adding fused reduction and padding-aware projection examples, see `labs/training_hotpath`.

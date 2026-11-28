@@ -1,12 +1,17 @@
-// baseline_cuda_graphs_conditional_enhanced.cu -- Standard approach (baseline).
+// Host-dispatched mixed conditional workload for the enhanced CUDA Graph comparison.
 
 #include <cuda_runtime.h>
+
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <string>
 #include <vector>
+
 #include "../core/common/headers/cuda_capture.cuh"
 #include "../core/common/headers/cuda_verify.cuh"
 #include "../core/common/nvtx_utils.cuh"
+#include "cuda_graphs_conditional_enhanced_workload.cuh"
 
 #define CUDA_CHECK(call)                                                     \
   do {                                                                       \
@@ -18,118 +23,204 @@
     }                                                                        \
   } while (0)
 
-constexpr int N = 1 << 16;
+namespace workload = aisp_conditional_enhanced;
 
-__global__ void expensive_kernel(float* data, int n, float scale) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < n) {
-        float val = data[idx];
-        #pragma unroll
-        for (int i = 0; i < 16; ++i) {
-            val = sqrtf(val * val + scale) * 0.99f;
-        }
-        data[idx] = val;
-    }
+struct DeviceState {
+    float* x = nullptr;
+    float* y = nullptr;
+    int* condition = nullptr;
+    int* launch_index = nullptr;
+    int* branch_trace = nullptr;
+};
+
+void reset_state(
+    const DeviceState& state,
+    const std::vector<float>& input,
+    cudaStream_t stream
+) {
+    const size_t data_bytes = input.size() * sizeof(float);
+    CUDA_CHECK(cudaMemcpyAsync(
+        state.y, input.data(), data_bytes, cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemsetAsync(state.condition, 0, sizeof(int), stream));
+    CUDA_CHECK(cudaMemsetAsync(state.launch_index, 0, sizeof(int), stream));
+    CUDA_CHECK(cudaMemsetAsync(
+        state.branch_trace,
+        0xff,
+        workload::kTimedIterations * sizeof(int),
+        stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
 }
 
-__global__ void cheap_kernel(float* data, int n, float scale) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < n) {
-        data[idx] *= scale;
-    }
-}
+void host_dispatch_iteration(
+    const DeviceState& state,
+    dim3 grid,
+    dim3 block,
+    cudaStream_t stream,
+    int* host_condition
+) {
+    workload::record_predicate_kernel<<<1, 1, 0, stream>>>(
+        state.x, state.condition, state.launch_index, state.branch_trace);
+    CUDA_CHECK(cudaMemcpyAsync(
+        host_condition,
+        state.condition,
+        sizeof(int),
+        cudaMemcpyDeviceToHost,
+        stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
 
-__global__ void predicate_kernel(int* condition, float* data, int n, float threshold) {
-    if (threadIdx.x == 0 && blockIdx.x == 0) {
-        *condition = (data[0] > threshold) ? 1 : 0;
+    if (*host_condition != 0) {
+        workload::expensive_branch_kernel<<<grid, block, 0, stream>>>(
+            state.x, state.y, state.launch_index, workload::kElements);
+    } else {
+        workload::cheap_branch_kernel<<<grid, block, 0, stream>>>(
+            state.x, state.y, state.launch_index, workload::kElements);
     }
+    workload::advance_launch_kernel<<<1, 1, 0, stream>>>(state.launch_index);
 }
 
 int main() {
     NVTX_RANGE("main");
-    cudaDeviceProp prop;
+    cudaDeviceProp prop{};
     CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
-    std::printf("=== Baseline Conditional Graphs Enhanced (Standard Dynamic Dispatch) ===\n");
-    std::printf("Architecture: %s (SM %d.%d)\n", prop.name, prop.major, prop.minor);
-    
-    size_t bytes = N * sizeof(float);
-    float *d_data = nullptr;
-    
-    CUDA_CHECK(cudaMalloc(&d_data, bytes));
-    
-    std::vector<float> h_data(N);
-    for (int i = 0; i < N; ++i) {
-        NVTX_RANGE("setup");
-        h_data[i] = 1.0f + (i % 100) * 0.01f;
+    const bool supports_graphs =
+        (prop.major == 7 && prop.minor >= 5) || prop.major >= 8;
+    if (!supports_graphs) {
+        std::printf("SKIPPED: CUDA Graphs require compute capability 7.5 or newer\n");
+        return 3;
     }
-    CUDA_CHECK(cudaMemcpy(d_data, h_data.data(), bytes, cudaMemcpyHostToDevice));
-    
-    dim3 block(256);
-    dim3 grid((N + block.x - 1) / block.x);
-    
-    constexpr int ITERS = 5000;
-    constexpr float THRESHOLD = 0.5f;
-    
-    int *d_condition = nullptr;
-    CUDA_CHECK(cudaMalloc(&d_condition, sizeof(int)));
-    
+
+    std::printf(
+        "=== Baseline Conditional Graphs Enhanced (Host Branch Dispatch) ===\n");
+    std::printf("Architecture: %s (SM %d.%d)\n", prop.name, prop.major, prop.minor);
+
+    const size_t data_bytes = workload::kElements * sizeof(float);
+    const size_t trace_bytes = workload::kTimedIterations * sizeof(int);
+    std::vector<float> host_x(workload::kElements);
+    std::vector<float> host_y(workload::kElements);
+    std::vector<int> host_trace(workload::kTimedIterations);
+    for (int index = 0; index < workload::kElements; ++index) {
+        host_x[index] = workload::input_value(index);
+    }
+
+    DeviceState state;
+    CUDA_CHECK(cudaMalloc(&state.x, data_bytes));
+    CUDA_CHECK(cudaMalloc(&state.y, data_bytes));
+    CUDA_CHECK(cudaMalloc(&state.condition, sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&state.launch_index, sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&state.branch_trace, trace_bytes));
+
+    cudaStream_t stream;
+    CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    CUDA_CHECK(cudaMemcpyAsync(
+        state.x, host_x.data(), data_bytes, cudaMemcpyHostToDevice, stream));
+    reset_state(state, host_x, stream);
+
+    const dim3 block(workload::kThreads);
+    const dim3 grid(
+        (workload::kElements + workload::kThreads - 1) / workload::kThreads);
+
+    int host_condition = 0;
+    for (int launch = 0; launch < workload::kWarmupIterations; ++launch) {
+        NVTX_RANGE("warmup:host_branch_dispatch");
+        host_dispatch_iteration(state, grid, block, stream, &host_condition);
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    reset_state(state, host_x, stream);
+
     cudaEvent_t start, stop;
     CUDA_CHECK(cudaEventCreate(&start));
     CUDA_CHECK(cudaEventCreate(&stop));
-    
-    // The input and expensive transform keep the predicate true.
-    // Check that specialization is valid for every measured dispatch.
-    bool stayed_on_expensive_path = true;
-    CUDA_CHECK(cudaEventRecord(start));
-    for (int i = 0; i < ITERS; ++i) {
-        NVTX_RANGE("transfer_sync:d2h");
-        predicate_kernel<<<1, 1>>>(d_condition, d_data, N, THRESHOLD);
-        
-        int h_condition = 0;
-        CUDA_CHECK(cudaMemcpy(&h_condition, d_condition, sizeof(int), cudaMemcpyDeviceToHost));
-        
-        if (h_condition) {
-            expensive_kernel<<<grid, block>>>(d_data, N, 1.01f);
-        } else {
-            stayed_on_expensive_path = false;
-            cheap_kernel<<<grid, block>>>(d_data, N, 0.99f);
-        }
+    CUDA_CHECK(cudaEventRecord(start, stream));
+    for (int launch = 0; launch < workload::kTimedIterations; ++launch) {
+        NVTX_RANGE("transfer_sync:d2h_branch_dispatch");
+        host_dispatch_iteration(state, grid, block, stream, &host_condition);
     }
-    CUDA_CHECK(cudaEventRecord(stop));
-    CUDA_CHECK(cudaDeviceSynchronize());
-    
-    if (!stayed_on_expensive_path) {
-        std::fprintf(stderr, "Input left the graph specialization\n");
+    CUDA_CHECK(cudaEventRecord(stop, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    float total_ms = 0.0f;
+    CUDA_CHECK(cudaEventElapsedTime(&total_ms, start, stop));
+    const float average_ms = total_ms / workload::kTimedIterations;
+
+    int final_launch_count = 0;
+    CUDA_CHECK(cudaMemcpy(
+        host_y.data(), state.y, data_bytes, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(
+        host_trace.data(), state.branch_trace, trace_bytes, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(
+        &final_launch_count,
+        state.launch_index,
+        sizeof(int),
+        cudaMemcpyDeviceToHost));
+
+    int cheap_count = 0;
+    int expensive_count = 0;
+    if (!workload::validate_branch_trace(
+            host_x.data(),
+            host_trace.data(),
+            final_launch_count,
+            &cheap_count,
+            &expensive_count)) {
+        std::fprintf(stderr, "Branch trace did not match the complete mixed predicate\n");
         return EXIT_FAILURE;
     }
 
-    float ms = 0.0f;
-    CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
-    
-    std::printf("Baseline (individual kernel launches): %.2f ms (%.6f ms/iter)\n", ms, ms / ITERS);
-    std::printf("Note: Comparing kernel launch overhead vs CUDA graph replay\n");
+    double checksum = 0.0;
+    double input_delta = 0.0;
+    for (int index = 0; index < workload::kElements; ++index) {
+        if (!std::isfinite(host_y[index])) {
+            std::fprintf(stderr, "Non-finite output at index %d\n", index);
+            return EXIT_FAILURE;
+        }
+        checksum += std::abs(static_cast<double>(host_y[index]));
+        input_delta += std::abs(
+            static_cast<double>(host_y[index]) - host_x[index]);
+    }
+    if (input_delta == 0.0) {
+        std::fprintf(stderr, "Timed launches did not change the input\n");
+        return EXIT_FAILURE;
+    }
 
+    std::printf(
+        "Baseline (host branch dispatch): %.2f ms (%.6f ms/iter)\n",
+        total_ms,
+        average_ms);
+    std::printf(
+        "Branch trace: cheap=%d expensive=%d launches=%d\n",
+        cheap_count,
+        expensive_count,
+        final_launch_count);
+    std::printf("AISP_TIMED_REPEATS: %d\n", final_launch_count);
 
     if (aisp_capture::enabled()) {
-        const auto shape = std::to_string(N);
-        aisp_capture::write_host_tensor("input", "x", "float32", shape.c_str(), h_data.data(), bytes);
-        aisp_capture::copy_device_tensor_to_host_and_write(
-            "output", "y", "float32", shape.c_str(), h_data.data(), d_data, bytes);
+        const auto data_shape = std::to_string(workload::kElements);
+        const auto trace_shape = std::to_string(workload::kTimedIterations);
+        aisp_capture::write_host_tensor(
+            "input", "x", "float32", data_shape.c_str(),
+            host_x.data(), data_bytes);
+        aisp_capture::write_host_tensor(
+            "output", "y", "float32", data_shape.c_str(),
+            host_y.data(), data_bytes);
+        aisp_capture::write_host_tensor(
+            "output", "branch_trace", "int32", trace_shape.c_str(),
+            host_trace.data(), trace_bytes);
+        aisp_capture::write_host_tensor(
+            "output", "launch_count", "int32", "1",
+            &final_launch_count, sizeof(int));
     }
 
 #ifdef VERIFY
-    CUDA_CHECK(cudaMemcpy(h_data.data(), d_data, bytes, cudaMemcpyDeviceToHost));
-    double checksum = 0.0;
-    for (float v : h_data) {
-        checksum += std::abs(v);
-    }
-    VERIFY_PRINT_CHECKSUM(static_cast<float>(checksum));
+    VERIFY_PRINT_CHECKSUM(static_cast<float>(
+        checksum + cheap_count + expensive_count + final_launch_count));
 #endif
-    
+
     CUDA_CHECK(cudaEventDestroy(start));
     CUDA_CHECK(cudaEventDestroy(stop));
-    CUDA_CHECK(cudaFree(d_condition));
-    CUDA_CHECK(cudaFree(d_data));
-    
+    CUDA_CHECK(cudaStreamDestroy(stream));
+    CUDA_CHECK(cudaFree(state.x));
+    CUDA_CHECK(cudaFree(state.y));
+    CUDA_CHECK(cudaFree(state.condition));
+    CUDA_CHECK(cudaFree(state.launch_index));
+    CUDA_CHECK(cudaFree(state.branch_trace));
     return 0;
 }

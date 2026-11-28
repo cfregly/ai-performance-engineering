@@ -3,18 +3,17 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Optional
 
-from core.harness.benchmark_harness import BaseBenchmark
 from core.benchmark.cuda_binary_benchmark import (
     CudaBinaryBenchmark,
     NativeCaptureSpec,
     NativeTensorCaptureSpec,
 )
+from core.harness.benchmark_harness import BaseBenchmark
 
 
 class OptimizedCudaGraphsConditionalEnhancedBenchmark(CudaBinaryBenchmark):
-    """Wraps the optimized CUDA binary."""
+    """Measure a device-controlled CUDA Graph IF/ELSE workload."""
 
     def __init__(self) -> None:
         chapter_dir = Path(__file__).parent
@@ -22,13 +21,14 @@ class OptimizedCudaGraphsConditionalEnhancedBenchmark(CudaBinaryBenchmark):
         super().__init__(
             chapter_dir=chapter_dir,
             binary_name="optimized_cuda_graphs_conditional_enhanced",
-            friendly_name="Optimized Cuda Graphs Conditional Enhanced",
+            friendly_name="Optimized CUDA Graph IF/ELSE Workload",
             iterations=5,
             warmup=5,
             timeout_seconds=180,
             time_regex=r"\(([0-9.]+) ms/iter\)",
             workload_params={
                 "N": elements,
+                "warmup_iterations": 10,
                 "timed_iterations": 5000,
                 "dtype": "float32",
             },
@@ -36,7 +36,11 @@ class OptimizedCudaGraphsConditionalEnhancedBenchmark(CudaBinaryBenchmark):
                 inputs=(
                     NativeTensorCaptureSpec("x", "float32", (elements,)),
                 ),
-                outputs=(NativeTensorCaptureSpec("y", "float32", (elements,)),),
+                outputs=(
+                    NativeTensorCaptureSpec("y", "float32", (elements,)),
+                    NativeTensorCaptureSpec("branch_trace", "int32", (5000,)),
+                    NativeTensorCaptureSpec("launch_count", "int32", (1,)),
+                ),
             ),
         )
         self.register_workload_metadata(
@@ -44,7 +48,7 @@ class OptimizedCudaGraphsConditionalEnhancedBenchmark(CudaBinaryBenchmark):
             custom_unit_name="elements",
         )
 
-    def get_custom_metrics(self) -> Optional[dict]:
+    def get_custom_metrics(self) -> dict | None:
         return None
 
 
