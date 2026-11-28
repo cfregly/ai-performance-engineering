@@ -146,6 +146,11 @@ before timing so that warmup output cannot qualify the measured call. For peer
 transfers, test a later chunk copied from the wrong device. Check the CLI and
 launcher paths that consume the evidence.
 
+For training, retain the parameters at the start of measurement and verify the
+measured updates, gradients or optimizer state that the workload promises.
+Measure relative error against the baseline and challenge the policy with
+doubled, halved and missing outputs.
+
 Use the assigned GPUs. Check their UUIDs against the scheduler allocation before
 launching and isolate performance runs, profiling, and clock changes from other
 work. For performance claims, use repeated interleaved control and candidate runs
