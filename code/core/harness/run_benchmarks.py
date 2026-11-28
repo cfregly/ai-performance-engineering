@@ -8290,20 +8290,20 @@ def _test_chapter_impl(
                             duration_s=time.perf_counter() - opt_phase_start,
                             error=skip_reason or error_full,
                         )
-                    
+
                     _reset_parent_execution_state()  # Reset after failure
-            
+
             if result_entry['status'] == 'skipped':
                 _append_benchmark_result(benchmark_results, result_entry)
                 continue
-    
+
             baseline_ok = result_entry.get('baseline_time_ms') is not None
             optimizations = result_entry.get('optimizations', [])
             has_success = any(opt.get('status') == 'succeeded' for opt in optimizations)
             all_skipped_opt = bool(optimizations) and all(opt.get('status') == 'skipped' for opt in optimizations)
             any_failed_verification = any(opt.get('status') == 'failed_verification' for opt in optimizations)
             any_failed_error_opt = any(opt.get('status') == 'failed_error' for opt in optimizations)
-    
+
             update_result = None
             if baseline_ok and has_success:
                 example_key = expectation_example_key(result_entry['example'], result_entry.get('type', 'python'))
@@ -8883,7 +8883,7 @@ def _test_chapter_impl(
                 if not result_entry.get('error'):
                     result_entry['error'] = _GENERIC_BENCHMARK_FAILURE_ERROR
                 failed_error += 1
-            
+
             emit_event(
                 event_logger,
                 logger,
@@ -8899,10 +8899,10 @@ def _test_chapter_impl(
             )
             _append_benchmark_result(benchmark_results, result_entry)
             mark_progress(example_name)
-            
+
             # Reset CUDA state after each benchmark pair (always, to ensure clean state)
             _reset_parent_execution_state()
-        
+
     logger.info(f"  Recorded benchmark entries: {len(benchmark_results)}")
     expectations_store.save()
 
