@@ -19,7 +19,7 @@ from labs.train_distributed.pipeline import (
 )
 from labs.train_distributed.training_utils.pipeline_child_result import (
     make_pipeline_child_result_contract,
-    make_numerically_unavailable_pipeline_benchmark,
+    NumericallyUnavailablePipelineBenchmark,
     prepare_pipeline_child_result,
     publish_pipeline_child_result,
 )
@@ -94,7 +94,7 @@ def main():
 
 
 def get_benchmark():
-    return make_numerically_unavailable_pipeline_benchmark(
+    return NumericallyUnavailablePipelineBenchmark(
         script_path=Path(__file__).parent / "pipeline_1f1b.py",
         base_args=[
             "--mode",
@@ -117,7 +117,7 @@ def get_benchmark():
         default_nproc_per_node=1,
         multi_gpu_required=False,
         name="baseline_pipeline_1f1b_2stages",
-        child_result_contract=make_pipeline_child_result_contract(
+        diagnostic_child_result_contract=make_pipeline_child_result_contract(
             "pipeline-1f1b",
             batch_size=256,
             hidden_dim=2048,

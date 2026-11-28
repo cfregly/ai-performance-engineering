@@ -20,7 +20,7 @@ from labs.train_distributed.pipeline import (
 )
 from labs.train_distributed.training_utils.pipeline_child_result import (
     make_pipeline_child_result_contract,
-    make_numerically_unavailable_pipeline_benchmark,
+    NumericallyUnavailablePipelineBenchmark,
     prepare_pipeline_child_result,
     publish_pipeline_child_result,
 )
@@ -103,7 +103,7 @@ def main():
 
 
 def get_benchmark():
-    return make_numerically_unavailable_pipeline_benchmark(
+    return NumericallyUnavailablePipelineBenchmark(
         script_path=Path(__file__).parent / "pipeline_dualpipe_multigpu.py",
         base_args=[
             "--mode",
@@ -119,7 +119,7 @@ def get_benchmark():
         minimum_visible_gpus=2,
         multi_gpu_required=True,
         name="optimized_pipeline_dualpipe_multigpu_2stages",
-        child_result_contract=make_pipeline_child_result_contract(
+        diagnostic_child_result_contract=make_pipeline_child_result_contract(
             "pipeline-dualpipe-multigpu",
             batch_size=64,
             hidden_dim=500,

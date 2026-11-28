@@ -66,19 +66,6 @@ class NumericallyUnavailablePipelineBenchmark(TorchrunScriptBenchmark):
         return self._comparison_unavailable_reason
 
 
-def make_numerically_unavailable_pipeline_benchmark(
-    *,
-    child_result_contract: TorchrunChildResultContract,
-    **kwargs: Any,
-) -> NumericallyUnavailablePipelineBenchmark:
-    """Return a fail-closed public benchmark with a retained diagnostic contract."""
-
-    return NumericallyUnavailablePipelineBenchmark(
-        diagnostic_child_result_contract=child_result_contract,
-        **kwargs,
-    )
-
-
 @dataclass
 class PipelineChildResultContext:
     """Untimed state needed to replay training through the sequential oracle."""
