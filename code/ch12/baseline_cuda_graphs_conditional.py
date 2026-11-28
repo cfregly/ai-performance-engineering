@@ -46,7 +46,7 @@ class _CudaGraphsConditionalBinaryBenchmark(CudaBinaryBenchmark):
         )
         self.register_workload_metadata(
             requests_per_iteration=1.0,
-            custom_units_per_iteration=float(CONDITIONAL_ELEMENTS * CONDITIONAL_ITERATIONS),
+            custom_units_per_iteration=float(CONDITIONAL_ELEMENTS),
             custom_unit_name="element_updates",
         )
 

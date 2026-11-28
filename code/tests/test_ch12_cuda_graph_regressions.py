@@ -90,12 +90,13 @@ def test_conditional_binary_declares_both_full_buffers_and_timed_count(benchmark
     assert initial.shape == final.shape == (CONDITIONAL_ELEMENTS,)
     assert benchmark._workload_params["timed_iterations"] == 5000
     metadata = benchmark.get_workload_metadata()
-    assert metadata.custom_units_per_iteration == float(CONDITIONAL_ELEMENTS * 5000)
+    assert metadata.custom_units_per_iteration == float(CONDITIONAL_ELEMENTS)
 
 
 def test_conditional_native_binaries_dump_after_timing() -> None:
     for name in ("baseline_cuda_graphs_conditional.cu", "optimized_cuda_graphs_conditional.cu"):
         text = source(f"ch12/{name}")
+        assert 'std::printf("TIME_MS: %.9f\\n", ms / iterations_completed)' in text
         assert "--dump-output" in text and "OUTPUT_DUMPED: %zu" in text
         assert "std::fwrite(output.data(), sizeof(float), output.size(), file)" in text
         assert text.index("cudaEventElapsedTime") < text.rindex(

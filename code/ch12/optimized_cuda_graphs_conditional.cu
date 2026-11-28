@@ -174,7 +174,8 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "Expected %d timed updates, observed %d\n", ITERS, iterations_completed);
         return 1;
     }
-    std::printf("TIME_MS: %.9f\n", ms);
+    std::printf("Total conditional device time: %.9f ms\n", ms);
+    std::printf("TIME_MS: %.9f\n", ms / iterations_completed);
     std::printf("AISP_TIMED_REPEATS: %d\n", iterations_completed);
     if (aisp_capture::enabled()) {
         const std::string shape = std::to_string(N);
