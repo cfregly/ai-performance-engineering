@@ -30,10 +30,10 @@ MODEL_CANDIDATES: List[Dict[str, Any]] = [
 REGIONAL_COMPILATION_CHOICE_LABEL = "3B (16x3072)"
 
 # Both sides run the same bf16 operations on the same seeded weights and input.
-# The optimized side calls each layer through nested_compile_region, which runs the
-# layer unchanged outside torch.compile, and replays the forward as one CUDA graph.
-# At this config on the CPU the two forwards match bit for bit. The output has a
-# standard deviation near 1.3 and a peak near 6.3. Sixteen bf16 residual layers
+# The optimized side compiles repeated layer regions and captures their forward
+# in a CUDA graph. In eager CPU execution the two forwards match bit for bit.
+# The output has a standard deviation near 1.3 and a peak near 6.3.
+# Sixteen bf16 residual layers
 # move the output up to 0.095 from an FP64 forward, which uses about half of this
 # bound. The bound rejects an all-zero output, one scaled by 0.9 and one that
 # skips the last layer. The optimized file imports this bound because the harness
@@ -196,6 +196,7 @@ class BaselineRegionalCompilationBenchmark(VerificationPayloadMixin, BaseBenchma
         metrics.update(
             {
                 "regional_compilation.capture_ms": 0.0,
+                "regional_compilation.compile_warmup_ms": 0.0,
                 "regional_compilation.graph_bucket_count": 0.0,
                 "regional_compilation.steady_state_only": 0.0,
             }

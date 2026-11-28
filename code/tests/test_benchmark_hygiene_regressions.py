@@ -6183,18 +6183,19 @@ def test_ch16_piece_and_regional_graphs_cache_nvtx_outside_hot_loop() -> None:
     assert "self.sequence_schedule[self._iteration % self._sequence_schedule_len]" in optimized_benchmark
     assert "len(self.sequence_schedule)" not in optimized_benchmark
     assert "self._run_with_cuda_graph(seq_len, self._enable_nvtx)" in optimized_benchmark
-    assert "capture_stream = torch.cuda.current_stream(self.device)" in optimized_graph_prep
+    assert "compile_model(" in optimized_setup
+    assert 'options={"triton.cudagraphs": False}' in optimized_setup
+    assert "capture_stream = torch.cuda.Stream(device=self.device)" in optimized_graph_prep
+    assert "capture_stream.wait_stream(torch.cuda.current_stream(self.device))" in optimized_graph_prep
     assert "capture_start.record(capture_stream)" in optimized_graph_prep
     assert "capture_stop.record(capture_stream)" in optimized_graph_prep
     assert "capture_start.record()" not in optimized_graph_prep
     assert "capture_stop.record()" not in optimized_graph_prep
     assert "self._payload_verify_input = self._input_view_for(seq_len)" in optimized_benchmark
     assert "self._verify_input[:, :seq_len]" not in optimized_benchmark
-    assert "input_view = self._input_view_for(seq_len)" in optimized_run
-    assert "layer_out = _run_compiled_layer(layer, x)" in optimized_model_forward
-    assert "layer_out.add_(x)" in optimized_model_forward
-    assert "x = layer_out" in optimized_model_forward
-    assert "x = x + _run_compiled_layer(layer, x)" not in optimized_model_forward
+    assert "self.benchmark_fn()" in optimized_run
+    assert "torch.testing.assert_close" in optimized_run
+    assert "x = x + _run_compiled_layer(layer, x)" in optimized_model_forward
     optimized_capture = optimized_source.split("def capture_verification_payload", maxsplit=1)[1].split(
         "def run", maxsplit=1
     )[0]

@@ -1,22 +1,15 @@
-"""optimized_regional_compilation.py - Optimized: per-layer compile regions plus CUDA graph replay.
-
-Demonstrates the solution: compile hot regions of the large transformer independently
-instead of compiling the entire model monolithically. We capture per-sequence CUDA
-graphs (regional buckets) so each bucket replays instantly without re-hitting Python
-overhead or torch.compile re-specialization churn. The end result is a deterministic,
-BF16 fast-path that still mirrors the baseline workload.
-"""
+"""Compare eager BF16 transformer blocks with regional compilation and CUDA graph replay."""
 
 from __future__ import annotations
 
 from functools import partial
+from time import perf_counter
+from typing import Dict, Optional, Tuple
+
 import torch
 import torch.nn as nn
 
-from typing import Dict, Optional, Tuple
-
-from core.utils import compile_utils as _compile_utils_patch  # noqa: F401
-from core.utils.compile_utils import maybe_nested_compile_region
+from core.utils.compile_utils import compile_model, maybe_nested_compile_region
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.common.device_utils import require_cuda_device
 from core.harness.benchmark_harness import (
@@ -33,9 +26,11 @@ from ch16.baseline_regional_compilation import (
 resolve_device = partial(require_cuda_device, "CUDA required for ch16")
 
 
-@maybe_nested_compile_region
-def _run_compiled_layer(layer: nn.Module, x: torch.Tensor) -> torch.Tensor:
+def _run_layer(layer: nn.Module, x: torch.Tensor) -> torch.Tensor:
     return layer(x)
+
+
+_run_compiled_layer = maybe_nested_compile_region(_run_layer)
 
 
 class RegionalCompilationTransformer(DummyTransformer):
@@ -43,9 +38,7 @@ class RegionalCompilationTransformer(DummyTransformer):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         for layer in self.layers:
-            layer_out = _run_compiled_layer(layer, x)
-            layer_out.add_(x)
-            x = layer_out
+            x = x + _run_compiled_layer(layer, x)
         return x
 
 
@@ -53,21 +46,22 @@ GraphCacheEntry = Tuple["torch.cuda.CUDAGraph", torch.Tensor, torch.Tensor]
 
 
 class OptimizedRegionalCompilationBenchmark(VerificationPayloadMixin, BaseBenchmark):
-    """Optimized: Regional compilation via CUDA graph capture for a fixed bucket."""
+    """Compile repeated blocks, then replay a CUDA graph for a fixed sequence length."""
 
     def __init__(self):
         super().__init__()
         self.device = resolve_device()
         self.model: Optional[DummyTransformer] = None
+        self._compiled_model: Optional[nn.Module] = None
         self.choice = select_regional_compilation_choice()
         self.sequence_schedule = [self.choice["seq_len"]]
         self._sequence_schedule_len = len(self.sequence_schedule)
         self.max_seq_len = self.choice["seq_len"]
         self.d_model = self.choice["d_model"]
         self._iteration = 0
-        self.compiled_layers = 0
         self.output: Optional[torch.Tensor] = None
         self.graph_cache: Dict[int, GraphCacheEntry] = {}
+        self.compile_warmup_ms: float = 0.0
         self.capture_ms: float = 0.0
         self._verify_input: Optional[torch.Tensor] = None
         self._payload_verify_input: Optional[torch.Tensor] = None
@@ -86,14 +80,16 @@ class OptimizedRegionalCompilationBenchmark(VerificationPayloadMixin, BaseBenchm
         )
 
     def setup(self) -> None:
+        if _run_compiled_layer is _run_layer:
+            raise RuntimeError("SKIPPED: regional compilation requires torch.compiler.nested_compile_region")
         config = getattr(self, "_config", None) or self.get_config()
         self._enable_nvtx = get_nvtx_enabled(config) if config else False
-        # Use the larger preset so region capture speedups have room to show.
         candidate = self.choice
         self.d_model = candidate["d_model"]
         self.max_seq_len = candidate["seq_len"]
         self.sequence_schedule = [self.max_seq_len]
         self._sequence_schedule_len = len(self.sequence_schedule)
+        self._iteration = 0
         model = RegionalCompilationTransformer(
             n_layers=candidate["n_layers"],
             d_model=self.d_model,
@@ -115,7 +111,17 @@ class OptimizedRegionalCompilationBenchmark(VerificationPayloadMixin, BaseBenchm
         self._payload_verify_input = self._verify_input
         self._verify_output_buffer = torch.empty_like(self._verify_input, dtype=torch.float32)
         self._input_views = {self.max_seq_len: self._verify_input}
-        self._prepare_cuda_graphs()
+        compile_start = perf_counter()
+        # Keep the compiled callable and its buffers alive for CUDA graph replay.
+        compiled_model = self._compiled_model = compile_model(
+            model,
+            backend="inductor",
+            fullgraph=True,
+            dynamic=False,
+            mode=None,
+            options={"triton.cudagraphs": False},
+        )
+        self._prepare_cuda_graphs(compiled_model, compile_start)
         tokens = self.max_seq_len * self.d_model
         self._workload = WorkloadMetadata(
             requests_per_iteration=1.0,
@@ -139,35 +145,34 @@ class OptimizedRegionalCompilationBenchmark(VerificationPayloadMixin, BaseBenchm
         self._input_views[seq_len] = view
         return view
 
-    def _prepare_cuda_graphs(self) -> None:
-        """Capture CUDA graphs per sequence length to eliminate Python overhead."""
-        if self.model is None:
-            raise RuntimeError("Model must be initialized before CUDA graph capture")
+    def _prepare_cuda_graphs(self, compiled_model: nn.Module, compile_start: float) -> None:
+        """Warm the compiled callable for each bucket before capturing it."""
         if self._verify_input is None:
             raise RuntimeError("Verification input must be initialized before CUDA graph capture")
         self.graph_cache.clear()
-        torch.cuda.synchronize()
         unique_lengths = sorted(set(self.sequence_schedule))
+        capture_stream = torch.cuda.Stream(device=self.device)
+        capture_stream.wait_stream(torch.cuda.current_stream(self.device))
+        with torch.cuda.stream(capture_stream):
+            with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
+                for seq_len in unique_lengths:
+                    compiled_model(self._input_view_for(seq_len))
+        capture_stream.synchronize()
+        self.compile_warmup_ms = (perf_counter() - compile_start) * 1000
+
         capture_start = torch.cuda.Event(enable_timing=True)
         capture_stop = torch.cuda.Event(enable_timing=True)
-        capture_stream = torch.cuda.current_stream(self.device)
         capture_start.record(capture_stream)
 
         for seq_len in unique_lengths:
             static_input = self._input_view_for(seq_len)
-            # Warm-up and capture under inference mode to avoid autograd state.
-            with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
-                static_output = self.model(static_input)
-            torch.cuda.synchronize()
-
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
+            with torch.cuda.graph(graph, stream=capture_stream):
                 with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
-                    static_output = self.model(static_input)
+                    static_output = compiled_model(static_input)
             self.graph_cache[seq_len] = (graph, static_input, static_output)
-        self.compiled_layers = len(self.graph_cache)
         capture_stop.record(capture_stream)
-        torch.cuda.synchronize()
+        capture_stop.synchronize()
         self.capture_ms = float(capture_start.elapsed_time(capture_stop))
 
     def prepare_timed_iteration(self) -> None:
@@ -222,22 +227,17 @@ class OptimizedRegionalCompilationBenchmark(VerificationPayloadMixin, BaseBenchm
         )
 
     def run(self, compare_eager: bool = False) -> torch.Tensor:
-        """Run a single forward pass for demo/validation."""
-        if self.model is None or self._verify_input is None:
-            raise RuntimeError("Optimized model not initialized")
-
-        seq_len = self.sequence_schedule[0]
-        input_view = self._input_view_for(seq_len)
-        ran_graph = self._run_with_cuda_graph(seq_len, enable_nvtx=False)
-        if not ran_graph:
-            with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
-                _ = self.model(input_view)
+        """Replay one sample and optionally verify it against the eager forward."""
+        self.prepare_timed_iteration()
+        self.benchmark_fn()
+        if self.output is None or not torch.isfinite(self.output).all():
+            raise RuntimeError("Measured regional compilation replay did not write a finite output")
         if compare_eager:
+            assert self.model is not None and self._payload_verify_input is not None
             with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
-                _ = self.model(input_view)
-        self._synchronize()
-        if self.output is None:
-            raise RuntimeError("run() did not produce output")
+                expected = self.model(self._payload_verify_input)
+            rtol, atol = REGIONAL_COMPILATION_OUTPUT_TOLERANCE
+            torch.testing.assert_close(self.output.float(), expected.float(), rtol=rtol, atol=atol)
         return self.output
 
     def _run_with_cuda_graph(self, seq_len: int, enable_nvtx: bool) -> bool:
@@ -255,7 +255,7 @@ class OptimizedRegionalCompilationBenchmark(VerificationPayloadMixin, BaseBenchm
         return BenchmarkConfig(
             iterations=1,
             warmup=10,
-            setup_timeout_seconds=240,
+            setup_timeout_seconds=None,
             measurement_timeout_seconds=240,
             use_subprocess=True,
             adaptive_iterations=False,
@@ -276,6 +276,7 @@ class OptimizedRegionalCompilationBenchmark(VerificationPayloadMixin, BaseBenchm
         )
         metrics.update(
             {
+                "regional_compilation.compile_warmup_ms": self.compile_warmup_ms,
                 "regional_compilation.capture_ms": float(self.capture_ms),
                 "regional_compilation.graph_bucket_count": float(len(self.graph_cache)),
                 "regional_compilation.steady_state_only": 1.0,
@@ -289,12 +290,14 @@ class OptimizedRegionalCompilationBenchmark(VerificationPayloadMixin, BaseBenchm
         return None
 
     def teardown(self) -> None:
+        self.graph_cache.clear()
+        self.output = None
+        self._compiled_model = None
         self.model = None
         self._verify_input = None
         self._payload_verify_input = None
         self._verify_output_buffer = None
         self._input_views = {}
-        self.graph_cache.clear()
         if self.device.type == "cuda":
             torch.cuda.empty_cache()
 
@@ -316,7 +319,7 @@ def main():
     benchmark.setup()
     output = benchmark.run(compare_eager=True)
     print(f"\n[OK] Optimized completed: output shape {output.shape}")
-    print(f"   Captured CUDA graph buckets: {benchmark.compiled_layers}")
+    print(f"   Captured CUDA graph buckets: {len(benchmark.graph_cache)}")
     print("   Path: per-layer compile regions + fixed-shape CUDA graph replay")
     benchmark.teardown()
 
