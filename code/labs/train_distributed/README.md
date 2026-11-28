@@ -2,9 +2,10 @@
 
 ## Summary
 This lab covers DDP, FSDP, ZeRO-1/2/3, symmetric memory, and FlashAttention
-training. Plain DDP, ZeRO-2, and symmetric-memory comparisons verify outputs
-from their training processes. Use the direct scripts to investigate the
-other training paths.
+training. Plain DDP, ZeRO-1/2/3, and symmetric-memory comparisons publish
+checked outputs from their training processes. The pipeline selectors retain
+their separate fail-closed advisory below. The direct FSDP and FSDP2 scripts
+remain demonstrations rather than qualified eager-versus-FlashAttention pairs.
 
 ## Training process verification
 
@@ -12,8 +13,32 @@ The shared launcher requires a child-result contract to admit a comparison.
 Plain DDP publishes complete logits and loss after training. It evaluates the
 final batch and a changed input through the same trained weights to check the
 forward wrapper. Verification of optimizer updates needs its own reference.
-ZeRO-2 uses a dedicated result adapter. A successful direct run establishes
-execution and leaves the comparison dependent on its output checks.
+ZeRO-2 uses a dedicated result adapter.
+
+The ZeRO-1 and ZeRO-3 public selectors use one fixed full-size workload. It has
+seven width-10,000 linear layers separated by GELUs, a batch of 16 rows per
+rank, eager FP32 math with TF32 disabled, fused AdamW at learning rate 1e-4,
+the input-derived target `y = 0.25 * x`, gradient clipping at 1.0, one warmup
+update, and 100 measured updates. The ZeRO-1 candidate changes replicated
+AdamW state ownership to `ZeroRedundancyOptimizer`. The ZeRO-3 candidate
+changes replicated DDP to FSDP `FULL_SHARD`. The paired data, model,
+optimizer math, and timing boundary otherwise stay fixed.
+
+Each ZeRO-1/3 child publishes the complete actual final input, target,
+prediction, and loss for every rank. A separately instantiated dense replay
+reproduces every rank's batches and checks measured losses, every model
+parameter, and every AdamW state tensor at `rtol=1e-5, atol=1e-6`. Exact input
+and target identity plus a finite nonzero prediction response are separate
+requirements. Full state is checked inside the child rather than serialized
+as a smaller substitute for the timed model.
+
+Timing reports the slowest rank's complete measured update interval. The
+retained B200 launcher pass verified all four ZeRO-1/3 targets, but none met
+the unchanged 1.05x speed goal. Single-GPU ZeRO-1 measured 1.000x and ZeRO-3
+measured 0.697x. The two-rank results were 0.818x and 0.478x respectively.
+The single-GPU targets are correctness controls, not evidence of distributed
+sharding or memory savings. These results support the numerical contracts but
+do not support a speedup claim.
 
 ## Symmetric-memory transport
 

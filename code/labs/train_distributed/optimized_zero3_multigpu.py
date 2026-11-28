@@ -19,7 +19,7 @@ from torch.distributed.fsdp import (
 from core.benchmark.gpu_requirements import require_min_gpus
 from labs.train_distributed.training_utils.memory import print_memory_stats
 from labs.train_distributed.training_utils.utils import get
-from labs.train_distributed.training_utils.torchrun_harness import TorchrunScriptBenchmark
+from labs.train_distributed.training_utils.zero13_child_result import Zero13TorchrunBenchmark
 
 
 def parse_args():
@@ -136,7 +136,10 @@ def main():
 
 def get_benchmark():
     """Expose torchrun-wrapped benchmark for the harness."""
-    return TorchrunScriptBenchmark(
+    return Zero13TorchrunBenchmark(
+        family="zero3",
+        mode="optimized",
+        variant="multigpu",
         script_path=Path(__file__).parent / "zero3.py",
         base_args=[
             "--mode",
@@ -149,6 +152,8 @@ def get_benchmark():
             "10000",
             "--grad-accum",
             "1",
+            "--learning-rate",
+            "0.0001",
         ],
         config_arg_map={"iterations": "--steps"},
         multi_gpu_required=True,

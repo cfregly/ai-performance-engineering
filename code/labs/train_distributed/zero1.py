@@ -1,38 +1,16 @@
-"""Entry point for ZeRO-1 demos (baseline vs optimized)."""
+"""Matched replicated-AdamW versus ZeRO-1 training entry point."""
 
 from __future__ import annotations
 
-import argparse
-import sys
-
-import labs.train_distributed.baseline_zero1 as baseline_single_run
-import labs.train_distributed.baseline_zero1_multigpu as baseline_multi_run
-import labs.train_distributed.optimized_zero1 as optimized_single_run
-import labs.train_distributed.optimized_zero1_multigpu as optimized_multi_run
+from labs.train_distributed.training_utils.zero13_training import (
+    parse_zero13_args,
+    run_zero13_training,
+)
 
 
 def main():
-    parser = argparse.ArgumentParser(description="ZeRO-1 training examples.")
-    parser.add_argument(
-        "--mode",
-        choices=["baseline", "optimized"],
-        default="optimized",
-        help="Select which variant to run.",
-    )
-    parser.add_argument(
-        "--variant",
-        choices=["single", "multigpu"],
-        default="single",
-        help="Select the single-GPU or multi-GPU implementation.",
-    )
-    args, remaining = parser.parse_known_args()
-
-    sys.argv = [sys.argv[0]] + remaining
-    if args.variant == "multigpu":
-        run = baseline_multi_run if args.mode == "baseline" else optimized_multi_run
-    else:
-        run = baseline_single_run if args.mode == "baseline" else optimized_single_run
-    run.main()
+    args = parse_zero13_args(family="zero1")
+    run_zero13_training(args, family="zero1")
 
 
 if __name__ == "__main__":

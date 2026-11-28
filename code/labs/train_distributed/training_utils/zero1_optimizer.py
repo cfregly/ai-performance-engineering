@@ -10,6 +10,9 @@ def make_zero1_optimizer(
     parameters: Iterable[torch.nn.Parameter],
     learning_rate: float,
     *,
+    betas: tuple[float, float] = (0.9, 0.95),
+    eps: float = 1.0e-8,
+    weight_decay: float = 0.1,
     fused: bool = True,
 ) -> ZeroRedundancyOptimizer:
     # Hook-driven overlap performs updates from DDP's backward hook and makes
@@ -20,7 +23,8 @@ def make_zero1_optimizer(
         optimizer_class=torch.optim.AdamW,
         overlap_with_ddp=False,
         lr=learning_rate,
-        betas=(0.9, 0.95),
-        weight_decay=0.1,
+        betas=betas,
+        eps=eps,
+        weight_decay=weight_decay,
         fused=fused,
     )

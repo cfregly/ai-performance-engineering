@@ -13,7 +13,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 
 from labs.train_distributed.training_utils.memory import print_memory_stats
 from labs.train_distributed.training_utils.utils import get
-from labs.train_distributed.training_utils.torchrun_harness import TorchrunScriptBenchmark
+from labs.train_distributed.training_utils.zero13_child_result import Zero13TorchrunBenchmark
 from labs.train_distributed.training_utils.zero1_optimizer import make_zero1_optimizer
 
 
@@ -119,7 +119,10 @@ def main():
 
 def get_benchmark():
     """Expose torchrun-wrapped benchmark for the harness."""
-    return TorchrunScriptBenchmark(
+    return Zero13TorchrunBenchmark(
+        family="zero1",
+        mode="optimized",
+        variant="single",
         script_path=Path(__file__).parent / "zero1.py",
         base_args=[
             "--mode",
@@ -132,6 +135,8 @@ def get_benchmark():
             "10000",
             "--grad-accum",
             "1",
+            "--learning-rate",
+            "0.0001",
         ],
         config_arg_map={"iterations": "--steps"},
         target_label="labs/train_distributed:zero1",
