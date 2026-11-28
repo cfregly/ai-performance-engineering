@@ -556,6 +556,31 @@ def _result_metadata(workload) -> dict:
     }
 
 
+def test_native_reported_timing_matches_receipt(native_controls) -> None:
+    capture = "AISP_CAPTURE_V1 role=input"
+    stdout = f'{{"status":"passed"}}\nTIME_MS: 0.123456789012\n{capture}\n'
+    records = native_controls._capture_records_with_timing(stdout, 0.123456789012)
+    assert records == [capture]
+
+
+@pytest.mark.parametrize(
+    ("stdout", "error"),
+    [
+        ("TIME_MS: 0.123457\nAISP_CAPTURE_V1 role=input", "disagrees with the retained"),
+        ("TIME_MS: unknown\nAISP_CAPTURE_V1 role=input", "finite positive number"),
+        ("TIME_MS: nan\nAISP_CAPTURE_V1 role=input", "finite positive number"),
+        ("TIME_MS: 0\nAISP_CAPTURE_V1 role=input", "finite positive number"),
+        ("AISP_CAPTURE_V1 role=input", "exactly one TIME_MS"),
+        ("TIME_MS: 0.123456789012\nTIME_MS: 0.123456789012", "exactly one TIME_MS"),
+        ("TIME_MS: 0.123456789012", "before capture records"),
+        ("AISP_CAPTURE_V1 role=input\nTIME_MS: 0.123456789012", "before capture records"),
+    ],
+)
+def test_native_rejects_unbound_reported_timing(native_controls, stdout: str, error: str) -> None:
+    with pytest.raises(RuntimeError, match=error):
+        native_controls._capture_records_with_timing(stdout, 0.123456789012)
+
+
 def test_native_adapter_uses_the_validated_metric_field_authority(native_controls) -> None:
     from labs.multi_gpu_communication.native_benchmark import NativeJacobiBenchmark
 
@@ -824,4 +849,7 @@ def test_native_timed_output_matches_independent_stencil(
     assert len(data) == 2 * len(initial_fields) * 4
     actual_inputs = struct.unpack(f"={2 * len(initial_fields)}f", data)
     assert actual_inputs == pytest.approx(initial_fields * 2, abs=1e-7)
-    assert result.stdout.index("TIME_MS: ") < result.stdout.index("AISP_CAPTURE_V1 role=input")
+    records = native_controls._capture_records_with_timing(
+        result.stdout, payload["time_per_iteration_ms"]
+    )
+    assert records[0].startswith("AISP_CAPTURE_V1 role=input")

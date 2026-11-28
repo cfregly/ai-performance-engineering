@@ -145,6 +145,31 @@ def validate_result(result: dict[str, Any], workload: NativeWorkload) -> None:
         raise RuntimeError("Native rank decomposition does not cover the mesh")
 
 
+def _capture_records_with_timing(stdout: str, time_per_iteration_ms: float) -> list[str]:
+    lines = stdout.splitlines()
+    timing_prefix = "TIME_MS: "
+    timings = [
+        (index, line.removeprefix(timing_prefix))
+        for index, line in enumerate(lines)
+        if line.startswith(timing_prefix)
+    ]
+    if len(timings) != 1:
+        raise RuntimeError("Native process must report exactly one TIME_MS value")
+    timing_index, value = timings[0]
+    try:
+        reported_ms = float(value)
+    except ValueError as exc:
+        raise RuntimeError("Native TIME_MS must be a finite positive number") from exc
+    if not math.isfinite(reported_ms) or reported_ms <= 0:
+        raise RuntimeError("Native TIME_MS must be a finite positive number")
+    if reported_ms != time_per_iteration_ms:
+        raise RuntimeError("Native TIME_MS disagrees with the retained time_per_iteration_ms")
+    capture_records = [line for line in lines if line.startswith("AISP_CAPTURE_V1 ")]
+    if not capture_records or timing_index >= lines.index(capture_records[0]):
+        raise RuntimeError("Native timing must be reported before capture records")
+    return capture_records
+
+
 def invoke_native(
     workload: NativeWorkload,
     *,
@@ -249,12 +274,9 @@ def invoke_native(
         expected_output_bytes = workload.nx * workload.ny * 4
         if not capture_output.is_file() or capture_output.stat().st_size != expected_output_bytes:
             raise RuntimeError("The native capture helper did not retain the complete timed output")
-        lines = completed.stdout.splitlines()
-        capture_records = [line for line in lines if line.startswith("AISP_CAPTURE_V1 ")]
-        timing_index = next((index for index, line in enumerate(lines) if line.startswith("TIME_MS: ")), -1)
-        if not capture_records or timing_index < 0 or timing_index >= lines.index(capture_records[0]):
-            raise RuntimeError("Native timing must be reported before capture records")
-        result["capture_records"] = capture_records
+        result["capture_records"] = _capture_records_with_timing(
+            completed.stdout, result["time_per_iteration_ms"]
+        )
     result["source_sha256"] = sources
     result["build"] = build
     result["binary_sha256"] = binary_hash

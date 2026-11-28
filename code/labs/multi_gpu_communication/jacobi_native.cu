@@ -640,6 +640,9 @@ int main(int argc, char** argv) {
             char mpi_library[MPI_MAX_LIBRARY_VERSION_STRING]{};
             int mpi_library_length = 0;
             MPI_CHECK(MPI_Get_library_version(mpi_library, &mpi_library_length));
+            std::ostringstream timing;
+            timing << std::setprecision(12) << steady_ms / options.iterations;
+            const std::string time_per_iteration_ms = timing.str();
             std::ostringstream json;
             json << std::setprecision(12) << "{\"schema\":\"multi_gpu_communication.v1\",\"status\":"
                  << json_quote(all_correct ? "passed" : "failed")
@@ -655,7 +658,7 @@ int main(int argc, char** argv) {
                  << ",\"capture_ms\":" << capture_ms << ",\"warmup_ms\":" << warmup_ms
                  << ",\"graph_warmup_ms\":" << graph_warmup_ms
                  << ",\"graph_warmup_iterations\":" << (options.graph && options.warmup > 0 ? 3 : 0)
-                 << ",\"steady_ms\":" << steady_ms << ",\"time_per_iteration_ms\":" << steady_ms / options.iterations
+                 << ",\"steady_ms\":" << steady_ms << ",\"time_per_iteration_ms\":" << time_per_iteration_ms
                  << ",\"verification_ms\":" << verification_ms << ",\"cleanup_ms\":" << cleanup_ms
                  << ",\"max_abs_error\":" << max_error << ",\"checked_owned_elements\":"
                  << static_cast<std::uint64_t>(options.nx) * (options.ny - 2)
@@ -694,7 +697,7 @@ int main(int argc, char** argv) {
             }
             std::cout << json.str() << '\n';
             if (all_correct) {
-                std::cout << "TIME_MS: " << steady_ms / options.iterations << std::endl;
+                std::cout << "TIME_MS: " << time_per_iteration_ms << std::endl;
             }
             if (all_correct && input_elements_per_field && aisp_capture::enabled()) {
                 const auto input_shape = std::string("2,") + std::to_string(input_elements_per_field);
