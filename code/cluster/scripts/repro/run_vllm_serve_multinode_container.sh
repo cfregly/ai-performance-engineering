@@ -403,6 +403,7 @@ WORKER_STOP_REQUESTED=0
 
 stop_remote_worker() {
   local force_kill="${1:-0}"
+  local cleanup_rc=0
   if [[ -z "${WORKER_SSH_PID:-}" ]]; then
     return 0
   fi
@@ -414,10 +415,12 @@ stop_remote_worker() {
   if ! "${SSH_BASE[@]}" "$WORKER_TARGET" \
     "bash '$CONTAINER_CUSTODY_HELPER' exec-owned '$WORKER_CONTAINER_NAME' '$WORKER_CONTAINER_OWNER_TOKEN' -- bash -lc 'ray stop --force >/dev/null 2>&1 || true'"; then
     echo "ERROR: owned worker container command failed for ${WORKER_CONTAINER_NAME}." >&2
+    cleanup_rc=1
   fi
   if ! "${SSH_BASE[@]}" "$WORKER_TARGET" \
-    "bash '$CONTAINER_CUSTODY_HELPER' stop-owned '$WORKER_CONTAINER_NAME' '$WORKER_CONTAINER_OWNER_TOKEN'"; then
+    "bash '$CONTAINER_CUSTODY_HELPER' stop-owned-with-grace '$WORKER_CONTAINER_NAME' '$WORKER_CONTAINER_OWNER_TOKEN' '30'"; then
     echo "ERROR: owned worker container cleanup failed for ${WORKER_CONTAINER_NAME}." >&2
+    cleanup_rc=1
   fi
 
   local waited=0
@@ -429,6 +432,7 @@ stop_remote_worker() {
   if [[ "$force_kill" -eq 1 ]] && kill -0 "$WORKER_SSH_PID" >/dev/null 2>&1; then
     kill "$WORKER_SSH_PID" >/dev/null 2>&1 || true
   fi
+  return "$cleanup_rc"
 }
 
 cleanup() {

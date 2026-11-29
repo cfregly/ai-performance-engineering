@@ -2,26 +2,49 @@
 
 _OWNED_CONTAINER_INSPECT_RC=0
 _OWNED_CONTAINER_LIST_RC=0
+_OWNED_CONTAINER_MATCHED_ID=""
+_OWNED_CONTAINER_SIGNAL_CLEANUP=0
+
+owned_container_docker_exec() {
+  if [[ "$_OWNED_CONTAINER_SIGNAL_CLEANUP" -eq 1 ]]; then
+    (
+      trap '' TERM HUP INT QUIT
+      docker_exec "$@"
+    )
+    return $?
+  fi
+  docker_exec "$@"
+}
 
 owned_container_match_status() {
-  local container_name="${1:-}"
+  local lookup_ref="${1:-}"
   local owner_token="${2:-}"
+  local expected_name="${3:-${1:-}}"
   local listed_names=""
-  local observed_token
-  if [[ -z "$container_name" || -z "$owner_token" ]]; then
+  local observed_id=""
+  local observed_identity=""
+  local observed_name=""
+  local observed_token=""
+  _OWNED_CONTAINER_MATCHED_ID=""
+  if [[ -z "$lookup_ref" || -z "$owner_token" || -z "$expected_name" ]]; then
     return 1
   fi
-  if observed_token="$(
-    docker_exec inspect \
-      --format '{{ index .Config.Labels "ai.performance.wrapper-owner" }}' \
-      "$container_name" 2>/dev/null
-  )"; then
+  if observed_identity="$(owned_container_docker_exec inspect --format '{{.Id}}|{{.Name}}|{{ index .Config.Labels "ai.performance.wrapper-owner" }}' "$lookup_ref" 2>/dev/null)"; then
     _OWNED_CONTAINER_INSPECT_RC=0
+    if [[ "$observed_identity" == *"|"* ]]; then
+      IFS='|' read -r observed_id observed_name observed_token <<<"$observed_identity"
+      if [[ -z "$observed_id" || "$observed_name" != "/${expected_name#/}" ]]; then
+        return 1
+      fi
+      _OWNED_CONTAINER_MATCHED_ID="$observed_id"
+    else
+      # Function-level fakes from existing callers return only the owner token.
+      observed_token="$observed_identity"
+      _OWNED_CONTAINER_MATCHED_ID="$lookup_ref"
+    fi
   else
     _OWNED_CONTAINER_INSPECT_RC=$?
-    if listed_names="$(docker_exec ps -a \
-      --filter "name=^/${container_name}$" \
-      --format '{{.Names}}' 2>/dev/null)"; then
+    if listed_names="$(owned_container_docker_exec ps -a --filter "name=^/${expected_name#/}$" --format '{{.Names}}' 2>/dev/null)"; then
       _OWNED_CONTAINER_LIST_RC=0
       if [[ -z "$listed_names" ]]; then
         return 1
@@ -52,6 +75,7 @@ stop_owned_container_and_wait() {
   local owner_token="${2:-}"
   local action_rc=0
   local cleanup_rc=0
+  local container_id=""
   local match_rc=0
   if owned_container_match_status "$container_name" "$owner_token"; then
     match_rc=0
@@ -63,8 +87,9 @@ stop_owned_container_and_wait() {
     fi
     return 0
   fi
+  container_id="$_OWNED_CONTAINER_MATCHED_ID"
 
-  if docker_exec kill --signal TERM "$container_name" >/dev/null; then
+  if owned_container_docker_exec kill --signal TERM "$container_id" >/dev/null; then
     :
   else
     action_rc=$?
@@ -72,8 +97,8 @@ stop_owned_container_and_wait() {
     echo "ERROR: failed to signal owned Docker container '${container_name}' (docker kill rc=${action_rc})." >&2
   fi
 
-  if owned_container_match_status "$container_name" "$owner_token"; then
-    if docker_exec wait "$container_name" >/dev/null; then
+  if owned_container_match_status "$container_id" "$owner_token" "$container_name"; then
+    if owned_container_docker_exec wait "$container_id" >/dev/null; then
       :
     else
       action_rc=$?
@@ -88,8 +113,8 @@ stop_owned_container_and_wait() {
     fi
   fi
 
-  if owned_container_match_status "$container_name" "$owner_token"; then
-    if docker_exec rm "$container_name" >/dev/null; then
+  if owned_container_match_status "$container_id" "$owner_token" "$container_name"; then
+    if owned_container_docker_exec rm "$container_id" >/dev/null; then
       :
     else
       action_rc=$?
@@ -110,15 +135,28 @@ stop_owned_container_and_wait() {
 _OWNED_CONTAINER_ACTIVE_NAME=""
 _OWNED_CONTAINER_ACTIVE_TOKEN=""
 
+_owned_container_defer_repeat_signal() {
+  local signal_name="$1"
+  echo "INFO: deferred repeated ${signal_name} while finishing owned Docker container cleanup." >&2
+}
+
 _owned_container_signal_exit() {
   local exit_code="$1"
   local cleanup_rc=0
-  trap - TERM HUP INT QUIT
+  trap '_owned_container_defer_repeat_signal TERM' TERM
+  trap '_owned_container_defer_repeat_signal HUP' HUP
+  trap '_owned_container_defer_repeat_signal INT' INT
+  trap '_owned_container_defer_repeat_signal QUIT' QUIT
   set +e
-  stop_owned_container_and_wait \
+  _OWNED_CONTAINER_SIGNAL_CLEANUP=1
+  if stop_owned_container_and_wait \
     "$_OWNED_CONTAINER_ACTIVE_NAME" \
-    "$_OWNED_CONTAINER_ACTIVE_TOKEN"
-  cleanup_rc=$?
+    "$_OWNED_CONTAINER_ACTIVE_TOKEN"; then
+    cleanup_rc=0
+  else
+    cleanup_rc=$?
+  fi
+  _OWNED_CONTAINER_SIGNAL_CLEANUP=0
   if [[ "$cleanup_rc" -ne 0 ]]; then
     echo "ERROR: owned Docker container cleanup failed while preserving signal exit code ${exit_code}." >&2
   fi
@@ -144,7 +182,7 @@ run_owned_container() {
   trap '_owned_container_signal_exit 130' INT
   trap '_owned_container_signal_exit 131' QUIT
 
-  if docker_exec run --rm \
+  if owned_container_docker_exec run --rm \
     --name "$container_name" \
     --label "ai.performance.wrapper-owner=${owner_token}" \
     "$@"; then
@@ -155,8 +193,11 @@ run_owned_container() {
 
   trap - TERM HUP INT QUIT
   if [[ "$run_rc" -ne 0 ]]; then
-    stop_owned_container_and_wait "$container_name" "$owner_token"
-    cleanup_rc=$?
+    if stop_owned_container_and_wait "$container_name" "$owner_token"; then
+      cleanup_rc=0
+    else
+      cleanup_rc=$?
+    fi
     if [[ "$cleanup_rc" -ne 0 ]]; then
       echo "ERROR: owned Docker container cleanup failed after docker run rc=${run_rc}." >&2
     fi
@@ -179,12 +220,46 @@ exec_owned_container() {
     echo "ERROR: refusing to exec in Docker container '${container_name}' because its owner label does not match." >&2
     return 3
   fi
-  docker_exec exec "$container_name" "$@"
+  owned_container_docker_exec exec "$_OWNED_CONTAINER_MATCHED_ID" "$@"
+}
+
+stop_owned_container_with_grace() {
+  local container_name="${1:-}"
+  local owner_token="${2:-}"
+  local grace_seconds="${3:-}"
+  local action_rc=0
+  local match_rc=0
+
+  if [[ -z "$container_name" || -z "$owner_token" || ! "$grace_seconds" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: stop-owned-with-grace requires a name, owner token and nonnegative grace seconds." >&2
+    return 2
+  fi
+  if owned_container_match_status "$container_name" "$owner_token"; then
+    :
+  else
+    match_rc=$?
+    if [[ "$match_rc" -eq 2 ]]; then
+      report_owned_container_verification_failure "$container_name"
+      return 1
+    fi
+    echo "ERROR: refusing to stop Docker container '${container_name}' because its owner label does not match." >&2
+    return 3
+  fi
+  if owned_container_docker_exec stop \
+    -t "$grace_seconds" \
+    "$_OWNED_CONTAINER_MATCHED_ID" >/dev/null; then
+    return 0
+  else
+    action_rc=$?
+  fi
+  echo "ERROR: failed to stop owned Docker container '${container_name}' (docker stop rc=${action_rc})." >&2
+  return 1
 }
 
 _owned_container_cli_usage() {
   echo "Usage: $0 run-owned <name> <owner-token> -- <docker-run-args...>" >&2
   echo "       $0 stop-owned <name> <owner-token>" >&2
+  echo "       $0 stop-owned-with-grace <name> <owner-token> <seconds>" >&2
   echo "       $0 exec-owned <name> <owner-token> -- <command...>" >&2
 }
 
@@ -212,6 +287,14 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
         exit 2
       fi
       stop_owned_container_and_wait "$2" "$3"
+      exit $?
+      ;;
+    stop-owned-with-grace)
+      if [[ "$#" -ne 4 ]]; then
+        _owned_container_cli_usage
+        exit 2
+      fi
+      stop_owned_container_with_grace "$2" "$3" "$4"
       exit $?
       ;;
     exec-owned)
