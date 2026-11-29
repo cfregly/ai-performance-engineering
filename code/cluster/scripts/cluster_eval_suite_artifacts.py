@@ -1,8 +1,19 @@
 """Read and validate the cluster evaluation suite artifacts."""
 
 import json
+import math
 import sys
 from pathlib import Path
+
+
+def _finite_metric(value: float | str, label: str) -> float:
+    try:
+        metric = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise SystemExit(f"{label} must be a finite number") from None
+    if not math.isfinite(metric):
+        raise SystemExit(f"{label} must be a finite number")
+    return metric
 
 
 def record_step(argv: list[str]) -> None:
@@ -77,17 +88,20 @@ def fio_repeat_stability(argv: list[str]) -> None:
     repeats = int(payload.get("repeats") or 0)
     if repeats <= 0:
         raise SystemExit("fio stability repeats is not positive")
+    variations = {}
     for key in ("seq_read_bw_cv_pct", "seq_write_bw_cv_pct"):
         value = summary.get(key)
         if value is None:
             raise SystemExit(f"fio stability missing {key}")
-        if float(value) < 0:
+        variation = _finite_metric(value, f"fio stability {key}")
+        if variation < 0:
             raise SystemExit(f"fio stability {key} is negative")
+        variations[key] = variation
     max_cv_arg = (argv[1] or "").strip()
     if max_cv_arg:
-        max_cv = float(max_cv_arg)
-        for key in ("seq_read_bw_cv_pct", "seq_write_bw_cv_pct"):
-            if float(summary.get(key)) > max_cv:
+        max_cv = _finite_metric(max_cv_arg, "fio stability maximum CV")
+        for key, variation in variations.items():
+            if variation > max_cv:
                 raise SystemExit(f"fio stability {key}={summary.get(key)} exceeds threshold {max_cv}")
 
 
@@ -163,14 +177,13 @@ def single_node_alltoall(argv: list[str]) -> None:
     if not rows:
         raise SystemExit("NCCL all-to-all results are empty")
     total_ranks = int(payload.get("total_ranks") or 0)
-    max_busbw = max(float((r or {}).get("busbw_gbps") or 0.0) for r in rows)
-    max_algbw = max(float((r or {}).get("algbw_gbps") or 0.0) for r in rows)
-    if total_ranks >= 2:
-        if max_busbw <= 0:
-            raise SystemExit("NCCL all-to-all busbw is non-positive for multi-rank run")
-    else:
-        if max_algbw <= 0:
-            raise SystemExit("NCCL all-to-all algbw is non-positive for single-rank run")
+    metric, cohort = ("busbw", "multi-rank") if total_ranks >= 2 else ("algbw", "single-rank")
+    label = f"NCCL all-to-all {metric}"
+    peak_bandwidth = max(
+        _finite_metric((row or {}).get(f"{metric}_gbps") or 0.0, label) for row in rows
+    )
+    if peak_bandwidth <= 0:
+        raise SystemExit(f"{label} is non-positive for {cohort} run")
 
 
 def two_node_alltoall(argv: list[str]) -> None:
@@ -178,7 +191,11 @@ def two_node_alltoall(argv: list[str]) -> None:
     rows = payload.get("results") or []
     if not rows:
         raise SystemExit("multi-node NCCL all-to-all results are empty")
-    if max(float((r or {}).get("busbw_gbps") or 0.0) for r in rows) <= 0:
+    peak_bandwidth = max(
+        _finite_metric((row or {}).get("busbw_gbps") or 0.0, "multi-node NCCL all-to-all busbw")
+        for row in rows
+    )
+    if peak_bandwidth <= 0:
         raise SystemExit("multi-node NCCL all-to-all busbw is non-positive")
 
 
@@ -199,7 +216,10 @@ def gpu_stream(argv: list[str]) -> None:
     ops = payload.get("operations") or []
     if not ops:
         raise SystemExit("gpu_stream operations are empty")
-    if max(float(op.get("bandwidth_gbps", 0.0)) for op in ops) <= 0:
+    peak_bandwidth = max(
+        _finite_metric(op.get("bandwidth_gbps", 0.0), "gpu_stream bandwidth") for op in ops
+    )
+    if peak_bandwidth <= 0:
         raise SystemExit("gpu_stream bandwidth values are non-positive")
 
 
@@ -259,7 +279,11 @@ def vllm_multinode_serve(argv: list[str]) -> None:
     if not bool(worker.get("all_devices_locked")):
         raise SystemExit("multinode vLLM worker clocks are not locked")
     metrics = payload.get("metrics") or {}
-    if (metrics.get("total_token_throughput") or 0) <= 0:
+    throughput = _finite_metric(
+        metrics.get("total_token_throughput") or 0,
+        "multinode vLLM total_token_throughput",
+    )
+    if throughput <= 0:
         raise SystemExit("multinode vLLM total_token_throughput is not positive")
 
 

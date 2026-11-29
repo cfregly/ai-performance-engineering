@@ -1,13 +1,60 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import subprocess
+import sys
 import uuid
 from pathlib import Path
 
 import pytest
+
+
+@pytest.mark.parametrize(
+    "check",
+    [
+        "fio_repeat_stability",
+        "gpu_stream",
+        "single_node_alltoall",
+        "two_node_alltoall",
+        "vllm_multinode_serve",
+    ],
+)
+@pytest.mark.parametrize("value", [3.0, math.nan, math.inf], ids=["finite", "nan", "infinity"])
+def test_cluster_artifact_metrics_must_be_finite(tmp_path: Path, check: str, value: float) -> None:
+    alltoall = {"total_ranks": 2, "results": [{"busbw_gbps": value, "algbw_gbps": 11.5}]}
+    lock_state = {"all_devices_locked": True}
+    payloads = {
+        "fio_repeat_stability": {
+            "repeats": 3,
+            "summary": {"seq_read_bw_cv_pct": value, "seq_write_bw_cv_pct": 2.0},
+        },
+        "gpu_stream": {"status": "ok", "operations": [{"bandwidth_gbps": value}]},
+        "single_node_alltoall": alltoall,
+        "two_node_alltoall": alltoall,
+        "vllm_multinode_serve": {
+            "status": "ok",
+            "return_codes": {"leader": 0, "worker": 0},
+            "clock_lock": {"leader": lock_state, "worker": lock_state},
+            "metrics": {"total_token_throughput": value},
+        },
+    }
+    artifact = tmp_path / "artifact.json"
+    artifact.write_text(json.dumps(payloads[check]), encoding="utf-8")
+    script = Path(__file__).resolve().parents[1] / "cluster/scripts/cluster_eval_suite_artifacts.py"
+    extra = ["10"] if check == "fio_repeat_stability" else []
+    completed = subprocess.run(
+        [sys.executable, str(script), check, str(artifact), *extra],
+        capture_output=True,
+        text=True,
+    )
+    if math.isfinite(value):
+        assert completed.returncode == 0, completed.stderr
+    else:
+        assert completed.returncode == 1, completed.stderr
+        assert "must be a finite number" in completed.stderr
 
 
 def test_usage_returns_under_default_bash_mode() -> None:
