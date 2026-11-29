@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shlex
 import signal
 import stat
 import subprocess
@@ -39,7 +40,7 @@ def test_cleanup_reports_docker_action_failures(
 set -u
 docker_exec() {
   if [[ "$1" == "inspect" ]]; then
-    printf '%s\n' owned-token
+    printf '%s\n' 'owned-id|/owned-container|owned-token'
     return 0
   fi
   printf '%s\n' "$*" >> "$ACTION_LOG"
@@ -69,8 +70,8 @@ stop_owned_container_and_wait owned-container owned-token
     assert completed.returncode != 0
     assert expected_message in completed.stderr
     assert action_log.read_text(encoding="utf-8").splitlines()[:2] == [
-        "kill --signal TERM owned-container",
-        "wait owned-container",
+        "kill --signal TERM owned-id",
+        "wait owned-id",
     ]
 
 
@@ -107,11 +108,7 @@ def test_cleanup_targets_immutable_id_after_exact_name_verification(
 set -u
 docker_exec() {
   if [[ "$1" == "inspect" ]]; then
-    if [[ "$*" == *".Id"* ]]; then
-      printf '%s\n' 'original-id|/exact-name|owner-token'
-    else
-      printf '%s\n' owner-token
-    fi
+    printf '%s\n' 'original-id|/exact-name|owner-token'
     return 0
   fi
   printf '%s\n' "$*" >> "$ACTION_LOG"
@@ -157,8 +154,20 @@ with Path(os.environ["DOCKER_ACTION_LOG"]).open("a", encoding="utf-8") as stream
 
 command = args[0]
 if command == "inspect":
-    print(os.environ["DOCKER_OBSERVED_TOKEN"])
+    inspect_rc = int(os.environ.get("DOCKER_INSPECT_RC", "0"))
+    if inspect_rc:
+        raise SystemExit(inspect_rc)
+    explicit_record = os.environ.get("DOCKER_INSPECT_RECORD")
+    if explicit_record is not None:
+        print(explicit_record)
+        raise SystemExit(0)
+    container_id = os.environ.get("DOCKER_CONTAINER_ID", "container-id")
+    container_name = os.environ.get("DOCKER_CONTAINER_NAME", "exact-name")
+    print(f"{{container_id}}|/{{container_name}}|{{os.environ['DOCKER_OBSERVED_TOKEN']}}")
     raise SystemExit(0)
+if command == "ps":
+    print(os.environ.get("DOCKER_PS_NAMES", ""))
+    raise SystemExit(int(os.environ.get("DOCKER_PS_RC", "0")))
 if command == "run":
     print("READY", flush=True)
     if os.environ.get("DOCKER_BLOCK_RUN") != "1":
@@ -353,7 +362,7 @@ def test_sourced_run_preserves_launch_status_under_errexit_when_cleanup_fails(
 set -euo pipefail
 docker_exec() {
   if [[ "$1" == "inspect" ]]; then
-    printf '%s\n' owned-token
+    printf '%s\n' 'container-id|/exact-name|owned-token'
     return 0
   fi
   printf '%s\n' "$*" >> "$ACTION_LOG"
@@ -457,7 +466,7 @@ def test_stop_owned_with_grace_preserves_existing_caller_policy(
 
     assert completed.returncode == expected_rc
     actions = [json.loads(line) for line in action_log.read_text(encoding="utf-8").splitlines()]
-    assert actions[-1] == ["stop", "-t", "30", "exact-name"]
+    assert actions[-1] == ["stop", "-t", "30", "container-id"]
     if stop_rc:
         assert "docker stop rc=44" in completed.stderr
 
@@ -495,6 +504,341 @@ def test_stop_owned_with_grace_refuses_a_foreign_same_name_container(
     actions = [json.loads(line) for line in action_log.read_text(encoding="utf-8").splitlines()]
     assert len(actions) == 1
     assert actions[0][0] == "inspect"
+
+
+def test_stop_owned_with_grace_treats_an_already_gone_container_as_clean(
+    tmp_path: Path,
+) -> None:
+    fake_bin = tmp_path / "bin"
+    action_log = tmp_path / "docker.jsonl"
+    _write_fake_docker(fake_bin / "docker")
+    env = {
+        **os.environ,
+        "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+        "DOCKER_ACTION_LOG": str(action_log),
+        "DOCKER_OBSERVED_TOKEN": "owner-token",
+        "DOCKER_INSPECT_RC": "55",
+        "DOCKER_PS_NAMES": "",
+    }
+
+    completed = subprocess.run(
+        [
+            "bash",
+            str(CUSTODY_HELPER),
+            "stop-owned-with-grace",
+            "exact-name",
+            "owner-token",
+            "30",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert "already gone" in completed.stderr
+    actions = [json.loads(line) for line in action_log.read_text(encoding="utf-8").splitlines()]
+    assert [args[0] for args in actions] == ["inspect", "ps"]
+
+
+def test_exec_owned_treats_an_already_gone_cleanup_target_as_clean(
+    tmp_path: Path,
+) -> None:
+    fake_bin = tmp_path / "bin"
+    action_log = tmp_path / "docker.jsonl"
+    _write_fake_docker(fake_bin / "docker")
+    env = {
+        **os.environ,
+        "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+        "DOCKER_ACTION_LOG": str(action_log),
+        "DOCKER_OBSERVED_TOKEN": "owner-token",
+        "DOCKER_INSPECT_RC": "55",
+        "DOCKER_PS_NAMES": "",
+    }
+
+    completed = subprocess.run(
+        [
+            "bash",
+            str(CUSTODY_HELPER),
+            "exec-owned",
+            "exact-name",
+            "owner-token",
+            "--",
+            "ray",
+            "stop",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert "already gone" in completed.stderr
+    actions = [json.loads(line) for line in action_log.read_text(encoding="utf-8").splitlines()]
+    assert [args[0] for args in actions] == ["inspect", "ps"]
+
+
+def test_token_only_inspect_record_is_rejected(tmp_path: Path) -> None:
+    fake_bin = tmp_path / "bin"
+    action_log = tmp_path / "docker.jsonl"
+    _write_fake_docker(fake_bin / "docker")
+    env = {
+        **os.environ,
+        "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+        "DOCKER_ACTION_LOG": str(action_log),
+        "DOCKER_OBSERVED_TOKEN": "owner-token",
+        "DOCKER_INSPECT_RECORD": "owner-token",
+    }
+
+    completed = subprocess.run(
+        [
+            "bash",
+            str(CUSTODY_HELPER),
+            "stop-owned-with-grace",
+            "exact-name",
+            "owner-token",
+            "30",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == 1
+    assert "unable to verify" in completed.stderr
+    actions = [json.loads(line) for line in action_log.read_text(encoding="utf-8").splitlines()]
+    assert [args[0] for args in actions] == ["inspect"]
+
+
+@pytest.mark.parametrize(
+    ("leader_rc", "worker_rc"),
+    [(0, 0), (0, 23), (17, 23)],
+)
+def test_multinode_finalizer_publishes_original_status_after_cleanup_failure(
+    tmp_path: Path,
+    leader_rc: int,
+    worker_rc: int,
+) -> None:
+    script = (
+        REPO_CODE
+        / "cluster"
+        / "scripts"
+        / "repro"
+        / "run_vllm_serve_multinode_container.sh"
+    )
+    source = script.read_text(encoding="utf-8")
+    tail_start = source.index("\nstop_remote_worker 0") + 1
+    tail = source[tail_start:]
+
+    raw_dir = tmp_path / "raw"
+    structured_dir = tmp_path / "structured"
+    raw_dir.mkdir()
+    structured_dir.mkdir()
+    result_raw = raw_dir / "bench_result.json"
+    result_structured = structured_dir / "bench_result.json"
+    leader_lock = structured_dir / "leader-lock.json"
+    worker_lock = structured_dir / "worker-lock.json"
+    leader_log = raw_dir / "leader.log"
+    worker_log = raw_dir / "worker.log"
+    server_log = raw_dir / "server.log"
+    bench_log = raw_dir / "bench.log"
+    summary_json = structured_dir / "summary.json"
+    summary_csv = structured_dir / "summary.csv"
+    summary_jsonl = structured_dir / "summary.jsonl"
+    result_raw.write_text('{"request_throughput": 12.5}\n', encoding="utf-8")
+    lock_payload = {"returncode": 0, "locks": [{"lock": {"locked": True}}]}
+    leader_lock.write_text(json.dumps(lock_payload), encoding="utf-8")
+    worker_lock.write_text(json.dumps(lock_payload), encoding="utf-8")
+    for log_path in (leader_log, worker_log, server_log, bench_log):
+        log_path.write_text("", encoding="utf-8")
+
+    def quoted(path: Path) -> str:
+        return shlex.quote(str(path))
+
+    prefix = f"""#!/usr/bin/env bash
+set -euo pipefail
+FAKE_CLEANUP_RC=1
+FAKE_WORKER_RC={worker_rc}
+WORKER_STOP_REQUESTED=0
+WORKER_CLEANUP_RC=0
+stop_remote_worker() {{
+  WORKER_STOP_REQUESTED=1
+  return "$FAKE_CLEANUP_RC"
+}}
+wait() {{
+  return "$FAKE_WORKER_RC"
+}}
+WORKER_SSH_PID=99999
+SSH_BASE=(false)
+WORKER_TARGET=unused
+REMOTE_WORKER_LOCK={quoted(tmp_path / 'remote-worker-lock.json')}
+LEADER_RC={leader_rc}
+RESULT_JSON_RAW={quoted(result_raw)}
+RESULT_JSON_STRUCT={quoted(result_structured)}
+LEADER_LOCK_META={quoted(leader_lock)}
+WORKER_LOCK_META={quoted(worker_lock)}
+LEADER_LOG={quoted(leader_log)}
+WORKER_LOG={quoted(worker_log)}
+SERVER_LOG={quoted(server_log)}
+BENCH_LOG={quoted(bench_log)}
+SUMMARY_JSON={quoted(summary_json)}
+SUMMARY_CSV={quoted(summary_csv)}
+SUMMARY_JSONL={quoted(summary_jsonl)}
+RUN_ID=fake-run
+LEADER_HOST=leader
+WORKER_HOST=worker
+LEADER_LABEL=leader-label
+WORKER_LABEL=worker-label
+MODEL=fake-model
+TP=2
+ISL=16
+OSL=8
+CONCURRENCY=1
+NUM_PROMPTS=1
+REQUESTED_IMAGE=fake-image
+PINNED_IMAGE=fake-image@sha256:abc
+PINNED_DIGEST=sha256:abc
+LEADER_IMAGE_ID=leader-image-id
+WORKER_IMAGE_ID=worker-image-id
+LEADER_IMAGE_REPODIGEST=fake-image@sha256:abc
+WORKER_IMAGE_REPODIGEST=fake-image@sha256:abc
+"""
+    driver = tmp_path / "multinode-finalizer.sh"
+    _write_executable(driver, prefix + tail)
+
+    # Homebrew Bash can block while feeding this extracted Python heredoc on
+    # macOS. The system Bash runs the same source without that pipe-backed race.
+    completed = subprocess.run(
+        ["/bin/bash", str(driver)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == 1, completed.stdout + completed.stderr
+    payload = json.loads(summary_json.read_text(encoding="utf-8"))
+    assert payload["return_codes"] == {
+        "leader": leader_rc,
+        "worker": worker_rc,
+        "worker_cleanup": 1,
+    }
+    assert payload["status"] == "failed"
+    assert summary_csv.is_file()
+    assert summary_jsonl.is_file()
+
+
+def test_vllm_sweep_handlers_defer_repeated_cleanup_signals() -> None:
+    scripts = REPO_CODE / "cluster" / "scripts" / "repro"
+    for name in (
+        "run_vllm_serve_sweep_container.sh",
+        "run_vllm_serve_request_rate_sweep_container.sh",
+    ):
+        source = (scripts / name).read_text(encoding="utf-8")
+        assert "begin_owned_container_signal_cleanup" in source
+        assert "trap - TERM HUP INT" not in source
+        assert "trap 'on_container_signal 131' QUIT" in source
+
+
+def _extract_bash_function(source: str, name: str) -> str:
+    start = source.index(f"\n{name}() {{") + 1
+    end = source.index("\n}\n", start) + 3
+    return source[start:end]
+
+
+@pytest.mark.parametrize(
+    ("script_name", "repeated_signal"),
+    [
+        ("run_vllm_serve_sweep_container.sh", signal.SIGTERM),
+        ("run_vllm_serve_sweep_container.sh", signal.SIGHUP),
+        ("run_vllm_serve_request_rate_sweep_container.sh", signal.SIGTERM),
+        ("run_vllm_serve_request_rate_sweep_container.sh", signal.SIGHUP),
+    ],
+)
+def test_vllm_sweep_handler_finishes_cleanup_after_a_repeated_signal(
+    tmp_path: Path,
+    script_name: str,
+    repeated_signal: signal.Signals,
+) -> None:
+    source = (
+        REPO_CODE / "cluster" / "scripts" / "repro" / script_name
+    ).read_text(encoding="utf-8")
+    functions = "\n".join(
+        _extract_bash_function(source, name)
+        for name in ("stop_current_container", "on_container_signal")
+    )
+    trap_lines = "\n".join(
+        line for line in source.splitlines() if line.startswith("trap 'on_container_signal")
+    )
+    action_log = tmp_path / "actions.log"
+    run_block = tmp_path / "run-block.fifo"
+    cleanup_ready = tmp_path / "cleanup-ready.fifo"
+    cleanup_release = tmp_path / "cleanup-release.fifo"
+    for path in (run_block, cleanup_ready, cleanup_release):
+        os.mkfifo(path)
+    shell = f"""
+set -u
+source "$CUSTODY_HELPER"
+docker_exec() {{
+  if [[ "$1" == "inspect" ]]; then
+    printf '%s\n' 'container-id|/owned-container|owner-token'
+    return 0
+  fi
+  printf '%s\n' "$*" >> "$ACTION_LOG"
+  if [[ "$1" == "kill" ]]; then
+    printf '%s\n' cleanup-ready > "$CLEANUP_READY"
+    read -r _ < "$CLEANUP_RELEASE"
+  fi
+  return 0
+}}
+CURRENT_CONTAINER_NAME=owned-container
+CURRENT_CONTAINER_OWNER_TOKEN=owner-token
+TAIL_PID=""
+POLLER_PID=""
+{functions}
+{trap_lines}
+printf '%s\n' READY
+read -r _ < "$RUN_BLOCK"
+"""
+    process = subprocess.Popen(
+        ["bash", "-c", shell],
+        env={
+            **os.environ,
+            "ACTION_LOG": str(action_log),
+            "CLEANUP_READY": str(cleanup_ready),
+            "CLEANUP_RELEASE": str(cleanup_release),
+            "CUSTODY_HELPER": str(CUSTODY_HELPER),
+            "RUN_BLOCK": str(run_block),
+        },
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    assert process.stdout is not None
+    assert process.stdout.readline().strip() == "READY"
+    run_fd = os.open(run_block, os.O_WRONLY)
+    os.kill(process.pid, signal.SIGTERM)
+    os.write(run_fd, b"continue\n")
+    assert cleanup_ready.read_text(encoding="utf-8").strip() == "cleanup-ready"
+    release_fd = os.open(cleanup_release, os.O_WRONLY)
+    os.kill(process.pid, repeated_signal)
+    os.write(release_fd, b"continue\n")
+    os.close(release_fd)
+    stdout, stderr = process.communicate()
+    os.close(run_fd)
+
+    assert process.returncode == 128 + signal.SIGTERM, (stdout, stderr)
+    repeated_name = "TERM" if repeated_signal == signal.SIGTERM else "HUP"
+    assert f"deferred repeated {repeated_name}" in stderr
+    assert action_log.read_text(encoding="utf-8").splitlines() == [
+        "kill --signal TERM container-id",
+        "wait container-id",
+        "rm container-id",
+    ]
 
 
 def test_direct_container_scripts_route_runs_through_owned_custody() -> None:

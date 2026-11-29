@@ -531,7 +531,8 @@ RUN_ID="$RUN_ID" LABEL="$LEADER_LABEL" \
 LEADER_RC=$?
 set -e
 
-stop_remote_worker 0
+WORKER_CLEANUP_RC=0
+stop_remote_worker 0 || WORKER_CLEANUP_RC=$?
 
 set +e
 wait "$WORKER_SSH_PID"
@@ -541,7 +542,7 @@ WORKER_SSH_PID=""
 
 WORKER_RC_RAW="$WORKER_RC"
 WORKER_RC_NORMALIZED=0
-if [[ "$WORKER_STOP_REQUESTED" -eq 1 && "$WORKER_RC" -ne 0 && "$LEADER_RC" -eq 0 && -f "$RESULT_JSON_RAW" ]]; then
+if [[ "$WORKER_CLEANUP_RC" -eq 0 && "$WORKER_STOP_REQUESTED" -eq 1 && "$WORKER_RC" -ne 0 && "$LEADER_RC" -eq 0 && -f "$RESULT_JSON_RAW" ]]; then
   echo "INFO: worker terminated during intentional teardown; normalizing worker return code ${WORKER_RC} -> 0."
   WORKER_RC=0
   WORKER_RC_NORMALIZED=1
@@ -585,7 +586,7 @@ fi
 python3 - <<'PY' \
   "$RUN_ID" "$LEADER_HOST" "$WORKER_HOST" "$LEADER_LABEL" "$WORKER_LABEL" \
   "$MODEL" "$TP" "$ISL" "$OSL" "$CONCURRENCY" "$NUM_PROMPTS" \
-  "$LEADER_RC" "$WORKER_RC" "$RESULT_JSON_RAW" "$RESULT_JSON_STRUCT" \
+  "$LEADER_RC" "$WORKER_RC" "$WORKER_CLEANUP_RC" "$RESULT_JSON_RAW" "$RESULT_JSON_STRUCT" \
   "$LEADER_LOCK_META" "$WORKER_LOCK_META" "$LEADER_LOG" "$WORKER_LOG" "$SERVER_LOG" "$BENCH_LOG" \
   "$SUMMARY_JSON" "$SUMMARY_CSV" "$SUMMARY_JSONL" \
   "$REQUESTED_IMAGE" "$PINNED_IMAGE" "$PINNED_DIGEST" "$LEADER_IMAGE_ID" "$WORKER_IMAGE_ID" \
@@ -609,6 +610,7 @@ from pathlib import Path
     num_prompts,
     leader_rc,
     worker_rc,
+    worker_cleanup_rc,
     raw_result_path,
     struct_result_path,
     leader_lock_path,
@@ -706,13 +708,15 @@ worker_lock = lock_summary(worker_lock_payload)
 worker_lock["path"] = worker_lock_path
 
 status = "ok"
-if int(leader_rc) != 0 or int(worker_rc) != 0:
+if int(leader_rc) != 0 or int(worker_rc) != 0 or int(worker_cleanup_rc) != 0:
     status = "failed"
 if not result:
     status = "failed"
 if not leader_lock["all_devices_locked"] or not worker_lock["all_devices_locked"]:
     status = "failed"
 failure_reason = detect_failure_reason(leader_log) if status != "ok" else None
+if int(worker_cleanup_rc) != 0 and failure_reason is None:
+    failure_reason = f"worker cleanup failed with return code {worker_cleanup_rc}"
 
 metrics = {
     "request_throughput": None,
@@ -743,7 +747,11 @@ payload = {
     "concurrency": int(concurrency),
     "num_prompts": int(num_prompts),
     "ray_cluster_size": 2,
-    "return_codes": {"leader": int(leader_rc), "worker": int(worker_rc)},
+    "return_codes": {
+        "leader": int(leader_rc),
+        "worker": int(worker_rc),
+        "worker_cleanup": int(worker_cleanup_rc),
+    },
     "failure_reason": failure_reason,
     "image": {
         "requested": requested_image,
@@ -797,6 +805,7 @@ csv_fields = [
     "leader_app_mem_mhz",
     "worker_app_sm_mhz",
     "worker_app_mem_mhz",
+    "worker_cleanup_rc",
     "failure_reason",
 ]
 
@@ -829,6 +838,7 @@ row = {
     "leader_app_mem_mhz": "|".join(map(str, leader_lock["application_mem_mhz"])),
     "worker_app_sm_mhz": "|".join(map(str, worker_lock["application_sm_mhz"])),
     "worker_app_mem_mhz": "|".join(map(str, worker_lock["application_mem_mhz"])),
+    "worker_cleanup_rc": int(worker_cleanup_rc),
     "failure_reason": failure_reason or "",
 }
 
@@ -849,7 +859,7 @@ print(summary_jsonl)
 PY
 
 FINAL_RC=0
-if [[ "$LEADER_RC" -ne 0 || "$WORKER_RC" -ne 0 ]]; then
+if [[ "$LEADER_RC" -ne 0 || "$WORKER_RC" -ne 0 || "$WORKER_CLEANUP_RC" -ne 0 ]]; then
   FINAL_RC=1
 fi
 if [[ "$FINAL_RC" -eq 0 && ! -f "$RESULT_JSON_RAW" ]]; then

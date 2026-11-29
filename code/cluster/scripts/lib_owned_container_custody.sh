@@ -25,29 +25,28 @@ owned_container_match_status() {
   local observed_identity=""
   local observed_name=""
   local observed_token=""
+  _OWNED_CONTAINER_INSPECT_RC=0
+  _OWNED_CONTAINER_LIST_RC=0
   _OWNED_CONTAINER_MATCHED_ID=""
   if [[ -z "$lookup_ref" || -z "$owner_token" || -z "$expected_name" ]]; then
     return 1
   fi
   if observed_identity="$(owned_container_docker_exec inspect --format '{{.Id}}|{{.Name}}|{{ index .Config.Labels "ai.performance.wrapper-owner" }}' "$lookup_ref" 2>/dev/null)"; then
     _OWNED_CONTAINER_INSPECT_RC=0
-    if [[ "$observed_identity" == *"|"* ]]; then
-      IFS='|' read -r observed_id observed_name observed_token <<<"$observed_identity"
-      if [[ -z "$observed_id" || "$observed_name" != "/${expected_name#/}" ]]; then
-        return 1
-      fi
-      _OWNED_CONTAINER_MATCHED_ID="$observed_id"
-    else
-      # Function-level fakes from existing callers return only the owner token.
-      observed_token="$observed_identity"
-      _OWNED_CONTAINER_MATCHED_ID="$lookup_ref"
+    IFS='|' read -r observed_id observed_name observed_token <<<"$observed_identity"
+    if [[ -z "$observed_id" || -z "$observed_name" ]]; then
+      return 2
     fi
+    if [[ "$observed_name" != "/${expected_name#/}" ]]; then
+      return 1
+    fi
+    _OWNED_CONTAINER_MATCHED_ID="$observed_id"
   else
     _OWNED_CONTAINER_INSPECT_RC=$?
     if listed_names="$(owned_container_docker_exec ps -a --filter "name=^/${expected_name#/}$" --format '{{.Names}}' 2>/dev/null)"; then
       _OWNED_CONTAINER_LIST_RC=0
       if [[ -z "$listed_names" ]]; then
-        return 1
+        return 3
       fi
       return 2
     else
@@ -70,6 +69,11 @@ report_owned_container_verification_failure() {
   echo "ERROR: unable to verify the owner label for Docker container '${container_name}' (docker inspect rc=${_OWNED_CONTAINER_INSPECT_RC}, docker ps rc=${_OWNED_CONTAINER_LIST_RC})." >&2
 }
 
+report_owned_container_already_gone() {
+  local container_name="$1"
+  echo "INFO: owned Docker container '${container_name}' is already gone." >&2
+}
+
 stop_owned_container_and_wait() {
   local container_name="${1:-}"
   local owner_token="${2:-}"
@@ -84,6 +88,9 @@ stop_owned_container_and_wait() {
     if [[ "$match_rc" -eq 2 ]]; then
       report_owned_container_verification_failure "$container_name"
       return 1
+    fi
+    if [[ "$match_rc" -eq 3 ]]; then
+      report_owned_container_already_gone "$container_name"
     fi
     return 0
   fi
@@ -140,15 +147,19 @@ _owned_container_defer_repeat_signal() {
   echo "INFO: deferred repeated ${signal_name} while finishing owned Docker container cleanup." >&2
 }
 
-_owned_container_signal_exit() {
-  local exit_code="$1"
-  local cleanup_rc=0
+begin_owned_container_signal_cleanup() {
   trap '_owned_container_defer_repeat_signal TERM' TERM
   trap '_owned_container_defer_repeat_signal HUP' HUP
   trap '_owned_container_defer_repeat_signal INT' INT
   trap '_owned_container_defer_repeat_signal QUIT' QUIT
-  set +e
   _OWNED_CONTAINER_SIGNAL_CLEANUP=1
+}
+
+_owned_container_signal_exit() {
+  local exit_code="$1"
+  local cleanup_rc=0
+  begin_owned_container_signal_cleanup
+  set +e
   if stop_owned_container_and_wait \
     "$_OWNED_CONTAINER_ACTIVE_NAME" \
     "$_OWNED_CONTAINER_ACTIVE_TOKEN"; then
@@ -216,7 +227,19 @@ exec_owned_container() {
     echo "ERROR: exec-owned requires a container name, owner token and command." >&2
     return 2
   fi
-  if ! owned_container_matches_token "$container_name" "$owner_token"; then
+  local match_rc=0
+  if owned_container_match_status "$container_name" "$owner_token"; then
+    :
+  else
+    match_rc=$?
+    if [[ "$match_rc" -eq 2 ]]; then
+      report_owned_container_verification_failure "$container_name"
+      return 1
+    fi
+    if [[ "$match_rc" -eq 3 ]]; then
+      report_owned_container_already_gone "$container_name"
+      return 0
+    fi
     echo "ERROR: refusing to exec in Docker container '${container_name}' because its owner label does not match." >&2
     return 3
   fi
@@ -241,6 +264,10 @@ stop_owned_container_with_grace() {
     if [[ "$match_rc" -eq 2 ]]; then
       report_owned_container_verification_failure "$container_name"
       return 1
+    fi
+    if [[ "$match_rc" -eq 3 ]]; then
+      report_owned_container_already_gone "$container_name"
+      return 0
     fi
     echo "ERROR: refusing to stop Docker container '${container_name}' because its owner label does not match." >&2
     return 3

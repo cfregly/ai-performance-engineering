@@ -125,9 +125,10 @@ stop_current_container() {
 on_container_signal() {
   local exit_code="$1"
   local cleanup_rc=0
-  trap - TERM HUP INT
+  begin_owned_container_signal_cleanup
   set +e
   stop_current_container || cleanup_rc=$?
+  _OWNED_CONTAINER_SIGNAL_CLEANUP=0
   if [[ "$cleanup_rc" -ne 0 ]]; then
     echo "ERROR: owned Docker container cleanup failed while preserving signal exit code ${exit_code}." >&2
   fi
@@ -137,6 +138,7 @@ on_container_signal() {
 trap 'on_container_signal 143' TERM
 trap 'on_container_signal 129' HUP
 trap 'on_container_signal 130' INT
+trap 'on_container_signal 131' QUIT
 
 ARCH="$(uname -m)"
 if [[ -z "$CONTAINER_IMAGE" ]]; then
