@@ -432,6 +432,10 @@ def run_cooperative_process(
             "repeated_interrupts": len(interruptions) - 1,
             "signal_forwarded": forwarded_signal is not None,
         }
+        if len(interruptions) > 1:
+            result["cancellation"]["received_signals"] = [
+                signal.Signals(signum).name for signum in interruptions
+            ]
         raise CooperativeProcessInterrupted(result)
     return result
 

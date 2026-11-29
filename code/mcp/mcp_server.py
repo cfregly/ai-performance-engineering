@@ -11543,12 +11543,19 @@ def tool_suggest_tools(params: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _owner_cleanup_signal(active_error: BaseException | None) -> signal.Signals:
-    from core.utils.cooperative_subprocess import CooperativeProcessInterrupted
+    from core.utils.cooperative_subprocess import (
+        PROCESS_TERMINATION_SIGNALS,
+        CooperativeProcessInterrupted,
+    )
 
     if isinstance(active_error, CooperativeProcessInterrupted):
         cancellation = active_error.result.get("cancellation")
         if isinstance(cancellation, dict):
-            received = cancellation.get("received_signal")
+            termination_names = {signum.name for signum in PROCESS_TERMINATION_SIGNALS}
+            received = next(
+                (name for name in cancellation.get("received_signals", ()) if name in termination_names),
+                cancellation.get("received_signal"),
+            )
             if isinstance(received, str):
                 try:
                     return signal.Signals[received]
@@ -11893,8 +11900,7 @@ class MCPServer:
                         )
                     raise
         except CooperativeProcessInterrupted as exc:
-            received = signal.Signals[exc.result["cancellation"]["received_signal"]]
-            raise SystemExit(128 + received) from None
+            raise SystemExit(128 + _owner_cleanup_signal(exc)) from None
 
     async def _run_stdio_loop(self):
         """Read and answer MCP messages until the stdio transport closes."""

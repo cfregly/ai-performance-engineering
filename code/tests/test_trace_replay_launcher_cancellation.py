@@ -19,7 +19,7 @@ import pytest
 CODE_ROOT = Path(__file__).resolve().parents[1]
 
 
-def _ready_or_exit(server, process, *, stdio_request=False):
+def _ready_or_exit(server, process, *, stdio_request=False, on_ready=None):
     read_fd, write_fd = os.pipe()
 
     def observe_exit():
@@ -40,7 +40,10 @@ def _ready_or_exit(server, process, *, stdio_request=False):
         if any(key.data == "ready" for key, _ in events):
             connection, _ = server.accept()
             with connection, connection.makefile("r") as stream:
-                return json.loads(stream.readline())
+                payload = json.loads(stream.readline())
+                if on_ready is not None:
+                    on_ready(connection)
+                return payload
         if stdio_request and any(key.data == "response" for key, _ in events):
             raise AssertionError(f"server replied before fixture readiness: {process.stdout.readline()}")
         stdout, stderr = process.communicate()
@@ -51,16 +54,18 @@ def _ready_or_exit(server, process, *, stdio_request=False):
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")
 @pytest.mark.parametrize(
-    ("surface", "tool", "signum"),
+    ("surface", "tool", "signum", "shutdown"),
     [
-        ("cli", "trace-replay", signal.SIGINT),
-        ("mcp", "trace-replay", signal.SIGINT),
-        ("cli", "power-tuning", signal.SIGINT),
-        ("stdio", "trace-replay", signal.SIGTERM),
-        ("stdio", "trace-replay", signal.SIGHUP),
+        ("cli", "trace-replay", signal.SIGINT, None),
+        ("mcp", "trace-replay", signal.SIGINT, None),
+        ("cli", "power-tuning", signal.SIGINT, None),
+        ("stdio", "trace-replay", signal.SIGTERM, None),
+        ("stdio", "trace-replay", signal.SIGHUP, None),
+        ("stdio", "trace-replay", signal.SIGINT, signal.SIGTERM),
+        ("stdio", "trace-replay", signal.SIGINT, signal.SIGHUP),
     ],
 )
-def test_public_launchers_wait_for_owned_cleanup_and_retain_output(tmp_path, surface, tool, signum):
+def test_public_launchers_wait_for_owned_cleanup_and_retain_output(tmp_path, surface, tool, signum, shutdown):
     marker = tmp_path / "cleanup-completed.txt"
     fixture = tmp_path / "cpu_replay_fixture.py"
     fixture.write_text(
@@ -71,6 +76,11 @@ def test_public_launchers_wait_for_owned_cleanup_and_retain_output(tmp_path, sur
         "def cleanup(signum, frame):\n"
         "    if os.environ['AISP_REPLAY_TEST_TOOL'] == 'power-tuning':\n"
         "        time.sleep(0.55)\n"
+        "    if os.environ['AISP_REPLAY_HOLD_CLEANUP'] == '1':\n"
+        "        with socket.socket(socket.AF_UNIX) as gate:\n"
+        "            gate.connect(os.environ['AISP_REPLAY_TEST_SOCKET'])\n"
+        "            gate.sendall(b'{\"cleaning_up\": true}\\n')\n"
+        "            gate.recv(1)\n"
         "    Path(os.environ['AISP_REPLAY_TEST_MARKER']).write_text(signal.Signals(signum).name)\n"
         "    print('CPU replay cleanup completed', flush=True)\n"
         "    print('CPU replay stderr cleanup completed', file=sys.stderr, flush=True)\n"
@@ -125,6 +135,7 @@ def test_public_launchers_wait_for_owned_cleanup_and_retain_output(tmp_path, sur
     environment["AISP_REPLAY_TEST_FIXTURE"] = str(fixture)
     environment["AISP_REPLAY_TEST_MARKER"] = str(marker)
     environment["AISP_REPLAY_TEST_TOOL"] = tool
+    environment["AISP_REPLAY_HOLD_CLEANUP"] = "1" if shutdown is not None else "0"
     child_pid = None
     with tempfile.TemporaryDirectory(prefix="aisp-launch-", dir="/tmp") as socket_directory:
         environment["AISP_REPLAY_TEST_SOCKET"] = str(Path(socket_directory) / "ready.sock")
@@ -151,7 +162,17 @@ def test_public_launchers_wait_for_owned_cleanup_and_retain_output(tmp_path, sur
                 if surface == "mcp":
                     assert ready["pgid"] == child_pid
                 os.killpg(process.pid, signum)
+                if shutdown is not None:
+                    def request_shutdown(connection):
+                        os.kill(process.pid, shutdown)
+                        connection.sendall(b"1")
+
+                    assert _ready_or_exit(
+                        server, process, stdio_request=True, on_ready=request_shutdown,
+                    ) == {"cleaning_up": True}
                 if surface == "stdio":
+                    assert process.stdout is not None
+                    assert process.stdout.readline() == ""
                     process.wait()
                 stdout, stderr = process.communicate()
                 assert marker.read_text() == signum.name
@@ -159,7 +180,7 @@ def test_public_launchers_wait_for_owned_cleanup_and_retain_output(tmp_path, sur
                     os.kill(child_pid, 0)
                 child_pid = None
                 if surface == "stdio":
-                    assert process.returncode == 128 + signum, stdout + stderr
+                    assert process.returncode == 128 + (shutdown or signum), stdout + stderr
                     return
                 if surface == "cli":
                     assert process.returncode != 0
