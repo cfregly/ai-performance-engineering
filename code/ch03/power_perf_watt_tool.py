@@ -42,9 +42,17 @@ def _print_cap_receipt(receipt: dict) -> None:
 
 
 def _cap_observation_reason(receipt: dict, power: dict) -> str | None:
+    configured = receipt.get("configured_limit_watts")
+    if configured is None or receipt.get("configured_matches_requested") is not True:
+        return "the configured NVML limit did not match the request"
     enforced = receipt.get("enforced_limit_watts")
     if enforced is None:
         return "the enforced NVML limit was unavailable"
+    if float(enforced) != float(configured):
+        return (
+            f"the enforced NVML limit {float(enforced):.1f} W did not match "
+            f"the configured {float(configured):.1f} W"
+        )
     if power.get("power_cap_observation_supported") is not True:
         return "NVML clock event observation was unavailable or incomplete"
     if power.get("software_power_cap_event_observed") is not True:

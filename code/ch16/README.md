@@ -39,12 +39,24 @@ devices. The JSON records the requested and resolved attention and FP8 paths.
 The native `weight-only` mode stores E4M3 weights and quantizes activations for
 each GEMM. The GEMM returns BF16 before conversion to the model dtype.
 
-Run `python -m scripts.precision_power_sweep --device cuda:0` for cross-precision energy
-measurements on the workload GPU. Model creation, warmup, compilation, control timing,
+Run the precision-scoped energy sweep with its required calibration receipt:
+
+```bash
+python -m scripts.precision_power_sweep --device cuda:0 --energy-counter-calibration <receipt.json>
+```
+
+The command records measurements on the workload GPU. Model creation, warmup,
+compilation, control timing,
 numerical validation, and cleanup stay outside the energy window. Compiled runs pair
 compiled tokens with compiled energy. With `--skip-compile`, the script measures the
 eager window. If NVML cumulative energy is unavailable or invalid, the results retain
-throughput and withhold tokens per joule and cost.
+throughput and withhold tokens per joule and cost. Create the receipt with
+`python -m ch03.capture_energy_counter_calibration` under the same UUID, driver,
+workload and device settings. The sweep checks eager and compiled outputs within each
+mode. Cross-precision accuracy is not evaluated because the sweep does not retain a
+common reference. Tokens per joule is labeled within-mode-only rather than an
+accuracy-qualified cross-precision ranking. Structured results call the diagnostic
+field `sampled_max_power_watts` so it cannot be confused with attributed average power.
 
 ## Profiler Evidence
 Use deep-dive runs when you want Nsight-backed evidence for backend selection and scheduling behavior:

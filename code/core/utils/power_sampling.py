@@ -51,6 +51,7 @@ class EnergyCounterCalibration:
     device_uuid: str
     observed_max_update_period_s: float
     maximum_boundary_time_fraction: float
+    calibration_observation_span_s: float
     source: str
     source_sha256: Optional[str] = None
     calibration_sample_count: Optional[int] = None
@@ -71,6 +72,19 @@ class EnergyCounterCalibration:
         ):
             raise ValueError(
                 "Maximum counter boundary-time fraction must be between zero and one."
+            )
+        if (
+            not math.isfinite(self.calibration_observation_span_s)
+            or self.calibration_observation_span_s <= 0
+        ):
+            raise ValueError(
+                "Energy counter calibration observation span must be positive and finite."
+            )
+        if self.calibration_observation_span_s < self.minimum_window_s:
+            raise ValueError(
+                "Energy counter calibration observation span "
+                f"{self.calibration_observation_span_s:.9g} s is shorter than the derived "
+                f"minimum window {self.minimum_window_s:.9g} s."
             )
         if not self.source.strip():
             raise ValueError("Energy counter calibration requires a source receipt.")
@@ -179,6 +193,7 @@ def load_energy_counter_calibration(path: Path | str) -> EnergyCounterCalibratio
             strict=False,
         )
     ]
+    calibration_observation_span_s = parsed_samples[-1][3] - parsed_samples[0][2]
     boundary_fraction = payload.get("maximum_boundary_time_fraction")
     if isinstance(boundary_fraction, bool) or not isinstance(boundary_fraction, (int, float)):
         raise ValueError(
@@ -188,6 +203,7 @@ def load_energy_counter_calibration(path: Path | str) -> EnergyCounterCalibratio
         device_uuid=str(payload.get("device_uuid") or ""),
         observed_max_update_period_s=max(observed_interval_upper_bounds),
         maximum_boundary_time_fraction=float(boundary_fraction),
+        calibration_observation_span_s=calibration_observation_span_s,
         source=str(receipt_path),
         source_sha256=hashlib.sha256(raw_bytes).hexdigest(),
         calibration_sample_count=len(parsed_samples),
@@ -634,6 +650,8 @@ class PowerSampler:
         minimum_energy_windows: List[float] = []
         power_cap_observations: List[bool] = []
         power_cap_observation_support: List[bool] = []
+        power_cap_positive_sample_counts: List[int] = []
+        power_cap_event_sample_counts: List[int] = []
         cumulative_supported = bool(self._handles)
         cumulative_reasons: List[str] = []
         for position, (gpu_idx, device_uuid, series) in enumerate(
@@ -666,10 +684,14 @@ class PowerSampler:
                 "energy_counter_calibration_sha256": None,
                 "energy_counter_calibration_sample_count": None,
                 "energy_counter_observed_transition_count": None,
+                "energy_counter_calibration_observation_span_s": None,
                 "clock_event_reason_source": None,
                 "clock_event_reason_samples": [],
                 "clock_event_reason_error": None,
                 "software_power_cap_event_observed": None,
+                "software_power_cap_event_positive_sample_count": None,
+                "clock_event_reason_sample_count": None,
+                "software_power_cap_event_sample_fraction": None,
             }
             if self._power_limit_control_active:
                 reason_samples = (
@@ -695,6 +717,15 @@ class PowerSampler:
                 power_cap_observed = any(
                     reason & int(power_cap_mask) for reason in reason_samples
                 )
+                positive_sample_count = sum(
+                    bool(reason & int(power_cap_mask)) for reason in reason_samples
+                )
+                event_sample_count = len(reason_samples)
+                positive_sample_fraction = (
+                    positive_sample_count / event_sample_count
+                    if event_sample_count
+                    else None
+                )
                 observation_supported = (
                     reason_source is not None
                     and bool(reason_samples)
@@ -704,8 +735,17 @@ class PowerSampler:
                 entry["clock_event_reason_samples"] = reason_samples
                 entry["clock_event_reason_error"] = reason_error
                 entry["software_power_cap_event_observed"] = power_cap_observed
+                entry["software_power_cap_event_positive_sample_count"] = (
+                    positive_sample_count
+                )
+                entry["clock_event_reason_sample_count"] = event_sample_count
+                entry["software_power_cap_event_sample_fraction"] = (
+                    positive_sample_fraction
+                )
                 power_cap_observations.append(power_cap_observed)
                 power_cap_observation_support.append(observation_supported)
+                power_cap_positive_sample_counts.append(positive_sample_count)
+                power_cap_event_sample_counts.append(event_sample_count)
             calibration = self._energy_counter_calibration
             if calibration is not None:
                 entry["energy_counter_update_period_s"] = (
@@ -725,6 +765,9 @@ class PowerSampler:
                 )
                 entry["energy_counter_observed_transition_count"] = (
                     calibration.observed_transition_count
+                )
+                entry["energy_counter_calibration_observation_span_s"] = (
+                    calibration.calibration_observation_span_s
                 )
             if position >= len(self._energy_start) or position >= len(self._energy_end):
                 cumulative_supported = False
@@ -789,12 +832,17 @@ class PowerSampler:
                             )
                         else:
                             qualifying_duration = energy_duration
+                            calibrated_window_duration = energy_duration
                             if (
                                 work_elapsed_s is not None
                                 and math.isfinite(work_elapsed_s)
                                 and work_elapsed_s > 0
                             ):
                                 qualifying_duration = min(qualifying_duration, work_elapsed_s)
+                                calibrated_window_duration = max(
+                                    calibrated_window_duration,
+                                    work_elapsed_s,
+                                )
                             raw_counter_periods = (
                                 energy_duration / calibration.observed_max_update_period_s
                             )
@@ -808,7 +856,18 @@ class PowerSampler:
                             counter_periods_covered.append(raw_counter_periods)
                             qualifying_periods_covered.append(qualified_periods)
                             minimum_energy_windows.append(calibration.minimum_window_s)
-                            if qualifying_duration < calibration.minimum_window_s:
+                            if (
+                                calibrated_window_duration
+                                > calibration.calibration_observation_span_s
+                            ):
+                                cumulative_supported = False
+                                cumulative_reasons.append(
+                                    f"{device_uuid}: measured work and counter window span "
+                                    f"{calibrated_window_duration:.9g} s, which exceeds the "
+                                    "retained calibration observation span "
+                                    f"{calibration.calibration_observation_span_s:.9g} s"
+                                )
+                            elif qualifying_duration < calibration.minimum_window_s:
                                 cumulative_supported = False
                                 cumulative_reasons.append(
                                     f"{device_uuid}: measured work and counter window cover "
@@ -884,6 +943,9 @@ class PowerSampler:
                 "maximum_boundary_time_fraction": calibration.maximum_boundary_time_fraction,
                 "required_window_periods": calibration.required_window_periods,
                 "minimum_window_s": calibration.minimum_window_s,
+                "calibration_observation_span_s": (
+                    calibration.calibration_observation_span_s
+                ),
                 "source": calibration.source,
                 "source_sha256": calibration.source_sha256,
                 "calibration_sample_count": calibration.calibration_sample_count,
@@ -923,6 +985,23 @@ class PowerSampler:
             "software_power_cap_event_observed": (
                 bool(power_cap_observations) and all(power_cap_observations)
                 if self._power_limit_control_active
+                else None
+            ),
+            "software_power_cap_event_positive_sample_count": (
+                sum(power_cap_positive_sample_counts)
+                if self._power_limit_control_active
+                else None
+            ),
+            "clock_event_reason_sample_count": (
+                sum(power_cap_event_sample_counts)
+                if self._power_limit_control_active
+                else None
+            ),
+            "software_power_cap_event_sample_fraction": (
+                sum(power_cap_positive_sample_counts)
+                / sum(power_cap_event_sample_counts)
+                if self._power_limit_control_active
+                and sum(power_cap_event_sample_counts) > 0
                 else None
             ),
             "work_elapsed_s": work_elapsed_s,
@@ -1018,16 +1097,38 @@ def energy_measurement_receipt_lines(metrics: Dict[str, object]) -> List[str]:
                 "Counter calibration observations: "
                 f"{int(sample_count)} reads, {int(transition_count)} transitions"
             )
+        calibration_span = raw_entry.get(
+            "energy_counter_calibration_observation_span_s"
+        )
+        if calibration_span is not None:
+            lines.append(f"Counter calibration span: {float(calibration_span):.9g} s")
         cap_event_observed = raw_entry.get("software_power_cap_event_observed")
         if cap_event_observed is not None:
             event_source = raw_entry.get("clock_event_reason_source")
             event_samples = raw_entry.get("clock_event_reason_samples")
             event_count = len(event_samples) if isinstance(event_samples, list) else 0
-            lines.append(
-                "Software power-cap clock event: "
-                f"{'observed' if bool(cap_event_observed) else 'not observed'} "
-                f"across {event_count} samples"
+            positive_count = raw_entry.get(
+                "software_power_cap_event_positive_sample_count"
             )
+            recorded_event_count = raw_entry.get("clock_event_reason_sample_count")
+            event_fraction = raw_entry.get("software_power_cap_event_sample_fraction")
+            if (
+                positive_count is not None
+                and recorded_event_count is not None
+                and event_fraction is not None
+            ):
+                lines.append(
+                    "Software power-cap clock event: "
+                    f"{'observed' if bool(cap_event_observed) else 'not observed'} in "
+                    f"{int(positive_count)}/{int(recorded_event_count)} samples "
+                    f"({float(event_fraction):.1%})"
+                )
+            else:
+                lines.append(
+                    "Software power-cap clock event: "
+                    f"{'observed' if bool(cap_event_observed) else 'not observed'} "
+                    f"across {event_count} samples"
+                )
             if event_source is not None:
                 lines.append(f"Clock event source: {event_source}")
             event_error = raw_entry.get("clock_event_reason_error")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import signal
 import sys
 from types import SimpleNamespace
@@ -38,6 +39,7 @@ class FakeNvml:
         self.fail_limit = None
         self.ignore_limit = None
         self.enforced_limits = {}
+        self.total_energy_millijoules = {0: 1_000, 1: 1_000}
         self.clock_event_reasons = 0x4
         self.clocks = ORIGINAL_CLOCKS.copy()
         self.persistence = {0: False, 1: False}
@@ -97,6 +99,11 @@ class FakeNvml:
         self._assert_open()
         self.events.append(("sample", handle))
         return 150_000 + handle * 100_000
+
+    def nvmlDeviceGetTotalEnergyConsumption(self, handle):
+        observed = self.total_energy_millijoules[handle]
+        self.total_energy_millijoules[handle] += 2_000
+        return observed
 
     def nvmlDeviceGetCurrentClocksEventReasons(self, handle):
         self._assert_open()
@@ -350,7 +357,13 @@ def test_power_limit_setter_returns_configured_and_enforced_receipt(fake_cuda):
     }
     assert metrics["power_cap_observation_supported"] is True
     assert metrics["software_power_cap_event_observed"] is True
+    assert metrics["software_power_cap_event_positive_sample_count"] == 1
+    assert metrics["clock_event_reason_sample_count"] == 1
+    assert metrics["software_power_cap_event_sample_fraction"] == 1.0
     assert metrics["per_device"][0]["clock_event_reason_samples"] == [0x4]
+    assert metrics["per_device"][0]["software_power_cap_event_positive_sample_count"] == 1
+    assert metrics["per_device"][0]["clock_event_reason_sample_count"] == 1
+    assert metrics["per_device"][0]["software_power_cap_event_sample_fraction"] == 1.0
     _assert_restored(fake_cuda, 300_000)
 
 
@@ -363,6 +376,56 @@ def test_power_limit_receipt_preserves_a_distinct_enforced_limit(fake_cuda):
     assert receipt["configured_limit_watts"] == 300.0
     assert receipt["enforced_limit_watts"] == 275.0
     _assert_restored(fake_cuda, 300_000)
+
+
+def test_real_perf_watt_path_withholds_a_distinct_enforced_cap(
+    fake_cuda,
+    monkeypatch,
+    tmp_path,
+    capsys,
+):
+    receipt = tmp_path / "counter-calibration.json"
+    receipt.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "device_uuid": GPU_UUIDS[1],
+                "counter_samples": [
+                    {"monotonic_s": 0.0, "energy_millijoules": 1_000},
+                    {"monotonic_s": 1e-9, "energy_millijoules": 2_000},
+                    {"monotonic_s": 2e-9, "energy_millijoules": 3_000},
+                    {"monotonic_s": 1.0, "energy_millijoules": 3_000},
+                ],
+                "maximum_boundary_time_fraction": 0.5,
+            }
+        ),
+        encoding="utf-8",
+    )
+    fake_cuda.enforced_limits[1] = 300_000
+    _set_cli(
+        monkeypatch,
+        "power_perf_watt_tool",
+        "--power-limit-watts",
+        "350",
+        "--sample-interval",
+        "0.000001",
+        "--iterations",
+        "100",
+        "--energy-counter-calibration",
+        str(receipt),
+    )
+
+    assert power_perf_watt_tool.main() == 0
+
+    output = capsys.readouterr().out
+    assert "Configured power limit: 350.0 W" in output
+    assert "Enforced power limit: 300.0 W" in output
+    assert "Software power-cap clock event: observed in" in output
+    assert "samples (100.0%)" in output
+    assert "Power-cap comparison: unavailable" in output
+    assert "did not match the configured 350.0 W" in output
+    assert "Perf/Watt:" not in output
+    _assert_restored(fake_cuda, 350_000)
 
 
 def test_power_limit_readback_rejects_an_unapplied_request(fake_cuda):
@@ -464,7 +527,8 @@ def test_precision_sweep_samples_the_visible_logical_gpu(fake_cuda, monkeypatch)
         assert sampler.stop()["avg_watts"] == 250.0
         return SimpleNamespace(
             status="success", throughput_tokens_per_s=1.0, latency_ms=0.0,
-            avg_power_watts=250.0, max_power_watts=250.0, tokens_per_joule=None,
+            avg_power_watts=250.0, sampled_max_power_watts=250.0, tokens_per_joule=None,
+            cross_precision_accuracy_status="not_evaluated", notes=[],
         )
 
     monkeypatch.setattr(precision_power_sweep, "run_precision_mode", record_power)

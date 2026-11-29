@@ -65,7 +65,24 @@ arm. Match the measured hardware and validity profile before comparing runs.
 For an energy-efficiency claim, use energy from the devices doing the measured
 work. Place the energy counter reads around the same synchronized work as the
 timer. Exclude setup, compilation, warmup, other variants, and idle devices.
-Record the counter boundary and leave unsupported efficiency fields empty.
+Require an exact UUID-bound calibration receipt taken under the retained driver,
+workload, device settings and polling conditions. Record the counter boundary,
+the derived minimum window and the calibration observation span. The retained
+span must cover the window it qualifies. Withhold energy when the measured window
+is too short or exceeds that span. Do not extend the workload automatically or
+promote one capture to a universal device cadence.
+
+For a requested-cap comparison, require the configured read-back to match the
+request and the enforced limit to match the configured limit. Record the
+positive sample count and share for the software power-cap event, not only
+whether any sample was positive. Keep throughput and energy when those gates
+fail, but leave the requested-cap efficiency comparison empty. Preserve an
+explicitly requested unsampled control.
+
+For a cross-precision efficiency comparison, retain one common accuracy reference
+outside the timed work or label each efficiency value with its narrower verified
+scope. Same-precision eager-versus-compiled agreement does not qualify an
+accuracy-ranked comparison between precision modes.
 
 For benchmark classes, run the static hot-path checks as part of the normal linter:
 

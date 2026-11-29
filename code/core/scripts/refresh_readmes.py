@@ -1452,17 +1452,37 @@ ENTRIES["ch03"] = chapter_entry(
                 does not define its update cadence. The separate power query may return a one-second
                 average on newer GPUs. Treat labeled sampled power as a diagnostic, not as counter cadence.
 
-                Create the calibration receipt under representative steady load. Poll
-                `nvmlDeviceGetTotalEnergyConsumption` for the selected UUID with monotonic timestamps.
+                Create the calibration receipt under representative steady load with the read-only
+                capture command. Supply the exact full UUID and record the workload, cap read-back,
+                clock state and other conditions needed to reproduce the observation. The command
+                runs until Ctrl-C. It does not change GPU settings or impose an observation duration.
+
+                ```bash
+                python -m ch03.capture_energy_counter_calibration \\
+                  --device-uuid <exact-GPU-UUID> \\
+                  --poll-interval-seconds <caller-selected-interval> \\
+                  --maximum-boundary-time-fraction <accepted-fraction> \\
+                  --condition workload=<run-identity> \\
+                  --condition power_cap=<observed-readback> \\
+                  --condition clock_state=<observed-settings> \\
+                  --output <new-receipt.json>
+                ```
+
+                The command polls `nvmlDeviceGetTotalEnergyConsumption` with monotonic query
+                boundaries and retains the NVML driver version. The loader derives the actual
+                observation span from the first query start through the last query finish.
                 Retain every timestamp and millijoule reading in `counter_samples`. A transition can happen
                 after its preceding poll and remain unseen until the first changed poll. For each adjacent
                 transition pair, the loader therefore bounds the interval from the prior transition's
                 preceding poll through the next transition's first changed poll. It uses the largest such
                 upper bound. If the receipt records `query_started_monotonic_s` and
                 `query_finished_monotonic_s`, the bound includes the time spent reading NVML.
-                The loader rejects decreasing counters, unordered timestamps and receipts with fewer
-                than two transitions. This bound applies only to the retained UUID, driver, workload,
-                device settings and polling conditions. It is not a universal device cadence. Choose
+                The loader rejects decreasing counters, unordered timestamps, receipts with fewer
+                than two transitions and captures whose observation span is shorter than their own
+                derived minimum window. A benchmark window longer than the calibration span withholds
+                energy rather than extrapolating the cadence. This bound applies only to the retained
+                UUID, driver, workload, device settings and polling conditions. It is not a universal
+                device cadence. Choose
                 `maximum_boundary_time_fraction` from the comparison's accepted time-scope uncertainty.
                 Do not infer this cadence from `--sample-interval` or from NVML power samples.
 
@@ -1471,7 +1491,12 @@ ENTRIES["ch03"] = chapter_entry(
                   "schema_version": 1,
                   "device_uuid": "GPU-<exact UUID>",
                   "counter_samples": [
-                    {"monotonic_s": "<timestamp>", "energy_millijoules": "<counter>"}
+                    {
+                      "monotonic_s": "<query-finish>",
+                      "query_started_monotonic_s": "<query-start>",
+                      "query_finished_monotonic_s": "<query-finish>",
+                      "energy_millijoules": "<counter>"
+                    }
                   ],
                   "maximum_boundary_time_fraction": "<accepted fraction between 0 and 1>"
                 }
@@ -1482,18 +1507,22 @@ ENTRIES["ch03"] = chapter_entry(
 
                 The output records the UUID, start and end counters, elapsed counter window, calibrated
                 update period, period coverage, calibration hash and labeled sampled maximum. A cap run
-                also records requested, configured and enforced limits. A cap arm reports perf-per-watt
-                only when the configured limit matches the request and NVML reports the
+                also records requested, configured and enforced limits. A configured-limit read-back
+                mismatch ends the run as a configuration failure. A distinct enforced limit preserves
+                throughput and energy but withholds the requested-cap perf-per-watt attribution. A cap
+                arm reports that attribution only when configured and enforced limits match and NVML
+                reports the
                 [software power-cap clock event](https://docs.nvidia.com/deploy/nvml-api/latest/api/group__nvmlClocksEventReasons.html)
-                during that arm. The sampled maximum remains a diagnostic because the power API
+                during that arm. The receipt prints the positive event sample count, total and share.
+                The sampled maximum remains a diagnostic because the power API
                 can average across a one-second interval. NVML defines the enforced limit as the effective
                 result of all limiters, which can differ from the configured management limit. Preserve the
                 pre-run cap and clock state. After Ctrl-C, verify both values returned to that state before
                 using any arm in a comparison. For a physical result, retain an explicitly requested
                 unsampled control and apply the experiment's declared observer-overhead criterion. The tools
                 do not add that control automatically. A cap sweep's calibration evidence must cover every
-                configured and enforced state used in the sweep. Use the longest observed transition and do
-                not interpolate an unobserved state."""
+                configured and enforced state used in the sweep. Use the largest retained adjacent-transition
+                upper bound and do not interpolate an unobserved state."""
             ),
         ),
     ],
@@ -1520,7 +1549,7 @@ ENTRIES["ch03"] = chapter_entry(
     ],
     validation=[
         "`python -m ch03.mig_mps_tool --device 0` reports the active MIG/MPS state before you change host-level scheduling policy.",
-        "The Chapter 3 power tools report perf-per-watt only with an exact UUID calibration receipt, adequate counter-period coverage, configured and enforced cap read-back, and an observed software power-cap clock event.",
+        "The Chapter 3 power tools report requested-cap perf-per-watt only with an exact UUID calibration receipt, adequate counter-period and calibration-span coverage, matching requested, configured and enforced cap read-back, and an observed software power-cap clock event with its positive sample share.",
         "`python -m ch03.compare` keeps the chapter baseline/optimized tuning pairs runnable through the shared harness.",
     ],
     notes=[
@@ -3159,12 +3188,24 @@ ENTRIES["ch16"] = chapter_entry(
                 The native `weight-only` mode stores E4M3 weights and quantizes activations for
                 each GEMM. The GEMM returns BF16 before conversion to the model dtype.
 
-                Run `python -m scripts.precision_power_sweep --device cuda:0` for cross-precision energy
-                measurements on the workload GPU. Model creation, warmup, compilation, control timing,
+                Run the precision-scoped energy sweep with its required calibration receipt:
+
+                ```bash
+                python -m scripts.precision_power_sweep --device cuda:0 --energy-counter-calibration <receipt.json>
+                ```
+
+                The command records measurements on the workload GPU. Model creation, warmup,
+                compilation, control timing,
                 numerical validation, and cleanup stay outside the energy window. Compiled runs pair
                 compiled tokens with compiled energy. With `--skip-compile`, the script measures the
                 eager window. If NVML cumulative energy is unavailable or invalid, the results retain
-                throughput and withhold tokens per joule and cost."""
+                throughput and withhold tokens per joule and cost. Create the receipt with
+                `python -m ch03.capture_energy_counter_calibration` under the same UUID, driver,
+                workload and device settings. The sweep checks eager and compiled outputs within each
+                mode. Cross-precision accuracy is not evaluated because the sweep does not retain a
+                common reference. Tokens per joule is labeled within-mode-only rather than an
+                accuracy-qualified cross-precision ranking. Structured results call the diagnostic
+                field `sampled_max_power_watts` so it cannot be confused with attributed average power."""
             ),
         ),
         MarkdownSection(

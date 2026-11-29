@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 """
-Automate cross-precision power efficiency sweeps for GPT workloads.
+Automate precision-scoped power measurements for GPT workloads.
 
 This helper runs the chapter 16 large-model benchmark at multiple precision
 settings. It brackets only the selected eager or compiled timed section with
 NVML cumulative-energy readings. The output summarizes throughput, attributed
 energy, tokens per joule, and estimated cost per million tokens.
+Within-mode eager-versus-compiled checks do not qualify cross-precision accuracy.
 
 Example:
     python -m scripts.precision_power_sweep --sequence-length 4096 \
-        --modes fp16 bf16 fp8_weight fp8_te --output-json precision_sweep.json
+        --modes fp16 bf16 fp8_weight fp8_te \
+        --energy-counter-calibration counter-calibration.json \
+        --output-json precision_sweep.json
 """
 
 from __future__ import annotations
@@ -55,13 +58,16 @@ class PrecisionRunResult:
     throughput_tokens_per_s: Optional[float]
     latency_ms: Optional[float]
     avg_power_watts: Optional[float]
-    max_power_watts: Optional[float]
+    sampled_max_power_watts: Optional[float]
     duration_s: Optional[float]
     energy_joules: Optional[float]
     tokens_per_joule: Optional[float]
     cost_per_million_tokens: Optional[float]
     notes: List[str]
     status: str
+    cross_precision_accuracy_status: str = "not_evaluated"
+    cross_precision_accuracy_reference_mode: Optional[str] = None
+    efficiency_comparison_scope: str = "within_mode_only"
     message: Optional[str] = None
     raw_benchmark: Dict[str, object] = field(default_factory=dict)
     raw_power: Optional[Dict[str, object]] = None
@@ -233,7 +239,9 @@ def run_precision_mode(
 
     measurement_valid = bool(power_metrics and power_metrics.get("measurement_valid"))
     avg_power = power_metrics.get("avg_watts") if measurement_valid else None
-    max_power = power_metrics.get("sampled_max_watts") if measurement_valid else None
+    sampled_max_power = (
+        power_metrics.get("sampled_max_watts") if measurement_valid else None
+    )
     duration_s = power_metrics.get("work_elapsed_s") if measurement_valid else None
     energy_j = power_metrics.get("energy_joules") if measurement_valid else None
 
@@ -245,7 +253,7 @@ def run_precision_mode(
             throughput_tokens_per_s=None,
             latency_ms=None,
             avg_power_watts=None,
-            max_power_watts=None,
+            sampled_max_power_watts=None,
             duration_s=None,
             energy_joules=None,
             tokens_per_joule=None,
@@ -260,6 +268,10 @@ def run_precision_mode(
     throughput = benchmark_result.compiled_tps or benchmark_result.eager_tps
     latency = benchmark_result.compiled_ms or benchmark_result.eager_ms
     notes = list(benchmark_result.notes)
+    notes.append(
+        "Cross-precision accuracy was not evaluated. Tokens per joule is qualified "
+        "only within this precision mode."
+    )
 
     measured_tokens = power_metrics.get("work_units") if measurement_valid else None
     measured_unit = power_metrics.get("work_unit") if measurement_valid else None
@@ -269,7 +281,7 @@ def run_precision_mode(
             f"Energy efficiency withheld because work unit was {measured_unit!r}, not 'token'."
         )
         avg_power = None
-        max_power = None
+        sampled_max_power = None
         duration_s = None
         energy_j = None
         measured_tokens = None
@@ -302,7 +314,7 @@ def run_precision_mode(
         throughput_tokens_per_s=throughput,
         latency_ms=latency,
         avg_power_watts=avg_power,
-        max_power_watts=max_power,
+        sampled_max_power_watts=sampled_max_power,
         duration_s=duration_s,
         energy_joules=energy_j,
         tokens_per_joule=tokens_per_joule,
@@ -316,7 +328,10 @@ def run_precision_mode(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run cross-precision power efficiency sweeps.",
+        description=(
+            "Run per-mode power measurements across precision modes. "
+            "Cross-precision accuracy is not evaluated."
+        ),
     )
     parser.add_argument(
         "--sequence-length",
@@ -376,7 +391,8 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         help=(
             "JSON receipt with the selected UUID, raw observed counter samples and "
-            "accepted boundary-time fraction. Energy is withheld when omitted."
+            "accepted boundary-time fraction. Its retained span must cover the "
+            "measurement. Energy is withheld when omitted."
         ),
     )
     parser.add_argument(
@@ -497,7 +513,7 @@ def main() -> None:
                         throughput_tokens_per_s=None,
                         latency_ms=None,
                         avg_power_watts=None,
-                        max_power_watts=None,
+                        sampled_max_power_watts=None,
                         duration_s=None,
                         energy_joules=None,
                         tokens_per_joule=None,
@@ -542,8 +558,8 @@ def main() -> None:
                         print(f"  {line}")
                 if result.avg_power_watts is not None:
                     sampled_max_text = (
-                        f"{result.max_power_watts:.1f} W"
-                        if result.max_power_watts is not None
+                        f"{result.sampled_max_power_watts:.1f} W"
+                        if result.sampled_max_power_watts is not None
                         else "unavailable"
                     )
                     print(
@@ -555,6 +571,10 @@ def main() -> None:
                         f"  Efficiency: {result.tokens_per_joule:.3f} tokens/joule "
                         f"(cost ${result.cost_per_million_tokens or 0:.4f} / M tokens)"
                     )
+                print(
+                    "  Cross-precision accuracy: not evaluated. "
+                    "Efficiency is scoped to this mode."
+                )
                 for note in getattr(result, "notes", []):
                     print(f"  Note: {note}")
             else:
@@ -599,13 +619,13 @@ def main() -> None:
         lines = [
             "# Precision Power Sweep",
             "",
-            "| Mode | Throughput (tok/s) | Avg Power (W) | Tokens/J | Cost per 1M tokens | Notes |",
-            "| --- | --- | --- | --- | --- | --- |",
+            "| Mode | Throughput (tok/s) | Avg Power (W) | Tokens/J | Cost per 1M tokens | Accuracy scope | Notes |",
+            "| --- | --- | --- | --- | --- | --- | --- |",
         ]
         for item in results:
             if item.status != "success":
                 lines.append(
-                    f"| {item.mode} | failure | - | - | - | {item.message or ''} |"
+                    f"| {item.mode} | failure | - | - | - | not evaluated | {item.message or ''} |"
                 )
                 continue
             throughput = (
@@ -626,9 +646,10 @@ def main() -> None:
                 if item.cost_per_million_tokens
                 else "-"
             )
-            note_text = "; ".join(item.notes)
+            note_text = " | ".join(item.notes)
             lines.append(
-                f"| {item.mode} | {throughput} | {avg_power} | {tpj} | {cost} | {note_text} |"
+                f"| {item.mode} | {throughput} | {avg_power} | {tpj} | {cost} | "
+                f"{item.efficiency_comparison_scope} | {note_text} |"
             )
         args.output_markdown.parent.mkdir(parents=True, exist_ok=True)
         args.output_markdown.write_text("\n".join(lines) + "\n")
