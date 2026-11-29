@@ -742,13 +742,19 @@ def _isolated_benchmark_failure_result(
     status: str,
     error: str,
     preflight_issues: Optional[List[str]] = None,
+    attempt_state: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Build a normal result entry for a continuation-mode unit failure."""
+    if attempt_state is None and status == "failed_preflight":
+        attempt_state = "not_launched"
+    if attempt_state not in (None, "not_launched"):
+        raise ValueError(f"Unsupported attempt state: {attempt_state}")
     benchmark_failures = [
         {
             "example": example,
             "status": "failed_error",
             "error": error,
+            **({"attempt_state": attempt_state} if attempt_state is not None else {}),
         }
         for example in (only_examples or [])
     ]
@@ -1160,7 +1166,14 @@ def _execute_benchmarks(
     enable_profiling = (profile_type or "none").lower() != "none"
 
     all_results: List[Dict[str, Any]] = []
-    run_environment: Dict[str, Any] = {"validity_profile": validity_profile}
+    execution_filters = {
+        "only_cuda": bool(only_cuda),
+        "only_python": bool(only_python),
+    }
+    run_environment: Dict[str, Any] = {
+        "validity_profile": validity_profile,
+        "execution_filters": execution_filters,
+    }
     heartbeat_stop = threading.Event()
     heartbeat_thread = None
     progress_recorder = None
@@ -1255,6 +1268,7 @@ def _execute_benchmarks(
         run_environment = {
             "validity_profile": validity_profile,
             "hardware_inventory": observed_run_hardware(),
+            "execution_filters": execution_filters,
         }
         emit_event(
             event_logger,
@@ -1671,6 +1685,13 @@ def _execute_benchmarks(
                     only_examples=only_examples,
                     status="failed_error",
                     error=error,
+                    attempt_state=(
+                        "not_launched"
+                        if not active_checkpoint.results
+                        and not active_checkpoint.finished_examples
+                        and active_checkpoint.active_result is None
+                        else None
+                    ),
                 )
                 emit_event(
                     event_logger,

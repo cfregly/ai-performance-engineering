@@ -256,7 +256,9 @@ def _filter_benchmarks(
 ) -> List[Dict[str, Any]]:
     normalized_status = {_status_bucket(value) for value in status_filters or []}
     normalized_status.discard(None)
-    normalized_chapters = {value.lower() for value in chapter_filters or []}
+    normalized_chapters = {
+        normalize_target_label(value).lower() for value in chapter_filters or []
+    }
     target_name = benchmark_name.lower() if benchmark_name else None
     search_value = search.lower() if search else None
     goal = optimization_goal.lower() if optimization_goal else None
@@ -264,7 +266,7 @@ def _filter_benchmarks(
     results: List[Dict[str, Any]] = []
     for bench in benchmarks:
         status = _status_bucket(bench.get("status"))
-        chapter = str(bench.get("chapter", "")).lower()
+        chapter = normalize_target_label(str(bench.get("chapter", ""))).lower()
         name = str(bench.get("name", "")).lower()
         if normalized_status and status not in normalized_status:
             continue
@@ -347,6 +349,7 @@ def _load_run_file(path: Path) -> Dict[str, Any]:
         "outcomes": outcomes,
         "diagnostics": [comparison_record(row) for row in data["diagnostics"]],
         "incomplete_runs": data.get("incomplete_runs", []),
+        "incomplete_run_history": data.get("incomplete_run_history", []),
         "summary": _build_summary(outcomes, data["summary"]),
     }
 
@@ -615,7 +618,10 @@ def compare_benchmark_files(baseline_path: Path, candidate_path: Path, *, top: i
         run: dict[str, Any],
     ) -> dict[tuple[str, str | None], dict[str, Any]]:
         targets: dict[tuple[str, str | None], dict[str, Any]] = {}
-        for incomplete_run in run["incomplete_runs"]:
+        for incomplete_run in run["incomplete_run_history"]:
+            if incomplete_run.get("recency") != "current":
+                continue
+            remaining = set(incomplete_run.get("remaining_targets") or [])
             receipt_key = (
                 "suite_timeout"
                 if incomplete_run.get("status") == "timed_out"
@@ -644,6 +650,8 @@ def compare_benchmark_files(baseline_path: Path, candidate_path: Path, *, top: i
                     or examples == []
                 )
                 if chapter_scope:
+                    if f"{chapter}:*" not in remaining:
+                        continue
                     targets[(chapter, None)] = {
                         **shared,
                         "incomplete_status": "not_run",
@@ -653,6 +661,8 @@ def compare_benchmark_files(baseline_path: Path, candidate_path: Path, *, top: i
                     continue
                 for example in examples:
                     if isinstance(example, str):
+                        if f"{chapter}:{example}" not in remaining:
+                            continue
                         targets[(chapter, example)] = {
                             **shared,
                             "incomplete_status": "not_run",
@@ -662,11 +672,13 @@ def compare_benchmark_files(baseline_path: Path, candidate_path: Path, *, top: i
                 chapter = normalize_target_label(interrupted["chapter"].strip())
                 example = interrupted.get("example")
                 if isinstance(example, str) and example:
+                    if f"{chapter}:{example}" not in remaining:
+                        continue
                     targets[(chapter, example)] = {
                         **shared,
                         "incomplete_status": "interrupted",
                     }
-                elif interrupted.get("scope") == "chapter" or not receipt.get("not_run"):
+                elif interrupted.get("scope") == "chapter" and f"{chapter}:*" in remaining:
                     targets[(chapter, None)] = {
                         **shared,
                         "incomplete_status": "interrupted",

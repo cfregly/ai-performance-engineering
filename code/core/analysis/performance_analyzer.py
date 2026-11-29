@@ -293,6 +293,9 @@ def _normalize_benchmark(
     gpu_metrics = bench.get("baseline_gpu_metrics") or {}
     if not isinstance(gpu_metrics, dict):
         raise ValueError(f"Invalid baseline_gpu_metrics for {chapter}:{name} in {source}")
+    attempt_state = bench.get("attempt_state")
+    if attempt_state not in (None, "not_launched"):
+        raise ValueError(f"Invalid attempt_state for {chapter}:{name} in {source}")
 
     row = {
         "name": name,
@@ -322,6 +325,7 @@ def _normalize_benchmark(
         "source_file": str(source),
         "source_timestamp": timestamp,
         "run_id": run_id,
+        **({"attempt_state": attempt_state} if attempt_state is not None else {}),
         **_requested_attempt_size(bench),
         **_measured_attempt_size(bench),
         **summary_evidence,
@@ -451,7 +455,8 @@ def _same_intended_workload(left: dict, right: dict) -> bool:
     left_world, left_local, left_nodes = _intended_workload(left)
     right_world, right_local, right_nodes = _intended_workload(right)
     if (left_world is None) != (right_world is None):
-        return False
+        unsized = left if left_world is None else right
+        return unsized.get("attempt_state") == "not_launched"
     if left_world is not None and left_world != right_world:
         return False
     if left_local is not None and right_local is not None and left_local != right_local:
@@ -472,6 +477,8 @@ def _attributed_outcome_detail(row: dict) -> dict:
         "requested_nodes",
         "requested_world_size",
         "measured_world_size",
+        "run_hardware_inventory",
+        "execution_filters",
     )
     return {
         "status": row.get("reported_status", row.get("status", "unknown")),
@@ -526,6 +533,18 @@ def _recorded_hardware_inventory(value: Any) -> Optional[dict]:
     }
 
 
+def _recorded_execution_filters(value: Any) -> Optional[dict]:
+    """Retain explicit Python and CUDA selection without inventing historic defaults."""
+    filters = _object(value)
+    only_cuda = filters.get("only_cuda")
+    only_python = filters.get("only_python")
+    if type(only_cuda) is not bool or type(only_python) is not bool:
+        return None
+    if only_cuda and only_python:
+        return None
+    return {"only_cuda": only_cuda, "only_python": only_python}
+
+
 def _unattributed_attempt_scope(row: dict) -> tuple:
     inventory = row.get("hardware_inventory")
     models = None if inventory is None else tuple(sorted(
@@ -538,6 +557,14 @@ def _inventory_allows_outcome(attempt: dict, attributed: dict) -> bool:
     inventory = attempt.get("hardware_inventory")
     if inventory is None:
         return True
+    attributed_inventory = attributed.get("run_hardware_inventory")
+    if attributed_inventory is not None and attributed_inventory != inventory:
+        return False
+    if attempt.get("attempt_state") == "not_launched" and attributed_inventory is None:
+        return False
+    attempt_filters = attempt.get("execution_filters")
+    if attempt_filters is not None and attempt_filters != attributed.get("execution_filters"):
+        return False
     hardware_key = attributed["hardware_key"]
     models = inventory["visible_cuda_models"]
     if hardware_key == "cpu":
@@ -730,6 +757,7 @@ def _newer_unattributed_attempt(row: dict) -> dict:
         "requested_world_size",
         "measured_world_size",
         "hardware_inventory",
+        "attempt_state",
     )
     return {
         "status": row.get("reported_status", row.get("status", "unknown")),
@@ -758,6 +786,12 @@ def _unattributed_attempt_detail(
         ),
         **_newer_unattributed_attempt(row),
     }
+    if row.get("attempt_state") == "not_launched":
+        detail["retirement_policy"] = "matching_attributed_outcome"
+    elif _intended_workload(row)[0] is None:
+        detail["retirement_policy"] = "requires_recorded_workload"
+    else:
+        detail["retirement_policy"] = "matching_recorded_workload"
     if superseded_by is not None:
         detail["superseded_by"] = superseded_by
     if superseded_reason is not None:
@@ -846,10 +880,6 @@ def _incomplete_run_scopes(run: dict) -> list[tuple[str, Optional[str]]]:
                 continue
             for example in examples:
                 add(group.get("chapter"), example)
-    if interrupted_chapter is not None and not scopes:
-        # Historical receipts used a null example without stating whether the
-        # interruption happened before chapter discovery.
-        add(interrupted_chapter)
     return scopes
 
 
@@ -859,12 +889,48 @@ def _incomplete_scope_label(scope: tuple[str, Optional[str]]) -> str:
 
 
 def _incomplete_run_detail(run: dict) -> dict:
+    fields = (
+        "validity_profile",
+        "hardware_inventory",
+        "execution_filters",
+    )
     return {
         "status": run.get("status"),
         "run_id": run.get("run_id"),
         "source_file": run.get("source_file"),
         "source_timestamp": run.get("source_timestamp"),
+        **{field: run[field] for field in fields if run.get(field) is not None},
     }
+
+
+def _same_incomplete_run_cohort(left: dict, right: dict) -> bool:
+    """Match only explicitly recorded run cohorts."""
+    left_profile = left.get("validity_profile")
+    right_profile = right.get("validity_profile")
+    if left_profile is None or right_profile is None or left_profile != right_profile:
+        return False
+    left_inventory = left.get("hardware_inventory")
+    right_inventory = right.get("hardware_inventory")
+    if left_inventory is None or right_inventory is None or left_inventory != right_inventory:
+        return False
+    left_filters = left.get("execution_filters")
+    right_filters = right.get("execution_filters")
+    return left_filters is not None and left_filters == right_filters
+
+
+def _incomplete_run_allows_outcome(incomplete_run: dict, outcome: dict) -> bool:
+    """Require the recorded profile, inventory, and execution filters to match."""
+    if incomplete_run.get("validity_profile") != outcome.get("validity_profile"):
+        return False
+    if incomplete_run.get("execution_filters") != outcome.get("execution_filters"):
+        return False
+    if (
+        incomplete_run.get("hardware_inventory") is None
+        or outcome.get("hardware_key") is None
+        or outcome.get("run_hardware_inventory") != incomplete_run.get("hardware_inventory")
+    ):
+        return False
+    return _inventory_allows_outcome(incomplete_run, outcome)
 
 
 def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[List[Path]] = None) -> dict:
@@ -897,6 +963,8 @@ def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[
             data = read_benchmark_json(path)
             timestamp = _source_timestamp(data, path)
             hardware_inventory = _recorded_hardware_inventory(data.get("hardware_inventory"))
+            validity_profile = _recorded_validity_profile(data.get("validity_profile"))
+            execution_filters = _recorded_execution_filters(data.get("execution_filters"))
             run_id = data.get("run_id")
             if run_id is not None and (not isinstance(run_id, str) or not run_id.strip()):
                 raise ValueError(f"Invalid run_id in benchmark results {path}")
@@ -909,6 +977,21 @@ def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[
                     "source_timestamp": timestamp[1],
                     "status": status,
                     receipt_key: _object(data.get(receipt_key)),
+                    **(
+                        {"validity_profile": validity_profile}
+                        if validity_profile is not None
+                        else {}
+                    ),
+                    **(
+                        {"hardware_inventory": hardware_inventory}
+                        if hardware_inventory is not None
+                        else {}
+                    ),
+                    **(
+                        {"execution_filters": execution_filters}
+                        if execution_filters is not None
+                        else {}
+                    ),
                 }))
             for chapter_result in data.get("results", []):
                 if not isinstance(chapter_result, dict):
@@ -930,6 +1013,21 @@ def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[
                         "source_file": str(path),
                         "source_timestamp": timestamp[1],
                         "scope": "chapter",
+                        **(
+                            {"validity_profile": validity_profile}
+                            if validity_profile is not None
+                            else {}
+                        ),
+                        **(
+                            {"hardware_inventory": hardware_inventory}
+                            if hardware_inventory is not None
+                            else {}
+                        ),
+                        **(
+                            {"execution_filters": execution_filters}
+                            if execution_filters is not None
+                            else {}
+                        ),
                     },
                 ))
             run_dir = path.parent.parent if path.parent.name == "results" else path.parent
@@ -950,6 +1048,10 @@ def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[
                         run_id=run_id,
                         timestamp=attempt_timestamp[1],
                     )
+                    if execution_filters is not None:
+                        row["execution_filters"] = execution_filters
+                    if hardware_inventory is not None:
+                        row["run_hardware_inventory"] = hardware_inventory
                 except ValueError as exc:
                     if data_file is not None:
                         raise
@@ -1085,23 +1187,27 @@ def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[
                     event
                     for event in chapter_completion_events.get(chapter, [])
                     if event[0] > incomplete_timestamp
+                    and _same_incomplete_run_cohort(incomplete_run, event[1])
                 ]
                 candidates.extend(
                     event
                     for event in incomplete_scope_events.get((chapter, None), [])
                     if event[0] > incomplete_timestamp
+                    and _same_incomplete_run_cohort(incomplete_run, event[1])
                 )
             else:
                 candidates = [
                     (event_timestamp, _attributed_outcome_detail(row))
                     for event_timestamp, row in result_events_by_target.get((chapter, example), [])
                     if event_timestamp > incomplete_timestamp
+                    and _incomplete_run_allows_outcome(incomplete_run, row)
                 ]
                 candidates.extend(
                     event
                     for key in (scope, (chapter, None))
                     for event in incomplete_scope_events.get(key, [])
                     if event[0] > incomplete_timestamp
+                    and _same_incomplete_run_cohort(incomplete_run, event[1])
                 )
             if candidates:
                 superseded_scopes.append(_incomplete_scope_label(scope))

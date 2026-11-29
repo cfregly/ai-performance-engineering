@@ -23,6 +23,7 @@ from core.analysis.performance_analyzer import (
     read_benchmark_json,
 )
 from core.benchmark.expectations import has_verified_comparison_summary
+from core.benchmark.target_overrides import normalize_target_label
 from core.profile_artifacts import hardware_attribution_label
 
 # Try to import PDF libraries
@@ -159,12 +160,25 @@ def _report_run_state(data: object) -> tuple[list[dict], list[dict], int]:
     if not isinstance(data, dict):
         return [], [], 0
     incomplete_runs = data.get("incomplete_runs", [])
+    incomplete_history = data.get("incomplete_run_history")
     hardware_unknown_failures = data.get("unattributed_failures", [])
     summary = data.get("summary", {})
     if not isinstance(incomplete_runs, list) or any(
         not isinstance(item, dict) for item in incomplete_runs
     ):
         raise ValueError("Expected incomplete run records in report input 'incomplete_runs'")
+    if incomplete_history is not None:
+        if not isinstance(incomplete_history, list) or any(
+            not isinstance(item, dict) for item in incomplete_history
+        ):
+            raise ValueError(
+                "Expected incomplete run history records in report input "
+                "'incomplete_run_history'"
+            )
+        if incomplete_history or not incomplete_runs:
+            incomplete_runs = [
+                item for item in incomplete_history if item.get("recency") == "current"
+            ]
     if not isinstance(hardware_unknown_failures, list) or any(
         not isinstance(item, dict) for item in hardware_unknown_failures
     ):
@@ -180,6 +194,9 @@ def _report_run_state(data: object) -> tuple[list[dict], list[dict], int]:
 
 
 def _incomplete_run_scope_labels(run: dict) -> list[str]:
+    remaining = run.get("remaining_targets")
+    if isinstance(remaining, list) and all(isinstance(label, str) for label in remaining):
+        return list(dict.fromkeys(remaining))
     receipt_key = "suite_timeout" if run.get("status") == "timed_out" else "suite_interruption"
     receipt = run.get(receipt_key)
     if not isinstance(receipt, dict):
@@ -188,27 +205,26 @@ def _incomplete_run_scope_labels(run: dict) -> list[str]:
     interrupted = receipt.get("interrupted")
     if isinstance(interrupted, dict) and isinstance(interrupted.get("chapter"), str):
         example = interrupted.get("example")
-        label = (
-            f"{interrupted['chapter']}:{example}"
-            if isinstance(example, str) and example
-            else f"{interrupted['chapter']}:*"
-        )
-        labels.append(label)
+        if isinstance(example, str) and example:
+            labels.append(f"{normalize_target_label(interrupted['chapter'])}:{example}")
+        elif interrupted.get("scope") == "chapter":
+            labels.append(f"{normalize_target_label(interrupted['chapter'])}:*")
     not_run = receipt.get("not_run", [])
     if isinstance(not_run, list):
         for group in not_run:
             if not isinstance(group, dict) or not isinstance(group.get("chapter"), str):
                 continue
             examples = group.get("examples")
+            chapter = normalize_target_label(group["chapter"])
             if group.get("scope") == "chapter" or examples is None or examples == []:
-                label = f"{group['chapter']}:*"
+                label = f"{chapter}:*"
                 if label not in labels:
                     labels.append(label)
                 continue
             if isinstance(examples, list):
                 for example in examples:
                     if isinstance(example, str) and example:
-                        label = f"{group['chapter']}:{example}"
+                        label = f"{chapter}:{example}"
                         if label not in labels:
                             labels.append(label)
     return labels

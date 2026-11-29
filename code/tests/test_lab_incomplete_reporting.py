@@ -17,6 +17,21 @@ from core.harness.suite_deadline import SuiteDeadlineExceeded
 from tests.comparison_fixtures import comparison_receipts
 
 
+B200_INVENTORY = {
+    "visible_cuda_device_count": 1,
+    "visible_cuda_models": ["NVIDIA B200"],
+}
+H100_INVENTORY = {
+    "visible_cuda_device_count": 1,
+    "visible_cuda_models": ["NVIDIA H100"],
+}
+TWO_B200_INVENTORY = {
+    "visible_cuda_device_count": 2,
+    "visible_cuda_models": ["NVIDIA B200", "NVIDIA B200"],
+}
+FULL_EXECUTION_FILTERS = {"only_cuda": False, "only_python": False}
+
+
 def _write_pair(chapter_dir: Path, example: str) -> None:
     chapter_dir.mkdir(parents=True, exist_ok=True)
     source = "def get_benchmark():\n    raise RuntimeError('GPU execution is not used by this test')\n"
@@ -114,6 +129,7 @@ def test_lab_timeout_writes_canonical_result_and_receipt_names(
     )
 
     payload = json.loads(Path(result["output_json"]).read_text(encoding="utf-8"))
+    assert payload["execution_filters"] == FULL_EXECUTION_FILTERS
     assert payload["results"][0]["chapter"] == "labs_demo"
     assert payload["suite_timeout"]["interrupted"] == {
         "chapter": "labs_demo",
@@ -163,6 +179,47 @@ def test_lab_timeout_before_discovery_records_chapter_scope(
     ]
 
 
+def test_lab_selector_timeout_before_discovery_stays_entry_specific_in_report(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bench_root = tmp_path / "bench"
+    _write_pair(bench_root / "labs" / "demo", "slow")
+    _prepare_cpu_control(monkeypatch)
+    monkeypatch.setattr(
+        bench_commands,
+        "test_chapter",
+        lambda **_kwargs: (_ for _ in ()).throw(SuiteDeadlineExceeded(60)),
+    )
+
+    result = bench_commands._execute_benchmarks(
+        targets=["labs/demo:slow"],
+        bench_root=bench_root,
+        output_format="json",
+        profile_type="none",
+        suite_timeout=0,
+        validity_profile="portable",
+        artifacts_dir=str(tmp_path / "artifacts"),
+        run_id="lab-selector-before-discovery",
+        exit_on_failure=False,
+    )
+
+    payload = json.loads(Path(result["output_json"]).read_text(encoding="utf-8"))
+    assert payload["suite_timeout"]["interrupted"] == {
+        "chapter": "labs_demo",
+        "example": None,
+    }
+    assert payload["suite_timeout"]["not_run"] == [
+        {"chapter": "labs_demo", "examples": ["slow"]}
+    ]
+
+    data = load_benchmark_data(data_file=Path(result["output_json"]))
+    report = generate_report(data, tmp_path / "selector-report.html", format="html")
+    html = report.read_text(encoding="utf-8")
+    assert "labs_demo:slow" in html
+    assert "labs_demo:*" not in html
+
+
 def test_lab_preflight_failure_uses_canonical_result_name() -> None:
     result = bench_commands._isolated_benchmark_failure_result(
         chapter_id="labs/demo",
@@ -173,6 +230,175 @@ def test_lab_preflight_failure_uses_canonical_result_name() -> None:
 
     assert result["chapter"] == "labs_demo"
     assert result["benchmarks"][0]["example"] == "blocked"
+    assert result["benchmarks"][0]["attempt_state"] == "not_launched"
+
+
+def test_unit_exception_before_launch_records_no_launch_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bench_root = tmp_path / "bench"
+    _write_pair(bench_root / "labs" / "demo", "broken")
+    _prepare_cpu_control(monkeypatch)
+    monkeypatch.setattr(
+        bench_commands,
+        "test_chapter",
+        lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("Synthetic unit failure")),
+    )
+
+    result = bench_commands._execute_benchmarks(
+        targets=["labs/demo:broken"],
+        bench_root=bench_root,
+        output_format="json",
+        profile_type="none",
+        suite_timeout=0,
+        validity_profile="portable",
+        artifacts_dir=str(tmp_path / "artifacts"),
+        run_id="unit-exception-before-launch",
+        exit_on_failure=False,
+    )
+
+    payload = json.loads(Path(result["output_json"]).read_text(encoding="utf-8"))
+    (row,) = payload["results"][0]["benchmarks"]
+    assert row["attempt_state"] == "not_launched"
+    assert "python_attempt" not in row
+
+
+def test_explicit_no_launch_failure_retires_after_sized_matching_success(
+    tmp_path: Path,
+) -> None:
+    isolated = bench_commands._isolated_benchmark_failure_result(
+        chapter_id="labs/demo",
+        only_examples=["gemm"],
+        status="failed_preflight",
+        error="Synthetic preflight failure",
+    )
+    run_state = {
+        "validity_profile": "strict",
+        "hardware_inventory": B200_INVENTORY,
+        "execution_filters": FULL_EXECUTION_FILTERS,
+    }
+    _write_run(
+        tmp_path / "artifacts" / "preflight" / "benchmark_test_results.json",
+        run_id="preflight",
+        timestamp="2026-11-28T10:00:00Z",
+        chapter="labs_demo",
+        benchmarks=isolated["benchmarks"],
+        run_state=run_state,
+    )
+    success = _qualified_result("gemm")
+    success["python_attempt"] = {"requested_device_count": 1}
+    _write_run(
+        tmp_path / "artifacts" / "success" / "benchmark_test_results.json",
+        run_id="success",
+        timestamp="2026-11-28T11:00:00Z",
+        chapter="labs_demo",
+        benchmarks=[success],
+        run_state=run_state,
+    )
+
+    data = load_benchmark_data(bench_roots=[tmp_path])
+
+    assert data["unattributed_failures"] == []
+    history = {row["run_id"]: row for row in data["unattributed_attempt_history"]}
+    assert history["preflight"]["attempt_state"] == "not_launched"
+    assert history["preflight"]["retirement_policy"] == "matching_attributed_outcome"
+    assert history["preflight"]["superseded_by"]["run_id"] == "success"
+
+
+def test_legacy_unsized_failure_keeps_unknown_workload_policy(
+    tmp_path: Path,
+) -> None:
+    failure = {
+        "example": "gemm",
+        "status": "failed_error",
+        "hardware_key": None,
+        "validity_profile": "strict",
+        "error": "Historical failure without launch state",
+        "optimizations": [],
+    }
+    run_state = {
+        "validity_profile": "strict",
+        "hardware_inventory": B200_INVENTORY,
+        "execution_filters": FULL_EXECUTION_FILTERS,
+    }
+    _write_run(
+        tmp_path / "artifacts" / "legacy" / "benchmark_test_results.json",
+        run_id="legacy",
+        timestamp="2026-11-28T10:00:00Z",
+        chapter="labs_demo",
+        benchmarks=[failure],
+        run_state=run_state,
+    )
+    success = _qualified_result("gemm")
+    success["python_attempt"] = {"requested_device_count": 1}
+    _write_run(
+        tmp_path / "artifacts" / "success" / "benchmark_test_results.json",
+        run_id="success",
+        timestamp="2026-11-28T11:00:00Z",
+        chapter="labs_demo",
+        benchmarks=[success],
+        run_state=run_state,
+    )
+
+    data = load_benchmark_data(bench_roots=[tmp_path])
+
+    (current,) = data["unattributed_failures"]
+    assert current["run_id"] == "legacy"
+    assert current["retirement_policy"] == "requires_recorded_workload"
+
+
+def test_no_launch_retirement_keeps_other_profile_and_inventory_current(
+    tmp_path: Path,
+) -> None:
+    for target, profile, inventory in (
+        ("profile_mismatch", "strict", B200_INVENTORY),
+        ("inventory_mismatch", "strict", H100_INVENTORY),
+        ("inventory_count_mismatch", "strict", TWO_B200_INVENTORY),
+    ):
+        failure = {
+            "example": target,
+            "status": "failed_preflight",
+            "hardware_key": None,
+            "validity_profile": profile,
+            "attempt_state": "not_launched",
+            "error": "No benchmark process was launched",
+            "optimizations": [],
+        }
+        _write_run(
+            tmp_path / "artifacts" / f"{target}-failure" / "benchmark_test_results.json",
+            run_id=f"{target}-failure",
+            timestamp="2026-11-28T10:00:00Z",
+            chapter="labs_demo",
+            benchmarks=[failure],
+            run_state={
+                "validity_profile": profile,
+                "hardware_inventory": inventory,
+                "execution_filters": FULL_EXECUTION_FILTERS,
+            },
+        )
+        success = _qualified_result(target)
+        success["python_attempt"] = {"requested_device_count": 1}
+        _write_run(
+            tmp_path / "artifacts" / f"{target}-success" / "benchmark_test_results.json",
+            run_id=f"{target}-success",
+            timestamp="2026-11-28T11:00:00Z",
+            chapter="labs_demo",
+            benchmarks=[success],
+            run_state={
+                "validity_profile": "portable" if target == "profile_mismatch" else "strict",
+                "hardware_inventory": B200_INVENTORY,
+                "execution_filters": FULL_EXECUTION_FILTERS,
+            },
+        )
+
+    data = load_benchmark_data(bench_roots=[tmp_path])
+
+    assert {row["name"] for row in data["unattributed_failures"]} == {
+        "profile_mismatch",
+        "inventory_mismatch",
+        "inventory_count_mismatch",
+    }
 
 
 def test_historic_lab_slash_failure_and_incomplete_run_are_retired(
@@ -184,6 +410,7 @@ def test_historic_lab_slash_failure_and_incomplete_run_are_retired(
         "hardware_key": None,
         "validity_profile": "strict",
         "error": "Suite deadline reached",
+        "attempt_state": "not_launched",
         "optimizations": [],
     }
     timeout = {
@@ -197,14 +424,27 @@ def test_historic_lab_slash_failure_and_incomplete_run_are_retired(
         timestamp="2026-11-28T10:00:00Z",
         chapter="labs/demo",
         benchmarks=[failed, _qualified_result("partial", 1.5)],
-        run_state={"status": "timed_out", "suite_timeout": timeout},
+        run_state={
+            "status": "timed_out",
+            "suite_timeout": timeout,
+            "validity_profile": "strict",
+            "hardware_inventory": B200_INVENTORY,
+            "execution_filters": FULL_EXECUTION_FILTERS,
+        },
     )
+    gemm_success = _qualified_result("gemm")
+    gemm_success["python_attempt"] = {"requested_device_count": 1}
     _write_run(
         tmp_path / "artifacts" / "new" / "benchmark_test_results.json",
         run_id="new-success",
         timestamp="2026-11-28T11:00:00Z",
         chapter="labs_demo",
-        benchmarks=[_qualified_result("gemm"), _qualified_result("partial", 2.0)],
+        benchmarks=[gemm_success, _qualified_result("partial", 2.0)],
+        run_state={
+            "validity_profile": "strict",
+            "hardware_inventory": B200_INVENTORY,
+            "execution_filters": FULL_EXECUTION_FILTERS,
+        },
     )
 
     data = load_benchmark_data(bench_roots=[tmp_path])
@@ -303,7 +543,13 @@ def test_compare_normalizes_historic_lab_receipt_and_cli_lists_all_target_states
         timestamp="2026-11-28T11:00:00Z",
         chapter="labs_demo",
         benchmarks=[_qualified_result("shared"), _qualified_result("added")],
-        run_state={"status": "timed_out", "suite_timeout": timeout},
+        run_state={
+            "status": "timed_out",
+            "suite_timeout": timeout,
+            "validity_profile": "strict",
+            "hardware_inventory": B200_INVENTORY,
+            "execution_filters": FULL_EXECUTION_FILTERS,
+        },
     )
 
     comparison = handlers.compare_benchmark_files(baseline, candidate, top=10)
@@ -376,7 +622,13 @@ def test_chapter_scope_recency_requires_a_later_chapter_completion(
         timestamp="2026-11-28T10:00:00Z",
         chapter="labs_demo",
         benchmarks=[],
-        run_state={"status": "timed_out", "suite_timeout": timeout},
+        run_state={
+            "status": "timed_out",
+            "suite_timeout": timeout,
+            "validity_profile": "strict",
+            "hardware_inventory": B200_INVENTORY,
+            "execution_filters": FULL_EXECUTION_FILTERS,
+        },
         chapter_state={"status": "interrupted", "execution_scope": {"scope": "chapter"}},
     )
     _write_run(
@@ -388,6 +640,11 @@ def test_chapter_scope_recency_requires_a_later_chapter_completion(
         chapter_state={
             "status": "completed",
             "execution_scope": {"scope": "examples", "examples": ["first"]},
+        },
+        run_state={
+            "validity_profile": "strict",
+            "hardware_inventory": B200_INVENTORY,
+            "execution_filters": FULL_EXECUTION_FILTERS,
         },
     )
 
@@ -404,6 +661,11 @@ def test_chapter_scope_recency_requires_a_later_chapter_completion(
         chapter="labs_demo",
         benchmarks=[_qualified_result("first"), _qualified_result("second")],
         chapter_state={"status": "completed", "execution_scope": {"scope": "chapter"}},
+        run_state={
+            "validity_profile": "strict",
+            "hardware_inventory": B200_INVENTORY,
+            "execution_filters": FULL_EXECUTION_FILTERS,
+        },
     )
 
     complete = load_benchmark_data(bench_roots=[tmp_path])
@@ -411,6 +673,253 @@ def test_chapter_scope_recency_requires_a_later_chapter_completion(
     assert complete["incomplete_runs"] == []
     history = {run["run_id"]: run for run in complete["incomplete_run_history"]}
     assert history["chapter-timeout"]["superseded_by"]["run_id"] == "chapter-complete"
+
+
+def test_incomplete_target_requires_matching_profile_inventory_and_filters(
+    tmp_path: Path,
+) -> None:
+    timeout = {
+        "seconds": 60,
+        "interrupted": None,
+        "not_run": [{"chapter": "labs/demo", "examples": ["pending"]}],
+    }
+    _write_run(
+        tmp_path / "artifacts" / "timeout" / "benchmark_test_results.json",
+        run_id="target-timeout",
+        timestamp="2026-11-28T10:00:00Z",
+        chapter="labs_demo",
+        benchmarks=[],
+        run_state={
+            "status": "timed_out",
+            "suite_timeout": timeout,
+            "validity_profile": "strict",
+            "hardware_inventory": B200_INVENTORY,
+            "execution_filters": FULL_EXECUTION_FILTERS,
+        },
+    )
+
+    later_runs = (
+        (
+            "portable",
+            "2026-11-28T11:00:00Z",
+            "portable",
+            B200_INVENTORY,
+            FULL_EXECUTION_FILTERS,
+        ),
+        (
+            "other-hardware",
+            "2026-11-28T12:00:00Z",
+            "strict",
+            H100_INVENTORY,
+            FULL_EXECUTION_FILTERS,
+        ),
+        (
+            "python-only",
+            "2026-11-28T13:00:00Z",
+            "strict",
+            B200_INVENTORY,
+            {"only_cuda": False, "only_python": True},
+        ),
+    )
+    for run_id, timestamp, profile, inventory, filters in later_runs:
+        outcome = _qualified_result("pending")
+        outcome["validity_profile"] = profile
+        outcome["hardware_key"] = "h100" if inventory == H100_INVENTORY else "b200"
+        _write_run(
+            tmp_path / "artifacts" / run_id / "benchmark_test_results.json",
+            run_id=run_id,
+            timestamp=timestamp,
+            chapter="labs_demo",
+            benchmarks=[outcome],
+            run_state={
+                "validity_profile": profile,
+                "hardware_inventory": inventory,
+                "execution_filters": filters,
+            },
+        )
+
+    unmatched = load_benchmark_data(bench_roots=[tmp_path])
+
+    assert [run["run_id"] for run in unmatched["incomplete_runs"]] == ["target-timeout"]
+    assert unmatched["incomplete_run_history"][0]["remaining_targets"] == [
+        "labs_demo:pending"
+    ]
+
+    _write_run(
+        tmp_path / "artifacts" / "matching" / "benchmark_test_results.json",
+        run_id="matching",
+        timestamp="2026-11-28T14:00:00Z",
+        chapter="labs_demo",
+        benchmarks=[_qualified_result("pending")],
+        run_state={
+            "validity_profile": "strict",
+            "hardware_inventory": B200_INVENTORY,
+            "execution_filters": FULL_EXECUTION_FILTERS,
+        },
+    )
+
+    matched = load_benchmark_data(bench_roots=[tmp_path])
+
+    assert matched["incomplete_runs"] == []
+    history = {run["run_id"]: run for run in matched["incomplete_run_history"]}
+    assert history["target-timeout"]["superseded_by"]["run_id"] == "matching"
+
+
+def test_full_chapter_incomplete_is_not_cleared_by_python_or_cuda_only_run(
+    tmp_path: Path,
+) -> None:
+    timeout = {
+        "seconds": 60,
+        "interrupted": {"chapter": "ch04", "example": None, "scope": "chapter"},
+        "not_run": [{"chapter": "ch04", "examples": None, "scope": "chapter"}],
+    }
+    _write_run(
+        tmp_path / "artifacts" / "timeout" / "benchmark_test_results.json",
+        run_id="chapter-timeout",
+        timestamp="2026-11-28T10:00:00Z",
+        chapter="ch04",
+        benchmarks=[],
+        run_state={
+            "status": "timed_out",
+            "suite_timeout": timeout,
+            "validity_profile": "strict",
+            "hardware_inventory": B200_INVENTORY,
+            "execution_filters": FULL_EXECUTION_FILTERS,
+        },
+        chapter_state={"status": "interrupted", "execution_scope": {"scope": "chapter"}},
+    )
+    for run_id, timestamp, filters in (
+        (
+            "python-only",
+            "2026-11-28T11:00:00Z",
+            {"only_cuda": False, "only_python": True},
+        ),
+        (
+            "cuda-only",
+            "2026-11-28T12:00:00Z",
+            {"only_cuda": True, "only_python": False},
+        ),
+    ):
+        _write_run(
+            tmp_path / "artifacts" / run_id / "benchmark_test_results.json",
+            run_id=run_id,
+            timestamp=timestamp,
+            chapter="ch04",
+            benchmarks=[_qualified_result(f"{run_id}-result")],
+            run_state={
+                "validity_profile": "strict",
+                "hardware_inventory": B200_INVENTORY,
+                "execution_filters": filters,
+            },
+            chapter_state={"status": "completed", "execution_scope": {"scope": "chapter"}},
+        )
+
+    filtered = load_benchmark_data(bench_roots=[tmp_path])
+
+    assert [run["run_id"] for run in filtered["incomplete_runs"]] == ["chapter-timeout"]
+
+    _write_run(
+        tmp_path / "artifacts" / "full" / "benchmark_test_results.json",
+        run_id="full",
+        timestamp="2026-11-28T13:00:00Z",
+        chapter="ch04",
+        benchmarks=[_qualified_result("full-result")],
+        run_state={
+            "validity_profile": "strict",
+            "hardware_inventory": B200_INVENTORY,
+            "execution_filters": FULL_EXECUTION_FILTERS,
+        },
+        chapter_state={"status": "completed", "execution_scope": {"scope": "chapter"}},
+    )
+
+    completed = load_benchmark_data(bench_roots=[tmp_path])
+
+    assert completed["incomplete_runs"] == []
+    history = {run["run_id"]: run for run in completed["incomplete_run_history"]}
+    assert history["chapter-timeout"]["superseded_by"]["run_id"] == "full"
+
+
+def test_unknown_historic_scope_stays_current_and_reported_as_unknown(
+    tmp_path: Path,
+) -> None:
+    unknown = {
+        "seconds": 60,
+        "interrupted": {"chapter": "labs/demo", "example": None},
+        "not_run": [],
+    }
+    _write_run(
+        tmp_path / "artifacts" / "unknown" / "benchmark_test_results.json",
+        run_id="unknown-scope",
+        timestamp="2026-11-28T10:00:00Z",
+        chapter="labs_demo",
+        benchmarks=[],
+        run_state={"status": "timed_out", "suite_timeout": unknown},
+    )
+    _write_run(
+        tmp_path / "artifacts" / "complete" / "benchmark_test_results.json",
+        run_id="later-complete",
+        timestamp="2026-11-28T11:00:00Z",
+        chapter="labs_demo",
+        benchmarks=[_qualified_result("example")],
+        chapter_state={"status": "completed", "execution_scope": {"scope": "chapter"}},
+    )
+
+    data = load_benchmark_data(bench_roots=[tmp_path])
+
+    assert [run["run_id"] for run in data["incomplete_runs"]] == ["unknown-scope"]
+    (history,) = data["incomplete_run_history"]
+    assert history["recency"] == "current"
+    assert history["target_scopes"] == []
+    assert history["remaining_targets"] == []
+
+    report = generate_report(data, tmp_path / "unknown-report.html", format="html")
+    html = report.read_text(encoding="utf-8")
+    assert "unknown-scope" in html
+    assert "scope unavailable" in html
+    assert "labs_demo:*" not in html
+
+
+def test_report_renders_only_remaining_incomplete_targets(
+    tmp_path: Path,
+) -> None:
+    timeout = {
+        "seconds": 60,
+        "interrupted": None,
+        "not_run": [
+            {
+                "chapter": "labs/demo",
+                "examples": ["retired_target", "still_pending"],
+            }
+        ],
+    }
+    run_state = {
+        "validity_profile": "strict",
+        "hardware_inventory": B200_INVENTORY,
+        "execution_filters": FULL_EXECUTION_FILTERS,
+    }
+    _write_run(
+        tmp_path / "artifacts" / "timeout" / "benchmark_test_results.json",
+        run_id="partial-timeout",
+        timestamp="2026-11-28T10:00:00Z",
+        chapter="labs_demo",
+        benchmarks=[],
+        run_state={"status": "timed_out", "suite_timeout": timeout, **run_state},
+    )
+    _write_run(
+        tmp_path / "artifacts" / "retired" / "benchmark_test_results.json",
+        run_id="retired-success",
+        timestamp="2026-11-28T11:00:00Z",
+        chapter="labs_demo",
+        benchmarks=[_qualified_result("retired_target")],
+        run_state=run_state,
+    )
+
+    data = load_benchmark_data(bench_roots=[tmp_path])
+    report = generate_report(data, tmp_path / "remaining-report.html", format="html")
+    html = report.read_text(encoding="utf-8")
+
+    assert "labs_demo:still_pending" in html
+    assert "labs_demo:retired_target" not in html
 
 
 def test_report_shows_current_incomplete_and_hardware_unknown_failures(
@@ -449,3 +958,50 @@ def test_report_shows_current_incomplete_and_hardware_unknown_failures(
     assert "labs_demo:gemm" in html
     assert "Worker stopped before device attribution" in html
     assert "Unattributed History (All Rows)" in html
+
+
+def test_benchmark_data_normalizes_historic_lab_chapter_filter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    row = {
+        "chapter": "labs_demo",
+        "name": "gemm",
+        "type": "python",
+        "status": "succeeded",
+        "hardware_key": "b200",
+        "validity_profile": "strict",
+        "speedup": 2.0,
+    }
+
+    class BenchmarkService:
+        @staticmethod
+        def data() -> dict:
+            return {
+                "timestamp": "2026-11-28T10:00:00Z",
+                "benchmarks": [row],
+                "diagnostics": [],
+                "current_outcomes": [row],
+                "summary": {},
+                "incomplete_runs": [],
+                "incomplete_run_history": [],
+            }
+
+    class Engine:
+        benchmark = BenchmarkService()
+
+    monkeypatch.setattr(handlers, "get_engine", lambda: Engine())
+
+    payload = handlers.benchmark_data({"chapter": "labs/demo"})
+
+    assert payload["pagination"]["total"] == 1
+    assert payload["benchmarks"][0]["chapter"] == "labs_demo"
+    assert set(payload) == {
+        "timestamp",
+        "ingest_errors",
+        "summary",
+        "incomplete_runs",
+        "incomplete_run_history",
+        "benchmarks",
+        "pagination",
+        "filters",
+    }
