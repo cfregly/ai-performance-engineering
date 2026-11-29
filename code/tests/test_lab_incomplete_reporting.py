@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1208,7 +1209,7 @@ def test_real_selected_target_interruption_before_launch_retires_after_sized_suc
     _write_run(
         tmp_path / "artifacts" / "success" / "benchmark_test_results.json",
         run_id="sized-success",
-        timestamp="2026-11-29T11:00:00Z",
+        timestamp=(datetime.fromisoformat(payload["timestamp"]) + timedelta(seconds=1)).isoformat(),
         chapter="labs_demo",
         benchmarks=[success],
         run_state={
@@ -1314,7 +1315,7 @@ def test_real_unit_exception_keeps_named_no_launch_identity(
     _write_run(
         tmp_path / "artifacts" / "later-success" / "benchmark_test_results.json",
         run_id="later-sized-success",
-        timestamp="2099-11-29T11:00:00Z",
+        timestamp=(datetime.fromisoformat(payload["timestamp"]) + timedelta(seconds=1)).isoformat(),
         chapter="labs_demo",
         benchmarks=[success],
         run_state={
