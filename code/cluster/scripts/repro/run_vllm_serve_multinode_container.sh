@@ -404,6 +404,8 @@ WORKER_STOP_REQUESTED=0
 stop_remote_worker() {
   local force_kill="${1:-0}"
   local cleanup_rc=0
+  local exec_rc=0
+  local stop_rc=0
   if [[ -z "${WORKER_SSH_PID:-}" ]]; then
     return 0
   fi
@@ -412,14 +414,15 @@ stop_remote_worker() {
   fi
 
   WORKER_STOP_REQUESTED=1
-  if ! "${SSH_BASE[@]}" "$WORKER_TARGET" \
-    "bash '$CONTAINER_CUSTODY_HELPER' exec-owned '$WORKER_CONTAINER_NAME' '$WORKER_CONTAINER_OWNER_TOKEN' -- bash -lc 'ray stop --force >/dev/null 2>&1 || true'"; then
-    echo "ERROR: owned worker container command failed for ${WORKER_CONTAINER_NAME}." >&2
-    cleanup_rc=1
+  "${SSH_BASE[@]}" "$WORKER_TARGET" \
+    "bash '$CONTAINER_CUSTODY_HELPER' exec-owned '$WORKER_CONTAINER_NAME' '$WORKER_CONTAINER_OWNER_TOKEN' -- bash -lc 'ray stop --force >/dev/null 2>&1 || true'" || exec_rc=$?
+  if [[ "$exec_rc" -ne 0 ]]; then
+    echo "WARNING: advisory worker shutdown command failed for ${WORKER_CONTAINER_NAME} (rc=${exec_rc}). The ownership-verified grace stop determines cleanup status." >&2
   fi
-  if ! "${SSH_BASE[@]}" "$WORKER_TARGET" \
-    "bash '$CONTAINER_CUSTODY_HELPER' stop-owned-with-grace '$WORKER_CONTAINER_NAME' '$WORKER_CONTAINER_OWNER_TOKEN' '30'"; then
-    echo "ERROR: owned worker container cleanup failed for ${WORKER_CONTAINER_NAME}." >&2
+  "${SSH_BASE[@]}" "$WORKER_TARGET" \
+    "bash '$CONTAINER_CUSTODY_HELPER' stop-owned-with-grace '$WORKER_CONTAINER_NAME' '$WORKER_CONTAINER_OWNER_TOKEN' '30'" || stop_rc=$?
+  if [[ "$stop_rc" -ne 0 ]]; then
+    echo "ERROR: owned worker container cleanup failed for ${WORKER_CONTAINER_NAME} (rc=${stop_rc})." >&2
     cleanup_rc=1
   fi
 
@@ -774,9 +777,7 @@ payload = {
     },
 }
 
-Path(summary_json).write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-
-csv_fields = [
+legacy_csv_fields = [
     "model",
     "tp",
     "isl",
@@ -805,9 +806,9 @@ csv_fields = [
     "leader_app_mem_mhz",
     "worker_app_sm_mhz",
     "worker_app_mem_mhz",
-    "worker_cleanup_rc",
     "failure_reason",
 ]
+csv_fields = [*legacy_csv_fields[:-1], "worker_cleanup_rc", legacy_csv_fields[-1]]
 
 row = {
     "model": model,
@@ -843,12 +844,27 @@ row = {
 }
 
 csv_path = Path(summary_csv)
-write_header = not csv_path.exists()
+write_header = not csv_path.exists() or csv_path.stat().st_size == 0
+active_csv_fields = csv_fields
+if not write_header:
+    with csv_path.open(encoding="utf-8", newline="") as f:
+        existing_header = next(csv.reader(f), [])
+    if existing_header == csv_fields:
+        active_csv_fields = csv_fields
+    elif existing_header == legacy_csv_fields:
+        active_csv_fields = legacy_csv_fields
+    else:
+        raise SystemExit(
+            f"refusing to append multinode vLLM summary to unknown CSV header: {existing_header!r}"
+        )
+
+Path(summary_json).write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
 with csv_path.open("a", encoding="utf-8", newline="") as f:
-    writer = csv.DictWriter(f, fieldnames=csv_fields)
+    writer = csv.DictWriter(f, fieldnames=active_csv_fields)
     if write_header:
         writer.writeheader()
-    writer.writerow(row)
+    writer.writerow({field: row[field] for field in active_csv_fields})
 
 with Path(summary_jsonl).open("a", encoding="utf-8") as f:
     f.write(json.dumps(payload, sort_keys=True) + "\n")

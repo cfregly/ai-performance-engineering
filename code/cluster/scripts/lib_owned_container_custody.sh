@@ -148,6 +148,7 @@ _owned_container_defer_repeat_signal() {
 }
 
 begin_owned_container_signal_cleanup() {
+  trap '' PIPE
   trap '_owned_container_defer_repeat_signal TERM' TERM
   trap '_owned_container_defer_repeat_signal HUP' HUP
   trap '_owned_container_defer_repeat_signal INT' INT
@@ -251,6 +252,7 @@ stop_owned_container_with_grace() {
   local owner_token="${2:-}"
   local grace_seconds="${3:-}"
   local action_rc=0
+  local container_id=""
   local match_rc=0
 
   if [[ -z "$container_name" || -z "$owner_token" || ! "$grace_seconds" =~ ^[0-9]+$ ]]; then
@@ -272,12 +274,25 @@ stop_owned_container_with_grace() {
     echo "ERROR: refusing to stop Docker container '${container_name}' because its owner label does not match." >&2
     return 3
   fi
+  container_id="$_OWNED_CONTAINER_MATCHED_ID"
   if owned_container_docker_exec stop \
     -t "$grace_seconds" \
-    "$_OWNED_CONTAINER_MATCHED_ID" >/dev/null; then
+    "$container_id" >/dev/null; then
     return 0
   else
     action_rc=$?
+  fi
+  if owned_container_match_status "$container_id" "$owner_token" "$container_name"; then
+    :
+  else
+    match_rc=$?
+    if [[ "$match_rc" -eq 3 ]]; then
+      report_owned_container_already_gone "$container_name"
+      return 0
+    fi
+    if [[ "$match_rc" -eq 2 ]]; then
+      report_owned_container_verification_failure "$container_name"
+    fi
   fi
   echo "ERROR: failed to stop owned Docker container '${container_name}' (docker stop rc=${action_rc})." >&2
   return 1

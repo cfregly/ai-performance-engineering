@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import suppress
+import csv
 import json
 import os
 from pathlib import Path
@@ -193,6 +194,74 @@ if command == "rm":
 if command == "stop":
     raise SystemExit(int(os.environ.get("DOCKER_STOP_RC", "0")))
 raise SystemExit(64)
+""",
+    )
+
+
+def _write_stateful_fake_docker_dispatcher(path: Path) -> None:
+    _write_executable(
+        path,
+        f"""#!{sys.executable}
+import json
+import os
+from pathlib import Path
+import sys
+
+
+args = sys.argv[1:]
+action_log = Path(os.environ["DOCKER_ACTION_LOG"])
+state_path = Path(os.environ["DOCKER_STATE_PATH"])
+mode = os.environ["DOCKER_DISPATCH_MODE"]
+with action_log.open("a", encoding="utf-8") as stream:
+    stream.write(json.dumps(args) + "\\n")
+
+command = args[0]
+state = state_path.read_text(encoding="utf-8").strip()
+if command == "inspect":
+    if state == "gone":
+        raise SystemExit(55)
+    if state == "unverifiable":
+        raise SystemExit(56)
+    token = "foreign-token" if state == "foreign" else "owner-token"
+    print(f"container-id|/exact-name|{{token}}")
+    raise SystemExit(0)
+if command == "ps":
+    if state == "gone":
+        print("")
+        raise SystemExit(0)
+    if state == "unverifiable":
+        raise SystemExit(57)
+    print("exact-name")
+    raise SystemExit(0)
+if command == "exec":
+    if mode == "exec-disappears":
+        state_path.write_text("gone\\n", encoding="utf-8")
+        raise SystemExit(137)
+    raise SystemExit(0)
+if command == "stop":
+    next_state = {{
+        "stop-disappears": "gone",
+        "stop-foreign": "foreign",
+        "stop-unverifiable": "unverifiable",
+    }}.get(mode)
+    if next_state is not None:
+        state_path.write_text(next_state + "\\n", encoding="utf-8")
+    if mode in {{"stop-disappears", "stop-remains", "stop-foreign", "stop-unverifiable"}}:
+        raise SystemExit(44)
+    state_path.write_text("gone\\n", encoding="utf-8")
+    raise SystemExit(0)
+raise SystemExit(64)
+""",
+    )
+
+
+def _write_fake_ssh_dispatcher(path: Path) -> None:
+    _write_executable(
+        path,
+        """#!/usr/bin/env bash
+set -u
+shift
+bash -c "$1"
 """,
     )
 
@@ -467,9 +536,12 @@ def test_stop_owned_with_grace_preserves_existing_caller_policy(
 
     assert completed.returncode == expected_rc
     actions = [json.loads(line) for line in action_log.read_text(encoding="utf-8").splitlines()]
-    assert actions[-1] == ["stop", "-t", "30", "container-id"]
+    assert ["stop", "-t", "30", "container-id"] in actions
     if stop_rc:
+        assert [args[0] for args in actions] == ["inspect", "stop", "inspect"]
         assert "docker stop rc=44" in completed.stderr
+    else:
+        assert [args[0] for args in actions] == ["inspect", "stop"]
 
 
 def test_stop_owned_with_grace_refuses_a_foreign_same_name_container(
@@ -581,6 +653,140 @@ def test_exec_owned_treats_an_already_gone_cleanup_target_as_clean(
     assert [args[0] for args in actions] == ["inspect", "ps"]
 
 
+@pytest.mark.parametrize(
+    ("dispatch_mode", "expected_rc"),
+    [
+        ("exec-disappears", 0),
+        ("stop-disappears", 0),
+        ("stop-remains", 1),
+        ("stop-foreign", 1),
+        ("stop-unverifiable", 1),
+    ],
+)
+def test_stop_remote_worker_uses_the_final_owned_stop_status(
+    tmp_path: Path,
+    dispatch_mode: str,
+    expected_rc: int,
+) -> None:
+    script = (
+        REPO_CODE
+        / "cluster"
+        / "scripts"
+        / "repro"
+        / "run_vllm_serve_multinode_container.sh"
+    )
+    function_source = _extract_bash_function(
+        script.read_text(encoding="utf-8"),
+        "stop_remote_worker",
+    )
+    fake_bin = tmp_path / "bin"
+    action_log = tmp_path / "docker.jsonl"
+    state_path = tmp_path / "container-state.txt"
+    state_path.write_text("owned\n", encoding="utf-8")
+    _write_stateful_fake_docker_dispatcher(fake_bin / "docker")
+    _write_fake_ssh_dispatcher(fake_bin / "fake-ssh")
+    shell = f"""
+set -u
+{function_source}
+SSH_BASE=("$FAKE_SSH")
+WORKER_TARGET=fake-worker
+CONTAINER_CUSTODY_HELPER="$CUSTODY_HELPER"
+WORKER_CONTAINER_NAME=exact-name
+WORKER_CONTAINER_OWNER_TOKEN=owner-token
+WORKER_SSH_PID=4242
+WORKER_STOP_REQUESTED=0
+worker_probe_count=0
+kill() {{
+  if [[ "${{1:-}}" == "-0" ]]; then
+    worker_probe_count=$((worker_probe_count + 1))
+    if [[ "$worker_probe_count" -eq 1 ]]; then
+      return 0
+    fi
+    return 1
+  fi
+  return 0
+}}
+stop_remote_worker 0
+"""
+    completed = subprocess.run(
+        ["bash", "-c", shell],
+        env={
+            **os.environ,
+            "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+            "CUSTODY_HELPER": str(CUSTODY_HELPER),
+            "DOCKER_ACTION_LOG": str(action_log),
+            "DOCKER_DISPATCH_MODE": dispatch_mode,
+            "DOCKER_STATE_PATH": str(state_path),
+            "FAKE_SSH": str(fake_bin / "fake-ssh"),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == expected_rc, completed.stderr
+    actions = [json.loads(line) for line in action_log.read_text(encoding="utf-8").splitlines()]
+    commands = [args[0] for args in actions]
+    if dispatch_mode == "exec-disappears":
+        assert commands == ["inspect", "exec", "inspect", "ps"]
+        assert "rc=137" in completed.stderr
+    else:
+        assert ["stop", "-t", "30", "container-id"] in actions
+        assert commands[:4] == ["inspect", "exec", "inspect", "stop"]
+    if dispatch_mode == "stop-disappears":
+        assert commands[4:] == ["inspect", "ps"]
+        assert "already gone" in completed.stderr
+    if dispatch_mode in {"stop-remains", "stop-foreign", "stop-unverifiable"}:
+        assert "owned worker container cleanup failed" in completed.stderr
+
+
+def test_signal_cleanup_preserves_first_signal_when_stderr_reader_is_closed(
+    tmp_path: Path,
+) -> None:
+    fake_bin = tmp_path / "bin"
+    action_log = tmp_path / "docker.jsonl"
+    _write_fake_docker(fake_bin / "docker")
+    process = subprocess.Popen(
+        [
+            "bash",
+            str(CUSTODY_HELPER),
+            "run-owned",
+            "exact-name",
+            "owner-token",
+            "--",
+            "image@sha256:digest",
+        ],
+        env={
+            **os.environ,
+            "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+            "DOCKER_ACTION_LOG": str(action_log),
+            "DOCKER_BLOCK_RUN": "1",
+            "DOCKER_INSPECT_RC": "55",
+            "DOCKER_OBSERVED_TOKEN": "owner-token",
+        },
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        assert process.stdout is not None
+        assert process.stderr is not None
+        assert process.stdout.readline().strip() == "READY"
+        process.stderr.close()
+        os.killpg(process.pid, signal.SIGTERM)
+        returncode = process.wait()
+    finally:
+        if process.poll() is None:
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+
+    assert returncode == 128 + signal.SIGTERM
+    actions = [json.loads(line) for line in action_log.read_text(encoding="utf-8").splitlines()]
+    assert [args[0] for args in actions] == ["run", "inspect", "ps"]
+
+
 def test_token_only_inspect_record_is_rejected(tmp_path: Path) -> None:
     fake_bin = tmp_path / "bin"
     action_log = tmp_path / "docker.jsonl"
@@ -615,13 +821,20 @@ def test_token_only_inspect_record_is_rejected(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("leader_rc", "worker_rc"),
-    [(0, 0), (0, 23), (17, 23)],
+    ("leader_rc", "worker_rc", "existing_csv_schema"),
+    [
+        (0, 0, None),
+        (0, 23, None),
+        (17, 23, None),
+        (0, 0, "legacy"),
+        (0, 0, "unknown"),
+    ],
 )
 def test_multinode_finalizer_publishes_original_status_after_cleanup_failure(
     tmp_path: Path,
     leader_rc: int,
     worker_rc: int,
+    existing_csv_schema: str | None,
 ) -> None:
     script = (
         REPO_CODE
@@ -649,6 +862,47 @@ def test_multinode_finalizer_publishes_original_status_after_cleanup_failure(
     summary_json = structured_dir / "summary.json"
     summary_csv = structured_dir / "summary.csv"
     summary_jsonl = structured_dir / "summary.jsonl"
+    legacy_csv_fields = [
+        "model",
+        "tp",
+        "isl",
+        "osl",
+        "concurrency",
+        "num_prompts",
+        "request_throughput",
+        "output_throughput",
+        "total_token_throughput",
+        "mean_ttft_ms",
+        "median_ttft_ms",
+        "p99_ttft_ms",
+        "mean_tpot_ms",
+        "median_tpot_ms",
+        "p99_tpot_ms",
+        "gpu_util_mean_pct",
+        "gpu_util_p95_pct",
+        "mem_used_mean_mb",
+        "mem_used_max_mb",
+        "completed",
+        "failed",
+        "status",
+        "leader_label",
+        "worker_label",
+        "leader_app_sm_mhz",
+        "leader_app_mem_mhz",
+        "worker_app_sm_mhz",
+        "worker_app_mem_mhz",
+        "failure_reason",
+    ]
+    prior_csv = ""
+    if existing_csv_schema == "legacy":
+        with summary_csv.open("w", encoding="utf-8", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(legacy_csv_fields)
+            writer.writerow([f"prior-{field}" for field in legacy_csv_fields])
+        prior_csv = summary_csv.read_text(encoding="utf-8")
+    elif existing_csv_schema == "unknown":
+        prior_csv = "unknown,columns\nkeep,this\n"
+        summary_csv.write_text(prior_csv, encoding="utf-8")
     result_raw.write_text('{"request_throughput": 12.5}\n', encoding="utf-8")
     lock_payload = {"returncode": 0, "locks": [{"lock": {"locked": True}}]}
     leader_lock.write_text(json.dumps(lock_payload), encoding="utf-8")
@@ -720,6 +974,13 @@ WORKER_IMAGE_REPODIGEST=fake-image@sha256:abc
     )
 
     assert completed.returncode == 1, completed.stdout + completed.stderr
+    if existing_csv_schema == "unknown":
+        assert summary_csv.read_text(encoding="utf-8") == prior_csv
+        assert "refusing to append" in completed.stderr
+        assert not summary_json.exists()
+        assert not summary_jsonl.exists()
+        return
+
     payload = json.loads(summary_json.read_text(encoding="utf-8"))
     assert payload["return_codes"] == {
         "leader": leader_rc,
@@ -727,8 +988,22 @@ WORKER_IMAGE_REPODIGEST=fake-image@sha256:abc
         "worker_cleanup": 1,
     }
     assert payload["status"] == "failed"
-    assert summary_csv.is_file()
-    assert summary_jsonl.is_file()
+    with summary_csv.open(encoding="utf-8", newline="") as stream:
+        csv_rows = list(csv.reader(stream))
+    if existing_csv_schema == "legacy":
+        assert csv_rows[0] == legacy_csv_fields
+        assert csv_rows[1] == [f"prior-{field}" for field in legacy_csv_fields]
+        appended = dict(zip(csv_rows[0], csv_rows[2], strict=True))
+        assert appended["failure_reason"] == "worker cleanup failed with return code 1"
+    else:
+        assert "worker_cleanup_rc" in csv_rows[0]
+        assert len(csv_rows) == 2
+        assert len(csv_rows[1]) == len(csv_rows[0])
+        appended = dict(zip(csv_rows[0], csv_rows[1], strict=True))
+        assert appended["worker_cleanup_rc"] == "1"
+        assert appended["failure_reason"] == "worker cleanup failed with return code 1"
+    jsonl_payload = json.loads(summary_jsonl.read_text(encoding="utf-8").splitlines()[-1])
+    assert jsonl_payload["return_codes"]["worker_cleanup"] == 1
 
 
 def test_vllm_sweep_handlers_defer_repeated_cleanup_signals() -> None:
