@@ -757,6 +757,94 @@ Path(sys.argv[1]).write_text(
     assert receipt["run_id"] == "fast-watcher"
 
 
+@pytest.mark.parametrize("result_source", ["persisted", "stdout"])
+def test_async_e2e_handler_preserves_completed_watcher_cleanup_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    result_source: str,
+) -> None:
+    run_id = f"handler-watcher-cleanup-error-{result_source}"
+    runs_root = tmp_path / "e2e_runs"
+    run_dir = runs_root / run_id
+    receipt_error = (
+        "Could not record watcher cleanup after the run completed. "
+        "test terminal watcher receipt failure"
+    )
+    monkeypatch.setattr(
+        e2e_sweep,
+        "e2e_run_dir",
+        lambda requested_run_id: runs_root / requested_run_id,
+    )
+    child_script = '''from __future__ import annotations
+import json
+import os
+import sys
+from pathlib import Path
+
+run_dir = Path(sys.argv[1])
+run_id = sys.argv[2]
+result_source = sys.argv[3]
+result = {
+    "run_id": run_id,
+    "run_state": "completed",
+    "overall_status": "succeeded",
+    "success": True,
+    "error": None,
+    "watcher_cleanup_error": sys.argv[4],
+}
+if result_source == "persisted":
+    run_dir.mkdir(parents=True)
+    watcher = {
+        "run_id": run_id,
+        "watcher_pid": os.getpid(),
+        "watch_state": "completed",
+        "owner_process_group": True,
+        "owner_invocation_token": os.environ["AISP_E2E_WATCHER_OWNER_TOKEN"],
+    }
+    (run_dir / "watcher_status.json").write_text(
+        json.dumps(watcher), encoding="utf-8"
+    )
+    (run_dir / "summary.json").write_text(json.dumps(result), encoding="utf-8")
+print("completed first run")
+print(json.dumps(result))
+'''
+    command = [
+        sys.executable,
+        "-c",
+        child_script,
+        str(run_dir),
+        run_id,
+        result_source,
+        receipt_error,
+    ]
+    jobs = handlers.JobStore(max_workers=1)
+    ticket = jobs.queue_job(
+        "benchmark_e2e_sweep",
+        lambda: handlers._run_owned_benchmark_e2e_cli(
+            command,
+            job_store=jobs,
+            expected_run_id=run_id,
+        ),
+    )
+    jobs.wait_for_completion()
+    record = jobs.get_status(ticket["job_id"])
+
+    assert record is not None
+    assert record["status"] == "completed"
+    assert record["result"]["run_state"] == "completed"
+    assert record["result"]["success"] is True
+    assert record["result"]["error"] is None
+    assert record["result"]["watcher_cleanup_error"] == receipt_error
+    assert record["owner_process"]["cleanup_status"] == "completed"
+    assert record["owner_process"]["process_group_cleanup_status"] == "completed"
+    if result_source == "persisted":
+        persisted = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+        assert persisted["watcher_cleanup_error"] == receipt_error
+        assert record["result"]["watcher"]["ownership_cleanup"]["cleanup_status"] == "completed"
+    else:
+        assert not run_dir.exists()
+
+
 def _write_async_cpu_control_pair(chapter_dir: Path) -> None:
     source = '''from __future__ import annotations
 import torch
