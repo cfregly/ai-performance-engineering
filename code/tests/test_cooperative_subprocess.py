@@ -172,6 +172,7 @@ def test_unexpected_owner_error_keeps_shutdown_received_during_cleanup(monkeypat
     real_popen = subprocess.Popen
     spawned = []
     owner_error = RuntimeError("unexpected owner error")
+    owner_error.add_note("owner cleanup details")
     script = (
         "import signal, sys\n"
         "def restore(*_):\n"
@@ -208,6 +209,11 @@ def test_unexpected_owner_error_keeps_shutdown_received_during_cleanup(monkeypat
             )
         assert error.value.__cause__ is owner_error
         result = error.value.result
+        assert result["owner_error"] == {
+            "type": "RuntimeError",
+            "message": "unexpected owner error",
+            "notes": ["owner cleanup details"],
+        }
         assert result["returncode"] == 23
         assert result["cancellation"]["received_signal"] == signum.name
         assert result["cancellation"]["signal"] == signal.SIGTERM.name

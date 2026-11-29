@@ -453,6 +453,11 @@ def run_cooperative_process(
                 signal.Signals(signum).name for signum in interruptions
             ]
         if interrupted_error is not None:
+            result["owner_error"] = {
+                "type": type(interrupted_error).__name__,
+                "message": str(interrupted_error),
+                "notes": list(getattr(interrupted_error, "__notes__", ())),
+            }
             raise CooperativeProcessInterrupted(result) from interrupted_error
         raise CooperativeProcessInterrupted(result)
     return result
