@@ -750,6 +750,19 @@ def compare_benchmark_files(baseline_path: Path, candidate_path: Path, *, top: i
         }
         for key in candidate_incomplete_keys
     ]
+    overlap = {
+        "common": len(common_keys),
+        "comparable": len(deltas),
+        "added": len(added),
+        "removed": len(removed),
+        "baseline_total": len(base_map),
+        "candidate_total": len(cand_map),
+    }
+    if baseline["incomplete_runs"] or candidate["incomplete_runs"]:
+        overlap.update(
+            baseline_incomplete=len(baseline_incomplete),
+            candidate_incomplete=len(candidate_incomplete),
+        )
 
     return {
         "baseline": {
@@ -764,16 +777,7 @@ def compare_benchmark_files(baseline_path: Path, candidate_path: Path, *, top: i
             "summary": candidate["summary"],
             "incomplete_runs": candidate["incomplete_runs"],
         },
-        "overlap": {
-            "common": len(common_keys),
-            "comparable": len(deltas),
-            "added": len(added),
-            "removed": len(removed),
-            "baseline_incomplete": len(baseline_incomplete),
-            "candidate_incomplete": len(candidate_incomplete),
-            "baseline_total": len(base_map),
-            "candidate_total": len(cand_map),
-        },
+        "overlap": overlap,
         "deltas": deltas,
         "regressions": regressions,
         "improvements": improvements,
