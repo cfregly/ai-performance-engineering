@@ -575,8 +575,9 @@ def test_sync_sigterm_finalizes_async_nsys_with_original_shutdown_signal(
         (signal.SIGTERM, False),
         (signal.SIGHUP, False),
         (signal.SIGTERM, True),
+        (signal.SIGHUP, True),
     ],
-    ids=["SIGINT", "SIGTERM", "SIGHUP", "SIGTERM-after-EOF"],
+    ids=["SIGINT", "SIGTERM", "SIGHUP", "SIGTERM-after-EOF", "SIGHUP-after-EOF"],
 )
 def test_stdio_server_waits_for_async_owner_cleanup(
     tmp_path: Path,
@@ -606,6 +607,22 @@ def test_stdio_server_waits_for_async_owner_cleanup(
         "from pathlib import Path\n"
         "from mcp import mcp_server\n"
         "command = [sys.executable, os.environ['AISP_MCP_CUSTODY_FIXTURE']]\n"
+        "after_eof = os.environ.get('AISP_MCP_CUSTODY_AFTER_EOF_SIGNAL')\n"
+        "if after_eof:\n"
+        "    import threading\n"
+        "    from concurrent.futures import _base\n"
+        "    acquire_futures = _base._AcquireFutures.__enter__\n"
+        "    sent = False\n"
+        "    def interrupt_future_wait(acquirer):\n"
+        "        global sent\n"
+        "        if sent:\n"
+        "            return acquire_futures(acquirer)\n"
+        "        sent = True\n"
+        "        assert threading.current_thread() is not threading.main_thread()\n"
+        "        acquired = acquire_futures(acquirer)\n"
+        "        os.kill(os.getpid(), int(after_eof))\n"
+        "        return acquired\n"
+        "    _base._AcquireFutures.__enter__ = interrupt_future_wait\n"
         "mcp_server._queue_job(\n"
         "    'async-custody-test',\n"
         "    lambda: mcp_server._run_cooperative_cli(command, None),\n"
@@ -624,6 +641,7 @@ def test_stdio_server_waits_for_async_owner_cleanup(
         AISP_MCP_CUSTODY_FIXTURE=str(fixture),
         AISP_MCP_CUSTODY_MARKER=str(marker),
         AISP_MCP_CUSTODY_STATUS=str(status_receipt),
+        AISP_MCP_CUSTODY_AFTER_EOF_SIGNAL=str(int(signum)) if close_stdin else "",
     )
     child_pid = None
     with tempfile.TemporaryDirectory(prefix="aisp-mcp-custody-", dir="/tmp") as socket_dir:
@@ -655,7 +673,8 @@ def test_stdio_server_waits_for_async_owner_cleanup(
                 if close_stdin:
                     assert process.stdin is not None
                     process.stdin.close()
-                process.send_signal(signum)
+                else:
+                    process.send_signal(signum)
                 returncode = process.wait()
                 stdout = process.stdout.read()
                 stderr = startup + process.stderr.read()

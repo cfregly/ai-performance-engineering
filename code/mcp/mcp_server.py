@@ -11923,7 +11923,7 @@ class MCPServer:
                         )
                     raise
                 try:
-                    JOB_STORE.wait_for_completion()
+                    await self._drain_stdio_jobs()
                 except BaseException:
                     active_error = sys.exc_info()[1]
                     with defer_process_signals():
@@ -11934,6 +11934,44 @@ class MCPServer:
                     raise
         except CooperativeProcessInterrupted as exc:
             raise SystemExit(128 + _owner_cleanup_signal(exc)) from None
+
+    async def _drain_stdio_jobs(self) -> None:
+        """Let jobs finish after EOF and keep signal handlers out of future locks."""
+        from core.utils.cooperative_subprocess import PROCESS_TERMINATION_SIGNALS
+
+        if threading.current_thread() is not threading.main_thread():
+            await asyncio.to_thread(JOB_STORE.wait_for_completion)
+            return
+
+        loop = asyncio.get_running_loop()
+        interrupt = loop.create_future()
+        received: int | None = None
+
+        def wake_for_shutdown() -> None:
+            if not interrupt.done():
+                interrupt.set_result(None)
+
+        def record_shutdown(signum, _frame) -> None:
+            nonlocal received
+            if received is None:
+                received = signum
+                loop.call_soon_threadsafe(wake_for_shutdown)
+
+        previous = {}
+        try:
+            for signum in (signal.SIGINT, *PROCESS_TERMINATION_SIGNALS):
+                handler = signal.getsignal(signum)
+                if handler is not None and handler != signal.SIG_IGN:
+                    previous[signum] = signal.signal(signum, record_shutdown)
+            completion = loop.run_in_executor(None, JOB_STORE.wait_for_completion)
+            await asyncio.wait((completion, interrupt), return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for signum, handler in previous.items():
+                signal.signal(signum, handler)
+            interrupt.cancel()
+        if received is not None:
+            raise SystemExit(128 + received)
+        completion.result()
 
     async def _run_stdio_loop(self):
         """Read and answer MCP messages until the stdio transport closes."""
