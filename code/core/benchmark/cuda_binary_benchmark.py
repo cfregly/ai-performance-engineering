@@ -17,6 +17,7 @@ import math
 import os
 import re
 import subprocess
+import sys
 import tempfile
 from dataclasses import dataclass
 from hashlib import sha256
@@ -39,6 +40,7 @@ from core.harness.benchmark_harness import (
 )
 from core.harness.cuda_capabilities import pipeline_runtime_allowed
 from core.profiling import gpu_telemetry
+from core.utils.cooperative_subprocess import defer_process_signals
 
 # Default regex for parsing VERIFY_CHECKSUM from stdout
 VERIFY_CHECKSUM_REGEX = r"VERIFY_CHECKSUM:\s*([0-9.eE+-]+)"
@@ -92,7 +94,8 @@ def _run_subprocess_capture(
 
     Cancellation re-raises the original exception with a
     ``native_subprocess_receipt`` containing the reaped child's command,
-    return code, stdout, and stderr.
+    return code, stdout, and stderr. It also writes those streams to the
+    current owner streams so direct and isolated-runner logs retain them.
     """
     env = os.environ.copy()
     owner_run_id = str(os.environ.get("AISP_BENCHMARK_OWNER_RUN_ID", "")).strip()
@@ -138,8 +141,37 @@ def _run_subprocess_capture(
                 stderr=completed.stderr,
             ) from exc
         except BaseException as exc:
-            _terminate_process_group(process, process.pid, grace_seconds=2.0)
-            setattr(exc, "native_subprocess_receipt", captured_result())
+            with defer_process_signals():
+                _terminate_process_group(process, process.pid, grace_seconds=2.0)
+                completed = captured_result()
+                setattr(exc, "native_subprocess_receipt", completed)
+                for stream_name, stream, content in (
+                    ("stdout", sys.stdout, completed.stdout),
+                    ("stderr", sys.stderr, completed.stderr),
+                ):
+                    if not content:
+                        continue
+                    try:
+                        stream.write(content)
+                        stream.flush()
+                    except Exception as stream_exc:
+                        detail = (
+                            f"Could not retain native subprocess {stream_name}: "
+                            f"{type(stream_exc).__name__}: {stream_exc}"
+                        )
+                        add_note = getattr(exc, "add_note", None)
+                        if callable(add_note):
+                            add_note(detail)
+                        else:
+                            failures = list(
+                                getattr(exc, "native_subprocess_log_errors", ())
+                            )
+                            failures.append(detail)
+                            setattr(
+                                exc,
+                                "native_subprocess_log_errors",
+                                tuple(failures),
+                            )
             raise
         return captured_result()
 

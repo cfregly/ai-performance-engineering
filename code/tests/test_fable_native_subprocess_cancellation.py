@@ -6,12 +6,16 @@ import os
 import signal
 import subprocess
 import sys
-from contextlib import suppress
+from contextlib import redirect_stderr, redirect_stdout, suppress
+from io import StringIO
 from pathlib import Path
 
 import pytest
 
-from core.benchmark.cuda_binary_benchmark import CudaBinaryBenchmark
+from core.benchmark.cuda_binary_benchmark import (
+    CudaBinaryBenchmark,
+    _run_subprocess_capture,
+)
 
 pytestmark = pytest.mark.skipif(
     os.name != "posix" or not hasattr(signal, "SIGUSR1"),
@@ -21,6 +25,20 @@ pytestmark = pytest.mark.skipif(
 
 class _NativeCancellation(BaseException):
     """Stand in for a suite-level cancellation."""
+
+
+class _LegacyNativeCancellation(BaseException):
+    """Stand in for Python 3.10, where BaseException has no add_note()."""
+
+    add_note = None
+
+
+class _ClosedOwnerStream:
+    def write(self, _content: str) -> None:
+        raise ValueError("owner stream is closed")
+
+    def flush(self) -> None:
+        raise ValueError("owner stream is closed")
 
 
 def _pid_exists(pid: int) -> bool:
@@ -34,6 +52,8 @@ def _pid_exists(pid: int) -> bool:
 def test_native_cancellation_retains_streams_and_original_interrupt(tmp_path: Path) -> None:
     pid_path = tmp_path / "native-stand-in.pid"
     stand_in = tmp_path / "native-stand-in"
+    owner_stdout_path = tmp_path / "owner.stdout.log"
+    owner_stderr_path = tmp_path / "owner.stderr.log"
     cancellation = _NativeCancellation("cancel native stand-in")
     stand_in.write_text(
         "\n".join(
@@ -74,7 +94,13 @@ def test_native_cancellation_retains_streams_and_original_interrupt(tmp_path: Pa
     previous_handler = signal.signal(signal.SIGUSR1, cancel_owner)
     child_pid: int | None = None
     try:
-        with pytest.raises(_NativeCancellation) as caught:
+        with (
+            owner_stdout_path.open("w", encoding="utf-8") as owner_stdout,
+            owner_stderr_path.open("w", encoding="utf-8") as owner_stderr,
+            redirect_stdout(owner_stdout),
+            redirect_stderr(owner_stderr),
+            pytest.raises(_NativeCancellation) as caught,
+        ):
             benchmark._run_once()
         child_pid = int(pid_path.read_text(encoding="utf-8"))
         receipt = caught.value.native_subprocess_receipt
@@ -90,6 +116,75 @@ def test_native_cancellation_retains_streams_and_original_interrupt(tmp_path: Pa
         assert receipt.stderr.splitlines() == [
             "stderr-before-cancellation",
             "stderr-during-cancellation",
+        ]
+        assert owner_stdout_path.read_text(encoding="utf-8").splitlines() == [
+            "stdout-before-cancellation",
+            "stdout-during-cancellation",
+        ]
+        assert owner_stderr_path.read_text(encoding="utf-8").splitlines() == [
+            "stderr-before-cancellation",
+            "stderr-during-cancellation",
+        ]
+        assert not _pid_exists(child_pid)
+    finally:
+        signal.signal(signal.SIGUSR1, previous_handler)
+        if child_pid is None and pid_path.exists():
+            child_pid = int(pid_path.read_text(encoding="utf-8"))
+        if child_pid is not None and _pid_exists(child_pid):
+            with suppress(ProcessLookupError):
+                os.kill(child_pid, signal.SIGKILL)
+
+
+def test_closed_owner_stream_preserves_original_cancellation(tmp_path: Path) -> None:
+    pid_path = tmp_path / "legacy-native-stand-in.pid"
+    cancellation = _LegacyNativeCancellation("legacy cancellation")
+    child_code = "\n".join(
+        (
+            "import os",
+            "import signal",
+            "import sys",
+            "from pathlib import Path",
+            f"pid_path = Path({str(pid_path)!r})",
+            "def finish(_signum, _frame):",
+            "    print('legacy-stdout-during-cancellation', flush=True)",
+            "    print('legacy-stderr-during-cancellation', file=sys.stderr, flush=True)",
+            "    raise SystemExit(0)",
+            "signal.signal(signal.SIGTERM, finish)",
+            "pid_path.write_text(str(os.getpid()), encoding='utf-8')",
+            "print('legacy-stdout-before-cancellation', flush=True)",
+            "print('legacy-stderr-before-cancellation', file=sys.stderr, flush=True)",
+            "os.kill(os.getppid(), signal.SIGUSR1)",
+            "signal.pause()",
+        )
+    )
+
+    def cancel_owner(_signum: int, _frame: object) -> None:
+        raise cancellation
+
+    previous_handler = signal.signal(signal.SIGUSR1, cancel_owner)
+    owner_stderr = StringIO()
+    child_pid: int | None = None
+    try:
+        with (
+            redirect_stdout(_ClosedOwnerStream()),
+            redirect_stderr(owner_stderr),
+            pytest.raises(_LegacyNativeCancellation) as caught,
+        ):
+            _run_subprocess_capture(
+                [sys.executable, "-c", child_code],
+                cwd=tmp_path,
+                timeout=30,
+            )
+        child_pid = int(pid_path.read_text(encoding="utf-8"))
+
+        assert caught.value is cancellation
+        assert caught.value.native_subprocess_receipt.returncode == 0
+        assert caught.value.native_subprocess_log_errors == (
+            "Could not retain native subprocess stdout: ValueError: owner stream is closed",
+        )
+        assert owner_stderr.getvalue().splitlines() == [
+            "legacy-stderr-before-cancellation",
+            "legacy-stderr-during-cancellation",
         ]
         assert not _pid_exists(child_pid)
     finally:
