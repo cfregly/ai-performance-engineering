@@ -275,11 +275,49 @@ class JobStore:
             return
         self.update_job(job_id, **fields)
 
+    @property
+    def shutdown_event(self) -> threading.Event:
+        """Expose the shutdown notification for cancellable queue waits."""
+        return self._shutdown_started
+
+    def current_shutdown_request(self) -> Optional[Tuple[signal.Signals, str]]:
+        """Return the active owner-shutdown request, if any."""
+        with self._lock:
+            if self._shutdown_signal is None:
+                return None
+            return (
+                self._shutdown_signal,
+                self._shutdown_reason or "Job owner is shutting down.",
+            )
+
+    def wait_for_completion(self) -> None:
+        """Wait for submitted jobs without requesting cancellation."""
+        while True:
+            with self._lock:
+                futures = [future for future in self._futures.values() if not future.done()]
+            if not futures:
+                return
+            wait(futures)
+
+    def update_current_owner_process(self, **fields: Any) -> None:
+        """Publish process details after the current owner starts."""
+        job_id = getattr(self._worker_context, "job_id", None)
+        if not job_id:
+            return
+        with self._lock:
+            record = self._store.get(job_id)
+            if record is None:
+                return
+            owner = record.get("owner_process")
+            if isinstance(owner, dict):
+                owner.update(fields)
+
     def complete_current_owner(self, **metadata: Any) -> None:
         """Record cleanup completion and forget the current owner's cancel handle."""
         job_id = getattr(self._worker_context, "job_id", None)
         if not job_id:
             return
+        cleanup_status = "not_started" if metadata.get("launch_skipped") else "completed"
         with self._lock:
             self._active_owners.pop(job_id, None)
             record = self._store.get(job_id)
@@ -288,13 +326,13 @@ class JobStore:
             owner = record.get("owner_process")
             if isinstance(owner, dict):
                 owner.update(metadata)
-                owner["cleanup_status"] = "completed"
+                owner["cleanup_status"] = cleanup_status
             deadline = record.get("deadline")
             if isinstance(deadline, dict) and deadline.get("reached") is True:
-                deadline["cleanup_status"] = "completed"
+                deadline["cleanup_status"] = cleanup_status
             cancellation = record.get("cancellation")
             if isinstance(cancellation, dict):
-                cancellation["cleanup_status"] = "completed"
+                cancellation["cleanup_status"] = cleanup_status
 
     def wait_for_owner_cleanup(
         self,

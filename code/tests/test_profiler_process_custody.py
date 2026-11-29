@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 import uuid
 from collections.abc import Iterator
@@ -33,7 +34,15 @@ from core.profiling.ncu_torchrun_capture import (
     _run_all_matching_report_import,
     _run_clock_owned_capture,
 )
+from core.profiling.hta_capture import HTACaptureAutomation
+from core.profiling import metrics_extractor
+from core.profiling.metrics_extractor import (
+    extract_nsys_metrics,
+    inspect_ncu_app_range_report,
+)
 from core.profiling.nsight_automation import NsightAutomation
+from core.profiling.torch_profiler import TorchProfilerAutomation
+from core.utils.cooperative_subprocess import CooperativeProcessInterrupted
 from core.utils.launch_ownership import mark_launch_environment, reap_remaining_launch_processes
 from tests.test_ncu_torchrun_capture import _application_plan, _plan, _torchrun_command
 from tests.test_torchrun_reported_timing import _CpuTorchrunTarget, _cpu_harness
@@ -169,6 +178,385 @@ def test_nsys_resets_sigint_and_sigterm_without_changing_owner(tmp_path: Path) -
     signal_state = json.loads(marker.read_text(encoding="utf-8"))
     assert signal_state["SIGINT"] != "ignored"
     assert signal_state["SIGTERM"] == "default"
+
+
+def test_nsys_publishes_owner_completion_after_descendant_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    marker = tmp_path / "nsys-signals.json"
+    _write_signal_reporter(tmp_path / "nsys", marker, nsys=True)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ.get("PATH", ""))
+    descendant_cleanup_started = threading.Event()
+    allow_descendant_cleanup = threading.Event()
+    states: list[str] = []
+    result: dict[str, Path | None] = {}
+
+    def reap_descendants(*_args, **_kwargs) -> list[str]:
+        descendant_cleanup_started.set()
+        allow_descendant_cleanup.wait()
+        return []
+
+    def publish(state: str, _details: dict[str, object]) -> None:
+        states.append(state)
+
+    monkeypatch.setattr(
+        "core.profiling.nsight_automation.reap_remaining_launch_processes",
+        reap_descendants,
+    )
+    automation = NsightAutomation(tmp_path / "artifacts")
+    capture = threading.Thread(
+        target=lambda: result.update(
+            report=automation.profile_nsys(
+                command=[sys.executable, "-c", "raise AssertionError('fixture must not run')"],
+                output_name="capture",
+                trace_cuda=False,
+                trace_nvtx=False,
+                trace_osrt=False,
+                sanitize_python_startup=False,
+                process_state_callback=publish,
+            )
+        )
+    )
+    capture.start()
+    descendant_cleanup_started.wait()
+
+    assert states == ["starting", "started"]
+    allow_descendant_cleanup.set()
+    capture.join()
+
+    assert states == ["starting", "started", "cleanup_completed"]
+    assert result["report"] == tmp_path / "artifacts" / "capture.nsys-rep"
+
+
+def test_nsys_owner_shutdown_before_spawn_has_not_started_disposition(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spawned = False
+    states: list[str] = []
+
+    def reject_spawn(*_args, **_kwargs):
+        nonlocal spawned
+        spawned = True
+        raise AssertionError("nsys must not spawn after owner shutdown")
+
+    def publish(state: str, details: dict[str, object]) -> None:
+        states.append(state)
+        if state == "starting":
+            details["cancel"](signal.SIGTERM)  # type: ignore[operator]
+
+    monkeypatch.setattr(NsightAutomation, "_check_command", lambda *_args: True)
+    monkeypatch.setattr("core.profiling.nsight_automation.subprocess.Popen", reject_spawn)
+    automation = NsightAutomation(tmp_path / "artifacts")
+
+    report = automation.profile_nsys(
+        command=[sys.executable, "-c", "raise AssertionError('must not run')"],
+        output_name="cancelled-before-spawn",
+        trace_cuda=False,
+        trace_nvtx=False,
+        trace_osrt=False,
+        sanitize_python_startup=False,
+        process_state_callback=publish,
+    )
+
+    assert report is None
+    assert spawned is False
+    assert states == ["starting", "cleanup_completed"]
+    assert automation.last_run["status"] == "cancelled"
+    assert automation.last_run["cancellation"] == {
+        "received_signal": signal.SIGTERM.name,
+        "signal": signal.SIGINT.name,
+        "status": "not_started",
+    }
+
+
+def test_ncu_owner_shutdown_before_spawn_has_not_started_disposition(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spawned = False
+
+    def reject_spawn(*_args, **_kwargs):
+        nonlocal spawned
+        spawned = True
+        raise AssertionError("ncu must not spawn after owner shutdown")
+
+    def publish(state: str, details: dict[str, object]) -> None:
+        if state == "starting":
+            details["cancel"](signal.SIGTERM)  # type: ignore[operator]
+
+    monkeypatch.setattr(NsightAutomation, "_check_command", lambda *_args: True)
+    monkeypatch.setattr("core.utils.cooperative_subprocess.subprocess.Popen", reject_spawn)
+    automation = NsightAutomation(tmp_path / "artifacts")
+
+    with pytest.raises(CooperativeProcessInterrupted) as interruption:
+        automation.profile_ncu(
+            command=[sys.executable, "-c", "raise AssertionError('must not run')"],
+            output_name="cancelled-before-spawn",
+            metric_set="minimal",
+            process_state_callback=publish,
+        )
+
+    assert spawned is False
+    assert interruption.value.result["execution"]["launch_skipped"] is True
+    assert automation.last_run["status"] == "cancelled"
+    assert automation.last_run["cancellation"]["received_signal"] == signal.SIGTERM.name
+
+
+def test_torch_owner_shutdown_before_spawn_has_not_started_disposition(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spawned = False
+
+    def reject_spawn(*_args, **_kwargs):
+        nonlocal spawned
+        spawned = True
+        raise AssertionError("torch profiler must not spawn after owner shutdown")
+
+    def publish(state: str, details: dict[str, object]) -> None:
+        if state == "starting":
+            details["cancel"](signal.SIGTERM)  # type: ignore[operator]
+
+    monkeypatch.setattr("core.utils.cooperative_subprocess.subprocess.Popen", reject_spawn)
+    script = tmp_path / "target.py"
+    script.write_text("raise AssertionError('must not run')\n", encoding="utf-8")
+    automation = TorchProfilerAutomation(tmp_path / "artifacts")
+
+    with pytest.raises(CooperativeProcessInterrupted) as interruption:
+        automation.profile(script, process_state_callback=publish)
+
+    assert spawned is False
+    assert interruption.value.result["execution"]["launch_skipped"] is True
+    assert automation.last_run["status"] == "cancelled"
+    assert automation.last_run["cancellation"]["received_signal"] == signal.SIGTERM.name
+
+
+def test_hta_owner_shutdown_before_nsys_spawn_has_not_started_disposition(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spawned = False
+
+    def reject_spawn(*_args, **_kwargs):
+        nonlocal spawned
+        spawned = True
+        raise AssertionError("HTA nsys capture must not spawn after owner shutdown")
+
+    def publish(state: str, details: dict[str, object]) -> None:
+        if state == "starting":
+            details["cancel"](signal.SIGTERM)  # type: ignore[operator]
+
+    monkeypatch.setattr(NsightAutomation, "_check_command", lambda *_args: True)
+    monkeypatch.setattr("core.profiling.nsight_automation.subprocess.Popen", reject_spawn)
+    automation = HTACaptureAutomation(tmp_path / "artifacts")
+
+    result = automation.capture(
+        command=[sys.executable, "-c", "raise AssertionError('must not run')"],
+        process_state_callback=publish,
+    )
+
+    assert spawned is False
+    assert result["success"] is False
+    assert automation.last_run["status"] == "cancelled"
+    assert automation.last_run["cancellation"]["received_signal"] == signal.SIGTERM.name
+
+
+def test_ncu_managed_capture_preserves_hard_configured_deadline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    term_handler_ran = tmp_path / "ncu-term-handler"
+    child_started = tmp_path / "ncu-started"
+    fake_ncu = tmp_path / "ncu"
+    fake_ncu.write_text(
+        f"#!{sys.executable}\n"
+        "import signal, sys\n"
+        "from pathlib import Path\n"
+        "if sys.argv[1:] == ['--version']:\n"
+        "    print('Nsight Compute fixture')\n"
+        "    raise SystemExit(0)\n"
+        "def terminate(*_):\n"
+        f"    Path({str(term_handler_ran)!r}).touch()\n"
+        "    raise SystemExit(23)\n"
+        "signal.signal(signal.SIGTERM, terminate)\n"
+        f"Path({str(child_started)!r}).touch()\n"
+        "signal.pause()\n",
+        encoding="utf-8",
+    )
+    fake_ncu.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ.get("PATH", ""))
+    deadline_signals: list[str] = []
+
+    def publish(state: str, details: dict[str, object]) -> None:
+        if state == "deadline_reached":
+            deadline_signals.append(str(details["signal"]))
+
+    automation = NsightAutomation(tmp_path / "artifacts")
+    report = automation.profile_ncu(
+        command=[sys.executable, "-c", "raise AssertionError('fixture must not run')"],
+        output_name="deadline",
+        metric_set="minimal",
+        timeout_seconds=1,
+        process_state_callback=publish,
+    )
+
+    assert report is None
+    assert child_started.exists()
+    assert not term_handler_ran.exists()
+    assert deadline_signals == [signal.SIGKILL.name]
+    assert automation.last_run["timeout_hit"] is True
+
+
+def test_torch_managed_capture_preserves_hard_configured_deadline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    term_handler_ran = tmp_path / "torch-term-handler"
+    child_started = tmp_path / "torch-started"
+    fake_python = tmp_path / "python-profiler-fixture"
+    fake_python.write_text(
+        f"#!{sys.executable}\n"
+        "import signal\n"
+        "from pathlib import Path\n"
+        "def terminate(*_):\n"
+        f"    Path({str(term_handler_ran)!r}).touch()\n"
+        "    raise SystemExit(23)\n"
+        "signal.signal(signal.SIGTERM, terminate)\n"
+        f"Path({str(child_started)!r}).touch()\n"
+        "signal.pause()\n",
+        encoding="utf-8",
+    )
+    fake_python.chmod(0o755)
+    monkeypatch.setattr("core.profiling.torch_profiler.sys.executable", str(fake_python))
+    target = tmp_path / "target.py"
+    target.write_text("raise AssertionError('fixture must not run')\n", encoding="utf-8")
+    deadline_signals: list[str] = []
+
+    def publish(state: str, details: dict[str, object]) -> None:
+        if state == "deadline_reached":
+            deadline_signals.append(str(details["signal"]))
+
+    automation = TorchProfilerAutomation(tmp_path / "artifacts")
+    result = automation.profile(
+        target,
+        timeout_seconds=1,
+        process_state_callback=publish,
+    )
+
+    assert result["success"] is False
+    assert child_started.exists()
+    assert not term_handler_ran.exists()
+    assert deadline_signals == [signal.SIGKILL.name]
+    assert automation.last_run["timeout_hit"] is True
+
+
+def test_hta_managed_export_preserves_hard_configured_deadline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    term_handler_ran = tmp_path / "hta-term-handler"
+    export_started = tmp_path / "hta-export-started"
+    fake_nsys = tmp_path / "nsys"
+    fake_nsys.write_text(
+        f"#!{sys.executable}\n"
+        "import signal, sys\n"
+        "from pathlib import Path\n"
+        "if sys.argv[1:] == ['--version']:\n"
+        "    print('Nsight Systems fixture')\n"
+        "    raise SystemExit(0)\n"
+        "if sys.argv[1] == 'profile':\n"
+        "    Path(sys.argv[sys.argv.index('--output') + 1]).write_bytes(b'nsys report')\n"
+        "    raise SystemExit(0)\n"
+        "def terminate(*_):\n"
+        f"    Path({str(term_handler_ran)!r}).touch()\n"
+        "    raise SystemExit(23)\n"
+        "signal.signal(signal.SIGTERM, terminate)\n"
+        f"Path({str(export_started)!r}).touch()\n"
+        "signal.pause()\n",
+        encoding="utf-8",
+    )
+    fake_nsys.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ.get("PATH", ""))
+    deadline_signals: list[str] = []
+
+    def publish(state: str, details: dict[str, object]) -> None:
+        if state == "deadline_reached":
+            deadline_signals.append(str(details["signal"]))
+
+    automation = HTACaptureAutomation(tmp_path / "artifacts")
+    with pytest.raises(subprocess.TimeoutExpired):
+        automation.capture(
+            command=[sys.executable, "-c", "raise AssertionError('fixture must not run')"],
+            timeout_seconds=1,
+            process_state_callback=publish,
+        )
+
+    assert export_started.exists()
+    assert not term_handler_ran.exists()
+    assert deadline_signals == [signal.SIGKILL.name]
+
+
+def test_managed_report_import_preserves_hard_configured_deadline(tmp_path: Path) -> None:
+    term_handler_ran = tmp_path / "report-term-handler"
+    child_started = tmp_path / "report-started"
+    script = (
+        "import signal\n"
+        "from pathlib import Path\n"
+        "def terminate(*_):\n"
+        f"    Path({str(term_handler_ran)!r}).touch()\n"
+        "    raise SystemExit(23)\n"
+        "signal.signal(signal.SIGTERM, terminate)\n"
+        f"Path({str(child_started)!r}).touch()\n"
+        "signal.pause()\n"
+    )
+    deadline_signals: list[str] = []
+
+    def publish(state: str, details: dict[str, object]) -> None:
+        if state == "deadline_reached":
+            deadline_signals.append(str(details["signal"]))
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        metrics_extractor._run_profile_report_command(
+            [sys.executable, "-c", script],
+            timeout=1,
+            process_state_callback=publish,
+        )
+
+    assert child_started.exists()
+    assert not term_handler_ran.exists()
+    assert deadline_signals == [signal.SIGKILL.name]
+
+
+@pytest.mark.parametrize(
+    ("extract", "suffix"),
+    [
+        (extract_nsys_metrics, ".nsys-rep"),
+        (inspect_ncu_app_range_report, ".ncu-rep"),
+    ],
+    ids=("nsys", "ncu"),
+)
+def test_profiler_report_import_does_not_spawn_after_owner_shutdown(
+    tmp_path: Path,
+    extract,
+    suffix: str,
+) -> None:
+    report = tmp_path / f"capture{suffix}"
+    report.write_bytes(b"report fixture")
+    states: list[str] = []
+
+    def publish(state: str, details: dict[str, object]) -> None:
+        states.append(state)
+        if state == "starting":
+            details["cancel"](signal.SIGTERM)  # type: ignore[operator]
+
+    with pytest.raises(CooperativeProcessInterrupted) as interruption:
+        extract(report, process_state_callback=publish)
+
+    assert interruption.value.result["execution"]["launch_skipped"] is True
+    assert interruption.value.result["cancellation"]["received_signal"] == signal.SIGTERM.name
+    assert states == ["starting", "cleanup_completed"]
 
 
 @pytest.mark.parametrize("launch_path", ["report-import", "parent-application", "rank-capture"])

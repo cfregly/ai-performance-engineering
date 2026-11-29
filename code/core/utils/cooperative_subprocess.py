@@ -45,6 +45,86 @@ class _ProcessTermination(SystemExit):
     """Stop the process after its owned resources have been released."""
 
 
+class CooperativePopenOwner:
+    """Publish and atomically cancel one directly managed ``Popen`` child."""
+
+    def __init__(
+        self,
+        *,
+        state_callback: Callable[[str, dict[str, Any]], None] | None = None,
+        cancellation_signal: signal.Signals | None = None,
+        start_new_session: bool = True,
+    ) -> None:
+        self._state_callback = state_callback
+        self._cancellation_signal = cancellation_signal
+        self._start_new_session = start_new_session
+        self._lock = threading.RLock()
+        self._process: subprocess.Popen[str] | None = None
+        self.received_signal: signal.Signals | None = None
+        self.forwarded_signal: signal.Signals | None = None
+
+    def _notify(self, state: str, **details: Any) -> None:
+        if self._state_callback is not None:
+            self._state_callback(state, details)
+
+    def cancel(self, signum: signal.Signals) -> None:
+        """Record cancellation and signal the child once it exists."""
+        received = signal.Signals(signum)
+        requested = self._cancellation_signal or received
+        with self._lock:
+            if self.received_signal is None:
+                self.received_signal = received
+            if self._process is None or self.forwarded_signal is not None:
+                return
+            try:
+                if self._start_new_session:
+                    os.killpg(self._process.pid, requested)
+                else:
+                    self._process.send_signal(requested)
+                self.forwarded_signal = requested
+            except ProcessLookupError:
+                pass
+
+    def start(
+        self,
+        command: Sequence[str],
+        spawn: Callable[[], subprocess.Popen[str]],
+    ) -> subprocess.Popen[str] | None:
+        """Start the child unless cancellation was registered first."""
+        self._notify(
+            "starting",
+            command=shlex.join(command),
+            start_new_session=self._start_new_session,
+            cancel=self.cancel,
+        )
+        with self._lock:
+            if self.received_signal is not None:
+                return None
+            process = spawn()
+            self._process = process
+            if self.received_signal is not None:
+                self.cancel(self.received_signal)
+        self._notify(
+            "started",
+            process_id=process.pid,
+            process_group_id=process.pid if self._start_new_session else None,
+            start_new_session=self._start_new_session,
+            cancel=self.cancel,
+        )
+        return process
+
+    def complete(self) -> None:
+        """Publish that the managed child no longer owns process state."""
+        process = self._process
+        self._notify(
+            "cleanup_completed",
+            process_id=process.pid if process is not None else None,
+            returncode=process.poll() if process is not None else None,
+            launch_skipped=process is None,
+            finished_at=time.time(),
+        )
+
+
 @contextmanager
 def unwind_on_process_termination(*, include_sigint: bool = False):
     """Allow cleanup for termination signals and an optional default Ctrl-C."""
@@ -153,44 +233,65 @@ def run_cooperative_process(
     deadline = started + timeout_seconds if timeout_seconds is not None else None
     process: subprocess.Popen[str] | None = None
     received_signals: list[int] = []
+    owner_signals: list[int] = []
     pending_forward = {"pending": True}
+    pending_forward_signal: signal.Signals | None = None
     forwarded_signal: signal.Signals | None = None
     timeout_hit = False
     state_callback_errors: list[str] = []
+    process_lock = threading.RLock()
+    stdout = ""
+    stderr = ""
 
-    def notify_state(state: str, **details: Any) -> None:
+    def notify_state(state: str, *, fail_closed: bool = False, **details: Any) -> None:
         if state_callback is None:
             return
         try:
             state_callback(state, details)
         except Exception as exc:
+            if fail_closed:
+                raise
             state_callback_errors.append(f"{state}: {type(exc).__name__}: {exc}")
 
     def forward_once(signum: signal.Signals) -> None:
-        nonlocal forwarded_signal
-        if process is None or not pending_forward.pop("pending", False):
-            return
-        try:
-            if start_new_session:
-                os.killpg(process.pid, signum)
-            else:
-                # The group belongs to the caller. Only the launcher owns its job.
-                process.send_signal(signum)
-            forwarded_signal = signum
-        except ProcessLookupError:
-            pass
+        nonlocal forwarded_signal, pending_forward_signal
+        with process_lock:
+            if not pending_forward.get("pending", False):
+                return
+            if process is None:
+                pending_forward_signal = signum
+                return
+            pending_forward.pop("pending", False)
+            try:
+                if start_new_session:
+                    os.killpg(process.pid, signum)
+                else:
+                    # The group belongs to the caller. Only the launcher owns its job.
+                    process.send_signal(signum)
+                forwarded_signal = signum
+            except ProcessLookupError:
+                pass
+
+    def mapped_cancellation(signum: signal.Signals) -> signal.Signals:
+        return forward_map.get(signum, cancellation_signal or signum)
+
+    def request_owner_cancellation(signum: signal.Signals) -> None:
+        received = signal.Signals(signum)
+        owner_signals.append(received)
+        forward_once(mapped_cancellation(received))
 
     def active_interrupt() -> signal.Signals:
         deadline_interrupt = getattr(signal, "SIGALRM", None)
+        interruptions = [*received_signals, *owner_signals]
         return signal.Signals(next(
-            (signum for signum in received_signals if signum != deadline_interrupt),
-            received_signals[0],
+            (signum for signum in interruptions if signum != deadline_interrupt),
+            interruptions[0],
         ))
 
     def forward_cancellation() -> None:
         if received_signals:
             received = active_interrupt()
-            forward_once(forward_map.get(received, cancellation_signal or received))
+            forward_once(mapped_cancellation(received))
 
     def receive_interrupt(signum: int, _frame: Any) -> None:
         received_signals.append(signum)
@@ -211,80 +312,101 @@ def run_cooperative_process(
         popen_options: dict[str, Any] = {}
         if inherited_fds:
             popen_options["pass_fds"] = inherited_fds
-        process = subprocess.Popen(
-            argv,
-            cwd=cwd,
-            env=None if env is None else dict(env),
-            stdout=subprocess.PIPE if capture_output else None,
-            stderr=subprocess.PIPE if capture_output else None,
-            text=True,
-            start_new_session=start_new_session,
-            preexec_fn=reset_child_termination_signals if inherited_ignore else None,
-            **popen_options,
-        )
         notify_state(
-            "started",
-            process_id=process.pid,
-            process_group_id=process.pid if start_new_session else None,
+            "starting",
+            fail_closed=True,
+            command=shlex.join(argv),
             start_new_session=start_new_session,
-            cancel=forward_once,
+            cancel=request_owner_cancellation,
         )
-        while True:
-            try:
-                forward_cancellation()
-                if deadline is not None and not received_signals and not timeout_hit:
-                    stdout, stderr = process.communicate(timeout=max(0, deadline - time.perf_counter()))
-                else:
-                    stdout, stderr = process.communicate()
-                break
-            except subprocess.TimeoutExpired:
-                if not received_signals:
-                    timeout_hit = True
-                    notify_state(
-                        "deadline_reached",
-                        timeout_seconds=timeout_seconds,
-                        signal=deadline_signal.name,
-                        reached_at=time.time(),
-                    )
-                    forward_once(deadline_signal)
-            except KeyboardInterrupt:
-                # Keep the explicit exception route for callers outside the main thread.
-                receive_interrupt(signal.SIGINT, None)
+        with process_lock:
+            if pending_forward_signal is None:
+                process = subprocess.Popen(
+                    argv,
+                    cwd=cwd,
+                    env=None if env is None else dict(env),
+                    stdout=subprocess.PIPE if capture_output else None,
+                    stderr=subprocess.PIPE if capture_output else None,
+                    text=True,
+                    start_new_session=start_new_session,
+                    preexec_fn=reset_child_termination_signals if inherited_ignore else None,
+                    **popen_options,
+                )
+                if pending_forward_signal is not None:
+                    forward_once(pending_forward_signal)
+        if process is not None:
+            notify_state(
+                "started",
+                process_id=process.pid,
+                process_group_id=process.pid if start_new_session else None,
+                start_new_session=start_new_session,
+                cancel=request_owner_cancellation,
+            )
+            while True:
+                try:
+                    forward_cancellation()
+                    if deadline is not None and not received_signals and not timeout_hit:
+                        stdout, stderr = process.communicate(timeout=max(0, deadline - time.perf_counter()))
+                    else:
+                        stdout, stderr = process.communicate()
+                    break
+                except subprocess.TimeoutExpired:
+                    if not received_signals:
+                        timeout_hit = True
+                        notify_state(
+                            "deadline_reached",
+                            timeout_seconds=timeout_seconds,
+                            signal=deadline_signal.name,
+                            reached_at=time.time(),
+                        )
+                        forward_once(deadline_signal)
+                except KeyboardInterrupt:
+                    # Keep the explicit exception route for callers outside the main thread.
+                    receive_interrupt(signal.SIGINT, None)
     finally:
         for signum, previous in previous_handlers.items():
             signal.signal(signum, previous)
-        if process is not None:
-            notify_state(
-                "cleanup_completed",
-                process_id=process.pid,
-                returncode=process.poll(),
-                finished_at=time.time(),
-            )
+        notify_state(
+            "cleanup_completed",
+            process_id=process.pid if process is not None else None,
+            returncode=process.poll() if process is not None else None,
+            launch_skipped=process is None,
+            finished_at=time.time(),
+        )
 
-    process_group_id = process.pid if start_new_session else os.getpgrp() if os.name == "posix" else None
+    process_group_id = (
+        process.pid
+        if process is not None and start_new_session
+        else os.getpgrp()
+        if process is not None and os.name == "posix"
+        else None
+    )
+    interruptions = [*received_signals, *owner_signals]
     result = {
         "command": shlex.join(argv),
-        "returncode": process.returncode,
+        "returncode": process.returncode if process is not None else None,
         "stdout": stdout or "", "stderr": stderr or "",
         "duration_seconds": time.perf_counter() - started,
         "timeout_seconds": timeout_seconds, "timeout_hit": timeout_hit,
-        "cancelled": bool(received_signals),
+        "cancelled": bool(interruptions),
         "execution": {
-            "process_id": process.pid, "process_group_id": process_group_id,
+            "process_id": process.pid if process is not None else None,
+            "process_group_id": process_group_id,
             "start_new_session": start_new_session,
+            "launch_skipped": process is None,
         },
     }
     if state_callback_errors:
         result["state_callback_errors"] = state_callback_errors
-    if received_signals:
+    if interruptions:
         received_signal = active_interrupt()
-        requested_signal = forwarded_signal or cancellation_signal or received_signal
+        requested_signal = forwarded_signal or pending_forward_signal or mapped_cancellation(received_signal)
         result["cancellation"] = {
             "signal": requested_signal.name,
             "received_signal": received_signal.name,
             "process_group_id": process_group_id,
-            "status": "cleanup_completed",
-            "repeated_interrupts": len(received_signals) - 1,
+            "status": "cleanup_completed" if process is not None else "not_started",
+            "repeated_interrupts": len(interruptions) - 1,
             "signal_forwarded": forwarded_signal is not None,
         }
         raise CooperativeProcessInterrupted(result)

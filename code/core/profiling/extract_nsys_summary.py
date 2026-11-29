@@ -8,7 +8,7 @@ import signal
 import subprocess
 import sys
 import tempfile
-from typing import Dict, Iterable, List, Sequence
+from typing import Any, Callable, Dict, Iterable, List, Sequence
 
 from core.utils.cooperative_subprocess import (
     PROCESS_TERMINATION_SIGNALS,
@@ -23,7 +23,12 @@ def _read_csv(path: pathlib.Path) -> List[Dict[str, str]]:
         return [row for row in reader]
 
 
-def run_nsys_stats(command: Sequence[str], *, timeout: int) -> subprocess.CompletedProcess[str]:
+def run_nsys_stats(
+    command: Sequence[str],
+    *,
+    timeout: int,
+    process_state_callback: Callable[[str, dict[str, Any]], None] | None = None,
+) -> subprocess.CompletedProcess[str]:
     """Collect stats and let the coordinator receive cancellation after cleanup."""
     interrupt_signals = (signal.SIGINT, *PROCESS_TERMINATION_SIGNALS)
     if hasattr(signal, "SIGALRM"):
@@ -37,8 +42,11 @@ def run_nsys_stats(command: Sequence[str], *, timeout: int) -> subprocess.Comple
             cancellation_signal=signal.SIGKILL,
             deadline_signal=signal.SIGKILL,
             interrupt_signals=interrupt_signals,
+            state_callback=process_state_callback,
         )
     except CooperativeProcessInterrupted as exc:
+        if process_state_callback is not None:
+            raise
         signum = signal.Signals[exc.result["cancellation"]["received_signal"]]
         signal.raise_signal(signum)
         raise
@@ -47,7 +55,11 @@ def run_nsys_stats(command: Sequence[str], *, timeout: int) -> subprocess.Comple
     return subprocess.CompletedProcess(command, result["returncode"], result["stdout"], result["stderr"])
 
 
-def _run_nsys_stats(rep_path: pathlib.Path) -> List[Dict[str, str]]:
+def _run_nsys_stats(
+    rep_path: pathlib.Path,
+    *,
+    process_state_callback: Callable[[str, dict[str, Any]], None] | None = None,
+) -> List[Dict[str, str]]:
     with tempfile.TemporaryDirectory(prefix="nsys_stats_") as tmp_dir:
         output_prefix = pathlib.Path(tmp_dir) / "report"
         command = [
@@ -64,7 +76,11 @@ def _run_nsys_stats(rep_path: pathlib.Path) -> List[Dict[str, str]]:
             str(rep_path),
         ]
         try:
-            run_nsys_stats(command, timeout=60).check_returncode()
+            run_nsys_stats(
+                command,
+                timeout=60,
+                process_state_callback=process_state_callback,
+            ).check_returncode()
         except subprocess.TimeoutExpired as exc:
             raise RuntimeError(f"nsys stats timed out after 60s for {rep_path}") from exc
         except FileNotFoundError as exc:
@@ -81,11 +97,15 @@ def _run_nsys_stats(rep_path: pathlib.Path) -> List[Dict[str, str]]:
             return [row for row in reader]
 
 
-def harvest(path: pathlib.Path) -> List[Dict[str, str]]:
+def harvest(
+    path: pathlib.Path,
+    *,
+    process_state_callback: Callable[[str, dict[str, Any]], None] | None = None,
+) -> List[Dict[str, str]]:
     if path.suffix.lower() == ".csv":
         rows = _read_csv(path)
     else:
-        rows = _run_nsys_stats(path)
+        rows = _run_nsys_stats(path, process_state_callback=process_state_callback)
 
     extracted: List[Dict[str, str]] = []
     for row in rows:

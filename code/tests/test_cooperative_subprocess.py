@@ -54,6 +54,53 @@ def test_owned_process_inherits_explicit_file_descriptors() -> None:
     assert result["stdout"] == "owned descriptor payload\n"
 
 
+def test_owner_cancellation_before_spawn_prevents_process_launch() -> None:
+    states: list[str] = []
+
+    def publish(state: str, details: dict[str, object]) -> None:
+        states.append(state)
+        if state == "starting":
+            details["cancel"](signal.SIGTERM)  # type: ignore[operator]
+
+    with pytest.raises(cooperative_subprocess.CooperativeProcessInterrupted) as interrupted:
+        cooperative_subprocess.run_cooperative_process(
+            ["this-command-must-not-launch"],
+            cancellation_signal=None,
+            state_callback=publish,
+        )
+
+    result = interrupted.value.result
+    assert states == ["starting", "cleanup_completed"]
+    assert result["execution"]["launch_skipped"] is True
+    assert result["cancellation"]["received_signal"] == signal.SIGTERM.name
+    assert result["cancellation"]["status"] == "not_started"
+    assert result["cancellation"]["signal_forwarded"] is False
+
+
+def test_owner_registration_failure_prevents_process_launch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spawned = False
+
+    def reject_spawn(*_args, **_kwargs):
+        nonlocal spawned
+        spawned = True
+        raise AssertionError("child must not start without registered ownership")
+
+    def fail_registration(state: str, _details: dict[str, object]) -> None:
+        if state == "starting":
+            raise RuntimeError("owner registration failed")
+
+    monkeypatch.setattr(cooperative_subprocess.subprocess, "Popen", reject_spawn)
+    with pytest.raises(RuntimeError, match="owner registration failed"):
+        cooperative_subprocess.run_cooperative_process(
+            ["this-command-must-not-launch"],
+            state_callback=fail_registration,
+        )
+
+    assert spawned is False
+
+
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX child signal defaults")
 @pytest.mark.parametrize("signum", cooperative_subprocess.PROCESS_TERMINATION_SIGNALS)
 def test_owned_child_does_not_inherit_ignored_termination(signum) -> None:

@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
+from core.utils.cooperative_subprocess import CooperativeProcessInterrupted, run_cooperative_process
 from core.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -74,6 +76,7 @@ class TorchProfilerAutomation:
         timeout_seconds: Optional[int] = None,
         nvtx_label: str = "aisp_torch_profile",
         use_nvtx: bool = True,
+        process_state_callback: Optional[Callable[[str, Dict[str, Any]], None]] = None,
     ) -> Dict[str, Any]:
         """Run torch.profiler and return a summary dict."""
         self.last_error = None
@@ -105,16 +108,67 @@ class TorchProfilerAutomation:
         logger.info("Running torch profiler: %s", " ".join(cmd))
         self.last_run = {"cmd": cmd, "capture_dir": str(capture_dir), "mode": mode}
         try:
-            proc = subprocess.run(
-                cmd,
-                text=True,
-                capture_output=True,
-                timeout=timeout_seconds if timeout_seconds and timeout_seconds > 0 else None,
-                env=self._build_env(force_lineinfo=force_lineinfo),
-            )
+            launch_env = self._build_env(force_lineinfo=force_lineinfo)
+            if process_state_callback is None:
+                process = subprocess.run(
+                    cmd,
+                    text=True,
+                    capture_output=True,
+                    timeout=timeout_seconds if timeout_seconds and timeout_seconds > 0 else None,
+                    env=launch_env,
+                )
+                completed = {
+                    "returncode": process.returncode,
+                    "stdout": process.stdout,
+                    "stderr": process.stderr,
+                    "timeout_hit": False,
+                }
+            else:
+                completed = run_cooperative_process(
+                    cmd,
+                    env=launch_env,
+                    start_new_session=os.name == "posix",
+                    timeout_seconds=timeout_seconds
+                    if timeout_seconds and timeout_seconds > 0
+                    else None,
+                    cancellation_signal=None,
+                    deadline_signal=signal.SIGKILL,
+                    state_callback=process_state_callback,
+                )
         except subprocess.TimeoutExpired as exc:  # pragma: no cover - runtime path
             self.last_error = f"torch profiler timed out after {timeout_seconds}s"
-            self.last_run.update({"timeout_hit": True, "stdout": exc.stdout or "", "stderr": exc.stderr or ""})
+            self.last_run.update(
+                {"timeout_hit": True, "stdout": exc.stdout or "", "stderr": exc.stderr or ""}
+            )
+            return {
+                "success": False,
+                "error": self.last_error,
+                "timeout_seconds": timeout_seconds,
+                "capture_dir": str(capture_dir),
+            }
+        except CooperativeProcessInterrupted as exc:
+            self.last_error = "torch profiler capture cancelled"
+            self.last_run.update(
+                {
+                    "status": "cancelled",
+                    "timeout_hit": False,
+                    "stdout": exc.result.get("stdout", ""),
+                    "stderr": exc.result.get("stderr", ""),
+                    "returncode": exc.result.get("returncode"),
+                    "cancellation": exc.result.get("cancellation"),
+                }
+            )
+            raise
+        if completed["timeout_hit"]:  # pragma: no cover - runtime path
+            self.last_error = f"torch profiler timed out after {timeout_seconds}s"
+            self.last_run.update(
+                {
+                    "timeout_hit": True,
+                    "stdout": completed["stdout"],
+                    "stderr": completed["stderr"],
+                    "returncode": completed["returncode"],
+                }
+            )
             return {
                 "success": False,
                 "error": self.last_error,
@@ -122,14 +176,24 @@ class TorchProfilerAutomation:
                 "capture_dir": str(capture_dir),
             }
 
-        self.last_run.update({"stdout": proc.stdout, "stderr": proc.stderr, "returncode": proc.returncode})
-        if proc.returncode != 0:
-            self.last_error = proc.stderr or proc.stdout or f"torch profiler exited with {proc.returncode}"
+        self.last_run.update(
+            {
+                "stdout": completed["stdout"],
+                "stderr": completed["stderr"],
+                "returncode": completed["returncode"],
+            }
+        )
+        if completed["returncode"] != 0:
+            self.last_error = (
+                completed["stderr"]
+                or completed["stdout"]
+                or f"torch profiler exited with {completed['returncode']}"
+            )
             return {
                 "success": False,
                 "error": self.last_error,
                 "capture_dir": str(capture_dir),
-                "returncode": proc.returncode,
+                "returncode": completed["returncode"],
             }
 
         # Collect artifacts

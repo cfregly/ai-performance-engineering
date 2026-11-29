@@ -18,11 +18,14 @@ import signal
 import tempfile
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Any, Sequence
+from typing import Dict, List, Optional, Any, Callable, Sequence
 
 from core.utils.cooperative_subprocess import (
+    CooperativePopenOwner,
+    CooperativeProcessInterrupted,
     defer_process_signals,
     reset_child_termination_signals,
+    run_cooperative_process,
     unwind_on_process_termination,
 )
 from core.utils.exception_notes import add_exception_note
@@ -378,6 +381,7 @@ class NsightAutomation:
         sanitize_python_startup: bool = True,
         capture_range_cuda_profiler_api: bool = False,
         cuda_graph_trace: Optional[str] = None,
+        process_state_callback: Optional[Callable[[str, Dict[str, Any]], None]] = None,
     ) -> Optional[Path]:
         """Run Nsight Systems profiling.
         
@@ -496,6 +500,23 @@ class NsightAutomation:
         
         try:
             process = None
+            process_owner = (
+                CooperativePopenOwner(
+                    state_callback=process_state_callback,
+                    cancellation_signal=signal.SIGINT,
+                    start_new_session=True,
+                )
+                if process_state_callback is not None
+                else None
+            )
+            owner_completion_published = False
+
+            def publish_owner_completion() -> None:
+                nonlocal owner_completion_published
+                if process_owner is not None and not owner_completion_published:
+                    process_owner.complete()
+                    owner_completion_published = True
+
             result_stdout = ""
             result_stderr = ""
             launch_env = self._build_env(
@@ -515,29 +536,63 @@ class NsightAutomation:
 
             try:
                 with defer_process_signals():
-                    process = subprocess.Popen(
-                        nsys_cmd,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        text=True,
-                        env=launch_env,
-                        cwd=str(self.run_cwd),
-                        start_new_session=True,
-                        preexec_fn=_reset_nsys_child_signals,
+                    if process_owner is None:
+                        process = subprocess.Popen(
+                            nsys_cmd,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            text=True,
+                            env=launch_env,
+                            cwd=str(self.run_cwd),
+                            start_new_session=True,
+                            preexec_fn=_reset_nsys_child_signals,
+                        )
+                    else:
+                        process = process_owner.start(
+                            nsys_cmd,
+                            lambda: subprocess.Popen(
+                                nsys_cmd,
+                                stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE,
+                                text=True,
+                                env=launch_env,
+                                cwd=str(self.run_cwd),
+                                start_new_session=True,
+                                preexec_fn=_reset_nsys_child_signals,
+                            ),
+                        )
+                if process is None:
+                    received = process_owner.received_signal if process_owner is not None else None
+                    self.last_error = "Nsight Systems capture cancelled before launch"
+                    self.last_run.update(
+                        {
+                            "status": "cancelled",
+                            "timeout_hit": False,
+                            "cancellation": {
+                                "received_signal": received.name if received is not None else None,
+                                "signal": signal.SIGINT.name,
+                                "status": "not_started",
+                            },
+                        }
                     )
+                    publish_owner_completion()
+                    return None
                 result_stdout, result_stderr = process.communicate(
                     timeout=timeout_seconds if timeout_seconds and timeout_seconds > 0 else None,
                 )
             except subprocess.TimeoutExpired as exc:
                 with defer_process_signals():
-                    finalize = self._finalize_timed_out_nsys(
-                        process,
-                        grace_seconds=finalize_grace_seconds,
-                    )
-                    finalize["descendant_cleanup_errors"] = [
-                        *finalize.get("descendant_cleanup_errors", []),
-                        *drain_detached_children(process),
-                    ]
+                    try:
+                        finalize = self._finalize_timed_out_nsys(
+                            process,
+                            grace_seconds=finalize_grace_seconds,
+                        )
+                        finalize["descendant_cleanup_errors"] = [
+                            *finalize.get("descendant_cleanup_errors", []),
+                            *drain_detached_children(process),
+                        ]
+                    finally:
+                        publish_owner_completion()
                 result_stdout = _retain_cumulative_stream(finalize.get("stdout", ""), exc.stdout)
                 result_stderr = _retain_cumulative_stream(finalize.get("stderr", ""), exc.stderr)
                 self.last_run.update(
@@ -582,35 +637,43 @@ class NsightAutomation:
             except BaseException as exc:
                 if process is not None:
                     with defer_process_signals():
-                        finalize = self._finalize_timed_out_nsys(
-                            process, grace_seconds=finalize_grace_seconds,
-                        )
-                        cleanup_errors = [
-                            *finalize.get("descendant_cleanup_errors", []),
-                            *drain_detached_children(process),
-                        ]
-                        for detail in cleanup_errors:
-                            add_exception_note(exc, detail)
-                        self.last_error = "Nsight Systems capture cancelled"
-                        self.last_run.update(
-                            {
-                                "status": "cancelled",
-                                "stdout": str(finalize.get("stdout", "")),
-                                "stderr": str(finalize.get("stderr", "")),
-                                "returncode": process.returncode,
-                                "timeout_hit": False,
-                                "graceful_finalize_attempted": True,
-                                "graceful_finalize_completed": bool(finalize.get("completed")),
-                                "finalize_signals": finalize.get("signals", []),
-                                "descendant_cleanup_errors": cleanup_errors,
-                            }
-                        )
-                        self._write_interrupted_nsys_logs(output_path)
+                        try:
+                            finalize = self._finalize_timed_out_nsys(
+                                process, grace_seconds=finalize_grace_seconds,
+                            )
+                            cleanup_errors = [
+                                *finalize.get("descendant_cleanup_errors", []),
+                                *drain_detached_children(process),
+                            ]
+                            for detail in cleanup_errors:
+                                add_exception_note(exc, detail)
+                            self.last_error = "Nsight Systems capture cancelled"
+                            self.last_run.update(
+                                {
+                                    "status": "cancelled",
+                                    "stdout": str(finalize.get("stdout", "")),
+                                    "stderr": str(finalize.get("stderr", "")),
+                                    "returncode": process.returncode,
+                                    "timeout_hit": False,
+                                    "graceful_finalize_attempted": True,
+                                    "graceful_finalize_completed": bool(finalize.get("completed")),
+                                    "finalize_signals": finalize.get("signals", []),
+                                    "descendant_cleanup_errors": cleanup_errors,
+                                }
+                            )
+                            self._write_interrupted_nsys_logs(output_path)
+                        finally:
+                            publish_owner_completion()
+                else:
+                    publish_owner_completion()
                 raise
             with defer_process_signals():
-                cleanup_errors = reap_remaining_launch_processes(
-                    launch_owner_marker, owner_label="Nsight Systems",
-                )
+                try:
+                    cleanup_errors = reap_remaining_launch_processes(
+                        launch_owner_marker, owner_label="Nsight Systems",
+                    )
+                finally:
+                    publish_owner_completion()
                 if cleanup_errors:
                     self.last_error = " | ".join(cleanup_errors)
                     self.last_run.update(
@@ -622,6 +685,30 @@ class NsightAutomation:
                     )
                     self._write_interrupted_nsys_logs(output_path)
                     return None
+            if process_owner is not None and process_owner.received_signal is not None:
+                self.last_error = "Nsight Systems capture cancelled"
+                self.last_run.update(
+                    {
+                        "status": "cancelled",
+                        "stdout": result_stdout,
+                        "stderr": result_stderr,
+                        "returncode": process.returncode,
+                        "timeout_hit": False,
+                        "output": str(output_path) if output_path.exists() else None,
+                        "artifact_on_cancellation": str(output_path)
+                        if output_path.exists()
+                        else None,
+                        "cancellation": {
+                            "received_signal": process_owner.received_signal.name,
+                            "signal": process_owner.forwarded_signal.name
+                            if process_owner.forwarded_signal is not None
+                            else signal.SIGINT.name,
+                            "status": "cleanup_completed",
+                        },
+                    }
+                )
+                self._write_interrupted_nsys_logs(output_path)
+                return None
             result = subprocess.CompletedProcess(
                 args=nsys_cmd,
                 returncode=process.returncode,
@@ -712,6 +799,7 @@ class NsightAutomation:
                     finalize_grace_seconds=finalize_grace_seconds,
                     extra_env=extra_env,
                     sanitize_python_startup=False,
+                    process_state_callback=process_state_callback,
                 )
             if full_timeline or preset_normalized == "full":
                 logger.warning("Retrying NSYS capture with preset=light (reduced trace categories)")
@@ -732,6 +820,7 @@ class NsightAutomation:
                     finalize_grace_seconds=finalize_grace_seconds,
                     extra_env=extra_env,
                     sanitize_python_startup=sanitize_python_startup,
+                    process_state_callback=process_state_callback,
                 )
             return None
 
@@ -967,6 +1056,7 @@ class NsightAutomation:
         launch_count: Optional[int] = None,
         replay_mode: str = 'application',
         sanitize_python_startup: bool = True,
+        process_state_callback: Optional[Callable[[str, Dict[str, Any]], None]] = None,
     ) -> Optional[Path]:
         """Run Nsight Compute profiling.
         
@@ -1038,18 +1128,52 @@ class NsightAutomation:
         capture_started_ns = time.time_ns()
         
         try:
-            result = subprocess.run(
-                ncu_cmd,
-                capture_output=True,
-                text=True,
-                check=True,
-                timeout=timeout_seconds if timeout_seconds and timeout_seconds > 0 else None,
-                env=self._build_env(
-                    force_lineinfo=force_lineinfo,
-                    sanitize_python_startup=sanitize_python_startup,
-                ),
-                cwd=str(self.run_cwd),
+            launch_env = self._build_env(
+                force_lineinfo=force_lineinfo,
+                sanitize_python_startup=sanitize_python_startup,
             )
+            if process_state_callback is None:
+                result = subprocess.run(
+                    ncu_cmd,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    timeout=timeout_seconds if timeout_seconds and timeout_seconds > 0 else None,
+                    env=launch_env,
+                    cwd=str(self.run_cwd),
+                )
+            else:
+                completed = run_cooperative_process(
+                    ncu_cmd,
+                    env=launch_env,
+                    cwd=str(self.run_cwd),
+                    start_new_session=os.name == "posix",
+                    timeout_seconds=timeout_seconds
+                    if timeout_seconds and timeout_seconds > 0
+                    else None,
+                    cancellation_signal=None,
+                    deadline_signal=signal.SIGKILL,
+                    state_callback=process_state_callback,
+                )
+                if completed["timeout_hit"]:
+                    self.last_error = f"Nsight Compute timed out after {timeout_seconds}s"
+                    self.last_run.update(
+                        {
+                            "timeout_hit": True,
+                            "stdout": completed["stdout"],
+                            "stderr": completed["stderr"],
+                            "returncode": completed["returncode"],
+                        }
+                    )
+                    logger.error(self.last_error)
+                    return None
+                result = subprocess.CompletedProcess(
+                    ncu_cmd,
+                    completed["returncode"],
+                    completed["stdout"],
+                    completed["stderr"],
+                )
+                result.check_returncode()
             logger.info(f"Nsight Compute report saved to {output_path}")
             self.last_run.update(
                 {
@@ -1099,6 +1223,7 @@ class NsightAutomation:
                         output_path,
                         expected_nvtx_range=ncu_cmd[ncu_cmd.index('--nvtx-include') + 1],
                         requested_metrics=MINIMAL_METRICS,
+                        process_state_callback=process_state_callback,
                     )
                 except ValueError as exc:
                     self.last_error = f"Nsight Compute app-range capture invalid: {exc}"
@@ -1109,6 +1234,19 @@ class NsightAutomation:
                     json.dumps(capture, indent=2, sort_keys=True) + '\n', encoding='utf-8'
                 )
             return output_path
+        except CooperativeProcessInterrupted as exc:
+            self.last_error = "Nsight Compute capture cancelled"
+            self.last_run.update(
+                {
+                    "status": "cancelled",
+                    "timeout_hit": False,
+                    "stdout": exc.result.get("stdout", ""),
+                    "stderr": exc.result.get("stderr", ""),
+                    "returncode": exc.result.get("returncode"),
+                    "cancellation": exc.result.get("cancellation"),
+                }
+            )
+            raise
         except subprocess.TimeoutExpired as e:
             self.last_error = f"Nsight Compute timed out after {timeout_seconds}s"
             self.last_run.update(
@@ -1144,6 +1282,7 @@ class NsightAutomation:
                     launch_count=launch_count,
                     replay_mode=replay_mode,
                     sanitize_python_startup=False,
+                    process_state_callback=process_state_callback,
                 )
             return None
     

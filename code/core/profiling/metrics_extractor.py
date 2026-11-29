@@ -11,13 +11,15 @@ import io
 import json
 import math
 import re
+import signal
 import shlex
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Dict, Optional, Sequence, Type
+from typing import Any, Callable, Dict, Optional, Sequence, Type
 
 from core.profiling.profiler_config import MINIMAL_METRICS
+from core.utils.cooperative_subprocess import run_cooperative_process
 
 try:
     from core.benchmark.models import NcuMetrics, NsysMetrics, ProtonMetrics, TorchMetrics
@@ -113,7 +115,12 @@ def get_ncu_metric_description(metric_key: str, fallback_to_key: bool = True) ->
     return metric_key
 
 
-def extract_nsys_metrics(nsys_rep_path: Path, timeout: int = 180) -> NsysMetrics:
+def extract_nsys_metrics(
+    nsys_rep_path: Path,
+    timeout: int = 180,
+    *,
+    process_state_callback: Callable[[str, dict[str, Any]], None] | None = None,
+) -> NsysMetrics:
     """Extract metrics from nsys report file.
     
     Args:
@@ -135,19 +142,24 @@ def extract_nsys_metrics(nsys_rep_path: Path, timeout: int = 180) -> NsysMetrics
     from core.profiling.extract_nsys_summary import harvest, run_nsys_stats
 
     try:
-        result = run_nsys_stats(
-            [
-                "nsys",
-                "stats",
-                "--force-export=true",
-                "--report",
-                "cuda_gpu_sum",
-                "--format",
-                "csv",
-                str(nsys_rep_path),
-            ],
-            timeout=timeout,
-        )
+        stats_command = [
+            "nsys",
+            "stats",
+            "--force-export=true",
+            "--report",
+            "cuda_gpu_sum",
+            "--format",
+            "csv",
+            str(nsys_rep_path),
+        ]
+        if process_state_callback is None:
+            result = run_nsys_stats(stats_command, timeout=timeout)
+        else:
+            result = run_nsys_stats(
+                stats_command,
+                timeout=timeout,
+                process_state_callback=process_state_callback,
+            )
         
         if result.returncode == 0:
             csv_metrics = _parse_nsys_csv(result.stdout)
@@ -163,7 +175,13 @@ def extract_nsys_metrics(nsys_rep_path: Path, timeout: int = 180) -> NsysMetrics
     
     # Also try using the extract_nsys_summary module if available
     try:
-        harvested = harvest(nsys_rep_path)
+        if process_state_callback is None:
+            harvested = harvest(nsys_rep_path)
+        else:
+            harvested = harvest(
+                nsys_rep_path,
+                process_state_callback=process_state_callback,
+            )
         
         # Convert harvested metrics to dict format
         for entry in harvested:
@@ -194,12 +212,48 @@ def _sha256_path(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _run_profile_report_command(
+    command: Sequence[str],
+    *,
+    timeout: int,
+    process_state_callback: Callable[[str, dict[str, Any]], None] | None,
+) -> subprocess.CompletedProcess[str]:
+    if process_state_callback is None:
+        return subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    result = run_cooperative_process(
+        command,
+        timeout_seconds=timeout,
+        cancellation_signal=None,
+        deadline_signal=signal.SIGKILL,
+        state_callback=process_state_callback,
+    )
+    if result["timeout_hit"]:
+        raise subprocess.TimeoutExpired(
+            command,
+            timeout,
+            output=result["stdout"],
+            stderr=result["stderr"],
+        )
+    return subprocess.CompletedProcess(
+        command,
+        result["returncode"],
+        result["stdout"],
+        result["stderr"],
+    )
+
+
 def _run_ncu_report_import(
     report_path: Path,
     *,
     page: str,
     timeout: int,
     metrics: Sequence[str] | None = None,
+    process_state_callback: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> str:
     command = ["ncu", "--csv", "--page", page, "--print-units", "base"]
     if page == "details":
@@ -208,11 +262,10 @@ def _run_ncu_report_import(
         command.extend(["--metrics", ",".join(metrics)])
     command.extend(["--import", str(report_path)])
     try:
-        result = subprocess.run(
+        result = _run_profile_report_command(
             command,
-            capture_output=True,
-            text=True,
             timeout=timeout,
+            process_state_callback=process_state_callback,
         )
     except subprocess.TimeoutExpired as exc:
         raise _invalid_ncu_app_range(
@@ -410,6 +463,7 @@ def inspect_ncu_app_range_report(
     expected_nvtx_range: str = "compute_kernel:profile",
     requested_metrics: Sequence[str] | None = None,
     timeout: int = 300,
+    process_state_callback: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> tuple[NcuMetrics, Dict[str, Any]]:
     """Strictly inspect one NCU application-range report.
 
@@ -462,11 +516,13 @@ def inspect_ncu_app_range_report(
         page="details",
         timeout=timeout,
         metrics=metric_names,
+        process_state_callback=process_state_callback,
     )
     session_csv = _run_ncu_report_import(
         report_path,
         page="session",
         timeout=timeout,
+        process_state_callback=process_state_callback,
     )
 
     try:
@@ -643,7 +699,12 @@ def inspect_ncu_app_range_report(
     return metrics, provenance
 
 
-def extract_ncu_metrics(ncu_rep_path: Path, timeout: int = 300) -> NcuMetrics:
+def extract_ncu_metrics(
+    ncu_rep_path: Path,
+    timeout: int = 300,
+    *,
+    process_state_callback: Callable[[str, dict[str, Any]], None] | None = None,
+) -> NcuMetrics:
     """Extract metrics from ncu report file.
     
     Args:
@@ -680,11 +741,10 @@ def extract_ncu_metrics(ncu_rep_path: Path, timeout: int = 300) -> NcuMetrics:
         # Use --page details (Metric Name/Unit/Value rows) so we can honor units
         # while keeping output small via --metrics filtering.
         metrics = list(NCU_APP_RANGE_DEFAULT_METRICS)
-        result = subprocess.run(
+        result = _run_profile_report_command(
             ["ncu", "--csv", "--page", "details", "--metrics", ",".join(metrics), "--import", str(ncu_rep_path)],
-            capture_output=True,
-            text=True,
-            timeout=timeout
+            timeout=timeout,
+            process_state_callback=process_state_callback,
         )
         
         if result.returncode == 0 and _ncu_csv_declares_range(result.stdout):
@@ -693,6 +753,7 @@ def extract_ncu_metrics(ncu_rep_path: Path, timeout: int = 300) -> NcuMetrics:
                     ncu_rep_path,
                     requested_metrics=metrics,
                     timeout=timeout,
+                    process_state_callback=process_state_callback,
                 )
                 return range_metrics
             except ValueError:

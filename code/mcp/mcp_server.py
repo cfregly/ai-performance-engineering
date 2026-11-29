@@ -733,29 +733,36 @@ _TOOLS_CLI_DEADLINE_DESCRIPTION = (
 )
 
 
+def _publish_job_owner_state(state: str, details: Dict[str, Any]) -> None:
+    """Publish one managed child owned by the current background job."""
+    if state == "starting":
+        owner = dict(details)
+        cancel = owner.pop("cancel")
+        JOB_STORE.register_current_owner(cancel, **owner)
+        return
+    if state == "started":
+        owner = dict(details)
+        owner.pop("cancel", None)
+        JOB_STORE.update_current_owner_process(**owner)
+        return
+    if state == "deadline_reached":
+        JOB_STORE.update_current_owner(
+            deadline={
+                **details,
+                "reached": True,
+                "cleanup_status": "waiting_for_owner_cleanup",
+            },
+            note="MCP deadline reached. Waiting for owned process cleanup.",
+        )
+        return
+    if state == "cleanup_completed":
+        JOB_STORE.complete_current_owner(**details)
+
+
 def _run_cooperative_cli(command: List[str], timeout: Optional[int]) -> Dict[str, Any]:
     from core.utils.cooperative_subprocess import PROCESS_TERMINATION_SIGNALS, run_cooperative_process
 
     deadline = timeout if timeout and timeout > 0 else None
-
-    def publish_owner_state(state: str, details: Dict[str, Any]) -> None:
-        if state == "started":
-            owner = dict(details)
-            cancel = owner.pop("cancel")
-            JOB_STORE.register_current_owner(cancel, **owner)
-            return
-        if state == "deadline_reached":
-            JOB_STORE.update_current_owner(
-                deadline={
-                    **details,
-                    "reached": True,
-                    "cleanup_status": "waiting_for_owner_cleanup",
-                },
-                note="MCP deadline reached. Waiting for owned process cleanup.",
-            )
-            return
-        if state == "cleanup_completed":
-            JOB_STORE.complete_current_owner(**details)
 
     completed = run_cooperative_process(
         command,
@@ -765,7 +772,7 @@ def _run_cooperative_cli(command: List[str], timeout: Optional[int]) -> Dict[str
         timeout_seconds=deadline,
         cancellation_signal=None,
         interrupt_signals=(signal.SIGINT, *PROCESS_TERMINATION_SIGNALS),
-        state_callback=publish_owner_state,
+        state_callback=_publish_job_owner_state,
     )
     result = {
         "command": " ".join(command),
@@ -1704,8 +1711,50 @@ _QUEUE_RUNNER_LOCK_TIMEOUT_ENV = "AISP_MCP_QUEUE_RUNNER_LOCK_TIMEOUT_SEC"
 _QUEUE_ARTIFACT_WARNED_KEYS: set[str] = set()
 
 
+def _queue_shutdown_result() -> Optional[Dict[str, Any]]:
+    request = JOB_STORE.current_shutdown_request()
+    if request is None:
+        return None
+    signum, reason = request
+    cancellation = {
+        "source": "owner_shutdown",
+        "signal": signum.name,
+        "requested_at": time.time(),
+        "cleanup_status": "not_started",
+    }
+    JOB_STORE.update_current_owner(
+        note="Job did not launch because its owner was shutting down.",
+        cancellation=cancellation,
+    )
+    return {
+        "success": False,
+        "error": reason,
+        "not_started": True,
+        "cancellation": cancellation,
+    }
+
+
 def _queue_timestamp() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+@contextlib.contextmanager
+def _queue_in_process_lock(shutdown_event: Optional[threading.Event] = None):
+    """Acquire the in-process queue lock unless owner shutdown starts."""
+    acquired = False
+    try:
+        if shutdown_event is None:
+            _QUEUE_LOCK.acquire()
+            acquired = True
+        else:
+            while not shutdown_event.is_set():
+                if _QUEUE_LOCK.acquire(timeout=1.0):
+                    acquired = True
+                    break
+        yield acquired
+    finally:
+        if acquired:
+            _QUEUE_LOCK.release()
 
 
 def _emit_queue_warning_once(kind: str, path: Optional[Path], message: str) -> None:
@@ -1796,7 +1845,12 @@ def _ensure_queue_artifacts() -> bool:
 
 
 @contextlib.contextmanager
-def _queue_runner_lock(queue_id: str, tool_name: str, queue_label: Optional[str]):
+def _queue_runner_lock(
+    queue_id: str,
+    tool_name: str,
+    queue_label: Optional[str],
+    shutdown_event: Optional[threading.Event] = None,
+):
     """
     Cross-process queue lock so multiple MCP server processes cannot run
     bench/profiling payloads concurrently.
@@ -1817,6 +1871,9 @@ def _queue_runner_lock(queue_id: str, tool_name: str, queue_label: Optional[str]
     acquired = False
     try:
         while True:
+            if shutdown_event is not None and shutdown_event.is_set():
+                yield
+                return
             try:
                 fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 acquired = True
@@ -1832,7 +1889,11 @@ def _queue_runner_lock(queue_id: str, tool_name: str, queue_label: Optional[str]
                         f"Queue runner lock timeout after {timeout}s "
                         f"(tool={tool_name}, id={queue_id}, label={queue_label})"
                     )
-                time.sleep(1.0)
+                if shutdown_event is None:
+                    time.sleep(1.0)
+                elif shutdown_event.wait(1.0):
+                    yield
+                    return
         payload = {
             "queue_id": queue_id,
             "tool": tool_name,
@@ -1989,13 +2050,19 @@ def _active_run_processes(
     return active
 
 
-def _wait_for_idle(poll_seconds: int = 5, timeout_seconds: Optional[int] = None) -> bool:
+def _wait_for_idle(
+    poll_seconds: int = 5,
+    timeout_seconds: Optional[int] = None,
+    shutdown_event: Optional[threading.Event] = None,
+) -> Optional[bool]:
     logged = False
     timeout = (
         _queue_idle_timeout_seconds() if timeout_seconds is None else max(0, int(timeout_seconds))
     )
     start = time.monotonic()
     while True:
+        if shutdown_event is not None and shutdown_event.is_set():
+            return None
         records = _snapshot_processes()
         ignore_pids = _descendant_pids(os.getpid(), records)
         active = _active_run_processes(records, ignore_pids)
@@ -2011,7 +2078,10 @@ def _wait_for_idle(poll_seconds: int = 5, timeout_seconds: Optional[int] = None)
                 f"WAIT_IDLE_TIMEOUT timeout_s={timeout} active_processes={len(active)} proceeding_anyway=true"
             )
             return False
-        time.sleep(poll_seconds)
+        if shutdown_event is None:
+            time.sleep(poll_seconds)
+        elif shutdown_event.wait(poll_seconds):
+            return None
 
 
 def _monitor_overlap(
@@ -2030,7 +2100,7 @@ def _monitor_overlap(
         active = _active_run_processes(records, ignore_pids)
         if active:
             overlap_event.set()
-        time.sleep(poll_seconds)
+        stop_event.wait(poll_seconds)
 
 
 def _extract_exit_code(result: Any) -> Optional[int]:
@@ -2086,8 +2156,21 @@ def _run_with_queue(
     _append_queue_script(entry)
     if job_id:
         JOB_STORE.update_job(job_id, status="queued", note="Waiting for MCP queue runner.")
-    with _QUEUE_LOCK:
-        with _queue_runner_lock(queue_id, tool_name, queue_label):
+    with _queue_in_process_lock(JOB_STORE.shutdown_event) as process_lock_acquired:
+        if not process_lock_acquired:
+            shutdown_result = _queue_shutdown_result()
+            if shutdown_result is not None:
+                return shutdown_result
+            raise RuntimeError("Queue lock wait ended without owner shutdown.")
+        with _queue_runner_lock(
+            queue_id,
+            tool_name,
+            queue_label,
+            shutdown_event=JOB_STORE.shutdown_event,
+        ):
+            shutdown_result = _queue_shutdown_result()
+            if shutdown_result is not None:
+                return shutdown_result
             if job_id:
                 JOB_STORE.update_job(job_id, status="running", note="Running via MCP queue runner.")
             retries = 0
@@ -2095,7 +2178,12 @@ def _run_with_queue(
             idle_wait_timed_out = False
             max_overlap_retries = _queue_max_overlap_retries()
             while True:
-                idle_now = _wait_for_idle()
+                idle_now = _wait_for_idle(shutdown_event=JOB_STORE.shutdown_event)
+                if idle_now is None:
+                    shutdown_result = _queue_shutdown_result()
+                    if shutdown_result is not None:
+                        return shutdown_result
+                    continue
                 if not idle_now:
                     idle_wait_timed_out = True
                     records = _snapshot_processes()
@@ -7490,6 +7578,7 @@ def tool_profile_nsys(params: Dict[str, Any]) -> Dict[str, Any]:
                 wait_mode=wait_mode,
                 finalize_grace_seconds=finalize_grace_seconds,
                 sanitize_python_startup=sanitize_python_startup,
+                process_state_callback=_publish_job_owner_state,
             )
         nsys_metrics: Dict[str, Any] = {}
         nsys_metrics_error = None
@@ -7497,7 +7586,10 @@ def tool_profile_nsys(params: Dict[str, Any]) -> Dict[str, Any]:
             try:
                 from core.profiling.metrics_extractor import extract_nsys_metrics
 
-                metrics_obj = extract_nsys_metrics(Path(path))
+                metrics_obj = extract_nsys_metrics(
+                    Path(path),
+                    process_state_callback=_publish_job_owner_state,
+                )
                 if hasattr(metrics_obj, "to_dict"):
                     nsys_metrics = metrics_obj.to_dict()
                 elif hasattr(metrics_obj, "model_dump"):
@@ -7891,6 +7983,7 @@ def tool_profile_ncu(params: Dict[str, Any]) -> Dict[str, Any]:
                 launch_skip=launch_skip,
                 launch_count=launch_count,
                 replay_mode=replay_mode,
+                process_state_callback=_publish_job_owner_state,
             )
         run_details = getattr(auto, "last_run", {})  # type: ignore[attr-defined]
         launch_skip_used = run_details.get("launch_skip", launch_skip)
@@ -7905,7 +7998,10 @@ def tool_profile_ncu(params: Dict[str, Any]) -> Dict[str, Any]:
             try:
                 from core.profiling.metrics_extractor import extract_ncu_metrics
 
-                metrics_obj = extract_ncu_metrics(Path(path))
+                metrics_obj = extract_ncu_metrics(
+                    Path(path),
+                    process_state_callback=_publish_job_owner_state,
+                )
                 if hasattr(metrics_obj, "to_dict"):
                     ncu_metrics = metrics_obj.to_dict()
                 elif hasattr(metrics_obj, "model_dump"):
@@ -8178,6 +8274,7 @@ def tool_profile_torch(params: Dict[str, Any]) -> Dict[str, Any]:
             timeout_seconds=timeout_seconds,
             nvtx_label=nvtx_label,
             use_nvtx=use_nvtx,
+            process_state_callback=_publish_job_owner_state,
         )
         result.update({"torch_available": torch_available, "cuda_available": cuda_available})
         result["torch_metrics"] = result.get("summary") or {}
@@ -8402,6 +8499,7 @@ def tool_profile_hta(params: Dict[str, Any]) -> Dict[str, Any]:
                 preset=preset,
                 force_lineinfo=force_lineinfo,
                 timeout_seconds=timeout_seconds,
+                process_state_callback=_publish_job_owner_state,
             )
         result.update({"hta_available": hta_available, "nsys_available": nsight.nsys_available})
         nsys_metrics: Dict[str, Any] = {}
@@ -8411,7 +8509,10 @@ def tool_profile_hta(params: Dict[str, Any]) -> Dict[str, Any]:
             try:
                 from core.profiling.metrics_extractor import extract_nsys_metrics
 
-                metrics_obj = extract_nsys_metrics(Path(nsys_rep_path))
+                metrics_obj = extract_nsys_metrics(
+                    Path(nsys_rep_path),
+                    process_state_callback=_publish_job_owner_state,
+                )
                 if hasattr(metrics_obj, "to_dict"):
                     nsys_metrics = metrics_obj.to_dict()
                 elif hasattr(metrics_obj, "model_dump"):
@@ -11452,6 +11553,17 @@ def tool_suggest_tools(params: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _owner_cleanup_signal(active_error: BaseException | None) -> signal.Signals:
+    from core.utils.cooperative_subprocess import CooperativeProcessInterrupted
+
+    if isinstance(active_error, CooperativeProcessInterrupted):
+        cancellation = active_error.result.get("cancellation")
+        if isinstance(cancellation, dict):
+            received = cancellation.get("received_signal")
+            if isinstance(received, str):
+                try:
+                    return signal.Signals[received]
+                except KeyError:
+                    pass
     if isinstance(active_error, KeyboardInterrupt):
         return signal.SIGINT
     if isinstance(active_error, SystemExit) and isinstance(active_error.code, int):
@@ -11763,20 +11875,36 @@ class MCPServer:
     async def run_stdio(self):
         """Run MCP server and wait for background owner cleanup before exit."""
         from core.utils.cooperative_subprocess import (
+            CooperativeProcessInterrupted,
             defer_process_signals,
             unwind_on_process_termination,
         )
 
-        with unwind_on_process_termination():
-            try:
-                await self._run_stdio_loop()
-            finally:
-                active_error = sys.exc_info()[1]
-                with defer_process_signals():
-                    JOB_STORE.wait_for_owner_cleanup(
-                        _owner_cleanup_signal(active_error),
-                        reason="MCP stdio server stopped before the background job completed.",
-                    )
+        try:
+            with unwind_on_process_termination():
+                try:
+                    await self._run_stdio_loop()
+                except BaseException:
+                    active_error = sys.exc_info()[1]
+                    with defer_process_signals():
+                        JOB_STORE.wait_for_owner_cleanup(
+                            _owner_cleanup_signal(active_error),
+                            reason="MCP stdio server stopped before the background job completed.",
+                        )
+                    raise
+                try:
+                    JOB_STORE.wait_for_completion()
+                except BaseException:
+                    active_error = sys.exc_info()[1]
+                    with defer_process_signals():
+                        JOB_STORE.wait_for_owner_cleanup(
+                            _owner_cleanup_signal(active_error),
+                            reason="MCP stdio server stopped before the background job completed.",
+                        )
+                    raise
+        except CooperativeProcessInterrupted as exc:
+            received = signal.Signals[exc.result["cancellation"]["received_signal"]]
+            raise SystemExit(128 + received) from None
 
     async def _run_stdio_loop(self):
         """Read and answer MCP messages until the stdio transport closes."""

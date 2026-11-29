@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import subprocess
 import json
+import os
+import signal
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from core.profiling.hta_integration import HTAAnalyzer
 from core.profiling.nsight_automation import NsightAutomation
+from core.utils.cooperative_subprocess import run_cooperative_process
 from core.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -31,9 +34,43 @@ class HTACaptureAutomation:
         preset: str = "full",
         force_lineinfo: bool = True,
         timeout_seconds: Optional[int] = None,
+        process_state_callback: Optional[Callable[[str, Dict[str, Any]], None]] = None,
     ) -> Dict[str, Any]:
         """Capture a trace with nsys and run HTA over the exported JSON trace."""
         self.last_error = None
+
+        def run_capture_command(command: List[str]) -> subprocess.CompletedProcess[str]:
+            if process_state_callback is None:
+                return subprocess.run(
+                    command,
+                    text=True,
+                    capture_output=True,
+                    timeout=timeout_seconds if timeout_seconds and timeout_seconds > 0 else None,
+                )
+            completed = run_cooperative_process(
+                command,
+                timeout_seconds=timeout_seconds
+                if timeout_seconds and timeout_seconds > 0
+                else None,
+                start_new_session=os.name == "posix",
+                cancellation_signal=None,
+                deadline_signal=signal.SIGKILL,
+                state_callback=process_state_callback,
+            )
+            if completed["timeout_hit"]:
+                raise subprocess.TimeoutExpired(
+                    command,
+                    timeout_seconds,
+                    output=completed["stdout"],
+                    stderr=completed["stderr"],
+                )
+            return subprocess.CompletedProcess(
+                command,
+                completed["returncode"],
+                completed["stdout"],
+                completed["stderr"],
+            )
+
         ts = time.strftime("%Y%m%d_%H%M%S")
         base_name = f"{output_name}_{ts}"
         output_dir = self.output_root
@@ -54,6 +91,7 @@ class HTACaptureAutomation:
             preset=preset or "full",
             force_lineinfo=force_lineinfo,
             timeout_seconds=timeout_seconds,
+            process_state_callback=process_state_callback,
         )
         self.last_run = getattr(auto, "last_run", {}) or {}
         if rep_path is None:
@@ -75,12 +113,7 @@ class HTACaptureAutomation:
             pass
         export_cmd = ["nsys", "export", "--type=json", f"--output={export_output}", "--force-overwrite=true", str(rep_path)]
         logger.info("Exporting nsys trace for HTA: %s", " ".join(export_cmd))
-        export_res = subprocess.run(
-            export_cmd,
-            text=True,
-            capture_output=True,
-            timeout=timeout_seconds if timeout_seconds and timeout_seconds > 0 else None,
-        )
+        export_res = run_capture_command(export_cmd)
         self.last_run["export"] = {
             "cmd": export_cmd,
             "returncode": export_res.returncode,
@@ -124,12 +157,7 @@ class HTACaptureAutomation:
                 str(stats_output),
                 str(rep_path),
             ]
-            stats_res = subprocess.run(
-                stats_cmd,
-                text=True,
-                capture_output=True,
-                timeout=timeout_seconds if timeout_seconds and timeout_seconds > 0 else None,
-            )
+            stats_res = run_capture_command(stats_cmd)
             self.last_run["kernel_stats"] = {
                 "cmd": stats_cmd,
                 "returncode": stats_res.returncode,
