@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import os
 import sys
-from types import SimpleNamespace
 
 
 def test_tool_launch_injects_repo_root_pythonpath(monkeypatch):
@@ -13,9 +12,9 @@ def test_tool_launch_injects_repo_root_pythonpath(monkeypatch):
     def fake_run(cmd, env=None):
         recorded["cmd"] = cmd
         recorded["env"] = env
-        return SimpleNamespace(returncode=0)
+        return 0
 
-    monkeypatch.setattr(tools_commands.subprocess, "run", fake_run)
+    monkeypatch.setattr(tools_commands, "run_interactive_cooperative_process", fake_run)
 
     exit_code = tools_commands._run_tool("kv-cache", ["--help"])
 
@@ -36,9 +35,9 @@ def test_tool_launch_prefers_module_name_when_available(monkeypatch):
     def fake_run(cmd, env=None):
         recorded["cmd"] = cmd
         recorded["env"] = env
-        return SimpleNamespace(returncode=0)
+        return 0
 
-    monkeypatch.setattr(tools_commands.subprocess, "run", fake_run)
+    monkeypatch.setattr(tools_commands, "run_interactive_cooperative_process", fake_run)
 
     exit_code = tools_commands._run_tool("kernel-verification", ["--help"])
 

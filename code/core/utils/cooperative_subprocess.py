@@ -234,3 +234,27 @@ def run_cooperative_process(
         }
         raise CooperativeProcessInterrupted(result)
     return result
+
+
+def run_interactive_cooperative_process(
+    command: Sequence[str],
+    *,
+    env: Mapping[str, str] | None = None,
+    cwd: str | Path | None = None,
+) -> int:
+    """Run an interactive CLI child and wait for cleanup before signal exit."""
+
+    try:
+        result = run_cooperative_process(
+            command,
+            env=env,
+            cwd=cwd,
+            start_new_session=os.name == "posix",
+            capture_output=False,
+            cancellation_signal=None,
+            interrupt_signals=(signal.SIGINT, *PROCESS_TERMINATION_SIGNALS),
+        )
+    except CooperativeProcessInterrupted as exc:
+        received = signal.Signals[exc.result["cancellation"]["received_signal"]]
+        raise SystemExit(128 + received) from None
+    return int(result["returncode"])

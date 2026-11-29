@@ -197,6 +197,26 @@ CATEGORY_TOOLS: Dict[str, List[str]] = {
     ],
 }
 
+
+@pytest.mark.parametrize(
+    "tool_name",
+    (
+        "tools_kv_cache",
+        "tools_cost_per_token",
+        "tools_compare_precision",
+        "tools_detect_cutlass",
+        "tools_dump_hw",
+        "tools_probe_hw",
+    ),
+)
+def test_tools_cli_deadline_schema_describes_cooperative_cleanup(tool_name: str) -> None:
+    timeout = mcp_server.TOOLS[tool_name].input_schema["properties"]["timeout_seconds"]
+
+    assert timeout["description"] == mcp_server._TOOLS_CLI_DEADLINE_DESCRIPTION
+    assert "requesting cancellation" in timeout["description"]
+    assert "Waits for cleanup" in timeout["description"]
+    assert "Set 0 to disable" in timeout["description"]
+
 SLOW_TOOLS = {
     "gpu_bandwidth",
     "run_benchmarks",

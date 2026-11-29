@@ -727,6 +727,10 @@ _BENCH_RUN_DEADLINE_DESCRIPTION = (
     "Time before requesting cancellation. Waits for cleanup and retains partial output. "
     "Omit it or set 0 for no MCP deadline."
 )
+_TOOLS_CLI_DEADLINE_DESCRIPTION = (
+    "Time before requesting cancellation. Waits for cleanup and retains partial output. "
+    "Set 0 to disable the MCP deadline."
+)
 
 
 def _run_cooperative_cli(command: List[str], timeout: Optional[int]) -> Dict[str, Any]:
@@ -11049,7 +11053,7 @@ def _extract_tools_cli_args(
                 },
                 "timeout_seconds": {
                     "type": "integer",
-                    "description": "Timeout for the tool invocation.",
+                    "description": _TOOLS_CLI_DEADLINE_DESCRIPTION,
                     "default": 60,
                 },
             }
@@ -11086,7 +11090,7 @@ def tool_tools_kv_cache(params: Dict[str, Any]) -> Dict[str, Any]:
                 },
                 "timeout_seconds": {
                     "type": "integer",
-                    "description": "Timeout for the tool invocation.",
+                    "description": _TOOLS_CLI_DEADLINE_DESCRIPTION,
                     "default": 60,
                 },
             }
@@ -11123,7 +11127,7 @@ def tool_tools_cost_per_token(params: Dict[str, Any]) -> Dict[str, Any]:
                 },
                 "timeout_seconds": {
                     "type": "integer",
-                    "description": "Timeout for the tool invocation.",
+                    "description": _TOOLS_CLI_DEADLINE_DESCRIPTION,
                     "default": 300,
                 },
             }
@@ -11160,7 +11164,7 @@ def tool_tools_compare_precision(params: Dict[str, Any]) -> Dict[str, Any]:
                 },
                 "timeout_seconds": {
                     "type": "integer",
-                    "description": "Timeout for the tool invocation.",
+                    "description": _TOOLS_CLI_DEADLINE_DESCRIPTION,
                     "default": 30,
                 },
             }
@@ -11197,7 +11201,7 @@ def tool_tools_detect_cutlass(params: Dict[str, Any]) -> Dict[str, Any]:
                 },
                 "timeout_seconds": {
                     "type": "integer",
-                    "description": "Timeout for the tool invocation.",
+                    "description": _TOOLS_CLI_DEADLINE_DESCRIPTION,
                     "default": 300,
                 },
             }
@@ -11234,7 +11238,7 @@ def tool_tools_dump_hw(params: Dict[str, Any]) -> Dict[str, Any]:
                 },
                 "timeout_seconds": {
                     "type": "integer",
-                    "description": "Timeout for the tool invocation.",
+                    "description": _TOOLS_CLI_DEADLINE_DESCRIPTION,
                     "default": 600,
                 },
             }

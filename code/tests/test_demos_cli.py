@@ -2,7 +2,6 @@ import os
 import shutil
 import subprocess
 import sys
-from types import SimpleNamespace
 
 import pytest
 
@@ -111,9 +110,9 @@ def test_module_backed_demo_launches_via_python_module(monkeypatch):
     def fake_run(cmd, env=None):
         recorded["cmd"] = cmd
         recorded["env"] = env
-        return SimpleNamespace(returncode=0)
+        return 0
 
-    monkeypatch.setattr(demos_commands.subprocess, "run", fake_run)
+    monkeypatch.setattr(demos_commands, "run_interactive_cooperative_process", fake_run)
 
     exit_code = demos_commands._run_demo("ch11-stream-overlap", ["--iterations", "1"])
 
@@ -131,9 +130,9 @@ def test_module_backed_torchrun_demo_launches_via_module(monkeypatch):
     def fake_run(cmd, env=None):
         recorded["cmd"] = cmd
         recorded["env"] = env
-        return SimpleNamespace(returncode=0)
+        return 0
 
-    monkeypatch.setattr(demos_commands.subprocess, "run", fake_run)
+    monkeypatch.setattr(demos_commands, "run_interactive_cooperative_process", fake_run)
 
     exit_code = demos_commands._run_demo(
         "ch15-tensor-parallel",

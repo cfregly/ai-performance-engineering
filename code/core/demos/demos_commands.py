@@ -8,7 +8,6 @@ separated from:
 
 from __future__ import annotations
 
-import subprocess
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -27,6 +26,7 @@ except ImportError:  # pragma: no cover - Typer is optional for docs builds
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
+from core.utils.cooperative_subprocess import run_interactive_cooperative_process
 from core.utils.python_entrypoints import (
     build_python_entry_command,
     build_repo_python_env,
@@ -300,8 +300,7 @@ def _run_demo(
         raise ValueError(
             f"Invalid --launch-via '{launch_via}'. Expected '{LaunchVia.PYTHON.value}' or '{LaunchVia.TORCHRUN.value}'."
         )
-    result = subprocess.run(cmd, env=env)
-    return int(result.returncode)
+    return run_interactive_cooperative_process(cmd, env=env)
 
 
 if TYPER_AVAILABLE:

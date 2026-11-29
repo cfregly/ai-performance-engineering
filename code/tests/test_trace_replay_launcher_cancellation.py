@@ -65,7 +65,8 @@ def test_public_launchers_wait_for_owned_cleanup_and_retain_output(tmp_path, sur
         "signal.signal(signal.SIGINT, cleanup)\n"
         "print('CPU replay ready', flush=True)\n"
         "print('CPU replay stderr ready', file=sys.stderr, flush=True)\n"
-        "connection.sendall((json.dumps({'pid': os.getpid(), 'pgid': os.getpgrp()}) + '\\n').encode())\n"
+        "payload = {'pid': os.getpid(), 'pgid': os.getpgrp()}\n"
+        "connection.sendall((json.dumps(payload) + '\\n').encode())\n"
         "signal.pause()\n",
         encoding="utf-8",
     )
@@ -140,6 +141,111 @@ def test_public_launchers_wait_for_owned_cleanup_and_retain_output(tmp_path, sur
                 if child_pid is not None:
                     with contextlib.suppress(ProcessLookupError):
                         os.kill(child_pid, signal.SIGTERM)
+                if process.poll() is None:
+                    os.killpg(process.pid, signal.SIGTERM)
+                    process.communicate()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")
+@pytest.mark.parametrize(
+    ("surface", "entry"),
+    [
+        ("tool", "spec-config-sweep"),
+        ("demo", "ch15-speculative-decode"),
+    ],
+)
+@pytest.mark.parametrize(
+    "signum",
+    (signal.SIGINT, *tuple(signal.Signals(item) for item in (signal.SIGHUP, signal.SIGTERM))),
+    ids=lambda item: item.name,
+)
+def test_registered_clock_owner_waits_for_restoration_before_signal_exit(
+    tmp_path: Path,
+    surface: str,
+    entry: str,
+    signum: signal.Signals,
+) -> None:
+    marker = tmp_path / "owned-state-restored.txt"
+    fixture = tmp_path / "clock_owner_fixture.py"
+    fixture.write_text(
+        "import json, os, signal, socket, sys, time\n"
+        "from pathlib import Path\n"
+        "connection = socket.socket(socket.AF_UNIX)\n"
+        "connection.connect(os.environ['AISP_CLOCK_OWNER_TEST_SOCKET'])\n"
+        "def restore(signum, frame):\n"
+        "    time.sleep(0.55)\n"
+        "    Path(os.environ['AISP_CLOCK_OWNER_TEST_MARKER']).write_text('restored')\n"
+        "    print('owned state restored', flush=True)\n"
+        "    print('owned stderr restored', file=sys.stderr, flush=True)\n"
+        "    raise SystemExit(23)\n"
+        "for signum in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):\n"
+        "    signal.signal(signum, restore)\n"
+        "print('clock owner ready', flush=True)\n"
+        "print('clock owner stderr ready', file=sys.stderr, flush=True)\n"
+        "payload = {'pid': os.getpid(), 'pgid': os.getpgrp()}\n"
+        "connection.sendall((json.dumps(payload) + '\\n').encode())\n"
+        "signal.pause()\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "sitecustomize.py").write_text(
+        "import os\n"
+        "from dataclasses import replace\n"
+        "from pathlib import Path\n"
+        "surface = os.environ['AISP_CLOCK_OWNER_TEST_SURFACE']\n"
+        "entry = os.environ['AISP_CLOCK_OWNER_TEST_ENTRY']\n"
+        "fixture = Path(os.environ['AISP_CLOCK_OWNER_TEST_FIXTURE'])\n"
+        "if surface == 'tool':\n"
+        "    import core.tools.tools_commands as registry\n"
+        "    registry.TOOLS[entry] = replace(\n"
+        "        registry.TOOLS[entry], script_path=fixture, module_name=None)\n"
+        "else:\n"
+        "    import core.demos.demos_commands as registry\n"
+        "    registry.DEMOS[entry] = replace(\n"
+        "        registry.DEMOS[entry], script_path=fixture, module_name=None)\n",
+        encoding="utf-8",
+    )
+    command = [sys.executable, "-m", "cli.aisp", f"{surface}s", entry]
+    environment = os.environ.copy()
+    environment.update(
+        PYTHONPATH=str(tmp_path) + os.pathsep + str(CODE_ROOT),
+        AISP_CLOCK_OWNER_TEST_FIXTURE=str(fixture),
+        AISP_CLOCK_OWNER_TEST_MARKER=str(marker),
+        AISP_CLOCK_OWNER_TEST_SURFACE=surface,
+        AISP_CLOCK_OWNER_TEST_ENTRY=entry,
+    )
+    child_pid = None
+    with tempfile.TemporaryDirectory(prefix="aisp-clock-owner-", dir="/tmp") as socket_dir:
+        environment["AISP_CLOCK_OWNER_TEST_SOCKET"] = str(Path(socket_dir) / "ready.sock")
+        with socket.socket(socket.AF_UNIX) as server:
+            server.bind(environment["AISP_CLOCK_OWNER_TEST_SOCKET"])
+            server.listen(1)
+            process = subprocess.Popen(
+                command,
+                cwd=CODE_ROOT,
+                env=environment,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+            try:
+                ready = _ready_or_exit(server, process)
+                child_pid = ready["pid"]
+                os.killpg(process.pid, signum)
+                process.wait()
+                assert marker.read_text(encoding="utf-8") == "restored"
+                stdout, stderr = process.communicate()
+                assert process.returncode == 128 + int(signum), (stdout, stderr)
+                assert "clock owner ready" in stdout
+                assert "owned state restored" in stdout
+                assert "clock owner stderr ready" in stderr
+                assert "owned stderr restored" in stderr
+                with pytest.raises(ProcessLookupError):
+                    os.kill(child_pid, 0)
+            finally:
+                if child_pid is not None:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(child_pid, signal.SIGKILL)
                 if process.poll() is None:
                     os.killpg(process.pid, signal.SIGTERM)
                     process.communicate()

@@ -8,9 +8,6 @@ separated from:
 
 from __future__ import annotations
 
-import signal
-import subprocess
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -28,6 +25,7 @@ except ImportError:  # pragma: no cover - Typer is optional for docs builds
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
+from core.utils.cooperative_subprocess import run_interactive_cooperative_process
 from core.utils.python_entrypoints import build_python_entry_command, build_repo_python_env
 
 
@@ -319,33 +317,7 @@ def _run_tool(tool: str, tool_args: Optional[List[str]]) -> int:
         argv=tool_args or [],
     )
     env = build_repo_python_env(REPO_ROOT)
-    if tool not in {"trace-replay", "perf-per-watt", "power-tuning"}:
-        return subprocess.run(cmd, env=env).returncode
-
-    from core.utils.cooperative_subprocess import (
-        PROCESS_TERMINATION_SIGNALS,
-        CooperativeProcessInterrupted,
-        run_cooperative_process,
-    )
-
-    try:
-        result = run_cooperative_process(
-            cmd,
-            env=env,
-            capture_output=tool == "trace-replay",
-            cancellation_signal=None,
-            interrupt_signals=(signal.SIGINT, *PROCESS_TERMINATION_SIGNALS),
-        )
-    except CooperativeProcessInterrupted as exc:
-        sys.stdout.write(exc.result["stdout"])
-        sys.stderr.write(exc.result["stderr"])
-        received = signal.Signals[exc.result["cancellation"]["received_signal"]]
-        if received in PROCESS_TERMINATION_SIGNALS:
-            raise SystemExit(128 + received) from None
-        raise
-    sys.stdout.write(result["stdout"])
-    sys.stderr.write(result["stderr"])
-    return int(result["returncode"])
+    return run_interactive_cooperative_process(cmd, env=env)
 
 
 if TYPER_AVAILABLE:

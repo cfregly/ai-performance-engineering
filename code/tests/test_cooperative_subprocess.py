@@ -12,6 +12,22 @@ import pytest
 from core.utils import cooperative_subprocess
 
 
+def test_interactive_launcher_streams_output_and_preserves_exit_code(capfd) -> None:
+    returncode = cooperative_subprocess.run_interactive_cooperative_process(
+        [
+            sys.executable,
+            "-c",
+            "import sys; print('interactive stdout', flush=True); "
+            "print('interactive stderr', file=sys.stderr, flush=True); raise SystemExit(7)",
+        ]
+    )
+
+    captured = capfd.readouterr()
+    assert returncode == 7
+    assert captured.out == "interactive stdout\n"
+    assert captured.err == "interactive stderr\n"
+
+
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX child signal defaults")
 @pytest.mark.parametrize("signum", cooperative_subprocess.PROCESS_TERMINATION_SIGNALS)
 def test_owned_child_does_not_inherit_ignored_termination(signum) -> None:
