@@ -2178,17 +2178,9 @@ def test_ch04_symmem_training_reuses_flat_gradient_buffers() -> None:
         "def wait_and_average",
         maxsplit=1,
     )[0]
-    lockfree_demo = source.split("def demo_lockfree_accumulation", maxsplit=1)[1].split(
-        "# ============================================================================",
-        maxsplit=1,
-    )[0]
-
     assert "def _flatten_gradients_into(" in source
     assert "self._flat_grad_buffer = torch.empty(" in async_section
     assert "all_grads = _flatten_gradients_into(self.parameters, self._flat_grad_buffer)" in async_section
-    assert "parameters = list(model.parameters())" in lockfree_demo
-    assert "flat_grad_buffer = torch.empty(param_numel" in lockfree_demo
-    assert "all_grads = _flatten_gradients_into(parameters, flat_grad_buffer)" in lockfree_demo
     assert "torch.cat(grad_tensors)" not in source
     assert "grad_tensors = [p.grad.flatten()" not in source
 

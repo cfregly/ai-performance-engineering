@@ -212,53 +212,8 @@ class AsyncGradientBuffer:
             self.versions[rank] = self.version
 
     def collect(self, rank: int) -> torch.Tensor:
-        """
-        Collect all gradients from symmetric buffer and average.
-        
-        This can be called while backward() is running on the next batch,
-        enabling compute/communication overlap.
-        """
-        if self.buffer is None or self.versions is None:
-            raise RuntimeError("Buffers not initialized")
-        
-        # Wait for all ranks to have written their gradients for this version
-        if symmetric_memory_available() and self.handle is not None:
-            # Check versions from all peers
-            all_ready = False
-            max_wait_ms = 100
-            start = time.perf_counter()
-            
-            while not all_ready:
-                all_ready = True
-                for peer in range(self.world_size):
-                    if peer == rank:
-                        continue
-                    try:
-                        remote_versions = self.handle.get_buffer(peer)
-                        if isinstance(remote_versions, torch.Tensor):
-                            peer_version = remote_versions[peer].item()
-                            if peer_version < self.version:
-                                all_ready = False
-                                break
-                    except Exception:
-                        all_ready = False
-                        break
-                
-                if not all_ready:
-                    elapsed_ms = (time.perf_counter() - start) * 1000
-                    if elapsed_ms > max_wait_ms:
-                        # Fallback to barrier
-                        dist.barrier()
-                        break
-                    time.sleep(0.0001)  # 100μs sleep
-        else:
-            # Fallback: use barrier
-            dist.barrier()
-        
-        # Average all gradients
-        averaged = self.buffer.sum(dim=0) / self.world_size
-        self.version += 1
-        return averaged
+        """Hold collection until peer delivery and buffer versioning are verified."""
+        raise RuntimeError("SKIPPED: async_grad lacks verified peer gradient delivery.")
 
 
 class AsyncGradientServer:
@@ -325,71 +280,8 @@ class AsyncGradientServer:
 
 
 def demo_async_gradient_server() -> None:
-    """
-    Demonstrate async gradient aggregation server.
-    
-    Educational: This pattern is most effective for:
-    - Small to medium models where gradient sync latency dominates
-    - When using multiple gradient accumulation steps
-    - Pipeline parallel training with frequent synchronization
-    """
-    rank, world_size, device = init_distributed(require_symmetric_memory=True)
-    
-    # Create a simple model
-    model = nn.Sequential(
-        nn.Linear(4096, 4096),
-        nn.GELU(),
-        nn.Linear(4096, 4096),
-        nn.GELU(),
-        nn.Linear(4096, 1000),
-    ).to(device)
-    
-    # Initialize async gradient server
-    server = AsyncGradientServer(list(model.parameters()), world_size)
-    optimizer = torch.optim.Adam(model.parameters(), lr=0.001)
-    
-    # Simulate training loop with async gradient sync
-    num_steps = 5
-    batch_size = 32
-    
-    for step in range(num_steps):
-        # Forward + backward
-        inputs = torch.randn(batch_size, 4096, device=device)
-        outputs = model(inputs)
-        loss = outputs.sum()
-        loss.backward()
-        
-        # Submit gradients asynchronously
-        server.submit_gradients(rank)
-        
-        # For steps > 0, we can overlap: collect previous gradients while computing current batch
-        if step > 0:
-            averaged_grads = server.wait_and_average(rank)
-            
-            # Apply averaged gradients to model
-            offset = 0
-            for p in model.parameters():
-                if p.grad is not None:  # Check if gradient exists
-                    numel = p.numel()
-                    p.grad.copy_(averaged_grads[offset:offset+numel].view_as(p.grad))
-                    offset += numel
-            
-            optimizer.step()
-            optimizer.zero_grad()
-    
-    # Final gradient collection
-    averaged_grads = server.wait_and_average(rank)
-    offset = 0
-    for p in model.parameters():
-        if p.grad is not None:  # Check if gradient exists
-            numel = p.numel()
-            p.grad.copy_(averaged_grads[offset:offset+numel].view_as(p.grad))
-            offset += numel
-    optimizer.step()
-    
-    if rank == 0:
-        print(f"[async_grad] Completed {num_steps} steps with async gradient server")
-        print(f"[async_grad] Symmetric memory: {symmetric_memory_available()}")
+    """Report the capability hold before initializing distributed work."""
+    raise RuntimeError("SKIPPED: async_grad lacks verified peer gradient delivery.")
 
 
 # ============================================================================
@@ -459,9 +351,7 @@ class LockFreeGradientAccumulator:
         Returns True if all ranks reached target version, False on timeout.
         """
         if not symmetric_memory_available() or self.version_handle is None:
-            # Fallback to barrier
-            dist.barrier()
-            return True
+            raise RuntimeError("Peer version buffer is unavailable for lock-free accumulation")
         
         start = time.perf_counter()
         
@@ -474,10 +364,9 @@ class LockFreeGradientAccumulator:
                 try:
                     remote_versions = self.version_handle.get_buffer(peer)
                     peer_version = remote_versions[peer].item()
-                    if peer_version < target_version:
-                        all_ready = False
-                        break
-                except Exception:
+                except Exception as exc:
+                    raise RuntimeError(f"Could not read the gradient version from peer {peer}") from exc
+                if peer_version < target_version:
                     all_ready = False
                     break
             
@@ -492,77 +381,21 @@ class LockFreeGradientAccumulator:
 
     def get_averaged(self, rank: int) -> torch.Tensor:
         """Get averaged gradients from all ranks (lock-free)."""
-        # Wait for all ranks to complete accumulation
-        target_version = self.local_version
-        success = self.wait_all_versions(target_version, rank)
-        
-        if not success:
-            # Timeout - fall back to barrier
-            dist.barrier()
-        
-        # Collect and average gradients from all ranks
-        if symmetric_memory_available() and self.sym_handle is not None:
-            total = self.accum_buffer.clone()
-            for peer in range(self.world_size):
-                if peer == rank:
-                    continue
-                remote_buf = self.sym_handle.get_buffer(peer)
-                total.add_(remote_buf)
-            return total / self.world_size
-        else:
-            # Fallback to NCCL
-            temp = self.accum_buffer.clone()
-            dist.all_reduce(temp, op=dist.ReduceOp.SUM)
-            return temp / self.world_size
+        if not self.wait_all_versions(self.local_version, rank):
+            raise RuntimeError("Peer gradients did not reach the required version")
+        if self.sym_handle is None:
+            raise RuntimeError("Peer gradient buffer is unavailable for lock-free accumulation")
+
+        total = self.accum_buffer.clone()
+        for peer in range(self.world_size):
+            if peer != rank:
+                total.add_(self.sym_handle.get_buffer(peer))
+        return total / self.world_size
 
 
 def demo_lockfree_accumulation() -> None:
-    """
-    Demonstrate lock-free gradient accumulation.
-    
-    Educational: Lock-free patterns excel when:
-    - Multiple gradient accumulation steps are used
-    - Asynchronous training (different ranks progress at different rates)
-    - Want to minimize synchronization overhead
-    """
-    rank, world_size, device = init_distributed(require_symmetric_memory=True)
-    
-    # Create model
-    model = nn.Linear(8192, 8192, device=device)
-    parameters = list(model.parameters())
-    param_numel = sum(p.numel() for p in parameters)
-    
-    # Initialize lock-free accumulator
-    accumulator = LockFreeGradientAccumulator(param_numel, world_size, device)
-    flat_grad_buffer = torch.empty(param_numel, device=device, dtype=torch.float32)
-    
-    # Simulate gradient accumulation over multiple microbatches
-    num_microbatches = 8
-    
-    for microbatch in range(num_microbatches):
-        # Forward + backward
-        inputs = torch.randn(16, 8192, device=device)
-        outputs = model(inputs)
-        loss = outputs.sum()
-        loss.backward()
-        
-        all_grads = _flatten_gradients_into(parameters, flat_grad_buffer)
-        if all_grads is None:
-            model.zero_grad()
-            continue
-        
-        # Accumulate (lock-free)
-        accumulator.accumulate(rank, all_grads)
-        
-        # Clear gradients for next microbatch
-        model.zero_grad()
-    
-    # Get averaged result
-    averaged_grads = accumulator.get_averaged(rank)
-    
-    if rank == 0:
-        print(f"[lockfree] Accumulated {num_microbatches} microbatches lock-free")
-        print(f"[lockfree] Final gradient norm: {averaged_grads.norm().item():.4f}")
+    """Report the capability hold before initializing distributed work."""
+    raise RuntimeError("SKIPPED: lockfree lacks verified peer gradient delivery.")
 
 
 # ============================================================================
@@ -895,8 +728,12 @@ def main() -> None:
     if args.demo != "optimizer" and args.transport != "symmetric-memory":
         parser.error("--transport=nccl-broadcast is only valid with --demo=optimizer")
 
-    if args.demo in {"async_grad", "lockfree"}:
-        raise RuntimeError(f"SKIPPED: {args.demo} lacks verified peer gradient delivery.")
+    held_demos = {
+        "async_grad": demo_async_gradient_server,
+        "lockfree": demo_lockfree_accumulation,
+    }
+    if args.demo in held_demos:
+        held_demos[args.demo]()
 
     try:
         if args.demo == "optimizer":

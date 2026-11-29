@@ -125,6 +125,17 @@ def test_unverified_gradient_demos_hold_before_distributed_setup(monkeypatch, ca
     assert "peer gradient delivery" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("demo", [training.demo_async_gradient_server, training.demo_lockfree_accumulation])
+def test_direct_unverified_demo_cannot_start_distributed_setup(monkeypatch, demo) -> None:
+    monkeypatch.setattr(
+        training, "init_distributed",
+        lambda **_: pytest.fail("An unverified gradient demo started distributed work"),
+    )
+
+    with pytest.raises(RuntimeError, match="SKIPPED: .* lacks verified peer gradient delivery"):
+        demo()
+
+
 def test_default_symmem_demo_uses_verified_optimizer_transport(monkeypatch) -> None:
     monkeypatch.setattr(sys, "argv", [str(CHILD)])
     calls = []
@@ -164,6 +175,20 @@ def test_lockfree_prototype_averages_the_ready_peer_values(monkeypatch) -> None:
     monkeypatch.setattr(training, "symmetric_memory_available", lambda: True)
 
     torch.testing.assert_close(accumulator.get_averaged(rank=0), torch.tensor([4.0, 7.0]))
+
+
+def test_lockfree_prototype_rejects_missing_peer_version_receipt(monkeypatch) -> None:
+    accumulator = object.__new__(training.LockFreeGradientAccumulator)
+    accumulator.local_version = 1
+    accumulator.sym_handle = SimpleNamespace(
+        get_buffer=lambda _peer: pytest.fail("Read a gradient without a verified peer version"),
+    )
+    accumulator.version_handle = None
+    monkeypatch.setattr(training, "symmetric_memory_available", lambda: True)
+    monkeypatch.setattr(training.dist, "barrier", lambda: pytest.fail("Entered the fallback barrier"))
+
+    with pytest.raises(RuntimeError, match="Peer version buffer is unavailable"):
+        accumulator.get_averaged(rank=0)
 
 
 @pytest.mark.parametrize("transport", ["nccl-broadcast", "symmetric-memory"])
