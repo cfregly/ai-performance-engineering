@@ -61,6 +61,7 @@ from core.utils.cooperative_subprocess import (
     defer_process_signals,
     unwind_on_process_termination,
 )
+from core.utils.exception_notes import exception_notes
 from core.utils.python_entrypoints import load_module_from_path
 from core.utils.warning_filters import (
     suppress_known_cuda_capability_warnings,
@@ -1781,6 +1782,9 @@ def _execute_benchmarks(
             timed_out = isinstance(exc, SuiteDeadlineExceeded)
             status = "timed_out" if timed_out else "interrupted"
             pending_receipt: Dict[str, Any] = {"error": error, "interrupted": None, "not_run": []}
+            cleanup_diagnostics = exception_notes(exc)
+            if cleanup_diagnostics:
+                pending_receipt["cleanup_diagnostics"] = cleanup_diagnostics
             if timed_out:
                 pending_receipt["seconds"] = exc.seconds
             next_unit = len(all_results)

@@ -236,10 +236,15 @@ spawn a detached rank after the first cleanup snapshot. Check for surviving
 workers before starting a profiler queue or crediting a timeout test.
 On normal completion, test a forked child that inherits the progress pipe.
 The child must exit without running the worker's teardown or emitting
-another phase receipt.
+another phase receipt. Also check a detached child whose launcher exits zero.
+Record any surviving process that belongs to the launch, including through a
+nested launcher. Keep the actual launcher exit code with the custody failure.
 At the suite entry point, verify that a deadline preserves completed results
 and leaves later targets unstarted. Exercise forced worker exit and check the
 coordinator's restoration of application clocks and persistence by GPU UUID.
+Send a signal to the owner group during a real external restore command. Keep
+the final readback and record any cleanup diagnostics in the interrupted
+suite receipt, including when an explicit abort supersedes a deadline.
 Repeat through the profiler and end-to-end entry points. Include a real child
 in a separate session, normal profiler exit, a hangup, a forced cancellation, and a
 clock transition before checking restoration.

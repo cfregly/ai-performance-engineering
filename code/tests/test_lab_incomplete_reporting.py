@@ -179,6 +179,50 @@ def test_lab_timeout_before_discovery_records_chapter_scope(
     ]
 
 
+@pytest.mark.parametrize("aborted", [False, True], ids=["deadline", "abort-after-deadline"])
+def test_suite_receipt_keeps_clock_cleanup_diagnostics(tmp_path, monkeypatch, aborted) -> None:
+    from core.utils.exception_notes import add_exception_note
+
+    bench_root = tmp_path / "bench"
+    artifact_root = tmp_path / "artifacts"
+    _write_pair(bench_root / "labs" / "demo", "slow")
+    _prepare_cpu_control(monkeypatch)
+    detail = "GPU clock state cleanup failed. Application clocks did not return to the entry setting."
+
+    def interrupt(**_kwargs):
+        try:
+            raise SuiteDeadlineExceeded(60)
+        except SuiteDeadlineExceeded as deadline:
+            add_exception_note(deadline, detail)
+            if aborted:
+                raise KeyboardInterrupt("explicit abort") from deadline
+            raise
+
+    monkeypatch.setattr(bench_commands, "test_chapter", interrupt)
+    arguments = dict(
+        targets=["labs/demo:slow"],
+        bench_root=bench_root,
+        output_format="json",
+        profile_type="none",
+        suite_timeout=0,
+        validity_profile="portable",
+        artifacts_dir=str(artifact_root),
+        run_id="lab-cleanup-note",
+        exit_on_failure=False,
+    )
+    if aborted:
+        with pytest.raises(KeyboardInterrupt, match="explicit abort"):
+            bench_commands._execute_benchmarks(**arguments)
+        receipt_key = "suite_interruption"
+    else:
+        bench_commands._execute_benchmarks(**arguments)
+        receipt_key = "suite_timeout"
+
+    (receipt_path,) = artifact_root.rglob("benchmark_test_results.json")
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))[receipt_key]
+    assert receipt["cleanup_diagnostics"] == [detail]
+
+
 def test_lab_selector_timeout_before_discovery_stays_entry_specific_in_report(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
