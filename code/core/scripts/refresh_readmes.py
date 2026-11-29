@@ -1453,9 +1453,14 @@ ENTRIES["ch03"] = chapter_entry(
                 average on newer GPUs. Treat labeled sampled power as a diagnostic, not as counter cadence.
 
                 Create the calibration receipt under representative steady load with the read-only
-                capture command. Supply the exact full UUID and record the workload, cap read-back,
-                clock state and other conditions needed to reproduce the observation. The command
-                runs until Ctrl-C. It does not change GPU settings or impose an observation duration.
+                capture command. Supply the exact full UUID and describe the workload through
+                `--condition`. The command records configured and enforced power limits, application
+                or effective clocks and persistence mode at its opening and closing boundaries. An
+                unavailable NVML value stays present with `status: unavailable` and a reason. The
+                operator-supplied context remains separate from observed state and does not establish
+                comparability with another run. The command runs until Ctrl-C, SIGTERM or SIGHUP. It
+                preserves partial raw samples for those stops, does not change GPU settings and does
+                not impose an observation duration.
 
                 ```bash
                 python -m ch03.capture_energy_counter_calibration \\
@@ -1463,13 +1468,13 @@ ENTRIES["ch03"] = chapter_entry(
                   --poll-interval-seconds <caller-selected-interval> \\
                   --maximum-boundary-time-fraction <accepted-fraction> \\
                   --condition workload=<run-identity> \\
-                  --condition power_cap=<observed-readback> \\
-                  --condition clock_state=<observed-settings> \\
                   --output <new-receipt.json>
                 ```
 
                 The command polls `nvmlDeviceGetTotalEnergyConsumption` with monotonic query
-                boundaries and retains the NVML driver version. The loader derives the actual
+                boundaries and retains the NVML driver version. It publishes the fsynced receipt
+                atomically without replacing an existing path. A SIGTERM or SIGHUP exit preserves
+                the receipt and returns `128 + signal number`. The loader derives the actual
                 observation span from the first query start through the last query finish.
                 Retain every timestamp and millijoule reading in `counter_samples`. A transition can happen
                 after its preceding poll and remain unseen until the first changed poll. For each adjacent
@@ -1490,6 +1495,29 @@ ENTRIES["ch03"] = chapter_entry(
                 {
                   "schema_version": 1,
                   "device_uuid": "GPU-<exact UUID>",
+                  "operator_supplied_context": {
+                    "workload": "<run identity>"
+                  },
+                  "capture_metadata": {
+                    "nvml_driver_version": "<observed driver>",
+                    "stop_reason": "<Ctrl-C or signal reason>"
+                  },
+                  "device_state_boundaries": {
+                    "opening": {
+                      "configured_power_limit_watts": {
+                        "status": "observed",
+                        "value": "<watts>",
+                        "source": "nvmlDeviceGetPowerManagementLimit"
+                      }
+                    },
+                    "closing": {
+                      "configured_power_limit_watts": {
+                        "status": "observed",
+                        "value": "<watts>",
+                        "source": "nvmlDeviceGetPowerManagementLimit"
+                      }
+                    }
+                  },
                   "counter_samples": [
                     {
                       "monotonic_s": "<query-finish>",
@@ -1502,8 +1530,11 @@ ENTRIES["ch03"] = chapter_entry(
                 }
                 ```
 
-                Replace every placeholder with the observed numeric value. The loader intentionally
-                rejects the template so it cannot become an accidental calibration.
+                Each opening and closing object includes `configured_power_limit_watts`,
+                `enforced_power_limit_watts`, `sm_clock_mhz`, `memory_clock_mhz` and
+                `persistence_mode_enabled`. Replace every placeholder with the observed value.
+                The loader intentionally rejects the template so it cannot become an accidental
+                calibration.
 
                 The output records the UUID, start and end counters, elapsed counter window, calibrated
                 update period, period coverage, calibration hash and labeled sampled maximum. A cap run

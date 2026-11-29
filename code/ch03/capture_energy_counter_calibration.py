@@ -7,15 +7,23 @@ import argparse
 import json
 import math
 import os
+import signal
 import sys
 import tempfile
 import time
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator, Sequence
 
 from core.utils.power_sampling import load_energy_counter_calibration
+
+
+class _CaptureSignal(BaseException):
+    def __init__(self, signum: int):
+        self.signum = signum
+        super().__init__(f"capture received signal {signum}")
 
 
 def _full_gpu_uuid(value: object) -> str:
@@ -78,6 +86,110 @@ def _resolve_exact_handle(nvml: Any, requested_uuid: str) -> Any:
     return handle
 
 
+def _observed_state(value: object, source: str) -> dict[str, object]:
+    return {"status": "observed", "value": value, "source": source}
+
+
+def _unavailable_state(source: str, reason: str) -> dict[str, object]:
+    return {
+        "status": "unavailable",
+        "value": None,
+        "source": source,
+        "reason": reason,
+    }
+
+
+def _read_device_state_value(
+    nvml: Any,
+    handle: Any,
+    reader_name: str,
+    *,
+    transform: Callable[[object], object],
+) -> dict[str, object]:
+    reader = getattr(nvml, reader_name, None)
+    if not callable(reader):
+        return _unavailable_state(reader_name, f"{reader_name} is unavailable")
+    try:
+        return _observed_state(transform(reader(handle)), reader_name)
+    except Exception as exc:
+        return _unavailable_state(reader_name, f"{reader_name} failed: {exc}")
+
+
+def _read_clock_state(
+    nvml: Any,
+    handle: Any,
+    clock_constant_name: str,
+) -> dict[str, object]:
+    clock_domain = getattr(nvml, clock_constant_name, None)
+    if clock_domain is None:
+        return _unavailable_state(
+            "NVML clock domain",
+            f"{clock_constant_name} is unavailable",
+        )
+
+    failures: list[str] = []
+    for reader_name in (
+        "nvmlDeviceGetApplicationsClock",
+        "nvmlDeviceGetClockInfo",
+    ):
+        reader = getattr(nvml, reader_name, None)
+        if not callable(reader):
+            failures.append(f"{reader_name} is unavailable")
+            continue
+        try:
+            return _observed_state(int(reader(handle, clock_domain)), reader_name)
+        except Exception as exc:
+            failures.append(f"{reader_name} failed: {exc}")
+    return _unavailable_state("NVML clock read", " | ".join(failures))
+
+
+def _capture_device_state(nvml: Any, handle: Any) -> dict[str, dict[str, object]]:
+    return {
+        "configured_power_limit_watts": _read_device_state_value(
+            nvml,
+            handle,
+            "nvmlDeviceGetPowerManagementLimit",
+            transform=lambda value: float(value) / 1000.0,
+        ),
+        "enforced_power_limit_watts": _read_device_state_value(
+            nvml,
+            handle,
+            "nvmlDeviceGetEnforcedPowerLimit",
+            transform=lambda value: float(value) / 1000.0,
+        ),
+        "sm_clock_mhz": _read_clock_state(nvml, handle, "NVML_CLOCK_SM"),
+        "memory_clock_mhz": _read_clock_state(nvml, handle, "NVML_CLOCK_MEM"),
+        "persistence_mode_enabled": _read_device_state_value(
+            nvml,
+            handle,
+            "nvmlDeviceGetPersistenceMode",
+            transform=lambda value: bool(int(value)),
+        ),
+    }
+
+
+@contextmanager
+def _preserve_receipt_on_termination() -> Iterator[None]:
+    handled_signals = [signal.SIGTERM]
+    if hasattr(signal, "SIGHUP"):
+        handled_signals.append(signal.SIGHUP)
+    previous_handlers: dict[signal.Signals, Any] = {}
+
+    def request_stop(signum: int, _frame: object) -> None:
+        raise _CaptureSignal(signum)
+
+    try:
+        for handled_signal in handled_signals:
+            previous_handlers[handled_signal] = signal.signal(
+                handled_signal,
+                request_stop,
+            )
+        yield
+    finally:
+        for handled_signal, previous_handler in previous_handlers.items():
+            signal.signal(handled_signal, previous_handler)
+
+
 def _iter_energy_samples(
     nvml: Any,
     handle: Any,
@@ -115,31 +227,45 @@ def _build_receipt(
     samples: Sequence[dict[str, object]],
     maximum_boundary_time_fraction: float,
     poll_interval_s: float,
-    observation_conditions: dict[str, str],
+    operator_supplied_context: dict[str, str],
     driver_version: str,
     started_utc: str,
     stopped_utc: str,
+    stop_reason: str,
+    stop_signal_number: int | None,
+    opening_device_state: dict[str, dict[str, object]],
+    closing_device_state: dict[str, dict[str, object]],
 ) -> dict[str, object]:
     return {
         "schema_version": 1,
         "device_uuid": device_uuid,
         "counter_samples": list(samples),
         "maximum_boundary_time_fraction": maximum_boundary_time_fraction,
-        "observation_conditions": {
-            **observation_conditions,
+        "operator_supplied_context": dict(operator_supplied_context),
+        "capture_metadata": {
             "poll_interval_seconds": poll_interval_s,
             "nvml_driver_version": driver_version,
             "capture_started_utc": started_utc,
             "capture_stopped_utc": stopped_utc,
-            "stop_reason": "operator_keyboard_interrupt",
+            "stop_reason": stop_reason,
+            "stop_signal_number": stop_signal_number,
+        },
+        "device_state_boundaries": {
+            "opening": opening_device_state,
+            "closing": closing_device_state,
+        },
+        "comparison_qualification": {
+            "status": "not_evaluated",
+            "reason": (
+                "Operator-supplied context and observed state are descriptive. "
+                "This receipt does not establish comparability with another run."
+            ),
         },
     }
 
 
 def _write_receipt(output: Path, receipt: dict[str, object]) -> None:
     output.parent.mkdir(parents=True, exist_ok=True)
-    if output.exists():
-        raise FileExistsError(f"Refusing to overwrite existing receipt: {output}")
     temporary_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -155,7 +281,17 @@ def _write_receipt(output: Path, receipt: dict[str, object]) -> None:
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary_path, output)
+        try:
+            os.link(temporary_path, output)
+        except FileExistsError as exc:
+            raise FileExistsError(
+                f"Refusing to overwrite existing receipt: {output}"
+            ) from exc
+        directory_fd = os.open(output.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
     finally:
         if temporary_path is not None and temporary_path.exists():
             temporary_path.unlink(missing_ok=True)
@@ -164,7 +300,7 @@ def _write_receipt(output: Path, receipt: dict[str, object]) -> None:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Read one GPU's cumulative-energy counter until Ctrl-C. "
+            "Read one GPU's cumulative-energy counter until Ctrl-C, SIGTERM or SIGHUP. "
             "The command does not change GPU settings."
         )
     )
@@ -187,8 +323,8 @@ def _build_parser() -> argparse.ArgumentParser:
         default=[],
         metavar="KEY=VALUE",
         help=(
-            "Retained workload or device condition. Only supplied values are written. "
-            "Repeat as needed."
+            "Operator-supplied workload context. It is stored separately from observed "
+            "device state and does not establish comparability. Repeat as needed."
         ),
     )
     parser.add_argument("--output", required=True, type=Path)
@@ -215,6 +351,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     started_utc = datetime.now(timezone.utc).isoformat()
     samples: list[dict[str, object]] = []
+    stop_reason = "capture_completed"
+    stop_signal_number: int | None = None
+    signal_exit_code: int | None = None
+    opening_device_state: dict[str, dict[str, object]] = {}
+    closing_device_state: dict[str, dict[str, object]] = {}
     pynvml.nvmlInit()
     try:
         handle = _resolve_exact_handle(pynvml, args.device_uuid)
@@ -222,19 +363,29 @@ def main(argv: Sequence[str] | None = None) -> int:
         if isinstance(raw_driver_version, bytes):
             raw_driver_version = raw_driver_version.decode("utf-8")
         driver_version = str(raw_driver_version)
+        opening_device_state = _capture_device_state(pynvml, handle)
         print(
             f"Capturing {args.device_uuid} every {args.poll_interval_seconds:g} s. "
-            "Press Ctrl-C after the selected conditions are covered."
+            "Press Ctrl-C after the selected conditions are covered.",
+            flush=True,
         )
         try:
-            for sample in _iter_energy_samples(
-                pynvml,
-                handle,
-                args.poll_interval_seconds,
-            ):
-                samples.append(sample)
+            with _preserve_receipt_on_termination():
+                for sample in _iter_energy_samples(
+                    pynvml,
+                    handle,
+                    args.poll_interval_seconds,
+                ):
+                    samples.append(sample)
         except KeyboardInterrupt:
-            pass
+            stop_reason = "operator_keyboard_interrupt"
+        except _CaptureSignal as exc:
+            stop_signal_number = exc.signum
+            stop_name = signal.Signals(exc.signum).name
+            stop_reason = f"signal:{stop_name}"
+            signal_exit_code = 128 + exc.signum
+        finally:
+            closing_device_state = _capture_device_state(pynvml, handle)
     finally:
         pynvml.nvmlShutdown()
 
@@ -243,23 +394,35 @@ def main(argv: Sequence[str] | None = None) -> int:
         samples=samples,
         maximum_boundary_time_fraction=args.maximum_boundary_time_fraction,
         poll_interval_s=args.poll_interval_seconds,
-        observation_conditions=conditions,
+        operator_supplied_context=conditions,
         driver_version=driver_version,
         started_utc=started_utc,
         stopped_utc=datetime.now(timezone.utc).isoformat(),
+        stop_reason=stop_reason,
+        stop_signal_number=stop_signal_number,
+        opening_device_state=opening_device_state,
+        closing_device_state=closing_device_state,
     )
-    _write_receipt(output, receipt)
+    try:
+        _write_receipt(output, receipt)
+    except FileExistsError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
     print(f"Wrote {len(samples)} raw reads to {output}.")
+    qualification_exit_code = 0
     try:
         calibration = load_energy_counter_calibration(output)
     except ValueError as exc:
         print(f"INCOMPLETE: retained receipt is not qualifying: {exc}", file=sys.stderr)
-        return 3
-    print(
-        f"Qualifying span: {calibration.calibration_observation_span_s:.9g} s. "
-        f"Derived minimum window: {calibration.minimum_window_s:.9g} s."
-    )
-    return 0
+        qualification_exit_code = 3
+    else:
+        print(
+            f"Qualifying span: {calibration.calibration_observation_span_s:.9g} s. "
+            f"Derived minimum window: {calibration.minimum_window_s:.9g} s."
+        )
+    if signal_exit_code is not None:
+        return signal_exit_code
+    return qualification_exit_code
 
 
 if __name__ == "__main__":
