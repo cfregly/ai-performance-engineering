@@ -258,6 +258,8 @@ The child must exit without running the worker's teardown or emitting
 another phase receipt. Also check a detached child whose launcher exits zero.
 Record any surviving process that belongs to the launch, including through a
 nested launcher. Keep the actual launcher exit code with the custody failure.
+Close stderr while a descendant is still running. Verify the group drains
+before device state is restored and the final receipt identifies the survivor.
 At the suite entry point, verify that a deadline preserves completed results
 and leaves later targets unstarted. Exercise forced worker exit and check the
 coordinator's restoration of application clocks and persistence by GPU UUID.
