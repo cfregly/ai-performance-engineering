@@ -307,6 +307,8 @@ class ReportGenerator:
                 timestamp = newer.get("source_timestamp") or "unknown time"
                 qualifier = "unattributed attempt" if newer is newer_unattributed else "result"
                 notes.append(f"Newer {qualifier} {newer['status']} from {source} at {timestamp}.")
+                if newer is newer_unattributed:
+                    notes.append("Newer attempt hardware: unknown.")
                 if newer is newer_unattributed and newer.get("error"):
                     notes.append(f"Newer attempt error: {newer['error']}.")
                 if newer is newer_unattributed and newer.get("hardware_attribution_error"):

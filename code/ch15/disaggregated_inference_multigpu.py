@@ -9,7 +9,7 @@ NOTE: Speculative decoding is covered in depth in Chapter 18. This file
 provides a working integration as a forward reference. For the core
 speculative decoding algorithms and optimizations, see:
 - ch18/optimized_speculative_decode.py (EAGLE-style draft + verify)
-- ch18/optimized_vllm_decode_graphs.py (CUDA graph optimization)
+- ch18/optimized_vllm_decode_graphs.py (bucketed eager decode with reusable output buffers)
 - ch18/run_vllm_decoder.py (production vLLM integration)
 """
 

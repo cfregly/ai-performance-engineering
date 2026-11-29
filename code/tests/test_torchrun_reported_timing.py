@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 import json
+import os
+import signal
 import socket
+import threading
 from pathlib import Path
 
 import psutil
 import pytest
 import torch
 
+from core.benchmark.bench_commands import _apply_suite_timeout
 from core.benchmark.expectations import RunProvenance
 from core.benchmark.models import BenchmarkResult
 from core.harness.benchmark_harness import (
@@ -193,12 +197,7 @@ def test_real_torchrun_preserves_fractional_measurement_timeout(tmp_path: Path) 
     assert "Torchrun launch exceeded timeout" in result.errors
 
 
-def test_real_torchrun_timeout_reaps_detached_rank_and_retains_output(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv("AISP_CAPTURE_SUBPROCESS_STDOUT", raising=False)
-    monkeypatch.delenv("AISP_CAPTURE_SUBPROCESS_STDERR", raising=False)
-    script_path = tmp_path / "cpu_worker_ignores_sigterm.py"
+def _write_cancellable_rank(script_path: Path) -> None:
     script_path.write_text(
         """import json
 import os
@@ -209,27 +208,33 @@ from pathlib import Path
 
 import psutil
 
-signal.signal(signal.SIGTERM, signal.SIG_IGN)
+def exit_after_diagnostics(_signum, _frame):
+    print("rank cleanup stdout", flush=True)
+    print("rank cleanup stderr", file=sys.stderr, flush=True)
+    raise SystemExit(0)
+
+signal.signal(
+    signal.SIGTERM,
+    exit_after_diagnostics if os.environ.get("AISP_TEST_TORCHRUN_EXIT_ON_TERM") == "1" else signal.SIG_IGN,
+)
 print("rank reached stdout", flush=True)
 print("rank reached stderr", file=sys.stderr, flush=True)
-Path(sys.argv[1]).write_text(json.dumps({
+marker = Path(sys.argv[1])
+temporary = marker.with_suffix(".tmp")
+temporary.write_text(json.dumps({
     "pid": os.getpid(),
     "pgid": os.getpgrp(),
     "parent": os.getppid(),
     "created": psutil.Process().create_time(),
 }))
+temporary.replace(marker)
 threading.Event().wait()
 """,
         encoding="utf-8",
     )
-    harness, config = _cpu_harness(iterations=1)
-    # Exercise the configured timeout after PyTorch starts the actual rank.
-    config.measurement_timeout_seconds = 10.0
-    config.subprocess_stderr_dir = tmp_path / "worker_logs"
-    target = _CpuTorchrunTarget(script_path, timing_iterations_per_sample=1)
 
-    result = harness._benchmark_with_torchrun(target, config)
 
+def _assert_owned_rank_exited(script_path: Path) -> None:
     receipt = json.loads(script_path.with_suffix(".timing").read_text(encoding="utf-8"))
     still_running = False
     try:
@@ -240,7 +245,26 @@ threading.Event().wait()
     except psutil.NoSuchProcess:
         pass
     assert receipt["pid"] == receipt["pgid"] != receipt["parent"]
-    assert not still_running, "torchrun timeout left the detached rank running"
+    assert not still_running, "Torchrun left the detached rank running"
+
+
+def test_real_torchrun_timeout_reaps_detached_rank_and_retains_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("AISP_CAPTURE_SUBPROCESS_STDOUT", raising=False)
+    monkeypatch.delenv("AISP_CAPTURE_SUBPROCESS_STDERR", raising=False)
+    monkeypatch.delenv("AISP_TEST_TORCHRUN_EXIT_ON_TERM", raising=False)
+    script_path = tmp_path / "cpu_worker_ignores_sigterm.py"
+    _write_cancellable_rank(script_path)
+    harness, config = _cpu_harness(iterations=1)
+    # Exercise the configured timeout after PyTorch starts the actual rank.
+    config.measurement_timeout_seconds = 10.0
+    config.subprocess_stderr_dir = tmp_path / "worker_logs"
+    target = _CpuTorchrunTarget(script_path, timing_iterations_per_sample=1)
+
+    result = harness._benchmark_with_torchrun(target, config)
+
+    _assert_owned_rank_exited(script_path)
     assert result.timeout_stage == "measurement"
     assert result.errors == ["Torchrun launch exceeded timeout"]
     for stream in ("stdout", "stderr"):
@@ -248,10 +272,63 @@ threading.Event().wait()
         assert f"rank reached {stream}" in log.read_text(encoding="utf-8")
 
 
-def test_real_torchrun_rejects_missing_declared_worker_timing(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("interrupt_signal", "expected_error"),
+    ((signal.SIGALRM, TimeoutError), (signal.SIGINT, KeyboardInterrupt), (signal.SIGTERM, SystemExit)),
+)
+def test_real_torchrun_interrupt_reaps_the_rank_and_retains_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupt_signal, expected_error,
+) -> None:
+    monkeypatch.delenv("AISP_CAPTURE_SUBPROCESS_STDOUT", raising=False)
+    monkeypatch.delenv("AISP_CAPTURE_SUBPROCESS_STDERR", raising=False)
+    graceful = interrupt_signal == signal.SIGINT
+    monkeypatch.setenv("AISP_TEST_TORCHRUN_EXIT_ON_TERM", "1" if graceful else "0")
+    script_path = tmp_path / "cpu_worker_cancellation.py"
+    _write_cancellable_rank(script_path)
+    harness, config = _cpu_harness(iterations=1)
+    config.subprocess_stderr_dir = tmp_path / "worker_logs"
+    target = _CpuTorchrunTarget(script_path, timing_iterations_per_sample=1)
+    restore_alarm = _apply_suite_timeout(config.measurement_timeout_seconds)
+    # Deliver the actual suite handler when the live rank reports readiness.
+    signal.setitimer(signal.ITIMER_REAL, 0)
+    stopped = threading.Event()
+
+    def interrupt_after_launch() -> None:
+        while not stopped.wait(0.01):
+            if script_path.with_suffix(".timing").is_file():
+                os.kill(os.getpid(), interrupt_signal)
+                return
+
+    interrupter = threading.Thread(target=interrupt_after_launch)
+    interrupter.start()
+    try:
+        with pytest.raises(expected_error) as interruption:
+            harness._benchmark_with_torchrun(target, config)
+    finally:
+        stopped.set()
+        interrupter.join()
+        restore_alarm()
+        if script_path.with_suffix(".timing").is_file():
+            _assert_owned_rank_exited(script_path)
+
+    if interrupt_signal == signal.SIGTERM:
+        assert interruption.value.code == 128 + signal.SIGTERM
+    for stream in ("stdout", "stderr"):
+        log = config.subprocess_stderr_dir / f"torchrun_{target.name}_subprocess.{stream}.log"
+        captured = log.read_text(encoding="utf-8")
+        assert f"rank reached {stream}" in captured
+        if graceful:
+            assert f"rank cleanup {stream}" in captured
+
+
+def test_real_torchrun_rejects_missing_declared_worker_timing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("AISP_CAPTURE_SUBPROCESS_STDERR", raising=False)
     script_path = tmp_path / "cpu_worker_without_timing.py"
     script_path.write_text(
         """import argparse
+import sys
 from pathlib import Path
 
 parser = argparse.ArgumentParser()
@@ -261,19 +338,18 @@ parser.add_argument("--warmup", type=int, required=True)
 args = parser.parse_args()
 value = sum(item * item for item in range(args.iterations + args.warmup))
 args.timing_path.write_text(str(value), encoding="utf-8")
+print("worker completed without a timing record", file=sys.stderr, flush=True)
 """,
         encoding="utf-8",
     )
     harness, config = _cpu_harness(iterations=2)
+    config.subprocess_stderr_dir = tmp_path / "worker_logs"
+    target = _CpuTorchrunTarget(script_path, timing_iterations_per_sample=config.iterations)
 
     with pytest.raises(RuntimeError, match="requires exactly one"):
-        harness._benchmark_with_torchrun(
-            _CpuTorchrunTarget(
-                script_path,
-                timing_iterations_per_sample=config.iterations,
-            ),
-            config,
-        )
+        harness._benchmark_with_torchrun(target, config)
+    stderr_log = config.subprocess_stderr_dir / f"torchrun_{target.name}_subprocess.stderr.log"
+    assert "worker completed without a timing record" in stderr_log.read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize(

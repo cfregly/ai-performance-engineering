@@ -68,6 +68,11 @@ class BaselineExpertParallelMultigpuBenchmark(VerificationPayloadMixin, BaseBenc
         "optimization_mechanism": "reused_list_all_to_all_buffers",
     }
 
+    comparison_unavailable_reason = (
+        "Expert parallel has no rank-bound input and output receipt for the timed worker. "
+        "The parent-side verification workload exercises a separate surrogate."
+    )
+
     def __init__(self) -> None:
         super().__init__()
         self._ep_config = ExpertParallelConfig()

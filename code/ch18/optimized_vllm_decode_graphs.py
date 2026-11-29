@@ -248,9 +248,9 @@ class OptimizedDecodeDriver:
             if self._vllm_kernel is not None:
                 if seq_lens_profile is None:
                     raise RuntimeError("vLLM seq_lens profile missing from trace schedule")
-                # Mark padded rows as "inactive" by setting seq_lens=0 for them.
-                # This keeps bucketed shapes stable (good for CUDA graphs / workspace reuse)
-                # without paying full attention cost on dummy rows.
+                # Mark padded rows as inactive by setting seq_lens=0. This keeps
+                # the actual eager vLLM kernel launches bucket-shaped and lets
+                # them reuse workspaces. This driver does not capture a CUDA graph.
                 seq_lens = self._vllm_kernel.seq_lens
                 bucket = ws.batch
                 seq_lens[:bucket].copy_(seq_lens_profile)
@@ -265,9 +265,9 @@ class OptimizedDecodeDriver:
                 metrics.unique_decode_shapes += 1
                 self.seen_shapes.add(shape_key)
 
-            # Match the baseline unit: decode-output bytes produced by one replay.
-            # The bucketed arm counts its physical padded output for each step.
-            metrics.allocator_bytes += output.numel() * output.element_size()
+            # Match the baseline unit: physical output-tensor footprint presented
+            # in one replay. Reused slots are not per-replay allocator traffic.
+            metrics.output_bytes += output.numel() * output.element_size()
             metrics.compactions += self.kv_layout.simulate_step(tokens_written=batch_size)
             metrics.tokens += batch_size
             metrics.steps += 1
@@ -348,8 +348,8 @@ def main() -> None:
 
 class OptimizedVLLMDecodeGraphsBenchmark(VerificationPayloadMixin, BaseBenchmark):
     """
-    Measure bucketed decode on the baseline's request trace. The driver runs
-    with fixed bucket shapes, reusable complete outputs, and modeled KV compaction.
+    Measure eager bucketed vLLM decode launches on the baseline request trace.
+    The driver reuses complete output slots but does not capture a CUDA graph.
     """
 
     def __init__(self, steps: int = 32, hidden: int = 192, seed: int = 42) -> None:
@@ -456,7 +456,7 @@ class OptimizedVLLMDecodeGraphsBenchmark(VerificationPayloadMixin, BaseBenchmark
             "vllm_decode_graphs.steps": float(self._last_metrics.steps),
             "vllm_decode_graphs.tokens": float(self._last_metrics.tokens),
             "vllm_decode_graphs.unique_decode_shapes": float(self._last_metrics.unique_decode_shapes),
-            "vllm_decode_graphs.modeled_allocator_mb": float(self._last_metrics.allocator_bytes) / (1024 * 1024),
+            "vllm_decode_graphs.modeled_output_mib": float(self._last_metrics.output_bytes) / (1024 * 1024),
             "vllm_decode_graphs.modeled_compactions": float(self._last_metrics.compactions),
         }
 

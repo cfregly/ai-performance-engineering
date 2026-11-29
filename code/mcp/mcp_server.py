@@ -5815,7 +5815,8 @@ def tool_benchmark_compare_runs(params: Dict[str, Any]) -> Dict[str, Any]:
     "benchmark_triage",
     "Tags: benchmark, triage, analysis, recommendations, next-steps, post-benchmark, actionable. "
     "🔍 POST-BENCHMARK ANALYSIS: Analyze benchmark results and get actionable recommendations. "
-    "Returns: {summary, regressions, improvements, top_issues, recommended_tools, optimization_plan}. "
+    "Returns: {summary, regressions, improvements, unattributed_failures, "
+    "newer_unattributed_attempts, top_issues, recommended_tools, optimization_plan}. "
     "⚡ FAST (~2s). USE AFTER: run_benchmarks completes successfully. "
     'Example: "Analyze my benchmark results" or "What should I optimize based on benchmarks?". '
     "PROVIDES: "
@@ -5908,6 +5909,8 @@ def tool_benchmark_triage(params: Dict[str, Any]) -> Dict[str, Any]:
 
     latest = data.get("current_outcomes", benchmarks + diagnostics)
     summary = data.get("summary", {})
+    unattributed_attempts = data.get("unattributed_attempts", [])
+    unattributed_failures = data.get("unattributed_failures", [])
     latest_diagnostics = [row for row in latest if not is_qualified_benchmark(row)]
     status_counts_raw: Dict[str, int] = {}
     for b in latest_diagnostics:
@@ -6019,14 +6022,25 @@ def tool_benchmark_triage(params: Dict[str, Any]) -> Dict[str, Any]:
         }
     )
 
+    unattributed_failure_count = len(unattributed_failures)
     if regressions:
         priority = "Investigate the qualified regressions."
     elif failed:
         priority = "Review the failed benchmark results."
+    elif unattributed_failure_count:
+        priority = (
+            f"Review {unattributed_failure_count} hardware-unknown failed benchmark "
+            f"attempt{'s' if unattributed_failure_count != 1 else ''}."
+        )
     elif not benchmarks:
         priority = "No benchmark results qualified."
     else:
         priority = "No qualified regressions found."
+    if unattributed_failure_count and (regressions or failed):
+        priority += (
+            f" {unattributed_failure_count} hardware-unknown failed benchmark "
+            f"attempt{'s' if unattributed_failure_count != 1 else ''} also require review."
+        )
 
     def format_comparison(row: dict) -> dict:
         result = {
@@ -6039,6 +6053,20 @@ def tool_benchmark_triage(params: Dict[str, Any]) -> Dict[str, Any]:
         if "newer_unattributed_attempt" in row:
             result["newer_unattributed_attempt"] = row["newer_unattributed_attempt"]
         return result
+
+    def format_unattributed_attempt(attempt: dict) -> dict:
+        nested = {
+            key: value
+            for key, value in attempt.items()
+            if key not in {"benchmark", "chapter", "name", "type", "validity_profile"}
+        }
+        return {
+            "benchmark": attempt["benchmark"],
+            "hardware_key": None,
+            "hardware_label": "hardware unknown",
+            "validity_profile": attempt.get("validity_profile"),
+            "newer_unattributed_attempt": nested,
+        }
 
     result = {
         "success": True,
@@ -6058,15 +6086,16 @@ def tool_benchmark_triage(params: Dict[str, Any]) -> Dict[str, Any]:
             "aggregate_scope": summary.get("aggregate_scope", "all_attributed_cohorts"),
             "by_cohort": summary.get("by_cohort", []),
             "unattributed_history_count": summary.get("unattributed_history_count", 0),
+            "unattributed_failure_count": unattributed_failure_count,
+            "unattributed_status_counts": summary.get("unattributed_status_counts", {}),
         },
         "regressions": [format_comparison(row) for row in regressions],
         "improvements": [format_comparison(row) for row in improvements],
         "top_issues": [],
         "newer_unattributed_attempts": [
-            format_comparison(row)
-            for row in benchmarks
-            if "newer_unattributed_attempt" in row
+            format_unattributed_attempt(attempt) for attempt in unattributed_attempts
         ],
+        "unattributed_failures": unattributed_failures,
         "recommended_tools": recommended_tools,
         "optimization_plan": optimization_plan,
         "next_steps_summary": (
@@ -6084,6 +6113,15 @@ def tool_benchmark_triage(params: Dict[str, Any]) -> Dict[str, Any]:
                 "severity": "high"
                 if any(b.get("speedup", 1.0) < 0.5 for b in regressions)
                 else "medium",
+            }
+        )
+    if unattributed_failure_count:
+        result["top_issues"].append(
+            {
+                "type": "unattributed_failures",
+                "count": unattributed_failure_count,
+                "severity": "high",
+                "hardware_label": "hardware unknown",
             }
         )
     if slow_kernels:

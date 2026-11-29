@@ -1,4 +1,4 @@
-"""Decode ragged batches with eager outputs and modeled allocator and KV counters."""
+"""Decode ragged batches with eager outputs and modeled output and KV counters."""
 
 from __future__ import annotations
 
@@ -94,8 +94,8 @@ class DecodeMetrics:
     steps: int = 0
     tokens: int = 0
     unique_decode_shapes: int = 0
-    # Decode-output bytes produced by one replay. Inputs and KV state are excluded.
-    allocator_bytes: int = 0
+    # Physical decode-output tensor footprint presented in one replay.
+    output_bytes: int = 0
     compactions: int = 0
 
 
@@ -159,12 +159,31 @@ class BaselineDecodeDriver:
                 metrics.unique_decode_shapes += 1
                 self.seen_shapes.add(shape_key)
 
-            metrics.allocator_bytes += logits.numel() * logits.element_size()
+            metrics.output_bytes += logits.numel() * logits.element_size()
             metrics.compactions += self.kv_layout.simulate_step(tokens_written=batch_size)
             metrics.tokens += batch_size
             metrics.steps += 1
 
         return metrics
+
+    def poison_output_slots(self) -> None:
+        """Poison every retained ragged output before the next timed replay."""
+        for logits in self._last_logits:
+            if logits is not None:
+                logits.fill_(float("nan"))
+
+    def require_complete_output_slots(self) -> None:
+        """Require every active row from the latest ragged replay to be finite."""
+        for step_idx, (logits, seq_lens) in enumerate(
+            zip(self._last_logits, self._seq_lens_profiles, strict=True)
+        ):
+            if logits is None:
+                raise RuntimeError(f"decode step {step_idx} did not retain measured logits")
+            active_logits = logits[seq_lens.ne(0)]
+            if active_logits.numel() == 0 or not bool(torch.isfinite(active_logits).all().item()):
+                raise RuntimeError(
+                    f"decode step {step_idx} left unwritten or non-finite active logits"
+                )
 
     def copy_active_logits(self, output: torch.Tensor) -> torch.Tensor:
         return copy_active_decode_logits(self._last_logits, self._seq_lens_profiles, output)
@@ -186,10 +205,10 @@ class BaselineDecodeDriver:
 
 
 def format_metrics(label: str, metrics: DecodeMetrics, backend: str = "torch") -> str:
-    mb = metrics.allocator_bytes / (1024 * 1024)
+    output_mib = metrics.output_bytes / (1024 * 1024)
     return (
         f"[{label}] backend={backend}, steps={metrics.steps}, tokens={metrics.tokens}, "
-        f"new_decode_shapes={metrics.unique_decode_shapes}, modeled_allocator_mb={mb:.1f}, "
+        f"new_decode_shapes={metrics.unique_decode_shapes}, modeled_output_mib={output_mib:.1f}, "
         f"modeled_compactions={metrics.compactions}"
     )
 
@@ -201,7 +220,7 @@ def export_prom_metrics(
     port: int,
     duration_s: int,
 ) -> None:
-    """Expose graph and modeled allocator counters with vLLM-style names."""
+    """Expose decode-driver output-footprint and compaction counters."""
     try:
         from prometheus_client import Counter, Gauge, start_http_server
     except Exception as exc:  # pragma: no cover - optional dependency
@@ -213,9 +232,9 @@ def export_prom_metrics(
         "Number of decode output shapes first encountered by the demo driver.",
         ["variant", "backend"],
     )
-    modeled_allocator_bytes = Gauge(
-        "vllm:decode_modeled_allocator_bytes",
-        "Modeled decode-output bytes produced by one replay. Inputs and KV state are excluded.",
+    modeled_output_bytes = Gauge(
+        "vllm:decode_modeled_output_bytes",
+        "Physical decode-output tensor bytes presented in one replay.",
         ["variant", "backend"],
     )
     kv_compactions = Counter(
@@ -226,7 +245,7 @@ def export_prom_metrics(
 
     start_http_server(port)
     unique_decode_shapes.labels(variant=label, backend=backend).inc(metrics.unique_decode_shapes)
-    modeled_allocator_bytes.labels(variant=label, backend=backend).set(metrics.allocator_bytes)
+    modeled_output_bytes.labels(variant=label, backend=backend).set(metrics.output_bytes)
     kv_compactions.labels(variant=label, backend=backend).inc(metrics.compactions)
 
     if duration_s > 0:
@@ -272,8 +291,8 @@ def main() -> None:
 
 class VLLMDecodeGraphsBenchmark(VerificationPayloadMixin, BaseBenchmark):
     """
-    Runs the ragged decode driver under the harness so we capture graph
-    output shapes, modeled output allocation, and modeled KV compaction counts.
+    Run eager ragged vLLM decode launches under the harness. This pair does not
+    capture a CUDA graph. It reports output-tensor footprint and modeled KV counts.
     """
 
     def __init__(self, steps: int = 32, hidden: int = 192, seed: int = 42) -> None:
@@ -334,6 +353,17 @@ class VLLMDecodeGraphsBenchmark(VerificationPayloadMixin, BaseBenchmark):
             raise RuntimeError("FAIL FAST: decode driver not initialized")
         self._last_metrics = self._driver.run()
 
+    def prepare_timed_iteration(self) -> None:
+        if self._driver is None:
+            raise RuntimeError("setup() must initialize the decode driver")
+        self._last_metrics = None
+        self._driver.poison_output_slots()
+
+    def finalize_iteration_metrics(self) -> None:
+        if self._last_metrics is None or self._driver is None:
+            raise RuntimeError("the measured baseline decode replay did not complete")
+        self._driver.require_complete_output_slots()
+
     def capture_verification_payload(self) -> None:
         if self._last_metrics is None:
             raise RuntimeError("benchmark_fn() must run before capture_verification_payload()")
@@ -345,6 +375,7 @@ class VLLMDecodeGraphsBenchmark(VerificationPayloadMixin, BaseBenchmark):
             or self._active_seq_lens_tensor is None
         ):
             raise RuntimeError("setup() must initialize verification tensors")
+        self._driver.require_complete_output_slots()
         self._driver.copy_active_logits(self._output_tensor)
         self._driver.copy_active_seq_lens(self._active_seq_lens_tensor)
         self.output = self._output_tensor
@@ -374,7 +405,7 @@ class VLLMDecodeGraphsBenchmark(VerificationPayloadMixin, BaseBenchmark):
             "vllm_decode_graphs.steps": float(self._last_metrics.steps),
             "vllm_decode_graphs.tokens": float(self._last_metrics.tokens),
             "vllm_decode_graphs.unique_decode_shapes": float(self._last_metrics.unique_decode_shapes),
-            "vllm_decode_graphs.modeled_allocator_mb": float(self._last_metrics.allocator_bytes) / (1024 * 1024),
+            "vllm_decode_graphs.modeled_output_mib": float(self._last_metrics.output_bytes) / (1024 * 1024),
             "vllm_decode_graphs.modeled_compactions": float(self._last_metrics.compactions),
         }
 

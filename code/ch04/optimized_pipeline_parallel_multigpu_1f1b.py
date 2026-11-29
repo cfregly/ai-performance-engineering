@@ -36,6 +36,7 @@ from core.harness.benchmark_harness import (
     LaunchVia,
     TorchrunLaunchSpec,
 )
+from core.harness.torchrun_runtime_provenance import record_torchrun_measured_devices
 from core.profiling.nvtx_helper import nvtx_range
 from core.utils.logger import get_logger
 from core.utils.worker_seed import apply_worker_seed
@@ -148,6 +149,7 @@ def _build_1f1b_iteration(
     inputs: Optional[torch.Tensor],
     fwd_layers: nn.ModuleList,
     bwd_layers: nn.ModuleList,
+    measurement_inputs: Optional[list[torch.Tensor]] = None,
 ) -> Callable[[], None]:
     """Allocate one stage's buffers and return its timed 1F1B iteration."""
     _resolve_1f1b_schedule(world_size, num_micro_batches)
@@ -169,6 +171,8 @@ def _build_1f1b_iteration(
     # The shared schedule receives every microbatch into its own buffer.
     recv_micro_batches = _receive_buffers() if rank > 0 else []
     recv_grads = _receive_buffers() if rank < world_size - 1 else []
+    if measurement_inputs is not None:
+        measurement_inputs.append(inputs if inputs is not None else recv_micro_batches[0])
     stage_warmup_steps = min(world_size - rank - 1, num_micro_batches)
     activation_slots: list[Optional[tuple[int, torch.Tensor]]] = [None] * max(
         stage_warmup_steps, 1
@@ -235,6 +239,7 @@ def _run_worker(
         inputs = torch.randn(batch_size, seq_length, hidden, device=device, dtype=torch.bfloat16)
     else:
         inputs = None
+    measurement_inputs: list[torch.Tensor] = []
     run_iteration = _build_1f1b_iteration(
         rank=rank,
         world_size=world_size,
@@ -246,6 +251,7 @@ def _run_worker(
         inputs=inputs,
         fwd_layers=fwd_layers,
         bwd_layers=bwd_layers,
+        measurement_inputs=measurement_inputs,
     )
 
     with torch.inference_mode():
@@ -259,6 +265,8 @@ def _run_worker(
                 run_iteration()
             torch.cuda.synchronize(device)
             elapsed = time.perf_counter() - start
+
+    record_torchrun_measured_devices(*measurement_inputs)
 
     if rank == 0:
         print(f"rank0 time_per_iter_ms: {(elapsed / max(iters,1)) * 1000.0:.3f}")
@@ -310,6 +318,11 @@ class OptimizedPipelineParallelBenchmark(VerificationPayloadMixin, BaseBenchmark
 
     """Harness entry that launches this module via torchrun."""
     multi_gpu_required = True
+
+    comparison_unavailable_reason = (
+        "Pipeline parallel has no rank-bound input and output receipt for the timed worker. "
+        "The parent-side verification workload exercises a separate surrogate."
+    )
 
     def __init__(self) -> None:
         super().__init__()

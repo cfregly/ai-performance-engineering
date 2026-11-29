@@ -27,6 +27,7 @@ from core.harness.benchmark_harness import (
     LaunchVia,
     TorchrunLaunchSpec,
 )
+from core.harness.torchrun_runtime_provenance import record_torchrun_measured_devices
 from core.profiling.nvtx_helper import nvtx_range
 from core.utils.logger import get_logger
 from core.utils.worker_seed import apply_worker_seed
@@ -157,6 +158,8 @@ def _run_worker(
             torch.cuda.synchronize(device)
             elapsed = time.perf_counter() - start
 
+    record_torchrun_measured_devices(inputs)
+
     tokens_per_iter = batch * seq_length
     tokens_per_s = tokens_per_iter * (max(iters, 1) / max(elapsed, 1e-9))
     if rank == 0:
@@ -197,6 +200,11 @@ class OptimizedTensorParallelAllGatherBenchmark(VerificationPayloadMixin, BaseBe
     """Harness entry that launches this module via torchrun."""
     multi_gpu_required = True
     preferred_ncu_replay_mode = "kernel"  # Application replay is unstable for torchrun collectives.
+
+    comparison_unavailable_reason = (
+        "Tensor parallel has no rank-bound input and output receipt for the timed worker. "
+        "The parent-side verification workload exercises a separate surrogate."
+    )
 
     def __init__(self) -> None:
         super().__init__()

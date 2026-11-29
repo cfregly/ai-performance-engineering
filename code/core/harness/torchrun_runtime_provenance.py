@@ -673,7 +673,8 @@ def parse_torchrun_runtime_provenance_stdout(
                 raise TorchrunRuntimeProvenanceError(
                     f"Torchrun rank {local_rank} has no valid device receipt for its clock lock"
                 )
-            if snapshot.torchrun_measured_device != locked_device:
+            measured_device = snapshot.torchrun_measured_device
+            if measured_device is not None and measured_device.device_type == "cuda" and measured_device != locked_device:
                 raise TorchrunRuntimeProvenanceError(
                     f"Torchrun rank {local_rank} measured device does not match its clock lock device"
                 )

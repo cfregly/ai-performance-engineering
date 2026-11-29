@@ -3790,6 +3790,8 @@ if TYPER_AVAILABLE:
         diagnostics = data.get("diagnostics", [])
         rows = data.get("current_outcomes", benchmarks + diagnostics)
         summary = data.get("summary", {})
+        unattributed_attempts = data.get("unattributed_attempts", [])
+        unattributed_failures = data.get("unattributed_failures", [])
 
         if not rows and not diagnostics:
             typer.echo("❌ No benchmark results found. Run `aisp bench run` first.", err=True)
@@ -3889,6 +3891,20 @@ if TYPER_AVAILABLE:
                 result["newer_unattributed_attempt"] = bench["newer_unattributed_attempt"]
             return result
 
+        def format_unattributed_attempt(attempt: dict) -> dict:
+            nested = {
+                key: value
+                for key, value in attempt.items()
+                if key not in {"benchmark", "chapter", "name", "type", "validity_profile"}
+            }
+            return {
+                "benchmark": attempt["benchmark"],
+                "hardware_key": None,
+                "hardware_label": "hardware unknown",
+                "validity_profile": attempt.get("validity_profile"),
+                "newer_unattributed_attempt": nested,
+            }
+
         result = {
             "summary": {
                 "total": total,
@@ -3902,6 +3918,8 @@ if TYPER_AVAILABLE:
                 "aggregate_scope": summary.get("aggregate_scope", "all_attributed_cohorts"),
                 "by_cohort": summary.get("by_cohort", []),
                 "unattributed_history_count": summary.get("unattributed_history_count", 0),
+                "unattributed_failure_count": len(unattributed_failures),
+                "unattributed_status_counts": summary.get("unattributed_status_counts", {}),
             },
             "regressions": [format_result(b) for b in regressions],
             "improvements": [format_result(b) for b in improvements],
@@ -3910,10 +3928,9 @@ if TYPER_AVAILABLE:
             "recommendations": recommendations,
             "deep_dive_runs": [],
             "newer_unattributed_attempts": [
-                format_result(bench)
-                for bench in benchmarks
-                if "newer_unattributed_attempt" in bench
+                format_unattributed_attempt(attempt) for attempt in unattributed_attempts
             ],
+            "unattributed_failures": unattributed_failures,
         }
 
         if auto_deep_dive and regressions:
@@ -3998,7 +4015,8 @@ if TYPER_AVAILABLE:
         s = result["summary"]
         typer.echo(
             f"\n📊 Summary: {s['total']} attributed results | {s['pass_rate']} pass rate | "
-            f"{s['failed']} failed, {s['skipped']} skipped, {s['unqualified']} other unqualified"
+            f"{s['failed']} attributed failed, {s['unattributed_failure_count']} hardware-unknown "
+            f"failed, {s['skipped']} skipped, {s['unqualified']} other unqualified"
         )
         if s["unattributed_history_count"]:
             typer.echo(f"   History without hardware and validity attribution: {s['unattributed_history_count']}")
@@ -4025,7 +4043,10 @@ if TYPER_AVAILABLE:
             if "newer_unattributed_attempt" in row:
                 attempt = row["newer_unattributed_attempt"]
                 source = attempt.get("run_id") or attempt.get("source_file") or "unknown source"
-                typer.echo(f"     Newer unattributed attempt: {attempt['status']} ({source})")
+                typer.echo(
+                    f"     Newer unattributed attempt: {attempt['status']} ({source}) "
+                    "[hardware unknown]"
+                )
                 requested_size = attempt.get("requested_world_size")
                 requested_label = "Requested world size"
                 if requested_size is None:
@@ -4038,13 +4059,33 @@ if TYPER_AVAILABLE:
                 if attempt.get("hardware_attribution_error"):
                     typer.echo(f"     Attribution error: {attempt['hardware_attribution_error']}")
 
+        def print_unattributed_attempt(row: dict) -> None:
+            attempt = row["newer_unattributed_attempt"]
+            profile = row.get("validity_profile") or "validity unknown"
+            source = attempt.get("run_id") or attempt.get("source_file") or "unknown source"
+            typer.echo(
+                f"   • {row['benchmark']} [hardware unknown, {profile}]: {attempt['status']}"
+            )
+            typer.echo(f"     Newer unattributed attempt: {attempt['status']} ({source})")
+            requested_size = attempt.get("requested_world_size")
+            requested_label = "Requested world size"
+            if requested_size is None:
+                requested_size = attempt.get("requested_local_world_size")
+                requested_label = "Requested local world size"
+            if requested_size is not None:
+                typer.echo(f"     {requested_label}: {requested_size}")
+            if attempt.get("error"):
+                typer.echo(f"     Error: {attempt['error']}")
+            if attempt.get("hardware_attribution_error"):
+                typer.echo(f"     Attribution error: {attempt['hardware_attribution_error']}")
+
         if result["newer_unattributed_attempts"]:
             typer.echo(
                 f"\n⚠️  NEWER UNATTRIBUTED ATTEMPTS "
                 f"({len(result['newer_unattributed_attempts'])} found):"
             )
             for row in result["newer_unattributed_attempts"]:
-                print_result(row)
+                print_unattributed_attempt(row)
 
         if result["regressions"]:
             typer.echo(f"\n⚠️  REGRESSIONS ({len(result['regressions'])} found):")

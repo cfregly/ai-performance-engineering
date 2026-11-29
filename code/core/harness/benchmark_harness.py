@@ -76,6 +76,7 @@ from core.harness.device_identity_contract import (
     build_device_identity_expectation,
 )
 from core.harness.verify_output_codec import deserialize_verify_tensor, snapshot_verify_output
+from core.utils.cooperative_subprocess import unwind_on_process_termination
 from core.utils.power_sampling import resolve_full_cuda_nvml_device
 
 if TYPE_CHECKING:
@@ -3551,48 +3552,54 @@ class BenchmarkHarness:
             if result_callback is not None:
                 env["AISP_TORCHRUN_RESULT_LAUNCH_WALL_NS"] = str(launch_wall_ns)
                 env["AISP_TORCHRUN_RESULT_LAUNCH_MONOTONIC_NS"] = str(launch_monotonic_ns)
-            start = time.perf_counter()
-            process = subprocess.Popen(
-                full_cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                preexec_fn=_benchmark_child_preexec,
-                env=env,
-            )
-            try:
-                stdout, stderr = process.communicate(timeout=timeout_limit)
-            except subprocess.TimeoutExpired as exc:
-                cleanup_errors = _terminate_torchrun(process, grace_seconds=2.0)
-                capture_name = f"torchrun_{spec.name or benchmark.__class__.__name__}"
-                for stream, captured in (("stdout", exc.stdout), ("stderr", exc.stderr)):
-                    if isinstance(captured, bytes):
-                        captured = captured.decode(process.encoding or "utf-8", errors="replace")
-                    _maybe_write_subprocess_stream(captured or "", capture_name, config, stream=stream)
-                elapsed = time.perf_counter() - start
-                return self._create_timeout_result(
-                    stage="measurement",
-                    duration=elapsed,
-                    limit=timeout_limit,
-                    errors=["Torchrun launch exceeded timeout", *cleanup_errors, *errors],
-                    benchmark_name=spec.name or getattr(benchmark, "name", None) or benchmark.__class__.__name__,
-                    config=config,
-                )
-            except KeyboardInterrupt:
-                for error in _terminate_torchrun(process, grace_seconds=2.0):
-                    _emit_harness_warning(error)
-                raise
-            finally:
-                for pipe in (process.stdout, process.stderr):
-                    if pipe is not None:
-                        pipe.close()
-            elapsed = time.perf_counter() - start
-            finish_monotonic_ns = time.monotonic_ns()
-            finish_wall_ns = time.time_ns()
-            _cleanup_process_group(process.pid)
-            _maybe_write_subprocess_stream(
-                stdout, f"torchrun_{spec.name or benchmark.__class__.__name__}", config, stream="stdout"
-            )
+            capture_name = f"torchrun_{spec.name or benchmark.__class__.__name__}"
+            # On interruption, collect both streams even if a rank still has an
+            # inherited descriptor open. A file capture does not require pipe EOF.
+            with (
+                unwind_on_process_termination(),
+                tempfile.TemporaryDirectory(prefix="aisp-torchrun-") as capture_dir,
+            ):
+                stdout_path = Path(capture_dir) / "stdout"
+                stderr_path = Path(capture_dir) / "stderr"
+                process = None
+                try:
+                    with stdout_path.open("wb") as stdout_sink, stderr_path.open("wb") as stderr_sink:
+                        start = time.perf_counter()
+                        process = subprocess.Popen(
+                            full_cmd,
+                            stdout=stdout_sink,
+                            stderr=stderr_sink,
+                            preexec_fn=_benchmark_child_preexec,
+                            env=env,
+                        )
+                    process.wait(timeout=timeout_limit)
+                except BaseException as exc:
+                    if process is None:
+                        raise
+                    cleanup_errors = _terminate_torchrun(process, grace_seconds=2.0)
+                    if isinstance(exc, subprocess.TimeoutExpired):
+                        return self._create_timeout_result(
+                            stage="measurement",
+                            duration=time.perf_counter() - start,
+                            limit=timeout_limit,
+                            errors=["Torchrun launch exceeded timeout", *cleanup_errors, *errors],
+                            benchmark_name=spec.name or getattr(benchmark, "name", None) or benchmark.__class__.__name__,
+                            config=config,
+                        )
+                    for error in cleanup_errors:
+                        _emit_harness_warning(error)
+                    raise
+                else:
+                    elapsed = time.perf_counter() - start
+                    finish_monotonic_ns = time.monotonic_ns()
+                    finish_wall_ns = time.time_ns()
+                    _cleanup_process_group(process.pid)
+                finally:
+                    if process is not None:
+                        stdout = stdout_path.read_text(encoding="utf-8", errors="replace")
+                        stderr = stderr_path.read_text(encoding="utf-8", errors="replace")
+                        _maybe_write_subprocess_stream(stdout, capture_name, config, stream="stdout")
+                        _maybe_write_subprocess_stderr(stderr, capture_name, config)
             if process.returncode != 0:
                 stderr_lines = [line.strip() for line in (stderr or "").splitlines() if line.strip()]
                 skip_reason = extract_torchrun_skip_reason(
@@ -3602,8 +3609,6 @@ class BenchmarkHarness:
                     errors.append(f"SKIPPED: {skip_reason}")
                 else:
                     errors.append(f"torchrun exited with code {process.returncode}")
-                if stderr:
-                    _maybe_write_subprocess_stderr(stderr, f"torchrun_{spec.name or benchmark.__class__.__name__}", config)
                 if stderr_lines and not skip_reason:
                     # Prefer showing the root-cause message (e.g., seed mutation) instead of only the
                     # torchrun elastic summary tail.

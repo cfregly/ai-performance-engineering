@@ -120,6 +120,9 @@ class OptimizedStreamOrderedBenchmark(VerificationPayloadMixin, BaseBenchmark):
             nsys_nvtx_include=[canonicalize_nvtx_name("stream_ordered_optimized")],
         )
 
+    def get_custom_metrics(self) -> dict[str, float]:
+        return {"stream_ordered.allocation_cycles_per_sample": float(self._last_inner_iterations)}
+
     def validate_result(self) -> Optional[str]:
         if self.output is None:
             return "Timed stream-ordered workload did not produce output"

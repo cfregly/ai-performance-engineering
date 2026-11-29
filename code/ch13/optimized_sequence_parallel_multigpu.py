@@ -77,6 +77,11 @@ class OptimizedSequenceParallelMultigpuBenchmark(VerificationPayloadMixin, BaseB
         "optimization_mechanism": "keep_tp_activations_sequence_sharded_between_layers",
     }
 
+    comparison_unavailable_reason = (
+        "Sequence parallel has no rank-bound input and output receipt for the timed worker. "
+        "The parent-side verification workload exercises a separate surrogate."
+    )
+
     def __init__(self) -> None:
         super().__init__()
         self._sp_config = SequenceParallelConfig()

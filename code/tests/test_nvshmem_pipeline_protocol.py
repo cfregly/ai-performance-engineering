@@ -77,11 +77,15 @@ def _gloo_pipeline_worker(rank: int, rendezvous_path: str, output_path: str) -> 
                 with pytest.raises(RuntimeError, match="completed 0 of 4 forward receives"):
                     engine.record_measured_rank_device(input_batches)
                 assert not devices
-        engine.run_1f1b_schedule(input_batches)
-        engine.finish_transfers()
-        with collect_torchrun_measured_devices(enabled=True) as devices:
-            engine.record_measured_rank_device(input_batches)
-            assert devices == {device}
+        for schedule in range(2):
+            engine.run_1f1b_schedule(input_batches)
+            engine.finish_transfers()
+            if rank != 0:
+                assert engine.forward_transfer._completed_receives == (schedule + 1) * num_microbatches
+                assert len(engine.final_outputs) == num_microbatches
+            with collect_torchrun_measured_devices(enabled=True) as devices:
+                engine.record_measured_rank_device(input_batches)
+                assert devices == {device}
         inputs, actual, reference, parameter_count = _gather_pipeline_verification(
             rank=rank,
             world_size=2,

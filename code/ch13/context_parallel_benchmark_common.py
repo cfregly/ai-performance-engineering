@@ -13,6 +13,7 @@ import torch.distributed as dist
 import torch.nn as nn
 
 from core.common.device_utils import resolve_local_rank
+from core.harness.torchrun_runtime_provenance import record_torchrun_measured_devices
 from core.profiling.nvtx_helper import nvtx_range
 
 
@@ -401,6 +402,8 @@ def run_context_parallel(
                 _step()
             torch.cuda.synchronize(device)
             elapsed = time.perf_counter() - start
+
+    record_torchrun_measured_devices(inputs)
 
     if rank == 0:
         tokens_per_iter = config.batch_size * seq_len

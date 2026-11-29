@@ -82,7 +82,11 @@ def newer_benchmark_result_label(row: Dict[str, Any]) -> str:
             details.append(f"requested size {requested_size}")
         details.extend((newer.get("error"), newer.get("hardware_attribution_error")))
     source = ", ".join(str(value) for value in details if value)
-    label = f"{newer['status']} unattributed attempt" if unattributed else str(newer["status"])
+    label = (
+        f"{newer['status']} unattributed attempt, hardware unknown"
+        if unattributed
+        else str(newer["status"])
+    )
     return f"{label} ({source})" if source else label
 
 

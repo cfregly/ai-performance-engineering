@@ -16,7 +16,7 @@ NOTE: Pattern 3 (speculative decoding) is a forward reference to Chapter 18.
 This demonstrates the symmetric memory infrastructure for cross-GPU coordination;
 for complete speculative decoding implementation details, see:
 - ch18/optimized_speculative_decode.py (draft model + verification logic)
-- ch18/optimized_vllm_decode_graphs.py (CUDA graph optimization)
+- ch18/optimized_vllm_decode_graphs.py (bucketed eager decode with reusable output buffers)
 
 All demos degrade to NCCL-based fallbacks when symmetric memory is not
 available so the file can be executed on developer machines.

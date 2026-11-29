@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Bash 5.3.15 on macOS can block while feeding a here-document to a child.
+if [[ "$OSTYPE" == darwin* && "$BASH_VERSION" == 5.3.15* && -z "${BASH_COMPAT:-}" ]]; then
+  export BASH_COMPAT=50
+fi
+
 usage() {
   cat <<'EOF' >&2
 Usage:

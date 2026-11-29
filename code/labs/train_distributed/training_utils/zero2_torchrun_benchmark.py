@@ -41,6 +41,11 @@ class Zero2TorchrunBenchmark(TorchrunScriptBenchmark):
     contract and independently checked correctness profile.
     """
 
+    comparison_unavailable_reason = (
+        "ZeRO-2 verifies a separate post-timing correctness profile. A speed comparison "
+        "requires the timed training inputs and final parameters from both arms."
+    )
+
     def __init__(self, *, mode: str, variant: str, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         if mode not in {"baseline", "optimized"}:

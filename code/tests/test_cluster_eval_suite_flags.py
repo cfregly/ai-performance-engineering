@@ -1,12 +1,24 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import uuid
 from pathlib import Path
 
 import pytest
+
+
+def test_usage_returns_under_default_bash_mode() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    script = repo_root / "cluster" / "scripts" / "run_cluster_eval_suite.sh"
+    env = os.environ.copy()
+    env.pop("BASH_COMPAT", None)
+    proc = subprocess.run(["bash", str(script), "--help"], env=env, cwd=repo_root, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    assert "Runs a reusable" in proc.stderr
+    assert "--hosts" in proc.stderr
 
 
 def test_modern_profile_honors_explicit_skip_vllm_request_rate() -> None:

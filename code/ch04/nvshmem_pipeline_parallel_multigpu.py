@@ -525,6 +525,7 @@ class NVSHMEMPipelineEngine:
         # Track activations for backward pass
         self.saved_activations: Deque[torch.Tensor] = deque()  # noqa: UP006
         self.final_outputs: list[torch.Tensor] = []
+        self._schedule_forward_receives = 0
         self._loss_buffer = torch.empty(num_microbatches, dtype=torch.float64, device=device)
         if device.type == "cuda":
             try:
@@ -635,6 +636,9 @@ class NVSHMEMPipelineEngine:
         Returns:
             List of losses (only for last stage)
         """
+        self._schedule_forward_receives = 0
+        completed_before_schedule = self.forward_transfer._completed_receives
+        self.final_outputs.clear()
         loss_count = 0
 
         # Warmup: Forward passes
@@ -667,6 +671,7 @@ class NVSHMEMPipelineEngine:
             mb_id = num_steady + i
             self.backward_microbatch(mb_id, None)
 
+        self._schedule_forward_receives = self.forward_transfer._completed_receives - completed_before_schedule
         if loss_count == 0:
             return []
         host_losses = self._loss_host_buffer[:loss_count]
@@ -691,7 +696,7 @@ class NVSHMEMPipelineEngine:
             record_torchrun_measured_devices(*(input_batches or ()))
         else:
             forward = self.forward_transfer
-            completed = forward._completed_receives
+            completed = self._schedule_forward_receives
             if completed == 0 or completed != self.num_microbatches:
                 raise RuntimeError(
                     f"Pipeline rank {self.stage_id} completed {completed} of "

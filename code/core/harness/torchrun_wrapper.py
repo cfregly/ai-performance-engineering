@@ -36,6 +36,7 @@ from core.harness.torchrun_runtime_provenance import (
     emit_torchrun_runtime_provenance,
     observe_torchrun_device,
 )
+from core.utils.cooperative_subprocess import unwind_on_process_termination
 from core.utils.python_entrypoints import temporary_sys_path
 
 
@@ -206,7 +207,7 @@ def main(argv: list[str] | None = None) -> None:
                 sm_clock_mhz=_parse_int_env("AISP_GPU_SM_CLOCK_MHZ"),
                 mem_clock_mhz=_parse_int_env("AISP_GPU_MEM_CLOCK_MHZ"),
             )
-            with lock_ctx:
+            with unwind_on_process_termination(), lock_ctx:
                 if args.aisp_emit_runtime_provenance:
                     clock_lock_device = observe_torchrun_device(torch.device("cuda", local_rank))
                 if ramp_requested:

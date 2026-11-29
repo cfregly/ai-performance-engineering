@@ -43,7 +43,9 @@ The table records historical results from `artifacts/runs/20260303_163946__bench
 
 Result status: the earlier `vllm_decode_graphs` expectations are retired because this revision changes the real baseline work, input bank, and retained decode output. Remeasure the repaired pair before publishing another result.
 
-The graph pair's `modeled_allocator_mb` sums the MiB occupied by decode outputs for one replay, including padded rows. `modeled_compactions` counts the KV block-pool releases modeled by the example.
+The legacy-named `vllm_decode_graphs` pair captures no CUDA graph. Both arms issue one actual eager vLLM unified-attention CUDA launch per trace step. The baseline launches each ragged active batch and allocates a new output. The optimized arm rounds each batch to a fixed bucket, marks padded sequence lengths inactive, and supplies a distinct reusable output slot. `modeled_output_mib` is the shape-derived sum of physical output-tensor footprints presented in one replay. It includes the optimized arm's padded rows and is not allocator telemetry or per-replay allocation traffic. `modeled_compactions` is a host-side KV policy model, not a CUDA work counter.
+
+Before each timed replay, both arms poison the output storage retained from the prior replay. The baseline then releases each ragged tensor immediately before its next timed allocation. Post-timing checks require every active row from every step to be finite, so a dropped later write cannot qualify by exposing stale data.
 
 The earlier `tensor_cores` result is retired pending matched FP32 and BF16 output calibration on B200.
 
@@ -61,7 +63,7 @@ python -m cli.aisp bench run --targets ch18:rope_q_cache --profile deep_dive --s
 
 The vLLM V1 pair uses the same model, prompts, and precision for eager execution and decode graph replay with prefix caching. Both arms repeat the warmup prompts during measurement. The optimized arm measures serving after those prefixes have been warmed.
 
-The CUDA Graph bucketing simulator models bucket selection on the CPU. Use its standalone modes to inspect cache-policy behavior. The vLLM decode-bucketing benchmark executes decode kernels with fixed shapes and reusable workspaces. Its shape and modeled compaction counters describe the host driver.
+The CUDA Graph bucketing simulator models bucket selection on the CPU. Use its standalone modes to inspect cache-policy behavior. The separate vLLM decode-bucketing benchmark launches eager fused decode kernels with fixed bucket shapes and reusable workspaces. It does not capture or replay a CUDA graph.
 
 ## Repro Commands
 ```bash

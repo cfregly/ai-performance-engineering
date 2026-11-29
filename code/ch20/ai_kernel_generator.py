@@ -94,7 +94,19 @@ def _reference_causal_mask(q_len: int, kv_len: int, device: torch.device) -> tor
 def _reference_attention(q, k, v, scale, causal):
     q_len = q.shape[2]
     kv_len = k.shape[2]
-    logits = torch.einsum("bhqd,bhkd->bhqk", q, k).float()
+    # CUDA setup enables TF32 for the candidate. Keep an explicit FP32 request's
+    # independent oracle in FP64, then round the final reference back to FP32.
+    if q.dtype == torch.float32:
+        q_reference = q.to(torch.float64)
+        k_reference = k.to(torch.float64)
+        v_reference = v.to(torch.float64)
+    else:
+        q_reference = q
+        k_reference = k
+        v_reference = v
+    logits = torch.einsum("bhqd,bhkd->bhqk", q_reference, k_reference)
+    if q.dtype != torch.float32:
+        logits = logits.float()
     logits.mul_(scale)
     q_pos, kv_pos = _reference_position_views(q_len, kv_len, q.device)
     logits.add_(q_pos, alpha=1.44269504)
@@ -102,8 +114,11 @@ def _reference_attention(q, k, v, scale, causal):
     if causal:
         mask = _reference_causal_mask(q_len, kv_len, q.device)
         logits.masked_fill_(mask, float("-inf"))
-    probs = torch.softmax(logits, dim=-1).to(q.dtype)
-    return torch.einsum("bhqk,bhkd->bhqd", probs, v)
+    probs = torch.softmax(logits, dim=-1)
+    if q.dtype != torch.float32:
+        probs = probs.to(q.dtype)
+    reference = torch.einsum("bhqk,bhkd->bhqd", probs, v_reference)
+    return reference.to(q.dtype)
 
 
 def _flex_attention_callable():

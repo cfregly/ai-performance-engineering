@@ -328,12 +328,16 @@ def test_newer_unattributed_attempt_is_visible_without_retiring_the_cohort(
     attempt = qualified["newer_unattributed_attempt"]
     assert attempt == {
         "status": "failed_error",
+        "hardware_label": "hardware unknown",
         "run_id": "newer-failed",
         "source_file": str(newer),
         "source_timestamp": "2026-11-28T11:00:00Z",
         "error": "NCCL initialization failed before rank receipts",
         "hardware_attribution_error": "No measured torchrun rank device receipts were retained",
-        "history_reason": "Failure has no target-specific hardware attribution evidence",
+        "history_reason": (
+            "Failure has inconsistent or incomplete target-specific hardware attribution: "
+            "No measured torchrun rank device receipts were retained"
+        ),
         "requested_local_world_size": 2,
         "requested_nodes": "1",
         "requested_world_size": 2,
@@ -343,12 +347,14 @@ def test_newer_unattributed_attempt_is_visible_without_retiring_the_cohort(
 
     markdown = export_benchmarks_markdown(data)
     assert "failed_error unattributed attempt" in markdown
+    assert "hardware unknown" in markdown
     assert "requested size 2" in markdown
     assert "NCCL initialization failed before rank receipts" in markdown
 
     html_path = generate_report(data, tmp_path / "report.html", format="html")
     html = html_path.read_text(encoding="utf-8")
     assert "Newer unattributed attempt failed_error from newer-failed" in html
+    assert "Newer attempt hardware: unknown" in html
     assert "Newer attempt error: NCCL initialization failed before rank receipts" in html
     assert "Attribution error: No measured torchrun rank device receipts were retained" in html
     assert "Requested world size: 2" in html

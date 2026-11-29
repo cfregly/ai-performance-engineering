@@ -19,6 +19,8 @@ class _FakeVLLMKernel:
         self.requested_outputs: list[torch.Tensor | None] = []
         self.call_count = 0
         self.drop_writes: set[int] = set()
+        self.eager_replay_steps: int | None = None
+        self.eager_output_slots: dict[int, torch.Tensor] = {}
 
     def __call__(
         self,
@@ -31,7 +33,14 @@ class _FakeVLLMKernel:
         self.call_count += 1
         self.requested_outputs.append(output)
         if output is None:
-            output = torch.empty_like(tokens)
+            if self.eager_replay_steps is None:
+                output = torch.empty_like(tokens)
+            else:
+                replay_step = call_index % self.eager_replay_steps
+                output = self.eager_output_slots.setdefault(
+                    replay_step,
+                    torch.empty_like(tokens),
+                )
         if call_index not in self.drop_writes:
             torch.add(tokens, kv, out=output)
             if mask is not None:
@@ -131,28 +140,28 @@ def test_bucketed_decode_reuses_distinct_output_slots_and_matches_eager_active_w
         optimized.pick_bucket(batch_size) * hidden * element_size
         for batch_size in trace
     )
-    assert eager_metrics.allocator_bytes == expected_eager_output_bytes
-    assert first_bucketed_metrics.allocator_bytes == expected_bucketed_output_bytes
+    assert eager_metrics.output_bytes == expected_eager_output_bytes
+    assert first_bucketed_metrics.output_bytes == expected_bucketed_output_bytes
     assert workspace.output_bytes == expected_bucketed_output_bytes
     assert workspace.tokens_kv is not None
     input_bank_bytes = workspace.tokens_kv.numel() * workspace.tokens_kv.element_size()
-    assert first_bucketed_metrics.allocator_bytes != workspace.output_bytes + input_bank_bytes
+    assert first_bucketed_metrics.output_bytes != workspace.output_bytes + input_bank_bytes
 
     second_bucketed_metrics = bucketed.run()
     second_pointers = [logits.data_ptr() for logits in bucketed._last_logits if logits is not None]
     assert second_pointers == retained_pointers
-    assert second_bucketed_metrics.allocator_bytes == expected_bucketed_output_bytes
+    assert second_bucketed_metrics.output_bytes == expected_bucketed_output_bytes
     bucketed.copy_active_logits(bucketed_output)
     torch.testing.assert_close(bucketed_output, eager_output, rtol=0.0, atol=0.0)
 
 
-def test_decode_allocator_metric_is_explicitly_modeled() -> None:
-    metrics = baseline.DecodeMetrics(allocator_bytes=2 * 1024 * 1024, compactions=7)
+def test_decode_output_metric_is_explicitly_modeled() -> None:
+    metrics = baseline.DecodeMetrics(output_bytes=2 * 1024 * 1024, compactions=7)
 
     rendered = baseline.format_metrics("baseline", metrics, backend="vllm")
 
-    assert "modeled_allocator_mb=2.0" in rendered
-    assert ", allocator_mb=" not in rendered
+    assert "modeled_output_mib=2.0" in rendered
+    assert "allocator" not in rendered
     assert "modeled_compactions=7" in rendered
     assert ", compactions=" not in rendered
     for benchmark_type in (
@@ -163,7 +172,8 @@ def test_decode_allocator_metric_is_explicitly_modeled() -> None:
         benchmark._last_metrics = metrics
         custom_metrics = benchmark.get_custom_metrics()
         assert custom_metrics is not None
-        assert custom_metrics["vllm_decode_graphs.modeled_allocator_mb"] == 2.0
+        assert custom_metrics["vllm_decode_graphs.modeled_output_mib"] == 2.0
+        assert "vllm_decode_graphs.modeled_allocator_mb" not in custom_metrics
         assert "vllm_decode_graphs.allocator_mb" not in custom_metrics
         assert custom_metrics["vllm_decode_graphs.modeled_compactions"] == 7.0
         assert "vllm_decode_graphs.compactions" not in custom_metrics
@@ -181,6 +191,32 @@ def test_every_measured_replay_requires_all_active_output_slots(monkeypatch) -> 
             benchmark.benchmark_fn()
             benchmark.finalize_iteration_metrics()
             benchmark._driver.require_complete_output_slots()
+
+        later_dropped_call = kernel.call_count + len(benchmark._trace) - 1
+        kernel.drop_writes.add(later_dropped_call)
+        benchmark.prepare_timed_iteration()
+        benchmark.benchmark_fn()
+        with pytest.raises(
+            RuntimeError,
+            match=r"decode step 3 left unwritten or non-finite active logits",
+        ):
+            benchmark.finalize_iteration_metrics()
+    finally:
+        benchmark.teardown()
+
+
+def test_every_baseline_measured_replay_requires_fresh_active_outputs(monkeypatch) -> None:
+    monkeypatch.setattr(baseline, "build_decode_kernel", _fake_decode_kernel)
+    benchmark = baseline.VLLMDecodeGraphsBenchmark(steps=4, hidden=4, seed=17)
+    benchmark.setup()
+    try:
+        assert benchmark._driver is not None
+        kernel = benchmark._driver.decode_kernel.fn
+        kernel.eager_replay_steps = len(benchmark._trace)
+        for _ in range(3):
+            benchmark.prepare_timed_iteration()
+            benchmark.benchmark_fn()
+            benchmark.finalize_iteration_metrics()
 
         later_dropped_call = kernel.call_count + len(benchmark._trace) - 1
         kernel.drop_writes.add(later_dropped_call)

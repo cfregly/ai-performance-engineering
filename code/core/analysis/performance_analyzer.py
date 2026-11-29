@@ -354,6 +354,7 @@ def _comparison_history_reason(
     row: dict,
     *,
     target_hardware_supported: bool,
+    attribution_error: Optional[str],
 ) -> Optional[str]:
     if row["comparison_verified"]:
         return None
@@ -377,9 +378,43 @@ def _comparison_history_reason(
         return "Historical comparison uses an unsupported verification contract version"
     if has_success_status(bench.get("status")):
         return "Historical comparison has no current verification contract version"
+    raw_status = str(bench.get("status") or "").strip().lower()
+    if raw_status.startswith("failed") or raw_status == "error":
+        subject = "Failure"
+    elif raw_status.startswith("skipped") or raw_status == "skip":
+        subject = "Skipped result"
+    elif not raw_status:
+        subject = "Statusless inventory row"
+    else:
+        subject = "Unqualified result"
+    if attribution_error:
+        return (
+            f"{subject} has inconsistent or incomplete target-specific hardware attribution: "
+            f"{attribution_error}"
+        )
     if not target_hardware_supported:
-        return "Failure has no target-specific hardware attribution evidence"
+        if subject == "Statusless inventory row":
+            return (
+                "Statusless inventory row has no measured comparison or target-specific "
+                "hardware attribution evidence"
+            )
+        return f"{subject} has no target-specific hardware attribution evidence"
     return None
+
+
+def _is_unattributed_attempt(bench: dict, row: dict) -> bool:
+    """Separate an observed attempt from a statusless inventory-only row."""
+    if isinstance(bench.get("status"), str) and bench["status"].strip():
+        return True
+    if _positive_measurement(row.get("baseline_time_ms")):
+        return True
+    optimizations = bench.get("optimizations")
+    if not isinstance(optimizations, list):
+        return False
+    return any(
+        isinstance(optimization, dict) and _positive_measurement(optimization.get("time_ms"))
+        for optimization in optimizations
+    )
 
 
 def _source_timestamp(data: dict, path: Path) -> tuple[float, str]:
@@ -591,7 +626,23 @@ def _newer_unattributed_attempt(row: dict) -> dict:
     )
     return {
         "status": row.get("reported_status", row.get("status", "unknown")),
+        "hardware_label": "hardware unknown",
         **{field: row[field] for field in fields if row.get(field) is not None},
+    }
+
+
+def _unattributed_attempt_detail(row: dict) -> dict:
+    return {
+        "benchmark": f"{row['chapter']}:{row['name']}",
+        "chapter": row["chapter"],
+        "name": row["name"],
+        "type": row["type"],
+        **(
+            {"validity_profile": row["validity_profile"]}
+            if row.get("validity_profile") is not None
+            else {}
+        ),
+        **_newer_unattributed_attempt(row),
     }
 
 
@@ -655,6 +706,7 @@ def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[
                     bench.get("optimizations", []),
                     row,
                     target_hardware_supported=target_hardware_supported,
+                    attribution_error=attribution_error,
                 )
                 if history_reason is not None:
                     row["evidence_scope"] = "unattributed_history"
@@ -684,7 +736,7 @@ def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[
                         row["error"] = ". ".join(detail for detail in details if isinstance(detail, str) and detail)
                     diagnostics.append(row)
                     unattributed_outcomes.append(row)
-                    if validity_profile is not None:
+                    if _is_unattributed_attempt(bench, row):
                         target_key = (
                             row["chapter"], row["name"], row["type"], validity_profile,
                         )
@@ -737,6 +789,28 @@ def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[
             }
 
     current_outcomes = list(latest_outcomes.values())
+    newest_unattributed_rows = [
+        row
+        for _, row in sorted(
+            latest_unattributed.values(),
+            key=lambda item: (
+                item[1]["chapter"],
+                item[1]["name"],
+                item[1]["type"],
+                item[1].get("validity_profile") or "",
+                item[0],
+            ),
+        )
+    ]
+    unattributed_attempts = [_unattributed_attempt_detail(row) for row in newest_unattributed_rows]
+    unattributed_failures = [
+        attempt
+        for attempt in unattributed_attempts
+        if str(attempt["status"]).startswith("failed") or attempt["status"] == "error"
+    ]
+    unattributed_status_counts: Dict[str, int] = defaultdict(int)
+    for attempt in unattributed_attempts:
+        unattributed_status_counts[str(attempt["status"])] += 1
     benchmarks = sorted(
         (row for row in current_outcomes if is_qualified_benchmark(row)),
         key=lambda row: row["speedup"],
@@ -764,6 +838,8 @@ def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[
         "latest_outcomes": [*current_outcomes, *unattributed_outcomes],
         "current_outcomes": current_outcomes,
         "unattributed_history": unattributed_outcomes,
+        "unattributed_attempts": unattributed_attempts,
+        "unattributed_failures": unattributed_failures,
         "ingest_errors": ingest_errors,
         "aggregated": True,
         "source_count": len(benchmarks),
@@ -772,6 +848,8 @@ def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[
             "aggregate_scope": "all_attributed_cohorts",
             "by_cohort": summaries_by_cohort,
             "unattributed_history_count": len(unattributed_outcomes),
+            "unattributed_failure_count": len(unattributed_failures),
+            "unattributed_status_counts": dict(sorted(unattributed_status_counts.items())),
             "diagnostic_rows": len(diagnostics),
         },
     }

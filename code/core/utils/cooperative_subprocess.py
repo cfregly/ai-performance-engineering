@@ -9,6 +9,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Mapping, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,28 @@ class CooperativeProcessInterrupted(KeyboardInterrupt):
     def __init__(self, result: dict[str, Any]):
         super().__init__("Cancelled after the owned process completed cleanup")
         self.result = result
+
+
+@contextmanager
+def unwind_on_process_termination():
+    """Allow cleanup on SIGTERM when the caller uses the default signal action."""
+    if (
+        threading.current_thread() is not threading.main_thread()
+        or signal.getsignal(signal.SIGTERM) != signal.SIG_DFL
+    ):
+        yield
+        return
+
+    def terminate(signum, _frame):
+        # Another SIGTERM must not interrupt cleanup already in progress.
+        signal.signal(signum, signal.SIG_IGN)
+        raise SystemExit(128 + signum)
+
+    previous_handler = signal.signal(signal.SIGTERM, terminate)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous_handler)
 
 
 def run_cooperative_process(

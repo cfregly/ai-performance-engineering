@@ -1,14 +1,18 @@
-# B200 autoresearch handoff
+# B200 autoresearch handoff archive
 
 Updated: 2026-08-31
+
+This file records the August 2026 autoresearch campaign. For new runs, follow
+the repository's [queueing and monitoring instructions](code/docs/agent-instructions-authority.md#queueing--monitoring-critical)
+and use the allocation and source revision assigned to the current task.
 
 ## Goal
 
 Apply the evidence discipline from [Sankalp's autoresearch writeup](https://sankalp.bearblog.dev/autoresearch/) and [Mike's QR v2 writeup](https://ml-mike.com/writing/qr_v2/) to this repository. Validate every discovered benchmark target on the remote B200 host. Keep correctness, provenance, per-case regression limits, and promotion evidence bound to each result.
 
-The commit that contains this file is the authoritative checkpoint. Run `git rev-parse HEAD` after checkout and record that commit in every validation artifact.
+Use the source commit recorded with each archived run when reviewing its validation artifacts.
 
-## GPU yield rule
+## GPU yield rule used for this campaign
 
 If another task asks for the GPUs, stop this sweep at the next safe target boundary.
 

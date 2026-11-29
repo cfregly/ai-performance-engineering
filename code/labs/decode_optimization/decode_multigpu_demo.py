@@ -21,6 +21,7 @@ from core.harness.benchmark_harness import (
     LaunchVia,
     TorchrunLaunchSpec,
 )
+from core.harness.torchrun_runtime_provenance import record_torchrun_measured_devices
 from labs.decode_optimization.decode_common import DecodeBenchmark, DecodeConfig
 
 
@@ -36,6 +37,10 @@ def _resolve_world_size() -> int:
 class MultiGPUDecodeBenchmark(VerificationPayloadMixin, BaseBenchmark):
     """Torchrun-only entry that launches this script across available GPUs."""
     multi_gpu_required = True
+    comparison_unavailable_reason = (
+        "The multi-GPU decode demo runs a single diagnostic arm. A speed comparison "
+        "requires a matched baseline and measured inputs and outputs from each rank."
+    )
 
     def __init__(self) -> None:
         super().__init__()
@@ -124,6 +129,8 @@ def _run_worker(iters: int, warmup: int) -> None:
         bench.benchmark_fn()
     torch.cuda.synchronize()
     elapsed = time.perf_counter() - start
+
+    record_torchrun_measured_devices(bench.state_buffer, bench.current_tokens)
 
     tokens_per_iter = cfg.batch_size * (cfg.prompt_tokens + cfg.decode_tokens)
     local_tokens_per_s = tokens_per_iter * (sample_count / elapsed)

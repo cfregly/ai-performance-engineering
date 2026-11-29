@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import builtins
 import json
+import math
 import time
 from types import SimpleNamespace
 
@@ -33,6 +34,44 @@ def test_cpu_flex_attention_checks_actual_output_without_triton(monkeypatch):
             batch=1, heads=2, seqlen=64, head_dim=32, dtype=torch.float32
         )
     assert 0 <= max_error < 1e-4
+
+
+def test_fp32_flex_attention_reference_uses_a_float64_oracle_on_cpu() -> None:
+    torch.manual_seed(0)
+    q = torch.randn((1, 2, 8, 64), dtype=torch.float32) * 10
+    k = torch.randn_like(q) * 10
+    v = torch.randn_like(q) * 10
+    scale = 1.0 / math.sqrt(q.shape[-1])
+
+    observed = generator._reference_attention(q, k, v, scale, causal=True)
+
+    logits = torch.einsum("bhqd,bhkd->bhqk", q.double(), k.double())
+    logits.mul_(scale)
+    q_pos = torch.arange(q.shape[2]).view(1, 1, q.shape[2], 1)
+    kv_pos = torch.arange(k.shape[2]).view(1, 1, 1, k.shape[2])
+    logits.add_(q_pos, alpha=1.44269504)
+    logits.add_(kv_pos, alpha=-1.44269504)
+    logits.masked_fill_(kv_pos > q_pos, float("-inf"))
+    expected = torch.einsum(
+        "bhqk,bhkd->bhqd",
+        torch.softmax(logits, dim=-1),
+        v.double(),
+    ).float()
+
+    legacy_logits = torch.einsum("bhqd,bhkd->bhqk", q, k)
+    legacy_logits.mul_(scale)
+    legacy_logits.add_(q_pos, alpha=1.44269504)
+    legacy_logits.add_(kv_pos, alpha=-1.44269504)
+    legacy_logits.masked_fill_(kv_pos > q_pos, float("-inf"))
+    legacy = torch.einsum(
+        "bhqk,bhkd->bhqd",
+        torch.softmax(legacy_logits, dim=-1),
+        v,
+    )
+
+    torch.testing.assert_close(observed, expected, rtol=0.0, atol=0.0)
+    assert torch.count_nonzero(observed - legacy) > 0
+    assert generator.get_dtype_tolerances(torch.float32) == (1e-3, 1e-3)
 
 
 def test_cuda_selection_fails_when_unavailable_without_relabeling_cpu(monkeypatch):

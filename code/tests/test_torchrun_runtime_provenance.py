@@ -4,6 +4,7 @@ import base64
 import hashlib
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -328,12 +329,17 @@ def test_torchrun_clock_lock_must_cover_the_measured_gpu(alteration: str | None)
         snapshot.torchrun_measured_device = None
     stdout = _record(snapshot)
 
-    if alteration is None:
+    if alteration in (None, "unwitnessed"):
         parsed = parse_torchrun_runtime_provenance_stdout(
             stdout, expected_local_ranks={0}, target="cpu", require_clock_lock=True,
         )
         assert parsed.primary_snapshot.torchrun_clock_lock_device == locked
-        assert parsed.measured_hardware().hardware_key == "b200"
+        hardware = parsed.measured_hardware()
+        if alteration == "unwitnessed":
+            assert hardware.hardware_key is None
+            assert "lack a measured device receipt" in hardware.error
+        else:
+            assert hardware.hardware_key == "b200"
     else:
         with pytest.raises(TorchrunRuntimeProvenanceError, match="clock lock"):
             parse_torchrun_runtime_provenance_stdout(
@@ -341,22 +347,34 @@ def test_torchrun_clock_lock_must_cover_the_measured_gpu(alteration: str | None)
             )
 
 
-def test_cuda_target_refuses_cpu_only_measurement_receipts() -> None:
-    # Supply complete synthetic CUDA runtime metadata with an actual CPU witness.
+@pytest.mark.parametrize("measured_type", (None, "cpu"))
+def test_clocks_locked_cuda_target_keeps_no_cuda_witness_unattributed(measured_type: str | None) -> None:
+    # Exercise CUDA receipt parsing without initializing CUDA.
     snapshot = capture_runtime_provenance().model_copy(update={
         "cuda_available": True,
         "driver_version": "580.126.09",
         "cuda_version": "13.0",
         "cudnn_version": "9.10.2",
-        "torchrun_measured_device": TorchrunMeasuredDevice(device_type="cpu"),
+        "torchrun_measured_device": (
+            TorchrunMeasuredDevice(device_type="cpu") if measured_type == "cpu" else None
+        ),
+        "torchrun_clock_lock_device": TorchrunMeasuredDevice(
+            device_type="cuda", ordinal=0, uuid="GPU-00000000-0000-0000-0000-000000000001",
+            model="NVIDIA B200",
+        ),
     })
     stdout = _record(snapshot)
 
-    parsed = parse_torchrun_runtime_provenance_stdout(stdout, expected_local_ranks={0}, target="cuda")
+    parsed = parse_torchrun_runtime_provenance_stdout(
+        stdout, expected_local_ranks={0}, target="cuda", require_clock_lock=True,
+    )
 
     evidence = parsed.measured_hardware()
     assert evidence.hardware_key is None
-    assert evidence.error == "CUDA torchrun target only recorded CPU tensors"
+    assert evidence.error == (
+        "CUDA torchrun target only recorded CPU tensors" if measured_type == "cpu"
+        else "One or more torchrun ranks lack a measured device receipt"
+    )
 
 
 def test_wrapper_observes_lock_identity_before_running_target(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -401,6 +419,26 @@ def test_wrapper_observes_lock_identity_before_running_target(monkeypatch: pytes
     ])
 
     assert steps == ["lock", "observe", "target", "restore", "emit"]
+
+
+def test_cancelled_torchrun_rank_unwinds_clock_context() -> None:
+    original = signal.getsignal(signal.SIGTERM)
+    observed = []
+
+    @contextmanager
+    def clocks():
+        try:
+            yield
+        finally:
+            observed.append("restored")
+
+    with pytest.raises(SystemExit) as error:
+        with torchrun_wrapper.unwind_on_process_termination(), clocks():
+            os.kill(os.getpid(), signal.SIGTERM)
+
+    assert error.value.code == 128 + signal.SIGTERM
+    assert observed == ["restored"]
+    assert signal.getsignal(signal.SIGTERM) == original
 
 
 @pytest.mark.parametrize("mig", [False, True], ids=["full-gpu", "mig-instance"])

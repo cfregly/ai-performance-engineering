@@ -20,6 +20,7 @@ from torch import nn
 from torch.nn.parallel import DistributedDataParallel as DDP
 
 from core.benchmark.gpu_requirements import require_min_gpus
+from core.harness.torchrun_runtime_provenance import record_torchrun_measured_devices
 from labs.train_distributed.training_utils.memory import print_memory_stats
 from labs.train_distributed.training_utils.utils import get
 
@@ -346,6 +347,7 @@ def run_training(args, *, optimized, multi_gpu):
             )
         torch.cuda.synchronize(device)
         total_time = perf_counter() - start
+        record_torchrun_measured_devices(x, y, loss)
         if rank == 0:
             loss_value_buffer[0].copy_(loss)
             loss_value = float(loss_value_buffer.detach().cpu()[0])

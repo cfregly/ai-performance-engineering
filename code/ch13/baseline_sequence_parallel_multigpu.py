@@ -92,6 +92,11 @@ class BaselineSequenceParallelMultigpuBenchmark(VerificationPayloadMixin, BaseBe
         "optimization_mechanism": "all_gather_full_sequence_after_tp_all_reduce",
     }
 
+    comparison_unavailable_reason = (
+        "Sequence parallel has no rank-bound input and output receipt for the timed worker. "
+        "The parent-side verification workload exercises a separate surrogate."
+    )
+
     def __init__(self) -> None:
         super().__init__()
         self._sp_config = SequenceParallelConfig()

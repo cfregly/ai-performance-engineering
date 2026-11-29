@@ -12,6 +12,7 @@ import torch.distributed as dist
 import torch.nn as nn
 
 from core.common.device_utils import resolve_local_rank
+from core.harness.torchrun_runtime_provenance import record_torchrun_measured_devices
 from core.profiling.nvtx_helper import nvtx_range
 
 
@@ -161,6 +162,8 @@ def run_expert_parallel(
             _step()
         torch.cuda.synchronize(device)
         elapsed = time.perf_counter() - start
+
+    record_torchrun_measured_devices(send_buf, recv_buf)
 
     if rank == 0:
         tokens_global = tokens_per_rank * world_size

@@ -28,6 +28,7 @@ from core.harness.benchmark_harness import (
     LaunchVia,
     TorchrunLaunchSpec,
 )
+from core.harness.torchrun_runtime_provenance import record_torchrun_measured_devices
 from core.profiling.nvtx_helper import nvtx_range
 from core.utils.logger import get_logger
 from core.utils.worker_seed import apply_worker_seed
@@ -215,6 +216,8 @@ def _run_worker(
             torch.cuda.synchronize(device)
             elapsed = time.perf_counter() - start
 
+    record_torchrun_measured_devices(inputs if rank == 0 else recv_micro_batch)
+
     if rank == 0:
         print(f"rank0 time_per_iter_ms: {(elapsed / max(iters,1)) * 1000.0:.3f}")
 
@@ -265,6 +268,11 @@ class BaselinePipelineParallelBenchmark(VerificationPayloadMixin, BaseBenchmark)
 
     """Harness entry that launches this module via torchrun."""
     multi_gpu_required = True
+
+    comparison_unavailable_reason = (
+        "Pipeline parallel has no rank-bound input and output receipt for the timed worker. "
+        "The parent-side verification workload exercises a separate surrogate."
+    )
 
     def __init__(self) -> None:
         super().__init__()

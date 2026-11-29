@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import inspect
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -19,6 +22,7 @@ from ch20.training_single_verification import snapshot_seeded_parameters
 from core.benchmark.verification import hash_verification_inputs
 from core.benchmark.verified_comparison import VerifiedComparisonError, require_matching_python_inputs
 from core.benchmark.verify_runner import VerifyConfig, VerifyRunner
+from core.utils.python_entrypoints import build_repo_python_env
 
 
 BENCHMARKS = (
@@ -306,7 +310,7 @@ def test_training_single_restores_seeded_start_and_catches_witness_corruption(
         optimized.teardown()
 
 
-def test_training_single_real_cpu_inductor_restores_equal_first_measured_state() -> None:
+def _check_real_cpu_inductor_training_start() -> None:
     baseline = BaselineTrainingSingleBenchmark()
     optimized = OptimizedTrainingSingleBenchmark()
     try:
@@ -366,3 +370,23 @@ def test_training_single_real_cpu_inductor_restores_equal_first_measured_state()
     finally:
         baseline.teardown()
         optimized.teardown()
+
+
+def test_training_single_real_cpu_inductor_restores_equal_first_measured_state(tmp_path: Path) -> None:
+    # Keep compiler configuration and precompiled headers isolated from other tests.
+    repo_code = Path(__file__).resolve().parents[1]
+    env = build_repo_python_env(repo_code, base_env={
+        **os.environ,
+        "TORCHINDUCTOR_CACHE_DIR": str(tmp_path / "inductor"),
+    })
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from tests.test_ch20_training_single_measured_output import "
+            "_check_real_cpu_inductor_training_start; _check_real_cpu_inductor_training_start()",
+        ],
+        cwd=repo_code,
+        env=env,
+        check=True,
+    )

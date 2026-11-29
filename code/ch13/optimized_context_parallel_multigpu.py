@@ -86,6 +86,11 @@ class OptimizedContextParallelMultigpuBenchmark(VerificationPayloadMixin, BaseBe
         "optimization_mechanism": "ring_attention",
     }
 
+    comparison_unavailable_reason = (
+        "Context parallel has no rank-bound input and output receipt for the timed worker. "
+        "The parent-side verification workload exercises a separate surrogate."
+    )
+
     def __init__(self) -> None:
         super().__init__()
         self._cp_config = ContextParallelConfig()

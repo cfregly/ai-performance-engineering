@@ -188,6 +188,8 @@ selected expectation file as well as the GPU model.
 For a failed distributed arm, test an absent optimized receipt, an incomplete
 receipt, and a different rank assignment on the same GPU model. Verify the
 attribution shown beside the failure and its effect on retained results.
+Check both the rank's clock device and the device of its timed tensors. Require
+measured inputs and outputs before qualifying a hardware-attributed comparison.
 
 When inputs, outputs, or admission semantics change, advance the comparison
 verification version. Feed a receipt from the previous contract to the report

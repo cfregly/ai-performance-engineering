@@ -77,7 +77,7 @@ class OptimizedSymmetricMemoryPerfBenchmark(
         self.world_size = 1
         self.peer_rank = 0
         self._last_avg_ms = 0.0
-        self._last_completed_repetitions = 0
+        self._fenced_exchange_submissions = 0
         self._submitted_repetitions = 0
         self._last_gbps = 0.0
         self._bytes_transferred = 0.0
@@ -131,7 +131,7 @@ class OptimizedSymmetricMemoryPerfBenchmark(
             raise RuntimeError("Symmetric-memory inbox not initialized")
         self._verify_output = None
         self._verification_payload = None
-        self._last_completed_repetitions = 0
+        self._fenced_exchange_submissions = 0
         self._inbox.fill_(float("nan"))
         self.handle.barrier(channel=0)
         self._synchronize()
@@ -166,9 +166,9 @@ class OptimizedSymmetricMemoryPerfBenchmark(
             return None
         elapsed_ms_value = elapsed_ms(self._pending_timing_pair)
         self._pending_timing_pair = None
-        self._last_completed_repetitions = self._submitted_repetitions
+        self._fenced_exchange_submissions = self._submitted_repetitions
         bytes_per_iter = self.numel * 4 * 2
-        bytes_moved = bytes_per_iter * self._last_completed_repetitions
+        bytes_moved = bytes_per_iter * self._fenced_exchange_submissions
         gbps = (bytes_moved / (elapsed_ms_value / 1000.0)) / 1e9 if elapsed_ms_value > 0 else 0.0
         self._last_avg_ms = elapsed_ms_value
         self._last_gbps = gbps

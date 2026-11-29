@@ -113,6 +113,7 @@ def test_stream_ordered_prepares_real_shape_before_timed_entry(
     workload = benchmark.get_workload_metadata()
     assert workload is not None
     assert workload.requests_per_iteration == expected_iterations
+    assert benchmark.get_custom_metrics()["stream_ordered.allocation_cycles_per_sample"] == expected_iterations
     bytes_per_iteration = expected_iterations * workspace.input.numel() * workspace.input.element_size() * 2
     assert workload.bytes_per_iteration == bytes_per_iteration
     inputs = benchmark.get_verify_inputs()
