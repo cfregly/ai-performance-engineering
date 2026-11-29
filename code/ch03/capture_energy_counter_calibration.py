@@ -522,6 +522,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "Condition evidence: "
                     f"{calibration.condition_evidence_status}{condition_detail}."
                 )
+                if calibration.condition_evidence_status != "captured":
+                    print(
+                        "INCOMPLETE: retained receipt condition evidence is "
+                        f"{calibration.condition_evidence_status}{condition_detail}.",
+                        file=sys.stderr,
+                    )
+                    qualification_exit_code = 3
             if signal_exit_code is not None:
                 return signal_exit_code
             if capture_exit_code:

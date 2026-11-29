@@ -452,11 +452,14 @@ def nvmlDeviceGetTotalEnergyConsumption(handle):
         text=True,
     )
 
-    assert completed.returncode == 0, completed.stderr
+    assert completed.returncode == 3, completed.stderr
     assert f"Capturing {DEVICE_UUID}" in completed.stdout
     assert "Qualifying span:" in completed.stdout
     assert "Capture stop reason: operator_keyboard_interrupt" in completed.stdout
     assert "Condition evidence: incomplete" in completed.stdout
+    assert "INCOMPLETE: retained receipt condition evidence is incomplete" in (
+        completed.stderr
+    )
     payload = json.loads(output.read_text(encoding="utf-8"))
     calibration = load_energy_counter_calibration(output)
     assert payload["device_uuid"] == DEVICE_UUID

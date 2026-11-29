@@ -210,10 +210,12 @@ def _set_cli(monkeypatch, tool, *extra):
 def _write_cap_calibration(
     path: Path,
     power_limit_watts: float | None,
+    *,
+    device_uuid: str = GPU_UUIDS[1],
 ) -> None:
     payload = {
         "schema_version": 1,
-        "device_uuid": GPU_UUIDS[1],
+        "device_uuid": device_uuid,
         "counter_samples": [
             {"monotonic_s": 0.0, "energy_millijoules": 1_000},
             {"monotonic_s": 1e-9, "energy_millijoules": 2_000},
@@ -466,6 +468,71 @@ def test_multi_cap_receipts_require_one_exact_condition_match_per_arm(
             [300.0, 350.0],
             [first_300, second_300],
         )
+
+
+@pytest.mark.parametrize(
+    ("tool", "tool_name", "cap_arguments", "one_nvml_reference"),
+    [
+        (
+            power_perf_watt_tool,
+            "power_perf_watt_tool",
+            ("--power-limit-watts", "300"),
+            True,
+        ),
+        (
+            power_tuning_tool,
+            "power_tuning_tool",
+            ("--power-limits", "300"),
+            False,
+        ),
+    ],
+    ids=["perf-per-watt", "power-tuning"],
+)
+def test_public_cap_tools_withhold_wrong_uuid_before_the_shared_gate(
+    fake_cuda,
+    monkeypatch,
+    tmp_path: Path,
+    capsys,
+    tool,
+    tool_name: str,
+    cap_arguments: tuple[str, str],
+    one_nvml_reference: bool,
+) -> None:
+    calibration = tmp_path / "wrong-uuid-calibration.json"
+    _write_cap_calibration(
+        calibration,
+        300.0,
+        device_uuid=GPU_UUIDS[0],
+    )
+    _set_cli(
+        monkeypatch,
+        tool_name,
+        *cap_arguments,
+        "--sample-interval",
+        "0.000001",
+        "--iterations",
+        "100",
+        "--energy-counter-calibration",
+        str(calibration),
+    )
+    monkeypatch.setattr(
+        tool,
+        "power_cap_comparison_reason",
+        lambda *_args: pytest.fail("wrong-UUID energy must stop before the cap gate"),
+    )
+
+    assert tool.main() == 0
+
+    output = capsys.readouterr().out
+    assert "Energy efficiency: unavailable" in output
+    assert "does not match selected UUID" in output
+    assert "Power-cap comparison:" not in output
+    assert "Perf/Watt:" not in output
+    _assert_restored(
+        fake_cuda,
+        300_000,
+        one_nvml_reference=one_nvml_reference,
+    )
 
 
 @pytest.mark.parametrize("corrupt", [False, True])
