@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from core.analysis.performance_analyzer import load_benchmark_data
+from core.analysis.performance_analyzer import benchmark_triage_fields, load_benchmark_data
 from core.analysis.reporting.generator import generate_report
 from core.api import handlers
 from core.benchmark import bench_commands
@@ -399,6 +399,34 @@ def test_legacy_unsized_failure_keeps_unknown_workload_policy(
     (current,) = data["unattributed_failures"]
     assert current["run_id"] == "legacy"
     assert current["retirement_policy"] == "requires_recorded_workload"
+
+
+def test_preflight_retry_has_the_same_details_in_reports_and_triage(tmp_path: Path) -> None:
+    scope = {
+        "validity_profile": "strict",
+        "hardware_inventory": B200_INVENTORY,
+        "execution_filters": FULL_EXECUTION_FILTERS,
+    }
+    earlier = {**_qualified_result("gemm"), "python_attempt": {"requested_device_count": 1}}
+    failure = {"example": "gemm", "status": "failed_error", "attempt_state": "not_launched"}
+    for run_id, hour, row in (("pass", 10, earlier), ("preflight", 11, failure)):
+        _write_run(
+            tmp_path / "artifacts" / run_id / "benchmark_test_results.json",
+            run_id=run_id,
+            timestamp=f"2026-11-28T{hour}:00:00Z",
+            chapter="labs_demo",
+            benchmarks=[row],
+            run_state=scope,
+        )
+
+    data = load_benchmark_data(bench_roots=[tmp_path])
+
+    (qualified,) = data["benchmarks"]
+    attached = qualified["newer_unattributed_attempt"]
+    assert attached["retirement_policy"] == "matching_attributed_outcome"
+    assert attached["execution_filters"] == FULL_EXECUTION_FILTERS
+    triage = benchmark_triage_fields(data)["newer_unattributed_attempts"][0]
+    assert triage["newer_unattributed_attempt"] == attached
 
 
 def test_known_execution_filters_still_apply_without_hardware_inventory(tmp_path: Path) -> None:

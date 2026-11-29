@@ -766,12 +766,18 @@ def _newer_unattributed_attempt(row: dict) -> dict:
         "measured_world_size",
         "hardware_inventory",
         "attempt_state",
+        "execution_filters",
     )
-    return {
+    detail = {
         "status": row.get("reported_status", row.get("status", "unknown")),
         "hardware_label": "hardware unknown",
         **{field: row[field] for field in fields if row.get(field) is not None},
     }
+    if row.get("attempt_state") == "not_launched":
+        detail["retirement_policy"] = "matching_attributed_outcome"
+    elif _intended_workload(row)[0] is None:
+        detail["retirement_policy"] = "requires_recorded_workload"
+    return detail
 
 
 def _unattributed_attempt_detail(
@@ -794,12 +800,6 @@ def _unattributed_attempt_detail(
         ),
         **_newer_unattributed_attempt(row),
     }
-    if row.get("attempt_state") == "not_launched":
-        detail["retirement_policy"] = "matching_attributed_outcome"
-    elif _intended_workload(row)[0] is None:
-        detail["retirement_policy"] = "requires_recorded_workload"
-    else:
-        detail["retirement_policy"] = "matching_recorded_workload"
     if superseded_by is not None:
         detail["superseded_by"] = superseded_by
     if superseded_reason is not None:
