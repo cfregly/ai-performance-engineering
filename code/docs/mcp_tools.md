@@ -202,6 +202,10 @@ Generated from `mcp.mcp_server.TOOLS`. Run `python -m scripts.generate_mcp_docs`
 - `benchmark_deep_dive_compare`: ONE-SHOT deep-dive workflow: run benchmarks with profile='deep_dive' AND return structured diffs from Nsight Systems + Nsight Compute (+ any available profiler artifacts)
 - `benchmark_e2e_status`: Inspect an end-to-end e2e run package and return one normalized status snapshot
 - `benchmark_e2e_sweep`: Run the tier1 release-confidence suite, optional discovered full sweep, cluster common-eval, and optional fabric eval in one orchestrated flow
+  The MCP tool defaults `suite_timeout` and `full_sweep_suite_timeout`
+  to zero in both launch modes. Set a positive value in seconds for
+  Tier 1 or for each full-sweep bucket. Per-benchmark and profiler
+  timeouts still apply.
 - `benchmark_e2e_watch`: Launch the detached e2e watcher that auto-resumes stale or aborted runs using the stored contract
 - `benchmark_explore`: Copy a baseline_*.py (or baseline_*.cu, auto-generates wrapper if missing), run minimal profiling with LLM patch variants, compare resource utilization across variants, and optionally run deep_dive profiling when minimal results are inconclusive
 - `benchmark_export`: Export benchmark results to CSV/Markdown/JSON format for further analysis
