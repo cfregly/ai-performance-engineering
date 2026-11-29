@@ -321,3 +321,45 @@ def test_isolated_cleanup_kills_a_detached_descendant_group() -> None:
                 os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+
+
+def test_clock_scope_rejects_a_missing_full_gpu_uuid_before_acquiring_clocks(monkeypatch):
+    monkeypatch.setattr(benchmark_harness.torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(benchmark_harness.torch.cuda, "get_device_properties", lambda _index: SimpleNamespace())
+    monkeypatch.setattr(
+        benchmark_harness, "lock_gpu_clocks",
+        lambda *_args: pytest.fail("Clock acquisition preceded device identity validation"),
+    )
+    env = os.environ.copy()
+    with pytest.raises(RuntimeError, match="coordinator.*full-GPU UUID"):
+        with benchmark_harness._subprocess_clock_scope(env, [0], sm_clock_mhz=1500, mem_clock_mhz=3996):
+            pytest.fail("A strict worker acquired an unverifiable clock lock")
+
+
+def test_clock_scope_registers_restore_before_delivering_an_acquisition_interrupt(monkeypatch):
+    import signal
+    from core.utils.cooperative_subprocess import unwind_on_process_termination
+
+    uuid = "GPU-00000000-0000-0000-0000-000000000001"
+    monkeypatch.setattr(benchmark_harness.torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(benchmark_harness.torch.cuda, "get_device_properties", lambda _index: SimpleNamespace(uuid=uuid))
+    events = []
+
+    class ClockLock:
+        def __enter__(self):
+            events.append("acquired")
+            signal.raise_signal(signal.SIGTERM)
+            return self
+
+        def __exit__(self, *_args):
+            events.append("restored")
+
+    monkeypatch.setattr(benchmark_harness, "lock_gpu_clocks", lambda *_args: ClockLock())
+    with unwind_on_process_termination():
+        with pytest.raises(SystemExit) as stopped:
+            with benchmark_harness._subprocess_clock_scope(
+                os.environ.copy(), [0], sm_clock_mhz=1500, mem_clock_mhz=3996,
+            ):
+                pytest.fail("Worker startup continued after termination")
+    assert stopped.value.code == 128 + signal.SIGTERM
+    assert events == ["acquired", "restored"]

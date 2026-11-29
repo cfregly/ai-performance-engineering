@@ -190,8 +190,23 @@ def test_nested_matching_clock_context_borrows_outer_state(gpu_control_plane) ->
     ]
 
 
-def test_managed_child_rejects_unlocked_state_without_mutation(gpu_control_plane) -> None:
+def _bind_fake_full_gpu_uuid(monkeypatch, uuid: str) -> None:
+    monkeypatch.setattr(
+        benchmark_harness.torch.cuda, "get_device_properties",
+        lambda _device: SimpleNamespace(uuid=uuid, multi_processor_count=132),
+    )
+    monkeypatch.setattr(
+        benchmark_harness, "resolve_full_cuda_nvml_device",
+        lambda _nvml, _device: (0, uuid),
+    )
+    monkeypatch.setattr(benchmark_harness, "resolve_nvml_device_handle", lambda *_args, **_kwargs: 0)
+
+
+def test_managed_child_rejects_unlocked_state_without_mutation(gpu_control_plane, monkeypatch) -> None:
     control = gpu_control_plane
+    uuid = "GPU-00000000-0000-0000-0000-000000000001"
+    _bind_fake_full_gpu_uuid(monkeypatch, uuid)
+    monkeypatch.setenv("AISP_COORDINATOR_LOCKED_GPU_UUIDS", f'["{uuid}"]')
     with pytest.raises(RuntimeError, match="persistence mode is disabled"):
         with benchmark_harness.lock_gpu_clocks(0, 1500, 3996, borrow_only=True):
             pytest.fail("The managed child reached timing without its coordinator's lock")
@@ -209,15 +224,7 @@ def test_borrowed_clock_state_requires_the_coordinators_gpu(
     observed_uuid = "GPU-00000000-0000-0000-0000-000000000001"
     owner_uuid = observed_uuid if matches else "GPU-00000000-0000-0000-0000-000000000002"
     monkeypatch.setenv("AISP_COORDINATOR_LOCKED_GPU_UUIDS", f'["{owner_uuid}"]')
-    monkeypatch.setattr(
-        benchmark_harness.torch.cuda, "get_device_properties",
-        lambda _device: SimpleNamespace(uuid=observed_uuid, multi_processor_count=132),
-    )
-    monkeypatch.setattr(
-        benchmark_harness, "resolve_full_cuda_nvml_device",
-        lambda _nvml, _device: (0, observed_uuid),
-    )
-    monkeypatch.setattr(benchmark_harness, "resolve_nvml_device_handle", lambda *_args, **_kwargs: 0)
+    _bind_fake_full_gpu_uuid(monkeypatch, observed_uuid)
     context = benchmark_harness.lock_gpu_clocks(0, 1965, 3996, borrow_only=True)
     if matches:
         with context:
@@ -232,6 +239,7 @@ def test_coordinator_restores_clocks_after_a_real_child_is_killed(
     monkeypatch, gpu_control_plane,
 ) -> None:
     control = gpu_control_plane
+    _bind_fake_full_gpu_uuid(monkeypatch, "GPU-00000000-0000-0000-0000-000000000001")
     monkeypatch.setattr(benchmark_harness.torch.cuda, "device_count", lambda: 1)
     env = os.environ.copy()
     with benchmark_harness._subprocess_clock_scope(
@@ -255,7 +263,7 @@ def test_coordinator_restores_clocks_after_a_real_child_is_killed(
 
 
 def test_coordinator_maps_child_uuid_permutation_to_owned_local_ordinals(monkeypatch) -> None:
-    uuids = [f"GPU-00000000-0000-0000-0000-00000000000{digit}" for digit in range(2)]
+    uuids = [f"GPU-00000000-0000-0000-0000-00000000000{digit}" for digit in (1, 2)]
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "5,6")
     monkeypatch.setattr(benchmark_harness.torch.cuda, "device_count", lambda: len(uuids))
     monkeypatch.setattr(
@@ -396,6 +404,7 @@ def test_profiler_coordinator_restores_clock_state_when_real_child_is_killed(
 ) -> None:
     from core.harness import run_benchmarks
 
+    _bind_fake_full_gpu_uuid(monkeypatch, "GPU-00000000-0000-0000-0000-000000000001")
     monkeypatch.setattr(benchmark_harness.torch.cuda, "device_count", lambda: 1)
     config = benchmark_harness.BenchmarkConfig(
         device="cuda:0", validity_profile="strict", lock_gpu_clocks=True,
@@ -428,3 +437,14 @@ def test_profiler_coordinator_restores_clock_state_when_real_child_is_killed(
         assert gpu_control_plane.application_clocks == (1500, 3996)
     assert gpu_control_plane.application_clocks == (1965, 3996)
     assert not gpu_control_plane.persistence_enabled
+
+
+def test_borrowed_clock_without_an_owner_roster_cannot_start(gpu_control_plane, monkeypatch):
+    control = gpu_control_plane
+    control.persistence_enabled = True
+    _bind_fake_full_gpu_uuid(monkeypatch, "GPU-00000000-0000-0000-0000-000000000001")
+    monkeypatch.delenv("AISP_COORDINATOR_LOCKED_GPU_UUIDS", raising=False)
+    with pytest.raises(RuntimeError, match="coordinator GPU UUID roster"):
+        with benchmark_harness.lock_gpu_clocks(0, 1965, 3996, borrow_only=True):
+            pytest.fail("Matching application clocks alone did not establish ownership")
+    assert control.commands == []

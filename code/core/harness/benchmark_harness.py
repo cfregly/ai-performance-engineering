@@ -832,9 +832,9 @@ def lock_gpu_clocks(
         )
 
         lock_roster = parse_coordinator_locked_gpu_uuids(
-            os.environ.get(COORDINATOR_LOCKED_GPU_UUIDS_ENV), required=False,
+            os.environ.get(COORDINATOR_LOCKED_GPU_UUIDS_ENV), required=True,
         )
-        if lock_roster and gpu_selector not in lock_roster:
+        if gpu_selector not in lock_roster:
             raise RuntimeError("The borrowed clock device is outside the coordinator GPU UUID roster")
 
     def _query_nvml_state() -> _GpuClockControlState:
@@ -1120,6 +1120,7 @@ def _subprocess_clock_scope(
     """Own each selected clock in the coordinator until the child has exited."""
     from core.harness.torchrun_runtime_provenance import (
         COORDINATOR_LOCKED_GPU_UUIDS_ENV,
+        parse_coordinator_locked_gpu_uuids,
     )
 
     env.pop("AISP_BORROW_GPU_CLOCKS", None)
@@ -1159,19 +1160,18 @@ def _subprocess_clock_scope(
             if any(index < 0 or index >= device_count for index in parent_ordinals):
                 raise RuntimeError("A clock-locked worker selected an unavailable CUDA ordinal")
             unique_parent_ordinals = list(dict.fromkeys(parent_ordinals))
-            locked_uuids: list[str] = []
-            for index in unique_parent_ordinals:
-                clocks.enter_context(lock_gpu_clocks(index, sm_clock_mhz, mem_clock_mhz))
-                uuid = normalize_gpu_uuid(
-                    getattr(torch.cuda.get_device_properties(index), "uuid", None)
-                )
-                if uuid is not None:
-                    locked_uuids.append(uuid)
-            if len(locked_uuids) == len(unique_parent_ordinals):
-                env[COORDINATOR_LOCKED_GPU_UUIDS_ENV] = json.dumps(
-                    locked_uuids,
-                    separators=(",", ":"),
-                )
+            locked_uuids = [
+                normalize_gpu_uuid(getattr(torch.cuda.get_device_properties(index), "uuid", None))
+                for index in unique_parent_ordinals
+            ]
+            if any(uuid is None for uuid in locked_uuids):
+                raise RuntimeError("The clock coordinator requires a full-GPU UUID for every selected device")
+            roster = json.dumps(locked_uuids, separators=(",", ":"))
+            parse_coordinator_locked_gpu_uuids(roster, required=True)
+            with defer_process_signals():
+                for index in unique_parent_ordinals:
+                    clocks.enter_context(lock_gpu_clocks(index, sm_clock_mhz, mem_clock_mhz))
+            env[COORDINATOR_LOCKED_GPU_UUIDS_ENV] = roster
         except (RuntimeError, ValueError) as exc:
             with defer_process_signals():
                 clocks.close()

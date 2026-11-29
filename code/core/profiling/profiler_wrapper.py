@@ -84,22 +84,10 @@ def _borrow_profile_clock_lock(device, config):
     if device.type != "cuda" or not config.lock_gpu_clocks:
         return nullcontext()
     from os import environ
-    from core.harness.torchrun_runtime_provenance import (
-        COORDINATOR_LOCKED_GPU_UUIDS_ENV,
-        observe_torchrun_device,
-        parse_coordinator_locked_gpu_uuids,
-    )
 
     if environ.get("AISP_BORROW_GPU_CLOCKS") != "1":
         raise RuntimeError("Profiler requested a GPU clock lock without a coordinator")
     ordinal = device.index if device.index is not None else torch.cuda.current_device()
-    owner_uuids = parse_coordinator_locked_gpu_uuids(
-        environ.get(COORDINATOR_LOCKED_GPU_UUIDS_ENV), required=False,
-    )
-    if owner_uuids:
-        observed = observe_torchrun_device(torch.device("cuda", ordinal))
-        if observed is None or observed.uuid not in owner_uuids:
-            raise RuntimeError("Profiler clock lock is outside the coordinator GPU UUID roster")
     return lock_gpu_clocks(
         device=ordinal,
         sm_clock_mhz=config.gpu_sm_clock_mhz,

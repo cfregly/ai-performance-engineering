@@ -160,7 +160,7 @@ For an active Tier 1 run, check the
 - Literal `make lint` passes in a clean Python 3.12 environment with Ruff 0.8.4, mypy 1.18.2, and NumPy 2.1.2.
 - No B200 command, SSH probe, benchmark, or profiler ran while preparing this checkpoint.
 - GitHub Benchmark Validation passes its contract, dashboard, and static-analysis jobs at commit `546c3ef8400b3ade687e72f8719bd56c9359cc00`.
-- The dual-architecture compare-script root regression passes 17 repository-configuration tests locally. Its GitHub Actions rerun remains required after publication.
+- The dual-architecture compare-script root regression passes 17 repository-configuration tests locally. GitHub Actions verification was still pending at the checkpoint.
 - GitHub Benchmark Validation also passes all three jobs at commit `17dcc59b67910b7f5aedb4726f57ee8e5ecd59eb`.
 - The Chapter 4 NVSHMEM include contract and repository-configuration set passes 22 local tests. The strict Chapter 4 benchmark audit checks 107 files with 0 errors and 0 warnings.
 - GitHub Benchmark Validation passes all three jobs at commit `ec5af42d73257d6df68e8cabe70ff1076fdaf7c8`.

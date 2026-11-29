@@ -133,7 +133,7 @@ def parse_coordinator_locked_gpu_uuids(
     if value is None or value == "":
         if required:
             raise TorchrunRuntimeProvenanceError(
-                "Clock-locked torchrun workers require the coordinator GPU UUID roster"
+                "Clock-locked workers require the coordinator GPU UUID roster"
             )
         return ()
     try:

@@ -82,7 +82,7 @@ int main() {
     
     printf("HBM peak (Float8): %.2f ms, %.2f TB/s\n", elapsed_ms / iterations, bandwidth_tbs);
     printf("TIME_MS: %.9f\n", elapsed_ms / iterations);
-    printf("Vectorized path reuses the same 512 MB workload with wider loads/stores.\n");
+    printf("Vectorized path reuses the same 512 MiB workload with wider loads/stores.\n");
 
     std::printf("AISP_TIMED_REPEATS: %d\n", iterations);
     memory_workload::capture_vector("input", "x", d_src, target_bytes / sizeof(float));
