@@ -1230,13 +1230,33 @@ def test_public_async_e2e_without_auto_resume_starts_no_watcher_observer(
 
     job_store = handlers.JobStore(max_workers=1)
     monkeypatch.setattr(handlers.JobStore, "get", lambda: job_store)
+    started_update_entered = threading.Event()
+    continue_started_update = threading.Event()
+    started_update_published = threading.Event()
+    publish_owner_state = job_store.publish_current_owner_state
+
+    def _hold_started_owner_update(state: str, details: dict) -> None:
+        if state == "started":
+            started_update_entered.set()
+            continue_started_update.wait()
+        publish_owner_state(state, details)
+        if state == "started":
+            started_update_published.set()
+
+    monkeypatch.setattr(
+        job_store,
+        "publish_current_owner_state",
+        _hold_started_owner_update,
+    )
     run_id = f"async-no-watcher-{time.time_ns()}"
+    run_dir = e2e_sweep.e2e_run_dir(run_id)
+    events_path = run_dir / "events.jsonl"
+    watcher_status_path = e2e_sweep.e2e_watcher_status_path(run_dir)
     queue_lock_path = (
         e2e_sweep._repo_root() / "artifacts" / "parallel_runs" / "queue.runner.lock"
     )
     queue_lock_path.parent.mkdir(parents=True, exist_ok=True)
     lock_handle = queue_lock_path.open("a+", encoding="utf-8")
-    observer_names: list[str] = []
     e2e_sweep.fcntl.flock(lock_handle.fileno(), e2e_sweep.fcntl.LOCK_EX)
     try:
         ticket = mcp_server.tool_benchmark_e2e_sweep(
@@ -1258,34 +1278,61 @@ def test_public_async_e2e_without_auto_resume_starts_no_watcher_observer(
                 "auto_resume": False,
             }
         )
-        while True:
+
+        def _read_owner_after(event: threading.Event) -> dict:
+            while not event.wait(0.01):
+                running = job_store.get_status(ticket["job_id"])
+                assert running is not None
+                assert running["status"] in {"queued", "running"}, running
             running = job_store.get_status(ticket["job_id"])
             assert running is not None
             owner = running.get("owner_process")
-            # Starting registers cancellation before Popen can publish a process group.
-            process_group_id = (
-                owner.get("process_group_id") if isinstance(owner, dict) else None
-            )
-            if type(process_group_id) is int and process_group_id > 0:
-                observer_names = [
-                    thread.name
-                    for thread in threading.enumerate()
-                    if thread.name == f"e2e-watcher-owner-{process_group_id}"
-                ]
+            assert isinstance(owner, dict), running
+            return owner
+
+        starting_owner = _read_owner_after(started_update_entered)
+        assert "process_id" not in starting_owner
+        assert "process_group_id" not in starting_owner
+        continue_started_update.set()
+        started_owner = _read_owner_after(started_update_published)
+        process_id = started_owner.get("process_id")
+        process_group_id = started_owner.get("process_group_id")
+        assert type(process_id) is int and process_id > 0, started_owner
+        assert type(process_group_id) is int and process_group_id > 0, started_owner
+
+        while True:
+            running = job_store.get_status(ticket["job_id"])
+            assert running is not None
+            events = e2e_sweep._read_jsonl(events_path)
+            if any(
+                event.get("event") == "stage_started"
+                and event.get("stage") == "full_sweep"
+                for event in events
+            ):
                 break
-            assert running["status"] in {"queued", "running"}
-            threading.Event().wait(0.01)
+            assert running["status"] in {"queued", "running"}, running
+            time.sleep(0.01)
+
+        assert not watcher_status_path.exists()
+        assert not any(event.get("event") == "watcher_armed" for event in events)
     finally:
+        continue_started_update.set()
         e2e_sweep.fcntl.flock(lock_handle.fileno(), e2e_sweep.fcntl.LOCK_UN)
         lock_handle.close()
         job_store.wait_for_completion()
 
     record = job_store.get_status(ticket["job_id"])
+    terminal_events = e2e_sweep._read_jsonl(events_path)
 
-    assert observer_names == []
     assert record is not None
     assert record["result"]["run_id"] == run_id
+    assert record["result"]["contract"]["auto_resume"] is False
+    assert record["result"]["watcher"] is None
     assert record["owner_process"]["cleanup_status"] == "completed"
+    assert not watcher_status_path.exists()
+    assert not any(
+        event.get("event") == "watcher_armed" for event in terminal_events
+    )
 
 
 def test_async_e2e_result_decoder_selects_requested_terminal_result() -> None:
