@@ -151,6 +151,9 @@ the fence on the stream being timed. Delay a peer inside one measured sample
 and verify the receiving rank's timer includes the delay. Use the device trace
 to count repeated transfers when every transfer writes identical bytes.
 
+After integrating review fixes, run the blocking repository lint and verify the
+generated READMEs before sealing the source for the next review.
+
 Check the CLI and launcher paths that consume the evidence. Exercise a genuine
 capability skip and a hard worker failure through the real launcher. Inject
 receipt faults at the transport the launcher reads. Capture all measured outputs

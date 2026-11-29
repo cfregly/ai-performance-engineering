@@ -101,7 +101,7 @@ def _capture_cpu_worker(
                 environment[NVSHMEM_CHILD_RESULT_LAUNCH_WALL_NS_ENV] = str(launch_wall_ns)
                 worker_patch.setattr(os, "environ", environment)
                 worker_patch.setattr(sys, "argv", ["nvshmem_worker", *script_args])
-                worker_patch.setattr(module, "main", lambda: replace(result, rank=rank))
+                worker_patch.setattr(module, "main", lambda rank=rank: replace(result, rank=rank))
                 assert nvshmem_worker.main() == 0
             if mutation == "missing":
                 rank_path = result_dir / f"rank-{rank}.pt"
