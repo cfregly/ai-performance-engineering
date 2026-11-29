@@ -22,6 +22,10 @@ _PERSISTENT_SIGNAL_CASES = (
     signal.SIGQUIT,
 )
 
+_RESTORE_FAILURE_NOTE = (
+    "GPU clock state cleanup failed after 0.001s: restore readback failed"
+)
+
 
 _FIXTURE_OWNER = """
 from contextlib import contextmanager
@@ -55,6 +59,118 @@ if hasattr(wrapper, "torch"):
 else:
     wrapper.resolve_local_rank = lambda **_: 0
 sys.argv = [sys.argv[1], *sys.argv[2:]]
+raise SystemExit(wrapper.main())
+"""
+
+_FIXTURE_LOCK_EXCEPTION_OWNER = r"""
+from importlib import import_module
+import os
+from pathlib import Path
+import sys
+
+wrapper_name, child_marker_raw = sys.argv[1:3]
+child_marker = Path(child_marker_raw)
+
+
+def failed_lock(*args, **kwargs):
+    error = RuntimeError("clock acquisition failed")
+    error.add_note(os.environ["AISP_TEST_RESTORE_NOTE"])
+    raise error
+
+
+wrapper = import_module(wrapper_name)
+wrapper.lock_gpu_clocks = failed_lock
+wrapper._resolve_physical_device_index = lambda _device: 0
+wrapper._app_clock_snapshot = lambda _device: {}
+if hasattr(wrapper, "torch"):
+    wrapper.torch.cuda.is_available = lambda: True
+    wrapper.torch.cuda.device_count = lambda: 1
+else:
+    wrapper.resolve_local_rank = lambda **_: 0
+sys.argv = [wrapper_name, *sys.argv[3:]]
+raise SystemExit(wrapper.main())
+"""
+
+_FIXTURE_ACQUISITION_RESTORE_NOTE_OWNER = r"""
+from contextlib import contextmanager
+from importlib import import_module
+import os
+from pathlib import Path
+import signal
+import socket
+import sys
+
+wrapper_name, state_raw, address = sys.argv[1:4]
+state = Path(state_raw)
+
+
+@contextmanager
+def lock_with_restore_note(*args, **kwargs):
+    state.write_text("locked")
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.connect(address)
+        connection.sendall(f"{os.getpid()}\n".encode())
+    try:
+        signal.pause()
+        raise AssertionError("clock acquisition resumed without a signal")
+    except BaseException as error:
+        error.add_note(os.environ["AISP_TEST_RESTORE_NOTE"])
+        raise
+    finally:
+        state.write_text("restored")
+
+
+wrapper = import_module(wrapper_name)
+wrapper.lock_gpu_clocks = lock_with_restore_note
+wrapper._resolve_physical_device_index = lambda _device: 0
+wrapper._app_clock_snapshot = lambda _device: {}
+if hasattr(wrapper, "torch"):
+    wrapper.torch.cuda.is_available = lambda: True
+    wrapper.torch.cuda.device_count = lambda: 1
+else:
+    wrapper.resolve_local_rank = lambda **_: 0
+sys.argv = [wrapper_name, *sys.argv[4:]]
+raise SystemExit(wrapper.main())
+"""
+
+_FIXTURE_RECORDED_SIGNAL_RESTORE_ERROR_OWNER = r"""
+from contextlib import contextmanager
+from importlib import import_module
+import os
+import signal
+import sys
+
+wrapper_name = sys.argv[1]
+
+
+@contextmanager
+def lock_then_fail_restore(*args, **kwargs):
+    yield 1.0, 1.0
+    error = RuntimeError("clock restore failed")
+    error.add_note(os.environ["AISP_TEST_RESTORE_NOTE"])
+    raise error
+
+
+def command_after_recorded_signal(*args, state_callback=None, **kwargs):
+    state_callback("started", {"process_id": os.getpid()})
+    os.kill(os.getpid(), signal.SIGTERM)
+    return {
+        "returncode": 0,
+        "execution": {"process_group_id": None},
+    }
+
+
+wrapper = import_module(wrapper_name)
+wrapper.lock_gpu_clocks = lock_then_fail_restore
+wrapper.run_cooperative_process = command_after_recorded_signal
+wrapper._resolve_physical_device_index = lambda _device: 0
+wrapper._app_clock_snapshot = lambda _device: {}
+if hasattr(wrapper, "torch"):
+    wrapper.torch.cuda.is_available = lambda: True
+    wrapper.torch.cuda.device_count = lambda: 1
+else:
+    wrapper.resolve_local_rank = lambda **_: 0
+sys.argv = [wrapper_name, *sys.argv[2:]]
 raise SystemExit(wrapper.main())
 """
 
@@ -879,49 +995,207 @@ def test_shell_entrypoint_preserves_child_exit_and_restore_receipt(tmp_path: Pat
                 process.wait()
 
 
-def test_nccl_lock_failure_emits_terminal_receipt(
+@pytest.mark.parametrize("wrapper", ["lock_and_run", "nccl_lock_wrapper"])
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP])
+def test_wrapper_interrupt_receipt_keeps_restore_exception_note(
+    tmp_path: Path,
+    wrapper: str,
+    signum: signal.Signals,
+) -> None:
+    state = tmp_path / "clocks"
+    metadata = tmp_path / "lock.json"
+    wrapper_options = ["--lock-meta-out", str(metadata)] if wrapper == "lock_and_run" else []
+    with (
+        tempfile.TemporaryDirectory(prefix="aisp-clock-note-", dir="/tmp") as scratch,
+        socket.socket(socket.AF_UNIX) as signal_ready,
+        (tmp_path / "wrapper.log").open("w+", encoding="utf-8") as log,
+    ):
+        address = str(Path(scratch) / "ready")
+        signal_ready.bind(address)
+        signal_ready.listen(1)
+        process = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                _FIXTURE_ACQUISITION_RESTORE_NOTE_OWNER,
+                f"cluster.scripts.{wrapper}",
+                str(state),
+                address,
+                *wrapper_options,
+                "--",
+                sys.executable,
+                "-c",
+                "raise AssertionError('command must not start')",
+            ],
+            stdout=log,
+            stderr=log,
+            start_new_session=True,
+            env={
+                **os.environ,
+                "AISP_TEST_RESTORE_NOTE": _RESTORE_FAILURE_NOTE,
+                "CUDA_VISIBLE_DEVICES": "",
+                "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+                "RAMP_GPU_CLOCKS": "0",
+            },
+        )
+        try:
+            connection, _ = signal_ready.accept()
+            with connection, connection.makefile("r") as ready:
+                assert int(ready.readline()) == process.pid
+
+            process.send_signal(signum)
+
+            assert process.wait() == 128 + signum
+            assert state.read_text() == "restored"
+            if wrapper == "lock_and_run":
+                receipt = json.loads(metadata.read_text())
+            else:
+                log.seek(0)
+                receipt = _clock_command_result(log.read())
+            assert receipt["outcome"] == "interrupted_before_command"
+            assert receipt["returncode"] == 128 + signum
+            assert receipt["process_returncode"] is None
+            assert receipt["cleanup_diagnostics"] == [_RESTORE_FAILURE_NOTE]
+        finally:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+
+
+@pytest.mark.parametrize("wrapper", ["lock_and_run", "nccl_lock_wrapper"])
+def test_wrapper_lock_exception_emits_terminal_receipt(
+    tmp_path: Path,
+    wrapper: str,
+) -> None:
+    child_marker = tmp_path / "child-started"
+    metadata = tmp_path / "lock.json"
+    wrapper_options = ["--lock-meta-out", str(metadata)] if wrapper == "lock_and_run" else []
+    with (tmp_path / "wrapper.log").open("w+", encoding="utf-8") as log:
+        process = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                _FIXTURE_LOCK_EXCEPTION_OWNER,
+                f"cluster.scripts.{wrapper}",
+                str(child_marker),
+                *wrapper_options,
+                "--",
+                sys.executable,
+                "-c",
+                "from pathlib import Path; Path(__import__('sys').argv[1]).touch()",
+                str(child_marker),
+            ],
+            stdout=log,
+            stderr=log,
+            start_new_session=True,
+            env={
+                **os.environ,
+                "AISP_TEST_RESTORE_NOTE": _RESTORE_FAILURE_NOTE,
+                "CUDA_VISIBLE_DEVICES": "",
+                "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+                "RAMP_GPU_CLOCKS": "0",
+            },
+        )
+        assert process.wait() == 1
+        assert not child_marker.exists()
+        if wrapper == "lock_and_run":
+            receipt = json.loads(metadata.read_text())
+        else:
+            log.seek(0)
+            receipt = _clock_command_result(log.read())
+
+    assert receipt["outcome"] == "error"
+    assert receipt["error"] == "clock acquisition failed"
+    assert receipt["cleanup_diagnostics"] == [_RESTORE_FAILURE_NOTE]
+    assert receipt["process_returncode"] is None
+    assert receipt["returncode"] == 1
+    if wrapper == "nccl_lock_wrapper":
+        assert receipt["process_group_cleanup"]["status"] == "not_started"
+
+
+@pytest.mark.parametrize("wrapper", ["lock_and_run", "nccl_lock_wrapper"])
+def test_wrapper_restore_error_keeps_error_outcome_after_recorded_signal(
+    tmp_path: Path,
+    wrapper: str,
+) -> None:
+    metadata = tmp_path / "lock.json"
+    wrapper_options = (
+        ["--lock-meta-out", str(metadata)] if wrapper == "lock_and_run" else []
+    )
+    with (tmp_path / "wrapper.log").open("w+", encoding="utf-8") as log:
+        process = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                _FIXTURE_RECORDED_SIGNAL_RESTORE_ERROR_OWNER,
+                f"cluster.scripts.{wrapper}",
+                *wrapper_options,
+                "--",
+                sys.executable,
+                "-c",
+                "raise AssertionError('fixture replaces this command')",
+            ],
+            env={
+                **os.environ,
+                "AISP_TEST_RESTORE_NOTE": _RESTORE_FAILURE_NOTE,
+                "CUDA_VISIBLE_DEVICES": "",
+                "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+                "RAMP_GPU_CLOCKS": "0",
+            },
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        assert process.wait() == 1
+        if wrapper == "lock_and_run":
+            receipt = json.loads(metadata.read_text())
+        else:
+            log.seek(0)
+            receipt = _clock_command_result(log.read())
+
+    assert receipt["outcome"] == "error"
+    assert receipt["error"] == "clock restore failed"
+    assert receipt["cleanup_diagnostics"] == [_RESTORE_FAILURE_NOTE]
+    assert receipt["process_returncode"] == 0
+    assert receipt["returncode"] == 1
+    assert receipt["cancellation"]["received_signal"] == signal.SIGTERM.name
+
+
+def test_process_group_drain_logs_confirmed_survivors_before_wait(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    tmp_path: Path,
 ) -> None:
-    from cluster.scripts import nccl_lock_wrapper
+    from cluster.scripts import process_group_custody
 
-    restored = []
-    child_marker = tmp_path / "child-started"
-
-    @contextlib.contextmanager
-    def unavailable_lock(*args, **kwargs):
-        try:
-            yield 0.0, 0.0
-        finally:
-            restored.append(True)
-
-    monkeypatch.setattr(nccl_lock_wrapper, "lock_gpu_clocks", unavailable_lock)
-    monkeypatch.setattr(nccl_lock_wrapper, "_resolve_physical_device_index", lambda _device: 0)
-    monkeypatch.setattr(nccl_lock_wrapper, "_app_clock_snapshot", lambda _device: {})
-
-    returncode = nccl_lock_wrapper._run_rank(
-        [
-            sys.executable,
-            "-c",
-            "from pathlib import Path; Path(__import__('sys').argv[1]).touch()",
-            str(child_marker),
-        ],
-        world_rank=0,
-        local_rank=0,
-        ramp_requested=False,
+    survivor = {"pid": 4321, "name": "worker"}
+    monkeypatch.setattr(
+        process_group_custody,
+        "_member_receipts",
+        lambda _process_group_id: ([survivor], True),
     )
 
-    assert returncode == 3
-    assert restored == [True]
-    assert not child_marker.exists()
-    receipt = _clock_command_result(capsys.readouterr().out)
-    assert receipt["outcome"] == "clock_lock_unavailable"
-    assert receipt["error"] == "clock_lock_required_but_unavailable"
-    assert receipt["process_returncode"] is None
-    assert receipt["returncode"] == 3
-    assert receipt["process_group_cleanup"]["status"] == "not_started"
-    assert receipt["clock_restore_elapsed_seconds"] >= 0
+    def group_is_live(_process_group_id: int) -> bool:
+        diagnostic = capsys.readouterr().err
+        assert "PROCESS_GROUP_DRAIN " in diagnostic
+        assert '"process_group_id": 1234' in diagnostic
+        assert '"pid": 4321' in diagnostic
+        return False
+
+    monkeypatch.setattr(
+        process_group_custody,
+        "_process_group_has_live_members",
+        group_is_live,
+    )
+
+    receipt, custody_error = process_group_custody.drain_owned_process_group(
+        {
+            "execution": {"process_group_id": 1234},
+            "cancellation": {"received_signal": signal.SIGTERM.name},
+        }
+    )
+    assert custody_error is False
+    assert receipt["status"] == "drained_after_forwarded_signal"
+    assert receipt["survivors_after_direct_child"] == [survivor]
 
 
 @pytest.mark.parametrize(
@@ -930,9 +1204,9 @@ def test_nccl_lock_failure_emits_terminal_receipt(
         (
             "owned-token",
             [
-                "kill --signal TERM owned-container",
-                "wait owned-container",
-                "rm owned-container",
+                "kill --signal TERM container-id",
+                "wait container-id",
+                "rm container-id",
             ],
         ),
         ("different-token", []),
@@ -954,7 +1228,7 @@ def test_container_cleanup_targets_only_the_named_owned_container(
 set -euo pipefail
 docker_exec() {
   if [[ "$1" == "inspect" ]]; then
-    printf '%s\n' "$OBSERVED_TOKEN"
+    printf 'container-id|/owned-container|%s\n' "$OBSERVED_TOKEN"
     return 0
   fi
   printf '%s\n' "$*" >> "$ACTION_LOG"

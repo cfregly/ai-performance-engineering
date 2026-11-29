@@ -174,6 +174,7 @@ def main() -> int:
             restore_started = time.monotonic()
 
     def _record_owned_signal(received: signal.Signals) -> None:
+        preserve_error = run_meta.get("outcome") == "error"
         run_meta.setdefault("process_returncode", None)
         group_cleanup = run_meta.get("process_group_cleanup")
         process_group_id = (
@@ -189,10 +190,11 @@ def main() -> int:
             "repeated_interrupts": 0,
             "signal_forwarded": False,
         }
-        run_meta["outcome"] = (
-            "interrupted_after_command" if command_started else "interrupted_before_command"
-        )
-        run_meta["returncode"] = 128 + received
+        if not preserve_error:
+            run_meta["outcome"] = (
+                "interrupted_after_command" if command_started else "interrupted_before_command"
+            )
+            run_meta["returncode"] = 128 + received
 
     with ClockSignalOwner(_record_acquisition_signal) as signal_owner:
         def _record_process_state(state: str, details: Dict[str, Any]) -> None:
@@ -293,10 +295,14 @@ def main() -> int:
             received = signal_owner.received or _termination_signal(interrupted)
             if received is None:
                 raise
+            run_meta["cleanup_diagnostics"] = exception_notes(interrupted)
             _record_owned_signal(received)
         except Exception as error:
             run_meta["error"] = str(error)
+            run_meta["cleanup_diagnostics"] = exception_notes(error)
+            run_meta.setdefault("process_returncode", None)
             run_meta["outcome"] = "error"
+            run_meta["returncode"] = 1
             raise
         else:
             if not lock_unavailable:

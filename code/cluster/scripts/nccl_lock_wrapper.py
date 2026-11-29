@@ -101,6 +101,7 @@ def _run_rank(cmd: list[str], *, world_rank: int, local_rank: int, ramp_requeste
     completed = None
     command_started = False
     lock_unavailable = False
+    pending_error: Exception | None = None
     group_receipt = {
         "process_group_id": None,
         "status": "not_started",
@@ -113,6 +114,7 @@ def _run_rank(cmd: list[str], *, world_rank: int, local_rank: int, ramp_requeste
             restore_started = time.monotonic()
 
     def _record_owned_signal(receipt: Dict[str, Any], received: signal.Signals) -> None:
+        preserve_error = receipt.get("outcome") == "error"
         receipt["cancellation"] = {
             "signal": received.name,
             "received_signal": received.name,
@@ -121,10 +123,11 @@ def _run_rank(cmd: list[str], *, world_rank: int, local_rank: int, ramp_requeste
             "repeated_interrupts": 0,
             "signal_forwarded": False,
         }
-        receipt["outcome"] = (
-            "interrupted_after_command" if command_started else "interrupted_before_command"
-        )
-        receipt["returncode"] = 128 + received
+        if not preserve_error:
+            receipt["outcome"] = (
+                "interrupted_after_command" if command_started else "interrupted_before_command"
+            )
+            receipt["returncode"] = 128 + received
 
     with ClockSignalOwner(_record_acquisition_signal) as signal_owner:
         def _record_process_state(state: str, details: Dict[str, Any]) -> None:
@@ -213,8 +216,16 @@ def _run_rank(cmd: list[str], *, world_rank: int, local_rank: int, ramp_requeste
             received = signal_owner.received or _termination_signal(interrupted)
             if received is None:
                 raise
-            receipt = {}
+            receipt = {"cleanup_diagnostics": exception_notes(interrupted)}
             _record_owned_signal(receipt, received)
+        except Exception as error:
+            pending_error = error
+            receipt = {
+                "error": str(error),
+                "cleanup_diagnostics": exception_notes(error),
+                "outcome": "error",
+                "returncode": 1,
+            }
         else:
             if lock_unavailable:
                 receipt = {
@@ -245,6 +256,8 @@ def _run_rank(cmd: list[str], *, world_rank: int, local_rank: int, ramp_requeste
             receipt["clock_restore_elapsed_seconds"] = time.monotonic() - restore_started
         print(f"CLOCK_COMMAND_RESULT {json.dumps(receipt, sort_keys=True)}", flush=True)
 
+    if pending_error is not None:
+        raise pending_error
     return int(receipt["returncode"])
 
 
