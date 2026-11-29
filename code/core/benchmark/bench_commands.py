@@ -129,6 +129,11 @@ from core.benchmark.artifact_manager import (
     validate_run_id,
 )
 from core.benchmark.defaults import BenchmarkDefaults, get_defaults, set_defaults
+from core.benchmark.e2e_option_help import (
+    RUN_E2E_AUTO_RESUME_HELP_TEXT,
+    RUN_E2E_MAX_AUTO_RESUMES_HELP_TEXT,
+    RUN_E2E_WATCH_POLL_INTERVAL_HELP_TEXT,
+)
 from core.benchmark.expectations import UPDATE_EXPECTATIONS_HELP_TEXT
 from core.benchmark.target_overrides import normalize_target_label, parse_target_extra_args
 from core.benchmark.run_manifest import get_git_info, get_gpu_state
@@ -2660,15 +2665,17 @@ if TYPER_AVAILABLE:
         auto_resume: bool = Option(
             True,
             "--auto-resume/--no-auto-resume",
-            help="Resume eligible interrupted E2E runs using the stored contract.",
+            help=f"{RUN_E2E_AUTO_RESUME_HELP_TEXT}.",
         ),
         max_auto_resumes: int = Option(
             3,
             "--max-auto-resumes",
-            help="Maximum automatic resume attempts.",
+            help=f"{RUN_E2E_MAX_AUTO_RESUMES_HELP_TEXT}.",
         ),
         watch_poll_interval_seconds: int = Option(
-            15, "--watch-poll-interval-seconds", help="Watcher polling interval in seconds."
+            15,
+            "--watch-poll-interval-seconds",
+            help=f"{RUN_E2E_WATCH_POLL_INTERVAL_HELP_TEXT}.",
         ),
         resume: bool = Option(
             False,

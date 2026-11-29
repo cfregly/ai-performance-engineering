@@ -77,6 +77,41 @@ def test_bench_run_e2e_help():
     assert "run-e2e" in result.stdout
 
 
+def test_bench_run_e2e_watcher_help_matches_mcp_schema():
+    import mcp.mcp_server as mcp_server
+    from core.benchmark.e2e_option_help import (
+        RUN_E2E_AUTO_RESUME_HELP_TEXT,
+        RUN_E2E_MAX_AUTO_RESUMES_HELP_TEXT,
+        RUN_E2E_WATCH_POLL_INTERVAL_HELP_TEXT,
+    )
+
+    env = os.environ.copy()
+    env["COLUMNS"] = "200"
+    run_help = _run_cli(["bench", "run-e2e", "--help"], env=env)
+    assert run_help.returncode == 0, run_help.stderr
+    for help_text in (
+        RUN_E2E_AUTO_RESUME_HELP_TEXT,
+        RUN_E2E_MAX_AUTO_RESUMES_HELP_TEXT,
+        RUN_E2E_WATCH_POLL_INTERVAL_HELP_TEXT,
+    ):
+        assert f"{help_text}." in run_help.stdout
+
+    properties = mcp_server.TOOLS["benchmark_e2e_sweep"].input_schema["properties"]
+    assert properties["auto_resume"]["description"] == (
+        f"{RUN_E2E_AUTO_RESUME_HELP_TEXT}. An async job owns its watcher and retries."
+    )
+    assert properties["max_auto_resumes"]["description"] == RUN_E2E_MAX_AUTO_RESUMES_HELP_TEXT
+    assert (
+        properties["watch_poll_interval_seconds"]["description"]
+        == RUN_E2E_WATCH_POLL_INTERVAL_HELP_TEXT
+    )
+
+    watch_help = _run_cli(["bench", "watch-e2e", "--help"], env=env)
+    assert watch_help.returncode == 0, watch_help.stderr
+    assert "Detached watcher poll interval in seconds." in watch_help.stdout
+    assert "Maximum detached auto-resume attempts before the watcher gives up." in watch_help.stdout
+
+
 def test_bench_run_e2e_dry_run_returns_structured_payload():
     result = _run_cli(
         [

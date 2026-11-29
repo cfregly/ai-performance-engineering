@@ -168,6 +168,11 @@ CODE_ROOT = _discover_code_root()
 
 from core.analysis.tool_router import DEFAULT_SUGGEST_RULES, suggest_tools_auto
 from core.api.redaction import redact_sensitive_data
+from core.benchmark.e2e_option_help import (
+    RUN_E2E_AUTO_RESUME_HELP_TEXT,
+    RUN_E2E_MAX_AUTO_RESUMES_HELP_TEXT,
+    RUN_E2E_WATCH_POLL_INTERVAL_HELP_TEXT,
+)
 from core.benchmark.expectations import UPDATE_EXPECTATIONS_HELP_TEXT
 from core.harness.progress import ProgressEvent, ProgressRecorder
 from core.jobs import JobStore
@@ -5494,19 +5499,19 @@ def tool_benchmark_targets(params: Dict[str, Any]) -> Dict[str, Any]:
                     "type": "boolean",
                     "default": True,
                     "description": (
-                        "Resume eligible interrupted E2E runs using the stored contract. "
+                        f"{RUN_E2E_AUTO_RESUME_HELP_TEXT}. "
                         "An async job owns its watcher and retries."
                     ),
                 },
                 "max_auto_resumes": {
                     "type": "integer",
                     "default": 3,
-                    "description": "Maximum automatic resume attempts",
+                    "description": RUN_E2E_MAX_AUTO_RESUMES_HELP_TEXT,
                 },
                 "watch_poll_interval_seconds": {
                     "type": "integer",
                     "default": 15,
-                    "description": "Watcher polling interval in seconds",
+                    "description": RUN_E2E_WATCH_POLL_INTERVAL_HELP_TEXT,
                 },
                 "resume": {
                     "type": "boolean",
