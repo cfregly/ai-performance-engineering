@@ -1127,6 +1127,35 @@ def test_device_binding_retires_no_launch_checkpoint_before_harness_work() -> No
     assert result["hardware_key"] == "cpu"
 
 
+def test_device_binding_interruption_preserves_no_launch_checkpoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    device = run_benchmarks_module.torch.device("cpu")
+    result = {"attempt_state": "not_launched"}
+    benchmark = SimpleNamespace(_device=device)
+    config = BenchmarkConfig(
+        device=device,
+        validity_profile="portable",
+        enforce_environment_validation=False,
+    )
+
+    def interrupt_device_binding(_device):
+        raise SuiteDeadlineExceeded(60)
+
+    monkeypatch.setattr(run_benchmarks_module.torch, "device", interrupt_device_binding)
+
+    with pytest.raises(SuiteDeadlineExceeded):
+        run_benchmarks_module._record_baseline_device(
+            result,
+            benchmark,
+            device,
+            config,
+            single_device=True,
+        )
+
+    assert result == {"attempt_state": "not_launched"}
+
+
 def test_untyped_native_no_launch_is_wildcard_but_typed_python_is_not(
     tmp_path: Path,
 ) -> None:

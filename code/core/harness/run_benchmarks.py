@@ -5444,7 +5444,6 @@ def _record_baseline_device(
     single_device: bool,
 ) -> None:
     """Bind an attempted arm to its selected device before setup can fail."""
-    result.pop("attempt_state", None)
     device = torch.device(getattr(benchmark, "_device", None) or harness_device)
     if device.type == harness_device.type == "cuda" and device.index is None and harness_device.index is not None:
         device = harness_device
@@ -5458,6 +5457,7 @@ def _record_baseline_device(
             "coordinator_device": str(device),
         }
         result["hardware_attribution_error"] = "No measured torchrun rank device receipts were retained"
+        result.pop("attempt_state", None)
         return
 
     if "python_attempt" not in result:
@@ -5483,15 +5483,18 @@ def _record_baseline_device(
         if config.use_subprocess and config.single_gpu:
             # The subprocess keeps the first visible GPU and renumbers it to zero.
             if device.index not in (None, 0):
+                result.pop("attempt_state", None)
                 return
             index = 0
         else:
             try:
                 index = device.index if device.index is not None else torch.cuda.current_device()
             except (AssertionError, RuntimeError):
+                result.pop("attempt_state", None)
                 return
         if model := _observed_cuda_model(index):
             result["hardware_key"] = _slugify(model).removeprefix("nvidia_")
+    result.pop("attempt_state", None)
 
 
 def _record_torchrun_hardware(
