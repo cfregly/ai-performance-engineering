@@ -12,7 +12,7 @@ import argparse
 import json
 import os
 import shlex
-import subprocess
+import signal
 import sys
 import time
 from contextlib import ExitStack
@@ -33,6 +33,12 @@ if __package__ in {None, ""}:
     )
 
 from core.harness.benchmark_harness import lock_gpu_clocks, _resolve_physical_device_index  # type: ignore
+from core.utils.cooperative_subprocess import (
+    PROCESS_TERMINATION_SIGNALS,
+    CooperativeProcessInterrupted,
+    run_cooperative_process,
+)
+from core.utils.exception_notes import exception_notes
 
 
 def _comma_ints(raw: str) -> List[int]:
@@ -139,48 +145,67 @@ def main() -> int:
             return
         out_path.write_text(json.dumps(run_meta, indent=2, sort_keys=True))
 
-    with ExitStack() as stack:
-        for device in devices:
-            theoretical_tflops, theoretical_mem_gbps = stack.enter_context(lock_gpu_clocks(device=device))
-            locked = bool(theoretical_tflops) or bool(theoretical_mem_gbps)
-            physical = _resolve_physical_device_index(device)
-            clocks = _app_clock_snapshot(physical)
-            payload = {
-                "device": device,
-                "physical_gpu": physical,
-                "lock": {
-                    "locked": locked,
-                    "theoretical_tflops_fp16": theoretical_tflops,
-                    "theoretical_mem_gbps": theoretical_mem_gbps,
-                },
-                "clocks": clocks,
-            }
-            run_meta["locks"].append(payload)
-            print(f"APP_CLOCKS {json.dumps(payload, sort_keys=True)}", flush=True)
-            _write_meta()
-            if require_lock and not locked:
-                run_meta["error"] = "clock_lock_required_but_unavailable"
+    restore_started = None
+    try:
+        with ExitStack() as stack:
+            for device in devices:
+                theoretical_tflops, theoretical_mem_gbps = stack.enter_context(lock_gpu_clocks(device=device))
+                locked = bool(theoretical_tflops) or bool(theoretical_mem_gbps)
+                physical = _resolve_physical_device_index(device)
+                clocks = _app_clock_snapshot(physical)
+                payload = {
+                    "device": device,
+                    "physical_gpu": physical,
+                    "lock": {
+                        "locked": locked,
+                        "theoretical_tflops_fp16": theoretical_tflops,
+                        "theoretical_mem_gbps": theoretical_mem_gbps,
+                    },
+                    "clocks": clocks,
+                }
+                run_meta["locks"].append(payload)
+                print(f"APP_CLOCKS {json.dumps(payload, sort_keys=True)}", flush=True)
                 _write_meta()
-                _print_lock_failure_help()
-                return 3
+                if require_lock and not locked:
+                    run_meta["error"] = "clock_lock_required_but_unavailable"
+                    _write_meta()
+                    _print_lock_failure_help()
+                    return 3
 
-        # Execute the command while clocks are locked.
-        run_meta["command_start_ts"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-        _write_meta()
-        print(f"== running: {cmd_str}", flush=True)
-        env = os.environ.copy()
-        # Allow downstream benchmark scripts to enforce that they were launched
-        # under a successful clock-locking context.
-        all_locked = all(bool(x.get("lock", {}).get("locked")) for x in run_meta.get("locks", []))
-        env["AISP_CLOCK_LOCKED"] = "1" if all_locked else "0"
-        proc = subprocess.run(cmd, env=env)
-        rc = int(proc.returncode)
+            run_meta["command_start_ts"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+            _write_meta()
+            print(f"== running: {cmd_str}", flush=True)
+            env = os.environ.copy()
+            env["AISP_CLOCK_LOCKED"] = "1"
+            try:
+                completed = run_cooperative_process(
+                    cmd, env=env, capture_output=False, cancellation_signal=None,
+                    interrupt_signals=(signal.SIGINT, *PROCESS_TERMINATION_SIGNALS),
+                )
+            except CooperativeProcessInterrupted as interrupted:
+                run_meta["process_returncode"] = interrupted.result["returncode"]
+                raise
+            else:
+                run_meta["process_returncode"] = completed["returncode"]
+            finally:
+                run_meta["command_end_ts"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+                restore_started = time.monotonic()
+    except CooperativeProcessInterrupted as interrupted:
+        cancellation = interrupted.result["cancellation"]
+        run_meta["cancellation"] = cancellation
+        run_meta["cleanup_diagnostics"] = exception_notes(interrupted)
+        run_meta["returncode"] = 128 + signal.Signals[cancellation["received_signal"]]
+    except Exception as error:
+        run_meta["error"] = str(error)
+        raise
+    else:
+        run_meta["returncode"] = run_meta["process_returncode"]
+    finally:
+        if restore_started is not None:
+            run_meta["clock_restore_elapsed_seconds"] = time.monotonic() - restore_started
+            _write_meta()
 
-    run_meta["returncode"] = rc
-    run_meta["command_end_ts"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-    _write_meta()
-
-    return rc
+    return int(run_meta["returncode"])
 
 
 if __name__ == "__main__":
