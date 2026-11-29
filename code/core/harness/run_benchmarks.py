@@ -5418,6 +5418,24 @@ def _record_baseline_device(
         }
         result["hardware_attribution_error"] = "No measured torchrun rank device receipts were retained"
         return
+
+    if "python_attempt" not in result:
+        requested = config.required_world_size
+        if requested is None:
+            requested = getattr(benchmark, "required_world_size", None)
+        minimum = config.minimum_visible_gpus
+        if minimum is None and (config.multi_gpu_required or getattr(benchmark, "multi_gpu_required", False)):
+            minimum = 2
+        if requested is None and type(minimum) is int and minimum > 0:
+            visible = torch.cuda.device_count() if torch.cuda.is_available() else 0
+            if config.use_subprocess and config.single_gpu:
+                visible = 1
+            requested = max(minimum, visible)
+        if requested is None and device.type == "cuda" and single_device:
+            requested = 1
+        if type(requested) is int and requested > 0:
+            result["python_attempt"] = {"requested_device_count": requested}
+
     if device.type == "cpu":
         result["hardware_key"] = "cpu"
     elif device.type == "cuda" and single_device and torch.cuda.is_available():
@@ -7479,11 +7497,16 @@ def _test_chapter_impl(
                         target_label=f"{chapter_name}:{example_name}",
                     )
                     optimized_result = optimized_run.result
-                    torchrun_observation = {
+                    observation_fields = ("python_attempt",)
+                    if optimized_config.launch_via == LaunchVia.TORCHRUN:
+                        observation_fields = (
+                            "hardware_key", "hardware_attribution_error", "torchrun_attempt", "torchrun_hardware",
+                        )
+                    arm_observation = {
                         field: device_observation[field]
-                        for field in ("hardware_key", "hardware_attribution_error", "torchrun_attempt", "torchrun_hardware")
+                        for field in observation_fields
                         if field in device_observation
-                    } if optimized_config.launch_via == LaunchVia.TORCHRUN else {}
+                    }
                     optimized_errors = list(getattr(optimized_result, "errors", None) or [])
                     if optimized_errors:
                         error_message = optimized_errors[0].strip()
@@ -7491,7 +7514,7 @@ def _test_chapter_impl(
                         if skip_reason:
                             logger.warning(f"    Testing: {opt_name}... SKIPPED: {skip_reason}")
                             result_entry["optimizations"].append({
-                                **torchrun_observation,
+                                **arm_observation,
                                 "file": opt_name,
                                 "technique": technique,
                                 "status": "skipped",
@@ -7527,7 +7550,7 @@ def _test_chapter_impl(
                         else:
                             logger.error(f"    Testing: {opt_name}... FAILED ({error_message})")
                             result_entry["optimizations"].append({
-                                **torchrun_observation,
+                                **arm_observation,
                                 "file": opt_name,
                                 "technique": technique,
                                 "status": (
@@ -7617,7 +7640,7 @@ def _test_chapter_impl(
                     scenario_speedup = None
 
                     opt_result = {
-                        **torchrun_observation,
+                        **arm_observation,
                         'file': opt_name,
                         'technique': technique,
                         'status': 'succeeded',
