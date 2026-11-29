@@ -4,6 +4,11 @@ For network, fabric, collective and serving investigations, start with the
 [diagnostic tools](docs/diagnostic_tools.md). Each tool has a CLI entrypoint,
 retained evidence and a guide for interpreting its results.
 
+Use Ctrl-C to stop an active `aisp tools` or `aisp demos` command and let
+its child clean up. On POSIX terminals, Ctrl-\ requests cleanup with
+SIGTERM and the launcher exits with status 131. Ctrl-Z suspends the
+launcher while the child session continues.
+
 ## Summary
 Reference implementation of high-performance PyTorch, CUDA, and Triton workloads for NVIDIA Blackwell platforms.
 The repository packages 20 focused chapters, advanced labs, and the shared benchmarking harness so you can profile baselines, apply optimizations, and capture artifacts that prove performance gains.
