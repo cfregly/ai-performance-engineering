@@ -97,6 +97,12 @@ def test_cumulative_energy_is_attributed_to_the_selected_uuid(monkeypatch) -> No
     assert metrics["energy_joules"] == pytest.approx(35.0)
     assert metrics["work_units"] == 70.0
     assert metrics["work_unit"] == "token"
+    assert metrics["energy_counter_condition_qualification_status"] == (
+        "legacy_unavailable"
+    )
+    assert "does not record driver and power-limit conditions" in metrics[
+        "energy_counter_condition_qualification_reason"
+    ]
     assert len(metrics["per_device"]) == 1
     device_metrics = metrics["per_device"][0]
     assert device_metrics["gpu_index"] == 1
@@ -336,6 +342,129 @@ def test_energy_calibration_receipt_uses_conservative_transition_bracket(
     assert len(calibration.source_sha256) == 64
     assert calibration.calibration_sample_count == 6
     assert calibration.observed_transition_count == 3
+    assert calibration.condition_evidence_status == "legacy_unavailable"
+
+
+def _write_conditioned_calibration(
+    path: Path,
+    *,
+    driver_version: str = "capture-driver",
+    configured_limit_watts: float = 350.0,
+    enforced_limit_watts: float = 350.0,
+) -> None:
+    power_state = {
+        "configured_power_limit_watts": {
+            "status": "observed",
+            "value": configured_limit_watts,
+            "source": "nvmlDeviceGetPowerManagementLimit",
+        },
+        "enforced_power_limit_watts": {
+            "status": "observed",
+            "value": enforced_limit_watts,
+            "source": "nvmlDeviceGetEnforcedPowerLimit",
+        },
+    }
+    path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "device_uuid": GPU_UUIDS[0],
+                "counter_samples": [
+                    {"monotonic_s": 0.0, "energy_millijoules": 1_000},
+                    {"monotonic_s": 1e-9, "energy_millijoules": 2_000},
+                    {"monotonic_s": 2e-9, "energy_millijoules": 3_000},
+                    {"monotonic_s": 1.0, "energy_millijoules": 3_000},
+                ],
+                "maximum_boundary_time_fraction": 0.5,
+                "capture_metadata": {"nvml_driver_version": driver_version},
+                "device_state_boundaries": {
+                    "opening": power_state,
+                    "closing": power_state,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_calibration_loader_retains_exact_driver_and_limit_conditions(
+    tmp_path: Path,
+) -> None:
+    receipt = tmp_path / "conditioned-calibration.json"
+    _write_conditioned_calibration(receipt)
+
+    calibration = power_sampling.load_energy_counter_calibration(receipt)
+
+    assert calibration.condition_evidence_status == "captured"
+    assert calibration.driver_version == "capture-driver"
+    assert calibration.configured_power_limit_watts == 350.0
+    assert calibration.enforced_power_limit_watts == 350.0
+    assert calibration.condition_evidence_reason is None
+
+
+@pytest.mark.parametrize(
+    (
+        "runtime_driver",
+        "runtime_configured_limit",
+        "runtime_enforced_limit",
+        "expected_valid",
+        "expected_status",
+        "reason_fragment",
+    ),
+    [
+        ("capture-driver", 350_000, 350_000, True, "matched", None),
+        ("different-driver", 350_000, 350_000, False, "mismatch", "driver version"),
+        ("capture-driver", 300_000, 350_000, False, "mismatch", "configured limit"),
+        ("capture-driver", 350_000, 300_000, False, "mismatch", "enforced limit"),
+    ],
+)
+def test_energy_qualification_compares_runtime_driver_and_limit_brackets(
+    monkeypatch,
+    tmp_path: Path,
+    runtime_driver: str,
+    runtime_configured_limit: int,
+    runtime_enforced_limit: int,
+    expected_valid: bool,
+    expected_status: str,
+    reason_fragment: str | None,
+) -> None:
+    receipt = tmp_path / "conditioned-calibration.json"
+    _write_conditioned_calibration(receipt)
+    calibration = power_sampling.load_energy_counter_calibration(receipt)
+    nvml = FakeNvml(energy_millijoules={0: [1_000, 2_000]})
+    nvml.nvmlSystemGetDriverVersion = lambda: runtime_driver
+    nvml.nvmlDeviceGetPowerManagementLimit = lambda handle: runtime_configured_limit
+    nvml.nvmlDeviceGetEnforcedPowerLimit = lambda handle: runtime_enforced_limit
+    monkeypatch.setattr(power_sampling, "pynvml", nvml)
+
+    with power_sampling.PowerSampler(
+        [0],
+        interval=1.0,
+        energy_counter_calibration=calibration,
+    ) as sampler:
+        _, _, metrics = power_sampling.measure_powered_work(
+            sampler,
+            lambda: "done",
+            work_units=1.0,
+            work_unit="operation",
+        )
+
+    assert metrics["measurement_valid"] is expected_valid
+    assert metrics["energy_counter_condition_qualification_status"] == expected_status
+    assert metrics["measurement_driver_version"] == runtime_driver
+    assert metrics["measurement_start_power_limits"][0] == {
+        "device_uuid": GPU_UUIDS[0],
+        "configured_limit_watts": runtime_configured_limit / 1000.0,
+        "enforced_limit_watts": runtime_enforced_limit / 1000.0,
+    }
+    assert metrics["measurement_stop_power_limits"] == metrics[
+        "measurement_start_power_limits"
+    ]
+    if expected_valid:
+        assert metrics["energy_joules"] == 1.0
+    else:
+        assert metrics["energy_joules"] is None
+        assert reason_fragment in metrics["measurement_reason"]
 
 
 def test_energy_calibration_rejects_a_span_shorter_than_its_derived_window(
@@ -445,6 +574,10 @@ class RecordingSampler:
             "minimum_limit_watts": 200.0,
             "maximum_limit_watts": 500.0,
             "configured_matches_requested": True,
+            "measurement_start_configured_limit_watts": float(limit_watts),
+            "measurement_start_enforced_limit_watts": float(limit_watts),
+            "measurement_stop_configured_limit_watts": float(limit_watts),
+            "measurement_stop_enforced_limit_watts": float(limit_watts),
         }
 
     def start(self, **kwargs):
@@ -720,9 +853,14 @@ def test_perf_watt_withholds_requested_cap_attribution_when_enforced_differs(
 
 def test_cap_comparison_accepts_an_observed_nvml_power_cap_event() -> None:
     receipt = {
+        "requested_limit_watts": 300.0,
         "configured_limit_watts": 300.0,
         "enforced_limit_watts": 300.0,
         "configured_matches_requested": True,
+        "measurement_start_configured_limit_watts": 300.0,
+        "measurement_start_enforced_limit_watts": 300.0,
+        "measurement_stop_configured_limit_watts": 300.0,
+        "measurement_stop_enforced_limit_watts": 300.0,
     }
     power = {
         "power_cap_observation_supported": True,
@@ -1072,6 +1210,80 @@ def test_precision_console_never_substitutes_zero_for_missing_sampled_max(
     assert "max 0.0 W" not in output
 
 
+def test_precision_markdown_keeps_notes_in_its_seventh_column(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    output_markdown = tmp_path / "precision-power.md"
+    args = SimpleNamespace(
+        sequence_length=8,
+        batch_size=1,
+        warmup=1,
+        iters=1,
+        compile_mode="default",
+        skip_compile=False,
+        modes=["fp16"],
+        device="cuda:0",
+        gpus=None,
+        sample_interval=0.2,
+        energy_counter_calibration=None,
+        electricity_cost=0.2,
+        pue=1.0,
+        attention_backend="sdpa",
+        attention_window=None,
+        max_seq_len=8,
+        model_layers=1,
+        model_d_model=8,
+        model_heads=2,
+        model_d_ff=16,
+        model_vocab_size=32,
+        output_json=None,
+        output_markdown=output_markdown,
+    )
+    monkeypatch.setattr(precision_power_sweep, "parse_args", lambda: args)
+    monkeypatch.setattr(
+        precision_power_sweep,
+        "resolve_requested_device",
+        lambda requested: torch.device("cuda:0"),
+    )
+    monkeypatch.setattr(
+        precision_power_sweep,
+        "PowerSampler",
+        lambda *args, **kwargs: RecordingSampler(),
+    )
+    monkeypatch.setattr(
+        precision_power_sweep,
+        "run_precision_mode",
+        lambda **kwargs: precision_power_sweep.PrecisionRunResult(
+            mode="fp16",
+            dtype="float16",
+            fp8_mode="none",
+            throughput_tokens_per_s=1_000.0,
+            latency_ms=1.0,
+            avg_power_watts=100.0,
+            sampled_max_power_watts=110.0,
+            duration_s=2.0,
+            energy_joules=200.0,
+            tokens_per_joule=10.0,
+            cost_per_million_tokens=0.01,
+            notes=["Cross-precision accuracy was not evaluated", "withheld | reason"],
+            status="success",
+        ),
+    )
+
+    precision_power_sweep.main()
+
+    rows = [
+        line
+        for line in output_markdown.read_text(encoding="utf-8").splitlines()
+        if line.startswith("| fp16 ")
+    ]
+    assert len(rows) == 1
+    row = rows[0]
+    assert row.replace(r"\|", "").count("|") == 8
+    assert "Cross-precision accuracy was not evaluated; withheld \\| reason" in row
+
+
 def test_precision_default_selects_only_the_workload_gpu() -> None:
     assert precision_power_sweep.parse_gpu_list(None, default_index=1) == [1]
     assert precision_power_sweep.parse_gpu_list("1", default_index=0) == [1]
@@ -1088,6 +1300,10 @@ def test_power_documentation_exposes_calibration_and_accuracy_limits() -> None:
     assert "cross-precision accuracy" in chapter_16.lower()
     assert "exact UUID-bound calibration receipt" in dean_skill
     assert "positive sample count and share" in dean_skill.replace("\n", " ")
+    assert "configured read-back mismatch immediately after setting ends the run" in (
+        dean_skill.replace("\n", " ")
+    )
+    assert "measurement-bracket mismatch" in dean_skill
 
 
 def test_failed_energy_read_during_cleanup_preserves_the_work_interrupt(monkeypatch, caplog):

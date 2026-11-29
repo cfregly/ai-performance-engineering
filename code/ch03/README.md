@@ -68,14 +68,16 @@ does not define its update cadence. The separate power query may return a one-se
 average on newer GPUs. Treat labeled sampled power as a diagnostic, not as counter cadence.
 
 Create the calibration receipt under representative steady load with the read-only
-capture command. Supply the exact full UUID and describe the workload through
+module command shown below. Supply the exact full UUID and describe the workload through
 `--condition`. The command records configured and enforced power limits, application
 or effective clocks and persistence mode at its opening and closing boundaries. An
 unavailable NVML value stays present with `status: unavailable` and a reason. The
 operator-supplied context remains separate from observed state and does not establish
-comparability with another run. The command runs until Ctrl-C, SIGTERM or SIGHUP. It
-preserves partial raw samples for those stops, does not change GPU settings and does
-not impose an observation duration.
+comparability with another run. The command validates the output directory before NVML
+polling. It does not change GPU settings or impose an observation duration. It runs until
+Ctrl-C, SIGTERM or SIGHUP and preserves partial raw samples for those stops and after an
+NVML counter-read failure. A failed counter read is recorded separately from a cleanly
+exhausted input stream and returns a nonzero status after publication.
 
 ```bash
 python -m ch03.capture_energy_counter_calibration \
@@ -88,7 +90,8 @@ python -m ch03.capture_energy_counter_calibration \
 
 The command polls `nvmlDeviceGetTotalEnergyConsumption` with monotonic query
 boundaries and retains the NVML driver version. It publishes the fsynced receipt
-atomically without replacing an existing path. A SIGTERM or SIGHUP exit preserves
+atomically without replacing an existing path. If publication fails, the command keeps
+the fsynced pending receipt and prints its exact path. A SIGTERM or SIGHUP exit preserves
 the receipt and returns `128 + signal number`. The loader derives the actual
 observation span from the first query start through the last query finish.
 Retain every timestamp and millijoule reading in `counter_samples`. A transition can happen
@@ -115,7 +118,8 @@ Do not infer this cadence from `--sample-interval` or from NVML power samples.
   },
   "capture_metadata": {
     "nvml_driver_version": "<observed driver>",
-    "stop_reason": "<Ctrl-C or signal reason>"
+    "stop_reason": "<Ctrl-C, signal, EOF or read-error reason>",
+    "capture_error": null
   },
   "device_state_boundaries": {
     "opening": {
@@ -151,13 +155,21 @@ Each opening and closing object includes `configured_power_limit_watts`,
 The loader intentionally rejects the template so it cannot become an accidental
 calibration.
 
+The benchmark compares the exact measurement driver plus the configured and enforced
+limits at both measured boundaries with the calibration receipt. A new receipt with
+missing, changing or mismatched conditions withholds energy. Legacy receipts without
+those fields remain loadable, but the output labels their condition evidence unavailable.
+The capture command prints the receipt's condition-evidence status after publication.
+
 The output records the UUID, start and end counters, elapsed counter window, calibrated
 update period, period coverage, calibration hash and labeled sampled maximum. A cap run
 also records requested, configured and enforced limits. A configured-limit read-back
-mismatch ends the run as a configuration failure. A distinct enforced limit preserves
-throughput and energy but withholds the requested-cap perf-per-watt attribution. A cap
-arm reports that attribution only when configured and enforced limits match and NVML
-reports the
+mismatch immediately after setting ends the run as a configuration failure. After warmup,
+the tools read both configured and enforced limits at the measured start and stop. A
+missing or mismatched measurement-bracket value preserves exact workload output and
+throughput, plus independently qualified energy, but withholds the requested-cap
+perf-per-watt attribution. A cap arm reports that attribution only when every bracketed
+limit matches the request and NVML reports the
 [software power-cap clock event](https://docs.nvidia.com/deploy/nvml-api/latest/api/group__nvmlClocksEventReasons.html)
 during that arm. The receipt prints the positive event sample count, total and share.
 The sampled maximum remains a diagnostic because the power API
@@ -205,7 +217,7 @@ python -m cli.aisp bench run --targets ch03 --profile minimal
 
 ## Validation Checklist
 - `python -m ch03.mig_mps_tool --device 0` reports the active MIG/MPS state before you change host-level scheduling policy.
-- The Chapter 3 power tools report requested-cap perf-per-watt only with an exact UUID calibration receipt, adequate counter-period and calibration-span coverage, matching requested, configured and enforced cap read-back, and an observed software power-cap clock event with its positive sample share.
+- The Chapter 3 power tools report requested-cap perf-per-watt only with an exact UUID calibration receipt, adequate counter-period and calibration-span coverage, matching configured and enforced cap read-back at measured start and stop, and an observed software power-cap clock event with its positive sample share.
 - `python -m ch03.compare` keeps the chapter baseline/optimized tuning pairs runnable through the shared harness.
 
 ## Notes

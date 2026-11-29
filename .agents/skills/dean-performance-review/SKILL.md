@@ -72,12 +72,14 @@ span must cover the window it qualifies. Withhold energy when the measured windo
 is too short or exceeds that span. Do not extend the workload automatically or
 promote one capture to a universal device cadence.
 
-For a requested-cap comparison, require the configured read-back to match the
-request and the enforced limit to match the configured limit. Record the
-positive sample count and share for the software power-cap event, not only
-whether any sample was positive. Keep throughput and energy when those gates
-fail, but leave the requested-cap efficiency comparison empty. Preserve an
-explicitly requested unsampled control.
+For a requested-cap comparison, a configured read-back mismatch immediately
+after setting ends the run as a configuration failure. At the measured start
+and stop, require both the configured and enforced limits to match the request.
+Record the positive sample count and share for the software power-cap event,
+not only whether any sample was positive. A later measurement-bracket mismatch
+or missing cap event leaves the requested-cap efficiency comparison empty.
+Keep exact workload output and throughput, plus energy that remains independently
+qualified. Preserve an explicitly requested unsampled control.
 
 For a cross-precision efficiency comparison, retain one common accuracy reference
 outside the timed work or label each efficiency value with its narrower verified

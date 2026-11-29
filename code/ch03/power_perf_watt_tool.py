@@ -39,6 +39,17 @@ def _print_cap_receipt(receipt: dict) -> None:
         print(f"  Enforced power limit: unavailable ({reason})")
     else:
         print(f"  Enforced power limit: {float(enforced):.1f} W")
+    for boundary in ("start", "stop"):
+        for limit_kind in ("configured", "enforced"):
+            value_key = f"measurement_{boundary}_{limit_kind}_limit_watts"
+            reason_key = f"measurement_{boundary}_{limit_kind}_limit_reason"
+            label = f"Measured {boundary} {limit_kind} power limit"
+            value = receipt.get(value_key)
+            if value is None:
+                reason = receipt.get(reason_key) or "unavailable"
+                print(f"  {label}: unavailable ({reason})")
+            else:
+                print(f"  {label}: {float(value):.1f} W")
 
 
 def _cap_observation_reason(receipt: dict, power: dict) -> str | None:
@@ -53,6 +64,28 @@ def _cap_observation_reason(receipt: dict, power: dict) -> str | None:
             f"the enforced NVML limit {float(enforced):.1f} W did not match "
             f"the configured {float(configured):.1f} W"
         )
+    requested = float(receipt["requested_limit_watts"])
+    for boundary in ("start", "stop"):
+        for limit_kind in ("configured", "enforced"):
+            value_key = f"measurement_{boundary}_{limit_kind}_limit_watts"
+            reason_key = f"measurement_{boundary}_{limit_kind}_limit_reason"
+            value = receipt.get(value_key)
+            if value is None:
+                reason = receipt.get(reason_key) or "unavailable"
+                return (
+                    f"measurement {boundary} {limit_kind} limit was unavailable: "
+                    f"{reason}"
+                )
+            if not math.isclose(
+                float(value),
+                requested,
+                rel_tol=0.0,
+                abs_tol=1e-9,
+            ):
+                return (
+                    f"measurement {boundary} {limit_kind} limit "
+                    f"{float(value):.1f} W did not match requested {requested:.1f} W"
+                )
     if power.get("power_cap_observation_supported") is not True:
         return "NVML clock event observation was unavailable or incomplete"
     if power.get("software_power_cap_event_observed") is not True:

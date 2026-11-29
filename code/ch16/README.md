@@ -52,7 +52,10 @@ compiled tokens with compiled energy. With `--skip-compile`, the script measures
 eager window. If NVML cumulative energy is unavailable or invalid, the results retain
 throughput and withhold tokens per joule and cost. Create the receipt with
 `python -m ch03.capture_energy_counter_calibration` under the same UUID, driver,
-workload and device settings. The sweep checks eager and compiled outputs within each
+workload and device settings. The loader keeps legacy receipts readable but labels their
+condition evidence unavailable. New receipts must match the exact measurement driver and
+configured and enforced limits at both measured boundaries or energy is withheld. The
+sweep checks eager and compiled outputs within each
 mode. Cross-precision accuracy is not evaluated because the sweep does not retain a
 common reference. Tokens per joule is labeled within-mode-only rather than an
 accuracy-qualified cross-precision ranking. Structured results call the diagnostic

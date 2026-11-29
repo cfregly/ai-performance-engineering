@@ -354,6 +354,10 @@ def test_power_limit_setter_returns_configured_and_enforced_receipt(fake_cuda):
         "minimum_limit_watts": 200.0,
         "maximum_limit_watts": 500.0,
         "configured_matches_requested": True,
+        "measurement_start_configured_limit_watts": 300.0,
+        "measurement_start_enforced_limit_watts": 300.0,
+        "measurement_stop_configured_limit_watts": 300.0,
+        "measurement_stop_enforced_limit_watts": 300.0,
     }
     assert metrics["power_cap_observation_supported"] is True
     assert metrics["software_power_cap_event_observed"] is True
@@ -424,6 +428,67 @@ def test_real_perf_watt_path_withholds_a_distinct_enforced_cap(
     assert "samples (100.0%)" in output
     assert "Power-cap comparison: unavailable" in output
     assert "did not match the configured 350.0 W" in output
+    assert "Perf/Watt:" not in output
+    _assert_restored(fake_cuda, 350_000)
+
+
+def test_perf_watt_rechecks_enforced_cap_after_warmup(
+    fake_cuda,
+    monkeypatch,
+    tmp_path,
+    capsys,
+):
+    receipt = tmp_path / "counter-calibration.json"
+    receipt.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "device_uuid": GPU_UUIDS[1],
+                "counter_samples": [
+                    {"monotonic_s": 0.0, "energy_millijoules": 1_000},
+                    {"monotonic_s": 1e-9, "energy_millijoules": 2_000},
+                    {"monotonic_s": 2e-9, "energy_millijoules": 3_000},
+                    {"monotonic_s": 1.0, "energy_millijoules": 3_000},
+                ],
+                "maximum_boundary_time_fraction": 0.5,
+            }
+        ),
+        encoding="utf-8",
+    )
+    enforced_reads = iter([350_000, 300_000, 300_000])
+
+    def read_enforced_limit(handle):
+        fake_cuda._assert_open()
+        fake_cuda.events.append(("enforced_limit", handle))
+        return next(enforced_reads)
+
+    monkeypatch.setattr(
+        fake_cuda,
+        "nvmlDeviceGetEnforcedPowerLimit",
+        read_enforced_limit,
+    )
+    _set_cli(
+        monkeypatch,
+        "power_perf_watt_tool",
+        "--power-limit-watts",
+        "350",
+        "--sample-interval",
+        "0.000001",
+        "--iterations",
+        "100",
+        "--energy-counter-calibration",
+        str(receipt),
+    )
+
+    assert power_perf_watt_tool.main() == 0
+
+    output = capsys.readouterr().out
+    assert "Configured power limit: 350.0 W" in output
+    assert "Enforced power limit: 350.0 W" in output
+    assert "Measured start enforced power limit: 300.0 W" in output
+    assert "Measured stop enforced power limit: 300.0 W" in output
+    assert "Power-cap comparison: unavailable" in output
+    assert "measurement start enforced limit 300.0 W did not match" in output
     assert "Perf/Watt:" not in output
     _assert_restored(fake_cuda, 350_000)
 

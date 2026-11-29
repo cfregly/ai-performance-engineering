@@ -56,6 +56,11 @@ class EnergyCounterCalibration:
     source_sha256: Optional[str] = None
     calibration_sample_count: Optional[int] = None
     observed_transition_count: Optional[int] = None
+    condition_evidence_status: str = "legacy_unavailable"
+    condition_evidence_reason: Optional[str] = None
+    driver_version: Optional[str] = None
+    configured_power_limit_watts: Optional[float] = None
+    enforced_power_limit_watts: Optional[float] = None
 
     def __post_init__(self) -> None:
         device_uuid = normalize_gpu_uuid(self.device_uuid)
@@ -101,6 +106,38 @@ class EnergyCounterCalibration:
                 isinstance(value, bool) or not isinstance(value, int) or value <= 0
             ):
                 raise ValueError(f"{field_name} must be a positive integer when supplied.")
+        if self.condition_evidence_status not in {
+            "legacy_unavailable",
+            "captured",
+            "incomplete",
+        }:
+            raise ValueError("Energy counter calibration condition evidence status is invalid.")
+        if self.condition_evidence_status == "legacy_unavailable":
+            if self.condition_evidence_reason is None:
+                object.__setattr__(
+                    self,
+                    "condition_evidence_reason",
+                    "The legacy calibration receipt does not record driver and "
+                    "power-limit conditions.",
+                )
+        elif self.condition_evidence_status == "incomplete":
+            if not self.condition_evidence_reason:
+                raise ValueError(
+                    "Incomplete calibration condition evidence requires a reason."
+                )
+        else:
+            if not self.driver_version or not self.driver_version.strip():
+                raise ValueError(
+                    "Captured calibration condition evidence requires a driver version."
+                )
+            for field_name, value in (
+                ("configured_power_limit_watts", self.configured_power_limit_watts),
+                ("enforced_power_limit_watts", self.enforced_power_limit_watts),
+            ):
+                if value is None or not math.isfinite(value) or value <= 0:
+                    raise ValueError(
+                        f"Captured calibration condition evidence requires {field_name}."
+                    )
         object.__setattr__(self, "device_uuid", device_uuid)
 
     @property
@@ -199,6 +236,79 @@ def load_energy_counter_calibration(path: Path | str) -> EnergyCounterCalibratio
         raise ValueError(
             "Energy counter calibration requires numeric maximum_boundary_time_fraction."
         )
+    condition_bundle_present = (
+        "capture_metadata" in payload or "device_state_boundaries" in payload
+    )
+    condition_status = "legacy_unavailable"
+    condition_reason: Optional[str] = None
+    driver_version: Optional[str] = None
+    configured_power_limit_watts: Optional[float] = None
+    enforced_power_limit_watts: Optional[float] = None
+    if condition_bundle_present:
+        condition_errors: List[str] = []
+        capture_metadata = payload.get("capture_metadata")
+        if isinstance(capture_metadata, dict):
+            raw_driver_version = capture_metadata.get("nvml_driver_version")
+            if isinstance(raw_driver_version, str) and raw_driver_version.strip():
+                driver_version = raw_driver_version.strip()
+            else:
+                condition_errors.append("capture driver version is unavailable")
+        else:
+            condition_errors.append("capture metadata is unavailable")
+
+        boundaries = payload.get("device_state_boundaries")
+        if not isinstance(boundaries, dict):
+            condition_errors.append("device state boundaries are unavailable")
+        else:
+            stable_limits: Dict[str, float] = {}
+            for field_name, label in (
+                ("configured_power_limit_watts", "configured power limit"),
+                ("enforced_power_limit_watts", "enforced power limit"),
+            ):
+                values: List[float] = []
+                for boundary_name in ("opening", "closing"):
+                    boundary = boundaries.get(boundary_name)
+                    raw_field = (
+                        boundary.get(field_name)
+                        if isinstance(boundary, dict)
+                        else None
+                    )
+                    raw_value = (
+                        raw_field.get("value")
+                        if isinstance(raw_field, dict)
+                        and raw_field.get("status") == "observed"
+                        else None
+                    )
+                    if (
+                        isinstance(raw_value, bool)
+                        or not isinstance(raw_value, (int, float))
+                        or not math.isfinite(float(raw_value))
+                        or float(raw_value) <= 0
+                    ):
+                        condition_errors.append(
+                            f"{boundary_name} {label} is unavailable"
+                        )
+                        values = []
+                        break
+                    values.append(float(raw_value))
+                if len(values) == 2:
+                    if not math.isclose(values[0], values[1], rel_tol=0.0, abs_tol=1e-9):
+                        condition_errors.append(
+                            f"{label} changed between opening and closing"
+                        )
+                    else:
+                        stable_limits[field_name] = values[0]
+            configured_power_limit_watts = stable_limits.get(
+                "configured_power_limit_watts"
+            )
+            enforced_power_limit_watts = stable_limits.get(
+                "enforced_power_limit_watts"
+            )
+        if condition_errors:
+            condition_status = "incomplete"
+            condition_reason = ". ".join(condition_errors)
+        else:
+            condition_status = "captured"
     return EnergyCounterCalibration(
         device_uuid=str(payload.get("device_uuid") or ""),
         observed_max_update_period_s=max(observed_interval_upper_bounds),
@@ -208,6 +318,11 @@ def load_energy_counter_calibration(path: Path | str) -> EnergyCounterCalibratio
         source_sha256=hashlib.sha256(raw_bytes).hexdigest(),
         calibration_sample_count=len(parsed_samples),
         observed_transition_count=len(transition_brackets),
+        condition_evidence_status=condition_status,
+        condition_evidence_reason=condition_reason,
+        driver_version=driver_version,
+        configured_power_limit_watts=configured_power_limit_watts,
+        enforced_power_limit_watts=enforced_power_limit_watts,
     )
 
 
@@ -316,6 +431,11 @@ class PowerSampler:
         self._clock_event_reason_samples: List[List[int]] = []
         self._clock_event_reason_sources: List[Optional[str]] = []
         self._clock_event_reason_errors: List[Optional[str]] = []
+        self._active_power_limit_receipt: Optional[Dict[str, object]] = None
+        self._measurement_driver_version: Optional[str] = None
+        self._measurement_driver_version_reason: Optional[str] = None
+        self._measurement_start_power_limits: List[Dict[str, object]] = []
+        self._measurement_stop_power_limits: List[Dict[str, object]] = []
         self._attributed_energy_requested = False
         self._last_metrics: Optional[Dict[str, object]] = None
         self._closed = False
@@ -407,6 +527,7 @@ class PowerSampler:
                     receipt["enforced_limit_reason"] = (
                         f"NVML enforced power limit read failed: {exc}"
                     )
+            self._active_power_limit_receipt = receipt
             return receipt
 
         try:
@@ -427,6 +548,105 @@ class PowerSampler:
                                 )
             finally:
                 self._power_limit_control_active = False
+                self._active_power_limit_receipt = None
+
+    def _condition_receipt_required(self) -> bool:
+        calibration = self._energy_counter_calibration
+        return self._power_limit_control_active or (
+            calibration is not None
+            and calibration.condition_evidence_status != "legacy_unavailable"
+        )
+
+    def _read_measurement_driver_version(self) -> None:
+        self._measurement_driver_version = None
+        self._measurement_driver_version_reason = None
+        reader = getattr(pynvml, "nvmlSystemGetDriverVersion", None)
+        if not callable(reader):
+            self._measurement_driver_version_reason = (
+                "pynvml does not expose nvmlSystemGetDriverVersion"
+            )
+            return
+        try:
+            raw_version = reader()
+            if isinstance(raw_version, bytes):
+                raw_version = raw_version.decode("utf-8")
+            version = str(raw_version).strip()
+            if not version:
+                raise ValueError("NVML returned an empty driver version")
+            self._measurement_driver_version = version
+        except Exception as exc:
+            self._measurement_driver_version_reason = (
+                f"NVML driver version read failed: {exc}"
+            )
+
+    def _read_measurement_power_limits(self) -> List[Dict[str, object]]:
+        states: List[Dict[str, object]] = []
+        configured_reader = getattr(pynvml, "nvmlDeviceGetPowerManagementLimit", None)
+        enforced_reader = getattr(pynvml, "nvmlDeviceGetEnforcedPowerLimit", None)
+        for handle, device_uuid in zip(self._handles, self._device_uuids):
+            state: Dict[str, object] = {"device_uuid": device_uuid}
+            if not callable(configured_reader):
+                state["configured_limit_watts"] = None
+                state["configured_limit_reason"] = (
+                    "pynvml does not expose nvmlDeviceGetPowerManagementLimit"
+                )
+            else:
+                try:
+                    state["configured_limit_watts"] = (
+                        int(configured_reader(handle)) / 1000.0
+                    )
+                except Exception as exc:
+                    state["configured_limit_watts"] = None
+                    state["configured_limit_reason"] = (
+                        f"NVML configured power limit read failed: {exc}"
+                    )
+            if not callable(enforced_reader):
+                state["enforced_limit_watts"] = None
+                state["enforced_limit_reason"] = (
+                    "pynvml does not expose nvmlDeviceGetEnforcedPowerLimit"
+                )
+            else:
+                try:
+                    state["enforced_limit_watts"] = (
+                        int(enforced_reader(handle)) / 1000.0
+                    )
+                except Exception as exc:
+                    state["enforced_limit_watts"] = None
+                    state["enforced_limit_reason"] = (
+                        f"NVML enforced power limit read failed: {exc}"
+                    )
+            states.append(state)
+        return states
+
+    def _copy_active_cap_bracket(
+        self,
+        boundary: str,
+        states: List[Dict[str, object]],
+    ) -> None:
+        receipt = self._active_power_limit_receipt
+        if receipt is None:
+            return
+        device_uuid = receipt.get("device_uuid")
+        state = next(
+            (item for item in states if item.get("device_uuid") == device_uuid),
+            None,
+        )
+        if state is None:
+            receipt[f"measurement_{boundary}_configured_limit_watts"] = None
+            receipt[f"measurement_{boundary}_configured_limit_reason"] = (
+                "the controlled device was absent from the measurement bracket"
+            )
+            receipt[f"measurement_{boundary}_enforced_limit_watts"] = None
+            receipt[f"measurement_{boundary}_enforced_limit_reason"] = (
+                "the controlled device was absent from the measurement bracket"
+            )
+            return
+        for limit_kind in ("configured", "enforced"):
+            value_key = f"{limit_kind}_limit_watts"
+            reason_key = f"{limit_kind}_limit_reason"
+            receipt[f"measurement_{boundary}_{value_key}"] = state.get(value_key)
+            if reason_key in state:
+                receipt[f"measurement_{boundary}_{reason_key}"] = state[reason_key]
 
     def start(self, *, attributed_energy: bool = False) -> None:
         if self._closed:
@@ -440,12 +660,30 @@ class PowerSampler:
         self._attributed_energy_requested = attributed_energy
         self._energy_start = []
         self._energy_end = []
+        self._measurement_driver_version = None
+        self._measurement_driver_version_reason = None
+        self._measurement_start_power_limits = []
+        self._measurement_stop_power_limits = []
         self._reset_power_cap_observations()
         self._sample_once()
         self._stop_event = threading.Event()
         thread = threading.Thread(target=self._run, daemon=True)
         thread.start()
         self._thread = thread
+        if self._condition_receipt_required():
+            calibration = self._energy_counter_calibration
+            if (
+                calibration is not None
+                and calibration.condition_evidence_status != "legacy_unavailable"
+            ):
+                self._read_measurement_driver_version()
+            self._measurement_start_power_limits = (
+                self._read_measurement_power_limits()
+            )
+            self._copy_active_cap_bracket(
+                "start",
+                self._measurement_start_power_limits,
+            )
         if attributed_energy:
             try:
                 self._energy_start = self._read_total_energy()
@@ -463,6 +701,12 @@ class PowerSampler:
         require_valid_energy: bool = False,
     ) -> Dict[str, object]:
         was_running = self._thread is not None
+        if was_running and self._condition_receipt_required():
+            self._measurement_stop_power_limits = self._read_measurement_power_limits()
+            self._copy_active_cap_bracket(
+                "stop",
+                self._measurement_stop_power_limits,
+            )
         if was_running and self._attributed_energy_requested:
             try:
                 self._energy_end = self._read_total_energy()
@@ -611,6 +855,73 @@ class PowerSampler:
             )
         return readings
 
+    def _evaluate_calibration_conditions(self) -> Tuple[str, Optional[str]]:
+        calibration = self._energy_counter_calibration
+        if calibration is None:
+            return "not_supplied", None
+        if calibration.condition_evidence_status == "legacy_unavailable":
+            return "legacy_unavailable", calibration.condition_evidence_reason
+        if calibration.condition_evidence_status == "incomplete":
+            return "incomplete", calibration.condition_evidence_reason
+        if self._measurement_driver_version is None:
+            return (
+                "unavailable",
+                self._measurement_driver_version_reason
+                or "measurement driver version is unavailable",
+            )
+
+        mismatches: List[str] = []
+        if self._measurement_driver_version != calibration.driver_version:
+            mismatches.append(
+                f"calibration driver version {calibration.driver_version!r} does not match "
+                f"measurement driver version {self._measurement_driver_version!r}"
+            )
+        for boundary, states in (
+            ("start", self._measurement_start_power_limits),
+            ("stop", self._measurement_stop_power_limits),
+        ):
+            state = next(
+                (
+                    item
+                    for item in states
+                    if item.get("device_uuid") == calibration.device_uuid
+                ),
+                None,
+            )
+            if state is None:
+                mismatches.append(
+                    f"measurement {boundary} power-limit receipt is unavailable"
+                )
+                continue
+            for limit_kind, expected in (
+                ("configured", calibration.configured_power_limit_watts),
+                ("enforced", calibration.enforced_power_limit_watts),
+            ):
+                observed = state.get(f"{limit_kind}_limit_watts")
+                if observed is None:
+                    reason = state.get(f"{limit_kind}_limit_reason") or "unavailable"
+                    mismatches.append(
+                        f"measurement {boundary} {limit_kind} limit is unavailable: {reason}"
+                    )
+                elif expected is None:
+                    mismatches.append(
+                        f"calibration {limit_kind} limit is unavailable"
+                    )
+                elif not math.isclose(
+                    float(observed),
+                    float(expected),
+                    rel_tol=0.0,
+                    abs_tol=1e-9,
+                ):
+                    mismatches.append(
+                        f"measurement {boundary} {limit_kind} limit "
+                        f"{float(observed):.1f} W does not match calibration "
+                        f"{float(expected):.1f} W"
+                    )
+        if mismatches:
+            return "mismatch", ". ".join(mismatches)
+        return "matched", None
+
     def _build_metrics(
         self,
         *,
@@ -632,6 +943,7 @@ class PowerSampler:
             else [sample[0] for sample in self.samples]
         )
         duration = timestamps[-1] - timestamps[0]
+        condition_status, condition_reason = self._evaluate_calibration_conditions()
 
         sampled_energy = 0.0
         for idx in range(1, len(self.samples)):
@@ -692,6 +1004,24 @@ class PowerSampler:
                 "software_power_cap_event_positive_sample_count": None,
                 "clock_event_reason_sample_count": None,
                 "software_power_cap_event_sample_fraction": None,
+                "energy_counter_condition_qualification_status": condition_status,
+                "energy_counter_condition_qualification_reason": condition_reason,
+                "measurement_start_power_limits": next(
+                    (
+                        item
+                        for item in self._measurement_start_power_limits
+                        if item.get("device_uuid") == device_uuid
+                    ),
+                    None,
+                ),
+                "measurement_stop_power_limits": next(
+                    (
+                        item
+                        for item in self._measurement_stop_power_limits
+                        if item.get("device_uuid") == device_uuid
+                    ),
+                    None,
+                ),
             }
             if self._power_limit_control_active:
                 reason_samples = (
@@ -830,6 +1160,16 @@ class PowerSampler:
                                 f"{device_uuid}: calibration UUID {calibration.device_uuid} "
                                 "does not match selected UUID"
                             )
+                        elif condition_status in {
+                            "mismatch",
+                            "incomplete",
+                            "unavailable",
+                        }:
+                            cumulative_supported = False
+                            cumulative_reasons.append(
+                                f"{device_uuid}: calibration condition qualification "
+                                f"{condition_status}: {condition_reason or 'unavailable'}"
+                            )
                         else:
                             qualifying_duration = energy_duration
                             calibrated_window_duration = energy_duration
@@ -950,6 +1290,13 @@ class PowerSampler:
                 "source_sha256": calibration.source_sha256,
                 "calibration_sample_count": calibration.calibration_sample_count,
                 "observed_transition_count": calibration.observed_transition_count,
+                "condition_evidence_status": calibration.condition_evidence_status,
+                "condition_evidence_reason": calibration.condition_evidence_reason,
+                "driver_version": calibration.driver_version,
+                "configured_power_limit_watts": (
+                    calibration.configured_power_limit_watts
+                ),
+                "enforced_power_limit_watts": calibration.enforced_power_limit_watts,
             }
             if calibration is not None
             else None
@@ -975,6 +1322,18 @@ class PowerSampler:
                 float(max(minimum_energy_windows)) if minimum_energy_windows else None
             ),
             "energy_counter_calibration": calibration_receipt,
+            "energy_counter_condition_qualification_status": condition_status,
+            "energy_counter_condition_qualification_reason": condition_reason,
+            "measurement_driver_version": self._measurement_driver_version,
+            "measurement_driver_version_reason": (
+                self._measurement_driver_version_reason
+            ),
+            "measurement_start_power_limits": list(
+                self._measurement_start_power_limits
+            ),
+            "measurement_stop_power_limits": list(
+                self._measurement_stop_power_limits
+            ),
             "device_uuids": list(self._device_uuids),
             "power_cap_observation_supported": (
                 bool(power_cap_observation_support)
@@ -1102,6 +1461,28 @@ def energy_measurement_receipt_lines(metrics: Dict[str, object]) -> List[str]:
         )
         if calibration_span is not None:
             lines.append(f"Counter calibration span: {float(calibration_span):.9g} s")
+        condition_status = raw_entry.get(
+            "energy_counter_condition_qualification_status"
+        )
+        if condition_status is not None:
+            lines.append(f"Calibration condition qualification: {condition_status}")
+        condition_reason = raw_entry.get(
+            "energy_counter_condition_qualification_reason"
+        )
+        if condition_reason is not None:
+            lines.append(f"Calibration condition detail: {condition_reason}")
+        for boundary in ("start", "stop"):
+            state = raw_entry.get(f"measurement_{boundary}_power_limits")
+            if not isinstance(state, dict):
+                continue
+            for limit_kind in ("configured", "enforced"):
+                value = state.get(f"{limit_kind}_limit_watts")
+                label = f"Measurement {boundary} {limit_kind} power limit"
+                if value is None:
+                    reason = state.get(f"{limit_kind}_limit_reason") or "unavailable"
+                    lines.append(f"{label}: unavailable ({reason})")
+                else:
+                    lines.append(f"{label}: {float(value):.1f} W")
         cap_event_observed = raw_entry.get("software_power_cap_event_observed")
         if cap_event_observed is not None:
             event_source = raw_entry.get("clock_event_reason_source")
@@ -1134,6 +1515,14 @@ def energy_measurement_receipt_lines(metrics: Dict[str, object]) -> List[str]:
             event_error = raw_entry.get("clock_event_reason_error")
             if event_error is not None:
                 lines.append(f"Clock event observation error: {event_error}")
+    driver_version = metrics.get("measurement_driver_version")
+    if driver_version is not None:
+        lines.append(f"Measurement driver version: {driver_version}")
+    elif metrics.get("measurement_driver_version_reason") is not None:
+        lines.append(
+            "Measurement driver version: unavailable "
+            f"({metrics['measurement_driver_version_reason']})"
+        )
     sampled_max = metrics.get("sampled_max_watts")
     if sampled_max is None:
         lines.append("Sampled max power: unavailable")

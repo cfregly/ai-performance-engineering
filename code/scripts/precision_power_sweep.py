@@ -161,6 +161,11 @@ def calculate_measured_cost_per_million_tokens(
     return kwh_per_token * 1_000_000 * electricity_cost * pue
 
 
+def _markdown_table_cell(value: object) -> str:
+    """Keep generated text inside one Markdown table cell."""
+    return str(value).replace("|", r"\|").replace("\n", "<br>")
+
+
 def run_precision_mode(
     *,
     mode: PrecisionRunConfig,
@@ -625,7 +630,8 @@ def main() -> None:
         for item in results:
             if item.status != "success":
                 lines.append(
-                    f"| {item.mode} | failure | - | - | - | not evaluated | {item.message or ''} |"
+                    f"| {_markdown_table_cell(item.mode)} | failure | - | - | - | "
+                    f"not evaluated | {_markdown_table_cell(item.message or '')} |"
                 )
                 continue
             throughput = (
@@ -646,10 +652,12 @@ def main() -> None:
                 if item.cost_per_million_tokens
                 else "-"
             )
-            note_text = " | ".join(item.notes)
+            note_text = _markdown_table_cell("; ".join(item.notes))
             lines.append(
-                f"| {item.mode} | {throughput} | {avg_power} | {tpj} | {cost} | "
-                f"{item.efficiency_comparison_scope} | {note_text} |"
+                f"| {_markdown_table_cell(item.mode)} | {throughput} | {avg_power} | "
+                f"{tpj} | {cost} | "
+                f"{_markdown_table_cell(item.efficiency_comparison_scope)} | "
+                f"{note_text} |"
             )
         args.output_markdown.parent.mkdir(parents=True, exist_ok=True)
         args.output_markdown.write_text("\n".join(lines) + "\n")
