@@ -60,6 +60,12 @@ int main() {
   CUDA_CHECK(cudaEventCreate(&start));
   CUDA_CHECK(cudaEventCreate(&stop));
 
+  {
+    NVTX_RANGE("warmup:lookupNaive");
+    lookupNaive<<<grid, block>>>(d_table, d_indices, d_out, N);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaDeviceSynchronize());
+  }
   if (aisp_capture::enabled()) {
       CUDA_CHECK(cudaMemset(d_out, 0xff, N * sizeof(float)));
   }

@@ -1956,10 +1956,12 @@ ENTRIES["ch07"] = chapter_entry(
                 | Target | Baseline | Optimized | Recorded delta | What changed |
                 | --- | ---: | ---: | ---: | --- |
                 | `tma_bulk_tensor_2d` | `0.029 ms` | `0.008 ms` | `3.44x` | real tensor-map TMA bulk copy instead of manual 2D staging |
-                | `lookup` | `0.397 ms` | pending B200 rerun | pending | pretransposed path table, so each output reads its 64 values with coalesced loads |
+                | `lookup` | pending B200 rerun | pending B200 rerun | pending | pretransposed path table, so each output reads its 64 values with coalesced loads |
                 | `matmul` | `1.165 ms` | `0.367 ms` | `3.18x` | shared-memory tiled matmul instead of the naive layout |
 
                 The stored `lookup` optimized time of `0.009 ms` (`45.41x`) is withdrawn. It timed an earlier kernel that read one precomputed sum per output. Commit `b39acf103` replaced that kernel with the current `optimized_lookup.cu`, which reads all 64 path values per output. One launch now moves 260 MiB: 256 MiB of path reads and a 4 MiB output write. The path table is far larger than L2, so at the B200's 8 TB/s HBM peak a launch takes at least `0.034 ms`. The old time cannot describe the current kernel.
+
+                The historical `0.397 ms` baseline included the first launch. Both arms now warm the kernel before timing and need a matched B200 run.
 
                 Other source changes after that run include the following. `baseline_tma_bulk_tensor_2d.cu` now uses the optimized kernel's tile shape. `optimized_tma_bulk_tensor_2d.cu` fixed its TMA coordinate order and bounds its tail stores. `baseline_matmul.cu` changed its inner loop.
 
@@ -2019,7 +2021,7 @@ ENTRIES["ch07"] = chapter_entry(
         "Nsight Compute captures of `optimized_matmul_tiled.cu` hit >80% shared-memory bandwidth utilization with minimal bank conflicts.",
     ],
     notes=[
-        'The lookup timer measures a pass over the prepared layout. Both arms start from the same table and indices. The optimized arm constructs its 256 MiB path table before timing, so its kernel time applies to reuse of that layout.',
+        'The lookup timer measures 200 passes after one untimed launch in each arm. Both arms start from the same table and indices. The optimized arm constructs its 256 MiB path table before timing, so its kernel time applies to reuse of that layout.',
         'Both async-prefetch arms assign the same 4,096-element tiles to each block. The optimized arm double-buffers the shared-memory loads. The harness checks all 67,108,864 input elements and all 67,108,864 output elements from each measured invocation.',
         "Toggle `TORCH_COMPILE_MODE` when using the Python matmul wrappers to verify fusion benefits alongside the raw CUDA kernels.",
         "HBM tooling reads real peak numbers from `benchmark_peak_results_*.json` when present, providing realistic reference ceilings.",
@@ -2128,7 +2130,7 @@ ENTRIES["ch08"] = chapter_entry(
         "`python -m cli.aisp bench run --targets ch08:thresholdtma --profile minimal` exercises the Blackwell-only bridge comparison on the same threshold shape used by the chapter-native threshold pair.",
     ],
     notes=[
-        'The `occupancy_tuning` pair varies CTA size while holding the kernel work fixed. The sweep tool varies shared memory, unrolling, and register caps across presets. It checks the complete measured outputs before comparing presets.',
+        'The `occupancy_tuning` pair varies CTA size while holding the kernel work fixed. Each configuration launches once before timing. The sweep tool varies shared memory, unrolling, and register caps across presets. It checks the complete measured outputs before comparing presets.',
         "`arch_config.py` exposes toggles for enabling/disabling tcgen05 lowering per GPU so the same scripts work on SM100 and SM121.",
         "`threshold`, `loop_unrolling`, and `ai_optimization` are the chapter-native exemplars. `thresholdtma`, `tiling`, `tiling_tcgen05`, and `nvfp4_mlp` remain real baseline/optimized bridge comparisons and expose `story.comparison_pair=1` plus `story.chapter_native_exemplar=0` in structured metrics.",
         "`tcgen05_custom_vs_cublas` is intentionally named as a custom-versus-library comparison target so the benchmark surface matches the story it is telling.",

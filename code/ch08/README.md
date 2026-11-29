@@ -85,7 +85,7 @@ python -m cli.aisp bench run --targets ch08 --profile minimal
 - `python -m cli.aisp bench run --targets ch08:thresholdtma --profile minimal` exercises the Blackwell-only bridge comparison on the same threshold shape used by the chapter-native threshold pair.
 
 ## Notes
-- The `occupancy_tuning` pair varies CTA size while holding the kernel work fixed. The sweep tool varies shared memory, unrolling, and register caps across presets. It checks the complete measured outputs before comparing presets.
+- The `occupancy_tuning` pair varies CTA size while holding the kernel work fixed. Each configuration launches once before timing. The sweep tool varies shared memory, unrolling, and register caps across presets. It checks the complete measured outputs before comparing presets.
 - `arch_config.py` exposes toggles for enabling/disabling tcgen05 lowering per GPU so the same scripts work on SM100 and SM121.
 - `threshold`, `loop_unrolling`, and `ai_optimization` are the chapter-native exemplars. `thresholdtma`, `tiling`, `tiling_tcgen05`, and `nvfp4_mlp` remain real baseline/optimized bridge comparisons and expose `story.comparison_pair=1` plus `story.chapter_native_exemplar=0` in structured metrics.
 - `tcgen05_custom_vs_cublas` is intentionally named as a custom-versus-library comparison target so the benchmark surface matches the story it is telling.

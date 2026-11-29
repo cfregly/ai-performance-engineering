@@ -96,17 +96,22 @@ int main(int argc, char** argv) {
   CUDA_CHECK(cudaMalloc(&d_in, N * sizeof(float)));
   CUDA_CHECK(cudaMalloc(&d_out, N * sizeof(float)));
   CUDA_CHECK(cudaMemcpy(d_in, h_in, N * sizeof(float), cudaMemcpyHostToDevice));
-  if (aisp_capture::enabled()) {
-    CUDA_CHECK(cudaMemset(d_out, 0xff, N * sizeof(float)));
-  }
-
   dim3 block(block_size);
   // Grid-stride accounts for unroll
   dim3 grid((N + block.x * unroll - 1) / (block.x * unroll));
   cudaEvent_t start, stop;
-  cudaEventCreate(&start);
-  cudaEventCreate(&stop);
-  cudaEventRecord(start);
+  CUDA_CHECK(cudaEventCreate(&start));
+  CUDA_CHECK(cudaEventCreate(&stop));
+  {
+    NVTX_RANGE("warmup:kernel:smem");
+    kernel<<<grid, block, smem_bytes>>>(d_in, d_out, N, smem_bytes, unroll, inner_iters);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaDeviceSynchronize());
+  }
+  if (aisp_capture::enabled()) {
+    CUDA_CHECK(cudaMemset(d_out, 0xff, N * sizeof(float)));
+  }
+  CUDA_CHECK(cudaEventRecord(start));
   for (int r = 0; r < reps; ++r) {
       NVTX_RANGE("compute_kernel:kernel:smem");
     kernel<<<grid, block, smem_bytes>>>(d_in, d_out, N, smem_bytes, unroll, inner_iters);
@@ -115,9 +120,9 @@ int main(int argc, char** argv) {
   CUDA_CHECK(cudaGetLastError());
   CUDA_CHECK(cudaEventSynchronize(stop));
   float total_ms = 0.0f;
-  cudaEventElapsedTime(&total_ms, start, stop);
-  cudaEventDestroy(start);
-  cudaEventDestroy(stop);
+  CUDA_CHECK(cudaEventElapsedTime(&total_ms, start, stop));
+  CUDA_CHECK(cudaEventDestroy(start));
+  CUDA_CHECK(cudaEventDestroy(stop));
   float avg_kernel_ms = total_ms / static_cast<float>(reps);
 
   CUDA_CHECK(cudaMemcpy(h_out, d_out, N * sizeof(float), cudaMemcpyDeviceToHost));
