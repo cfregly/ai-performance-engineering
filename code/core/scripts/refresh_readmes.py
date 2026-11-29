@@ -718,7 +718,12 @@ ENTRIES["README.md"] = Entry(
         """\
         For network, fabric, collective and serving investigations, start with the
         [diagnostic tools](docs/diagnostic_tools.md). Each tool has a CLI entrypoint,
-        retained evidence and a guide for interpreting its results."""
+        retained evidence and a guide for interpreting its results.
+
+        Use Ctrl-C to stop an active `aisp tools` or `aisp demos` command and let
+        its child clean up. On POSIX terminals, Ctrl-\\ requests cleanup with
+        SIGTERM and the launcher exits with status 131. Ctrl-Z suspends the
+        launcher while the child session continues."""
     ),
     summary=dedent(
         """\
