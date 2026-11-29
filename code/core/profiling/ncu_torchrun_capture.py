@@ -66,6 +66,11 @@ from core.utils.cooperative_subprocess import (
     unwind_on_process_termination,
 )
 from core.utils.exception_notes import add_exception_note
+from core.utils.launch_ownership import (
+    mark_launch_environment,
+    reap_remaining_launch_processes,
+    terminate_marked_launch_processes,
+)
 
 CAPTURE_RECEIPT_SCHEMA = "aisp.ncu-torchrun-capture.v1"
 APPLICATION_CAPTURE_RECEIPT_SCHEMA = "aisp.ncu-torchrun-application-capture.v1"
@@ -1121,15 +1126,18 @@ def _longer_capture(current: bytes, candidate: bytes | None, *, label: str) -> b
 def _run_all_matching_report_import(
     argv: Sequence[str], *, timeout_seconds: float
 ) -> _ReportImportResult:
-    """Run one report import in a dedicated group and drain every descendant."""
+    """Run one report import and reject any surviving owned descendant."""
 
     start_ns = time.time_ns()
+    launch_env = dict(os.environ)
+    launch_owner_marker = mark_launch_environment(launch_env)
     try:
         process = subprocess.Popen(
             tuple(str(item) for item in argv),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            env=launch_env,
             start_new_session=True,
             preexec_fn=reset_child_termination_signals,
         )
@@ -1156,6 +1164,7 @@ def _run_all_matching_report_import(
     signals_sent: list[str] = []
     cleanup_drained = False
     cleanup_errors: list[str] = []
+    active_exception: BaseException | None = None
     try:
         try:
             stdout_value, stderr_value = process.communicate(timeout=timeout_seconds)
@@ -1175,10 +1184,42 @@ def _run_all_matching_report_import(
             )
         except (OSError, subprocess.SubprocessError) as exc:
             communication_error = f"{type(exc).__name__}: {exc}"
+        except BaseException as exc:
+            active_exception = exc
+            raise
     finally:
-        signals_sent, cleanup_drained, cleanup_errors = (
-            _drain_owned_process_group(process)
-        )
+        with defer_process_signals():
+            signals_sent, cleanup_drained, cleanup_errors = (
+                _drain_owned_process_group(process)
+            )
+            if (
+                process.returncode is None
+                or timed_out
+                or communication_error is not None
+                or active_exception is not None
+            ):
+                owner_cleanup_errors = terminate_marked_launch_processes(
+                    launch_owner_marker,
+                    excluded_pids={os.getpid()},
+                    grace_seconds=2.0,
+                    owner_label="NCU report import",
+                )
+            else:
+                owner_cleanup_errors = reap_remaining_launch_processes(
+                    launch_owner_marker,
+                    owner_label="NCU report import",
+                )
+            owner_cleanup_errors.extend(
+                reap_remaining_launch_processes(
+                    launch_owner_marker,
+                    owner_label="NCU report import",
+                )
+            )
+            cleanup_errors.extend(owner_cleanup_errors)
+            cleanup_drained = cleanup_drained and not owner_cleanup_errors
+        if active_exception is not None:
+            for detail in cleanup_errors:
+                add_exception_note(active_exception, detail)
     if timed_out or communication_error is not None:
         try:
             stdout_value, stderr_value = process.communicate(timeout=2.0)
@@ -1467,6 +1508,62 @@ def _cleanup_capture_processes(
         tuple(sorted(observed)),
         tuple(sorted(remaining)),
         tuple(errors),
+    )
+
+
+def _cleanup_marked_capture(
+    process: subprocess.Popen[Any],
+    capture_marker: str,
+    launch_owner_marker: str,
+    *,
+    forced: bool,
+    preexisting_identities: frozenset[_ProcIdentity],
+) -> _CleanupResult:
+    """Run the legacy capture sweep plus the shared cross-platform owner sweep."""
+
+    cleanup = _cleanup_capture_processes(
+        process,
+        capture_marker,
+        preexisting_identities=preexisting_identities,
+    )
+    with defer_process_signals():
+        if forced:
+            owner_errors = terminate_marked_launch_processes(
+                launch_owner_marker,
+                excluded_pids={os.getpid()},
+                grace_seconds=2.0,
+                owner_label="NCU torchrun capture",
+            )
+        else:
+            owner_errors = reap_remaining_launch_processes(
+                launch_owner_marker,
+                owner_label="NCU torchrun capture",
+            )
+        verification_errors = reap_remaining_launch_processes(
+            launch_owner_marker,
+            owner_label="NCU torchrun capture",
+        )
+    if not forced and not owner_errors and not verification_errors:
+        return cleanup
+
+    events = list(cleanup.signal_events)
+    if owner_errors or verification_errors:
+        events.append(
+            {
+                "mode": "shared-owner-marker",
+                "errors": [*owner_errors, *verification_errors],
+            }
+        )
+    return _CleanupResult(
+        cleanup.mode,
+        cleanup.supported,
+        cleanup.natural and not forced and not owner_errors and not verification_errors,
+        cleanup.drained and not verification_errors,
+        cleanup.signals_sent,
+        tuple(events),
+        cleanup.observed_pids,
+        cleanup.surviving_pids,
+        (*cleanup.errors, *owner_errors, *verification_errors),
     )
 
 
@@ -2286,111 +2383,98 @@ def _application_report_artifact_for(
         "--csv",
     )
     artifact["import_argv"] = list(import_argv)
-    if plan.is_multirow_rank_application:
-        completed_import = _run_all_matching_report_import(
-            import_argv,
-            timeout_seconds=plan.report_import_timeout_seconds,
+    import_timeout_seconds = (
+        plan.report_import_timeout_seconds
+        if plan.is_multirow_rank_application
+        else min(60.0, plan.timeout_seconds)
+    )
+    completed_import = _run_all_matching_report_import(
+        import_argv,
+        timeout_seconds=import_timeout_seconds,
+    )
+    import_stdout = completed_import.stdout
+    import_stderr = completed_import.stderr
+    csv_path.write_bytes(import_stdout)
+    import_stderr_path.write_bytes(import_stderr)
+    partial_output = bool(
+        completed_import.timed_out
+        or completed_import.communication_error is not None
+        or completed_import.signals_sent
+        or not completed_import.cleanup_drained
+    )
+    artifact["report_import"] = {
+        "argv": list(import_argv),
+        "timeout_seconds": import_timeout_seconds,
+        "process_started": completed_import.started,
+        "process_id": completed_import.process_id,
+        "returncode": completed_import.returncode,
+        "timed_out": completed_import.timed_out,
+        "wall_seconds": completed_import.wall_seconds,
+        "start_error": completed_import.start_error,
+        "communication_error": completed_import.communication_error,
+        "stdout": {
+            "path": str(csv_path),
+            "bytes": len(import_stdout),
+            "sha256": hashlib.sha256(import_stdout).hexdigest(),
+            "partial": partial_output,
+        },
+        "stderr": {
+            "path": str(import_stderr_path),
+            "bytes": len(import_stderr),
+            "sha256": hashlib.sha256(import_stderr).hexdigest(),
+            "partial": partial_output,
+        },
+        "cleanup": {
+            "mode": "dedicated-process-group",
+            "owner_marker_cleanup": True,
+            "natural": (
+                completed_import.started
+                and not completed_import.signals_sent
+                and completed_import.cleanup_drained
+            ),
+            "forced": bool(
+                completed_import.signals_sent or completed_import.cleanup_errors
+            ),
+            "signals_sent": list(completed_import.signals_sent),
+            "drained": completed_import.cleanup_drained,
+            "errors": list(completed_import.cleanup_errors),
+        },
+    }
+    import_errors: list[str] = []
+    if completed_import.start_error is not None:
+        import_errors.append(
+            "application replay report import failed to start: "
+            f"{completed_import.start_error}"
         )
-        import_stdout = completed_import.stdout
-        import_stderr = completed_import.stderr
-        csv_path.write_bytes(import_stdout)
-        import_stderr_path.write_bytes(import_stderr)
-        partial_output = bool(
-            completed_import.timed_out
-            or completed_import.communication_error is not None
-            or completed_import.signals_sent
-            or not completed_import.cleanup_drained
+    if completed_import.communication_error is not None:
+        import_errors.append(
+            "application replay report import communication failed: "
+            f"{completed_import.communication_error}"
         )
-        artifact["report_import"] = {
-            "argv": list(import_argv),
-            "timeout_seconds": plan.report_import_timeout_seconds,
-            "process_started": completed_import.started,
-            "process_id": completed_import.process_id,
-            "returncode": completed_import.returncode,
-            "timed_out": completed_import.timed_out,
-            "wall_seconds": completed_import.wall_seconds,
-            "start_error": completed_import.start_error,
-            "communication_error": completed_import.communication_error,
-            "stdout": {
-                "path": str(csv_path),
-                "bytes": len(import_stdout),
-                "sha256": hashlib.sha256(import_stdout).hexdigest(),
-                "partial": partial_output,
-            },
-            "stderr": {
-                "path": str(import_stderr_path),
-                "bytes": len(import_stderr),
-                "sha256": hashlib.sha256(import_stderr).hexdigest(),
-                "partial": partial_output,
-            },
-            "cleanup": {
-                "mode": "dedicated-process-group",
-                "natural": (
-                    completed_import.started
-                    and not completed_import.signals_sent
-                    and completed_import.cleanup_drained
-                ),
-                "forced": bool(completed_import.signals_sent),
-                "signals_sent": list(completed_import.signals_sent),
-                "drained": completed_import.cleanup_drained,
-                "errors": list(completed_import.cleanup_errors),
-            },
-        }
-        import_errors: list[str] = []
-        if completed_import.start_error is not None:
-            import_errors.append(
-                "application replay report import failed to start: "
-                f"{completed_import.start_error}"
-            )
-        if completed_import.communication_error is not None:
-            import_errors.append(
-                "application replay report import communication failed: "
-                f"{completed_import.communication_error}"
-            )
-        if completed_import.timed_out:
-            import_errors.append(
-                "application replay report import timed out after "
-                f"{plan.report_import_timeout_seconds} seconds"
-            )
-        if completed_import.signals_sent and not completed_import.timed_out:
-            import_errors.append(
-                "application replay report import required process-group cleanup"
-            )
-        if not completed_import.cleanup_drained or completed_import.cleanup_errors:
-            import_errors.append(
-                "application replay report import process-group cleanup failed: "
-                f"{list(completed_import.cleanup_errors)}"
-            )
-        if (
-            completed_import.started
-            and not completed_import.timed_out
-            and completed_import.returncode != 0
-        ):
-            import_errors.append(
-                "application replay report import exited "
-                f"{completed_import.returncode}"
-            )
-        import_returncode = completed_import.returncode
-    else:
-        try:
-            completed = subprocess.run(
-                import_argv,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=min(60.0, plan.timeout_seconds),
-                check=False,
-            )
-        except subprocess.TimeoutExpired:
-            return artifact, ["application replay report import timed out"]
-        except (OSError, subprocess.SubprocessError) as exc:
-            return artifact, [f"application replay report import failed: {exc}"]
-        import_stdout = completed.stdout
-        import_stderr = completed.stderr
-        import_returncode = completed.returncode
-        import_errors = []
-        csv_path.write_bytes(import_stdout)
-        import_stderr_path.write_bytes(import_stderr)
+    if completed_import.timed_out:
+        import_errors.append(
+            "application replay report import timed out after "
+            f"{import_timeout_seconds} seconds"
+        )
+    if completed_import.signals_sent and not completed_import.timed_out:
+        import_errors.append(
+            "application replay report import required process-group cleanup"
+        )
+    if not completed_import.cleanup_drained or completed_import.cleanup_errors:
+        import_errors.append(
+            "application replay report import process cleanup failed: "
+            f"{list(completed_import.cleanup_errors)}"
+        )
+    if (
+        completed_import.started
+        and not completed_import.timed_out
+        and completed_import.returncode != 0
+    ):
+        import_errors.append(
+            "application replay report import exited "
+            f"{completed_import.returncode}"
+        )
+    import_returncode = completed_import.returncode
     artifact.update(
         import_returncode=import_returncode,
         raw_csv_bytes=len(import_stdout),
@@ -2971,6 +3055,7 @@ def _run_application_capture(
         AISP_PROFILE_NO_USER_SITE="1",
         **{_CAPTURE_OWNER_ENV: capture_marker},
     )
+    launch_owner_marker = mark_launch_environment(env)
     assert plan.target_visible_device is not None
     assert plan.kernel_name is not None
     assert plan.launch_skip is not None
@@ -3044,17 +3129,21 @@ def _run_application_capture(
             except subprocess.TimeoutExpired:
                 timed_out = True
             with defer_process_signals():
-                cleanup = _cleanup_capture_processes(
+                cleanup = _cleanup_marked_capture(
                     process,
                     capture_marker,
+                    launch_owner_marker,
+                    forced=timed_out,
                     preexisting_identities=preexisting_identities,
                 )
     except BaseException as exc:
         if process is not None and cleanup is None:
             with defer_process_signals():
-                cleanup = _cleanup_capture_processes(
+                cleanup = _cleanup_marked_capture(
                     process,
                     capture_marker,
+                    launch_owner_marker,
+                    forced=True,
                     preexisting_identities=preexisting_identities,
                 )
         cleanup = cleanup or _CleanupResult(
@@ -3342,6 +3431,7 @@ def _run_clock_owned_capture(
         AISP_PROFILE_NO_USER_SITE="1",
         **{_CAPTURE_OWNER_ENV: capture_marker},
     )
+    launch_owner_marker = mark_launch_environment(env)
     if plan.is_rank_local_application:
         _write_json(plan.generation_config_path, plan.generation_config())
     _write_json(plan.rank_config_path, plan.rank_config())
@@ -3521,17 +3611,21 @@ def _run_clock_owned_capture(
             except subprocess.TimeoutExpired:
                 timed_out = True
         with defer_process_signals():
-            cleanup = _cleanup_capture_processes(
+            cleanup = _cleanup_marked_capture(
                 process,
                 capture_marker,
+                launch_owner_marker,
+                forced=timed_out,
                 preexisting_identities=preexisting_identities,
             )
     except BaseException as exc:
         if process is not None and cleanup is None:
             with defer_process_signals():
-                cleanup = _cleanup_capture_processes(
+                cleanup = _cleanup_marked_capture(
                     process,
                     capture_marker,
+                    launch_owner_marker,
+                    forced=True,
                     preexisting_identities=preexisting_identities,
                 )
         cleanup = cleanup or _CleanupResult("not-started", True, True, True, (), (), (), (), ())

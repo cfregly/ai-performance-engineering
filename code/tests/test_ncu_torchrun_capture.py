@@ -21,6 +21,7 @@ import socket
 import subprocess
 import sys
 import time
+from collections.abc import Sequence
 from contextlib import nullcontext, suppress
 from pathlib import Path
 from types import SimpleNamespace
@@ -572,11 +573,22 @@ def _make_fake_application_ncu(
     *,
     combined_log: bytes,
     raw_csv: str,
+    lingering_child_pid_path: Path | None = None,
 ) -> Path:
     encoded_log = base64.b64encode(combined_log).decode("ascii")
+    linger = (
+        "child_code = \"import signal; signal.signal(signal.SIGTERM, "
+        "signal.SIG_IGN); signal.pause()\"\n"
+        "child = subprocess.Popen([sys.executable, '-c', child_code], "
+        "start_new_session=True, stdin=subprocess.DEVNULL, "
+        "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        f"Path({str(lingering_child_pid_path)!r}).write_text(str(child.pid))\n"
+        if lingering_child_pid_path is not None
+        else ""
+    )
     path.write_text(
         "#!/usr/bin/env python3\n"
-        "import base64, sys\n"
+        "import base64, signal, subprocess, sys\n"
         "from pathlib import Path\n"
         f"combined_log = base64.b64decode({encoded_log!r})\n"
         f"raw_csv = {raw_csv!r}\n"
@@ -590,7 +602,8 @@ def _make_fake_application_ncu(
         "export_index = args.index('--export')\n"
         "Path(args[export_index + 1]).write_bytes(b'test application report\\n')\n"
         "sys.stderr.buffer.write(combined_log)\n"
-        "sys.stderr.buffer.flush()\n",
+        "sys.stderr.buffer.flush()\n"
+        + linger,
         encoding="utf-8",
     )
     path.chmod(0o755)
@@ -685,9 +698,10 @@ def _make_fake_ncu(
 
 def _make_fake_python_launcher(path: Path, *, lingering_child_pid_path: Path | None = None) -> Path:
     linger = (
-        'child_code = "import signal,time; '
-        'signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"\n'
-        "child = subprocess.Popen([sys.executable, '-c', child_code])\n"
+        'child_code = "import signal; '
+        'signal.signal(signal.SIGTERM, signal.SIG_IGN); signal.pause()"\n'
+        "child = subprocess.Popen([sys.executable, '-c', child_code], "
+        "start_new_session=True)\n"
         f"Path({str(lingering_child_pid_path)!r}).write_text(str(child.pid))\n"
         "os._exit(0)\n"
         if lingering_child_pid_path is not None
@@ -2363,7 +2377,8 @@ def test_all_matching_application_control_plane_evidence_validates_exact_rank_ro
         assert report_import["stdout"]["partial"] is False
         assert report_import["stderr"]["partial"] is False
         assert report_import["cleanup"] == {
-            "mode": "dedicated-process-group",
+                "mode": "dedicated-process-group",
+                "owner_marker_cleanup": True,
             "natural": True,
             "forced": False,
             "signals_sent": [],
@@ -2707,22 +2722,14 @@ def test_application_report_import_validates_one_selected_row(
         ncu_path=fake_ncu,
         timeout_seconds=120.0,
     )
-    observed_timeouts: list[object] = []
-    real_subprocess_run = subprocess.run
+    observed_timeouts: list[float] = []
+    real_report_import = ncu_capture._run_all_matching_report_import
 
-    def record_selected_import(*args: object, **kwargs: object):
-        observed_timeouts.append(kwargs.get("timeout"))
-        return real_subprocess_run(*args, **kwargs)
+    def record_owned_import(argv: Sequence[str], *, timeout_seconds: float):
+        observed_timeouts.append(timeout_seconds)
+        return real_report_import(argv, timeout_seconds=timeout_seconds)
 
-    def reject_all_matching_import(*args: object, **kwargs: object) -> None:
-        raise AssertionError("selected import used the all-matching subprocess path")
-
-    monkeypatch.setattr(ncu_capture.subprocess, "run", record_selected_import)
-    monkeypatch.setattr(
-        ncu_capture,
-        "_run_all_matching_report_import",
-        reject_all_matching_import,
-    )
+    monkeypatch.setattr(ncu_capture, "_run_all_matching_report_import", record_owned_import)
     plan.output_dir.mkdir()
     plan.combined_path.write_bytes(
         _application_generation(1, rank0_pid=101, rank1_pid=102)
@@ -2741,6 +2748,8 @@ def test_application_report_import_validates_one_selected_row(
     assert errors == []
     assert plan.report_import_timeout_seconds == 60.0
     assert observed_timeouts == [60.0]
+    assert artifact["report_import"]["cleanup"]["mode"] == "dedicated-process-group"
+    assert artifact["report_import"]["cleanup"]["owner_marker_cleanup"] is True
     assert artifact["row"]["visible_device"] == 1
     assert artifact["row"]["process_id"] == 102
     assert artifact["row"]["profiler_pass_count"] == 2
@@ -2918,9 +2927,54 @@ def test_all_matching_report_import_timeout_preserves_output_and_drains_group(
         assert result.communication_error is None
         assert b"partial import stdout" in result.stdout
         assert b"partial import stderr" in result.stderr
-        assert result.signals_sent == ("SIGTERM", "SIGKILL")
+        assert result.signals_sent
+        assert result.signals_sent[0] == "SIGTERM"
         assert result.cleanup_drained is True
         assert result.cleanup_errors == ()
+        with pytest.raises(ProcessLookupError):
+            os.kill(child_pid, 0)
+    finally:
+        if child_pid > 0:
+            with suppress(ProcessLookupError):
+                os.kill(child_pid, signal.SIGKILL)
+
+
+def test_report_import_zero_exit_rejects_and_reaps_detached_child(
+    tmp_path: Path,
+) -> None:
+    child_pid_path = tmp_path / "detached-import-child.pid"
+    child_code = (
+        "import os,signal\n"
+        "from pathlib import Path\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        f"Path({str(child_pid_path)!r}).write_text(str(os.getpid()))\n"
+        "signal.pause()\n"
+    )
+    importer_code = (
+        "import subprocess,sys\n"
+        "from pathlib import Path\n"
+        f"child = subprocess.Popen([sys.executable, '-c', {child_code!r}], "
+        "start_new_session=True, stdin=subprocess.DEVNULL, "
+        "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        f"Path({str(child_pid_path)!r}).write_text(str(child.pid))\n"
+    )
+    child_pid = -1
+    try:
+        result = _run_all_matching_report_import(
+            [sys.executable, "-c", importer_code],
+            timeout_seconds=30.0,
+        )
+        child_pid = int(child_pid_path.read_text())
+
+        assert result.started is True
+        assert result.returncode == 0
+        assert result.timed_out is False
+        assert result.signals_sent == ()
+        assert result.cleanup_drained is False
+        assert any(
+            "left live owned processes after exit" in error
+            for error in result.cleanup_errors
+        )
         with pytest.raises(ProcessLookupError):
             os.kill(child_pid, 0)
     finally:
@@ -3275,6 +3329,77 @@ def test_application_cli_retains_repeated_post_main_receipts_and_one_report(
     assert list(output.glob("*.ncu-rep")) == [output / "application.ncu-rep"]
 
 
+def test_application_zero_exit_rejects_and_reaps_detached_child(
+    tmp_path: Path,
+) -> None:
+    repo, target, source = _make_git_repo(tmp_path)
+    child_pid_path = tmp_path / "application-detached.pid"
+    combined_log = (
+        _application_generation(1, rank0_pid=201, rank1_pid=202)
+        + _application_generation(2, rank0_pid=203, rank1_pid=204)
+    )
+    fake_ncu = _make_fake_application_ncu(
+        tmp_path / "ncu",
+        combined_log=combined_log,
+        raw_csv=_application_csv(process_id=202),
+        lingering_child_pid_path=child_pid_path,
+    )
+    output = tmp_path / "capture"
+    command = _torchrun_command(target)
+    cli = [
+        *_CPU_CAPTURE_CONTROL,
+        "--label",
+        "application-detached-child-test",
+        "--repo-root",
+        str(repo),
+        "--source",
+        source,
+        "--output-dir",
+        str(output),
+        "--ncu",
+        str(fake_ncu),
+        "--timeout-seconds",
+        "45",
+        "--replay-mode",
+        "application",
+        "--target-visible-device",
+        "1",
+        "--kernel-name",
+        "regex:ncclDevKernel_SendRecv.*",
+        "--launch-skip",
+        "22",
+        "--launch-count",
+        "1",
+        "--",
+        *command,
+    ]
+    child_pid = -1
+    try:
+        result = subprocess.run(
+            cli,
+            cwd=CODE_ROOT,
+            env=_capture_environment(repo),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        child_pid = int(child_pid_path.read_text())
+        receipt = json.loads((output / "receipt.json").read_text(encoding="utf-8"))
+
+        assert result.returncode == 1, result.stderr
+        assert receipt["returncode"] == 0
+        assert receipt["status"] == (
+            "FORCED_CLEANUP" if _proc_cleanup_supported() else "CLEANUP_UNVERIFIED"
+        )
+        assert receipt["cleanup"]["natural"] is False
+        with pytest.raises(ProcessLookupError):
+            os.kill(child_pid, 0)
+    finally:
+        if child_pid > 0:
+            with suppress(ProcessLookupError):
+                os.kill(child_pid, signal.SIGKILL)
+
+
 def test_range_replay_cli_propagates_exact_argv_and_receipt(tmp_path: Path) -> None:
     repo, target, source = _make_git_repo(tmp_path)
     fake_ncu = _make_fake_ncu(tmp_path / "ncu")
@@ -3381,13 +3506,132 @@ def test_zero_return_with_reports_and_forced_cleanup_is_not_success(tmp_path: Pa
             "FORCED_CLEANUP" if _proc_cleanup_supported() else "CLEANUP_UNVERIFIED"
         )
         assert receipt["artifact_errors"] == []
-        assert receipt["cleanup"]["forced"] is True
         assert receipt["cleanup"]["natural"] is False
         assert receipt["cleanup"]["drained"] is _proc_cleanup_supported()
+        if _proc_cleanup_supported():
+            assert receipt["cleanup"]["forced"] is True
+        else:
+            assert any(
+                event.get("mode") == "shared-owner-marker"
+                for event in receipt["cleanup"]["signal_events"]
+            )
+        with pytest.raises(ProcessLookupError):
+            os.kill(int(child_pid_path.read_text()), 0)
     finally:
         if child_pid_path.is_file():
             with suppress(ProcessLookupError):
                 os.kill(int(child_pid_path.read_text()), signal.SIGKILL)
+
+
+@pytest.mark.parametrize("launch_path", ["parent-application", "rank-capture"])
+def test_cancellation_reaps_detached_marked_child(
+    tmp_path: Path,
+    launch_path: str,
+) -> None:
+    repo, target, source = _make_git_repo(tmp_path)
+    child_pid_path = tmp_path / f"{launch_path}.pid"
+    wait_body = (
+        "child_code = \"import signal; signal.signal(signal.SIGTERM, "
+        "signal.SIG_IGN); signal.pause()\"\n"
+        "child = subprocess.Popen([sys.executable, '-c', child_code], "
+        "start_new_session=True, stdin=subprocess.DEVNULL, "
+        "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        f"Path({str(child_pid_path)!r}).write_text(str(child.pid))\n"
+        "signal.pause()\n"
+    )
+    fake_ncu = tmp_path / "ncu"
+    fake_ncu.write_text(
+        f"#!{sys.executable}\n"
+        "import signal, subprocess, sys\n"
+        "from pathlib import Path\n"
+        "if sys.argv[1:] == ['--version']:\n"
+        "    print('Version 2026.2.1.0 (test control plane)')\n"
+        "    raise SystemExit(0)\n"
+        + wait_body,
+        encoding="utf-8",
+    )
+    fake_ncu.chmod(0o755)
+    output = tmp_path / "capture"
+    cli = [
+        *_CPU_CAPTURE_CONTROL,
+        "--label",
+        f"{launch_path}-cancellation-test",
+        "--repo-root",
+        str(repo),
+        "--source",
+        source,
+        "--output-dir",
+        str(output),
+        "--ncu",
+        str(fake_ncu),
+        "--timeout-seconds",
+        "45",
+    ]
+    if launch_path == "parent-application":
+        command = _torchrun_command(target)
+        cli.extend(
+            [
+                "--replay-mode",
+                "application",
+                "--target-visible-device",
+                "1",
+                "--kernel-name",
+                "regex:ncclDevKernel_SendRecv.*",
+                "--launch-skip",
+                "22",
+                "--launch-count",
+                "1",
+            ]
+        )
+    else:
+        fake_launcher = tmp_path / "python-launcher"
+        fake_launcher.write_text(
+            f"#!{sys.executable}\n"
+            "import signal, subprocess, sys\n"
+            "from pathlib import Path\n"
+            + wait_body,
+            encoding="utf-8",
+        )
+        fake_launcher.chmod(0o755)
+        command = _torchrun_command(target, interpreter=str(fake_launcher))
+        cli.extend(["--tcp-port", str(_free_port())])
+        for include in NCCL_RANGES:
+            cli.extend(["--nvtx-include", include])
+    cli.extend(["--", *command])
+
+    capture = subprocess.Popen(
+        cli,
+        cwd=CODE_ROOT,
+        env=_capture_environment(repo),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    child_pid = -1
+    try:
+        while (
+            not child_pid_path.exists()
+            and capture.poll() is None
+        ):
+            time.sleep(0.01)
+        assert child_pid_path.is_file()
+        child_pid = int(child_pid_path.read_text())
+        capture.send_signal(signal.SIGTERM)
+        stdout, stderr = capture.communicate()
+        receipt = json.loads((output / "receipt.json").read_text(encoding="utf-8"))
+
+        assert capture.returncode != 0, (stdout, stderr)
+        assert receipt["status"] == "CANCELLED"
+        assert receipt["cleanup"]["natural"] is False
+        with pytest.raises(ProcessLookupError):
+            os.kill(child_pid, 0)
+    finally:
+        if capture.poll() is None:
+            capture.kill()
+            capture.wait()
+        if child_pid > 0:
+            with suppress(ProcessLookupError):
+                os.kill(child_pid, signal.SIGKILL)
 
 
 def test_invalid_cli_fails_before_ncu_or_output_creation(tmp_path: Path) -> None:
