@@ -3,18 +3,45 @@
 
 import argparse
 import csv
-import io
 import pathlib
+import signal
 import subprocess
 import sys
 import tempfile
-from typing import Iterable, List, Dict
+from typing import Dict, Iterable, List, Sequence
+
+from core.utils.cooperative_subprocess import (
+    PROCESS_TERMINATION_SIGNALS,
+    CooperativeProcessInterrupted,
+    run_cooperative_process,
+)
 
 
 def _read_csv(path: pathlib.Path) -> List[Dict[str, str]]:
     with path.open(newline="") as fh:
         reader = csv.DictReader(fh)
         return [row for row in reader]
+
+
+def run_nsys_stats(command: Sequence[str], *, timeout: int) -> subprocess.CompletedProcess[str]:
+    """Collect stats and let the coordinator receive cancellation after cleanup."""
+    interrupt_signals = (signal.SIGINT, *PROCESS_TERMINATION_SIGNALS)
+    if hasattr(signal, "SIGALRM"):
+        interrupt_signals += (signal.SIGALRM,)
+    try:
+        result = run_cooperative_process(
+            command,
+            timeout_seconds=timeout,
+            cancellation_signal=signal.SIGTERM,
+            interrupt_signals=interrupt_signals,
+        )
+    except CooperativeProcessInterrupted as exc:
+        signum = signal.Signals[exc.result["cancellation"]["received_signal"]]
+        signal.raise_signal(signum)
+        raise
+    if result["timeout_hit"]:
+        raise subprocess.TimeoutExpired(command, timeout, output=result["stdout"], stderr=result["stderr"])
+    return subprocess.CompletedProcess(command, result["returncode"], result["stdout"], result["stderr"])
 
 
 def _run_nsys_stats(rep_path: pathlib.Path) -> List[Dict[str, str]]:
@@ -34,13 +61,13 @@ def _run_nsys_stats(rep_path: pathlib.Path) -> List[Dict[str, str]]:
             str(rep_path),
         ]
         try:
-            subprocess.run(command, capture_output=True, text=True, check=True, timeout=60)  # 60s - extraction can be slow for large files
-        except subprocess.TimeoutExpired:
-            raise SystemExit(f"nsys stats timed out after 60s for {rep_path} (file may be very large)")
+            run_nsys_stats(command, timeout=60).check_returncode()
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"nsys stats timed out after 60s for {rep_path}") from exc
         except FileNotFoundError as exc:
-            raise SystemExit("nsys binary not found on PATH; install Nsight Systems to extract summaries") from exc
+            raise RuntimeError("nsys binary not found on PATH") from exc
         except subprocess.CalledProcessError as exc:
-            raise SystemExit(f"nsys stats failed for {rep_path}: {exc.stderr.strip()}") from exc
+            raise RuntimeError(f"nsys stats failed for {rep_path}: {exc.stderr.strip()}") from exc
 
         csv_files = sorted(pathlib.Path(tmp_dir).glob("report*nvtx_sum.csv"))
         if not csv_files:
@@ -132,7 +159,11 @@ def main(argv: List[str]) -> int:
     )
     args = parser.parse_args(argv)
 
-    rows = process(args.patterns)
+    try:
+        rows = process(args.patterns)
+    except RuntimeError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
     if not rows:
         print("No Nsight Systems metrics found", file=sys.stderr)
         return 1

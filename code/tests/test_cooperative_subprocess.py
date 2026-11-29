@@ -137,3 +137,45 @@ def test_forked_copy_cannot_run_the_signal_owners_finally_block(tmp_path):
         _, status = os.waitpid(pid, 0)
     assert os.waitstatus_to_exitcode(status) == 128 + signal.SIGTERM
     assert not cleanup.exists()
+
+
+def test_a_second_signal_can_abort_after_an_intermediate_handler_catches_the_first():
+    with cooperative_subprocess.unwind_on_process_termination():
+        with pytest.raises(SystemExit) as first:
+            signal.raise_signal(signal.SIGTERM)
+        assert first.value.code == 128 + signal.SIGTERM
+        with pytest.raises(SystemExit) as second:
+            signal.raise_signal(signal.SIGTERM)
+        assert second.value.code == 128 + signal.SIGTERM
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGALRM"), reason="requires POSIX suite alarms")
+@pytest.mark.parametrize("deadline_already_raised", [False, True])
+def test_abort_during_cleanup_takes_precedence_over_recoverable_suite_deadline(deadline_already_raised):
+    from core.harness.suite_deadline import SuiteDeadlineAlarm
+
+    class RequestedAbort(BaseException):
+        pass
+
+    def abort(_signum, _frame):
+        raise RequestedAbort
+
+    suite_alarm = SuiteDeadlineAlarm(60)
+    previous_alarm = signal.signal(signal.SIGALRM, suite_alarm)
+    previous_term = signal.signal(signal.SIGTERM, abort)
+    resources = []
+    try:
+        with pytest.raises(RequestedAbort):
+            try:
+                if deadline_already_raised:
+                    signal.raise_signal(signal.SIGALRM)
+            finally:
+                with cooperative_subprocess.defer_process_signals():
+                    if not deadline_already_raised:
+                        signal.raise_signal(signal.SIGALRM)
+                    signal.raise_signal(signal.SIGTERM)
+                    resources.append("restored")
+    finally:
+        signal.signal(signal.SIGTERM, previous_term)
+        signal.signal(signal.SIGALRM, previous_alarm)
+    assert resources == ["restored"]

@@ -132,9 +132,10 @@ def extract_nsys_metrics(nsys_rep_path: Path, timeout: int = 180) -> NsysMetrics
     total_gpu_time_ms = None
     raw_metrics = {}
     
-    # Try using nsys stats command
+    from core.profiling.extract_nsys_summary import harvest, run_nsys_stats
+
     try:
-        result = subprocess.run(
+        result = run_nsys_stats(
             [
                 "nsys",
                 "stats",
@@ -145,9 +146,7 @@ def extract_nsys_metrics(nsys_rep_path: Path, timeout: int = 180) -> NsysMetrics
                 "csv",
                 str(nsys_rep_path),
             ],
-            capture_output=True,
-            text=True,
-            timeout=timeout
+            timeout=timeout,
         )
         
         if result.returncode == 0:
@@ -159,12 +158,11 @@ def extract_nsys_metrics(nsys_rep_path: Path, timeout: int = 180) -> NsysMetrics
                 if k != "nsys_total_gpu_time_ms":
                     clean_key = k.replace("nsys_", "")
                     raw_metrics[clean_key] = v
-    except (subprocess.TimeoutExpired, FileNotFoundError, Exception):
+    except (subprocess.TimeoutExpired, OSError, ValueError, csv.Error):
         pass
     
     # Also try using the extract_nsys_summary module if available
     try:
-        from core.profiling.extract_nsys_summary import harvest
         harvested = harvest(nsys_rep_path)
         
         # Convert harvested metrics to dict format
@@ -178,7 +176,7 @@ def extract_nsys_metrics(nsys_rep_path: Path, timeout: int = 180) -> NsysMetrics
                     raw_metrics[clean_name] = value
                 except (ValueError, AttributeError):
                     pass
-    except (ImportError, SystemExit, Exception):
+    except (OSError, RuntimeError, csv.Error):
         pass
     
     return NsysMetrics(total_gpu_time_ms=total_gpu_time_ms, raw_metrics=raw_metrics, schemaVersion="1.0")

@@ -1064,7 +1064,7 @@ def _filter_foreign_cuda_compute_processes(
     probe_env: Dict[str, str],
     proc_root: Path = Path("/proc"),
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    """Drop owned, same-run, and dead CUDA processes from an NVML sample."""
+    """Filter out owned and dead CUDA processes while detecting detached ranks."""
     owned_related_pids = _collect_process_tree_pids(current_pid, proc_root=proc_root)
     owned_related_pids.update(_collect_process_lineage_pids(current_pid, proc_root=proc_root))
 
@@ -1089,6 +1089,12 @@ def _filter_foreign_cuda_compute_processes(
         if pid <= 0:
             continue
         if pid in owned_related_pids or pid in owned_owner_related_pids:
+            continue
+        if not _pid_is_live_process(pid, proc_root=proc_root):
+            continue
+        if _read_process_environ_value(pid, "AISP_TORCHRUN_OWNER_ID", proc_root=proc_root):
+            # A surviving rank outside both owner trees can interfere with the next target.
+            filtered_foreign.append(proc)
             continue
         if owned_run_marker:
             same_run_marker = _read_process_environ_value(
@@ -1118,8 +1124,6 @@ def _filter_foreign_cuda_compute_processes(
                 )
             if same_owner_pid == owned_owner_pid:
                 continue
-        if not _pid_is_live_process(pid, proc_root=proc_root):
-            continue
         filtered_foreign.append(proc)
 
     details: Dict[str, Any] = {}

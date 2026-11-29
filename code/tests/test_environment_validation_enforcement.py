@@ -525,8 +525,18 @@ def test_environment_enforcement_foreign_gpu_processes_ignore_transient_recheck_
     assert result.details.get("transient_foreign_cuda_compute_process_pids") == [3333], result.details
 
 
-def test_environment_enforcement_foreign_gpu_processes_ignore_same_run_marker(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("rank_marker", "owned", "live", "expected_foreign"),
+    [
+        (None, False, True, False),
+        ("launch-1", True, True, False),
+        ("launch-1", False, True, True),
+        ("launch-1", False, False, False),
+    ],
+    ids=["same-run-tool", "owned-rank", "detached-rank", "dead-rank"],
+)
+def test_environment_enforcement_same_run_marks_do_not_hide_detached_torchrun_ranks(
+    monkeypatch: pytest.MonkeyPatch, rank_marker, owned, live, expected_foreign,
 ) -> None:
     import core.harness.validity_checks as validity_checks
 
@@ -536,7 +546,7 @@ def test_environment_enforcement_foreign_gpu_processes_ignore_same_run_marker(
     monkeypatch.setattr(
         validity_checks,
         "_collect_process_tree_pids",
-        lambda _pid, proc_root=Path("/proc"): {int(os.getpid())},
+        lambda _pid, proc_root=Path("/proc"): {os.getpid(), 4444} if owned else {os.getpid()},
     )
     monkeypatch.setattr(
         validity_checks,
@@ -554,14 +564,18 @@ def test_environment_enforcement_foreign_gpu_processes_ignore_same_run_marker(
     monkeypatch.setattr(
         validity_checks,
         "_read_process_environ_value",
-        lambda pid, key, proc_root=Path("/proc"): "tier1-owner" if int(pid) == 4444 else None,
+        lambda pid, key, proc_root=Path("/proc"): {
+            "AISP_BENCHMARK_OWNER_RUN_ID": "tier1-owner",
+            "AISP_TORCHRUN_OWNER_ID": rank_marker,
+        }.get(key) if int(pid) == 4444 else None,
     )
     monkeypatch.setattr(
         validity_checks,
         "_pid_is_live_process",
-        lambda pid, proc_root=Path("/proc"): True,
+        lambda pid, proc_root=Path("/proc"): live,
     )
 
+    monkeypatch.setattr(validity_checks.time, "sleep", lambda _seconds: None)
     result = validate_environment(
         device=torch.device("cuda"),
         probe=EnvironmentProbe(
@@ -572,8 +586,8 @@ def test_environment_enforcement_foreign_gpu_processes_ignore_same_run_marker(
             },
         ),
     )
-    assert not any("Foreign CUDA compute process(es) detected on benchmark GPU" in err for err in result.errors), result.errors
-    assert result.details.get("foreign_cuda_compute_processes") == [], result.details
+    assert any("Foreign CUDA compute process(es) detected on benchmark GPU" in err for err in result.errors) is expected_foreign
+    assert bool(result.details.get("foreign_cuda_compute_processes")) is expected_foreign
 
 
 def test_environment_enforcement_foreign_gpu_processes_ignore_same_owner_pid_marker(

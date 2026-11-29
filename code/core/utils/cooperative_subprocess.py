@@ -14,6 +14,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from core.harness.suite_deadline import SuiteDeadlineExceeded
+
 
 PROCESS_TERMINATION_SIGNALS = tuple(
     getattr(signal, name) for name in ("SIGTERM", "SIGHUP") if hasattr(signal, name)
@@ -35,6 +37,10 @@ class CooperativeProcessInterrupted(KeyboardInterrupt):
         self.result = result
 
 
+class _ProcessTermination(SystemExit):
+    """Stop the process after its owned resources have been released."""
+
+
 @contextmanager
 def unwind_on_process_termination():
     """Allow cleanup for termination signals that use the default action."""
@@ -43,16 +49,12 @@ def unwind_on_process_termination():
         return
 
     owner_pid = os.getpid()
-    terminating = False
 
     def terminate(signum, _frame):
-        nonlocal terminating
         if os.getpid() != owner_pid:
             os._exit(128 + signum)
-        if terminating:
-            return
-        terminating = True
-        raise SystemExit(128 + signum)
+        if not isinstance(sys.exc_info()[1], _ProcessTermination):
+            raise _ProcessTermination(128 + signum)
 
     installed = []
     try:
@@ -92,8 +94,16 @@ def defer_process_signals():
         for signum, previous in previous_handlers.items():
             signal.signal(signum, previous)
         active_error = sys.exc_info()[1]
+        deadline_signal = getattr(signal, "SIGALRM", None)
+        exit_request = next((event for event in received if event[0] != deadline_signal), None)
+        pending = None
         if received and (active_error is None or isinstance(active_error, Exception)):
-            signum, frame = received[0]
+            pending = exit_request or received[0]
+        elif isinstance(active_error, SuiteDeadlineExceeded):
+            # An explicit abort during restoration must stop the enclosing sweep.
+            pending = exit_request
+        if pending is not None:
+            signum, frame = pending
             previous = previous_handlers[signum]
             if callable(previous):
                 previous(signum, frame)
