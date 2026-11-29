@@ -12,6 +12,12 @@ from core.common.device_utils import get_preferred_device
 
 _ARCH_CFG = get_arch_config()
 
+
+def format_allocator_retry_count(memory_stats) -> str:
+    """Format the CUDA allocator retry counter with its actual meaning."""
+    return f"Number of allocation retries: {memory_stats.get('num_alloc_retries', 0)}"
+
+
 def demonstrate_memory_profiling() -> None:
     """Demonstrate PyTorch memory profiling capabilities."""
     device, cuda_err = get_preferred_device()
@@ -90,7 +96,7 @@ def demonstrate_memory_profiling() -> None:
         print(f"\nDetailed Memory Statistics:")
         print(f"Peak allocated bytes: {memory_stats.get('allocated_bytes.all.peak', 0) / 1e6:.1f} MB")
         print(f"Peak reserved bytes: {memory_stats.get('reserved_bytes.all.peak', 0) / 1e6:.1f} MB")
-        print(f"Number of allocations: {memory_stats.get('num_alloc_retries', 0)}")
+        print(format_allocator_retry_count(memory_stats))
         print(f"Number of OOM: {memory_stats.get('num_ooms', 0)}")
 
 def demonstrate_memory_optimization():

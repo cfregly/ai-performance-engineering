@@ -361,6 +361,7 @@ def get_benchmark():
     (row,) = written["results"][0]["benchmarks"]
     assert row["status"] == "failed_error"
     assert row["baseline_device"] == row["hardware_key"] == "cpu"
+    assert row["hardware_attribution_scope"] == "selected_baseline"
     assert written["results"][0]["manifests"] == []
     events_path = Path(execution["artifact_root"]) / "logs" / "benchmark_events.jsonl"
     events = [json.loads(line) for line in events_path.read_text(encoding="utf-8").splitlines()]
@@ -377,6 +378,7 @@ def get_benchmark():
     (superseded,) = data["superseded_benchmarks"]
     assert superseded["run_id"] == "prior_cpu"
     assert superseded["newer_diagnostic"]["run_id"] == "early_cpu_failure"
+    assert superseded["newer_diagnostic"]["hardware_attribution_scope"] == "selected_baseline"
 
 
 def test_report_cannot_use_expectation_provenance_to_attach_a_skip_to_an_actual_cohort(tmp_path: Path) -> None:
@@ -607,6 +609,84 @@ def test_explicit_variants_must_back_the_reported_speedup(tmp_path: Path) -> Non
     assert "99.00x" not in ranking
     assert "No verified optimization with measured timings and speedup" in diagnostics
     assert "Recorded best speedup disagrees with the best successful optimization" in diagnostics
+
+
+def test_retired_hardware_contract_stays_in_history(tmp_path: Path) -> None:
+    result = tmp_path / "benchmark_test_results.json"
+    _write_results(result, "2026-11-28T00:00:00Z", "old-roster", [{
+        "example": "distributed",
+        "status": "succeeded",
+        "hardware_key": "2x_b200",
+        "validity_profile": "strict",
+        "baseline_time_ms": 10.0,
+        "best_speedup": 2.0,
+        "optimizations": [{
+            **_verified_optimization(2.0, 5.0),
+            "comparison_verification_version": 3,
+            "hardware_key": "2x_b200",
+        }],
+    }])
+
+    data = load_benchmark_data(data_file=result)
+
+    assert data["benchmarks"] == data["current_outcomes"] == []
+    (retained,) = data["unattributed_history"]
+    assert retained["run_id"] == "old-roster"
+    assert retained["status"] == "unqualified"
+    assert "hardware_key" not in retained
+
+
+@pytest.mark.parametrize("placement", ["same", "rank_swap", "missing", "baseline_only"])
+def test_distributed_report_requires_the_measured_rank_placement(tmp_path: Path, placement: str) -> None:
+    from core.harness.run_benchmarks import _append_benchmark_result
+
+    def receipt(order):
+        return {
+            "hardware_key": "2x_b200", "world_size": 2,
+            "devices_by_rank": {
+                str(rank): {
+                    "device_type": "cuda", "ordinal": 0, "model": "NVIDIA B200",
+                    "uuid": f"GPU-00000000-0000-0000-0000-{device:012d}",
+                }
+                for rank, device in enumerate(order)
+            },
+        }
+
+    variant = {
+        **_verified_optimization(2.0, 5.0),
+        "hardware_key": "2x_b200", "torchrun_attempt": {},
+    }
+    if placement in {"same", "rank_swap"}:
+        variant["torchrun_hardware"] = receipt((1, 2) if placement == "same" else (2, 1))
+    if placement == "baseline_only":
+        variant["status"] = "failed_error"
+    row = {
+        "example": "distributed", "status": "failed_error" if placement == "baseline_only" else "succeeded",
+        "hardware_key": "2x_b200", "validity_profile": "strict", "torchrun_hardware": receipt((1, 2)),
+        "baseline_time_ms": 10.0, "best_speedup": 2.0, "optimizations": [variant],
+    }
+    rows = []
+    _append_benchmark_result(rows, row)
+    if placement in {"missing", "rank_swap"}:
+        assert rows[0]["hardware_key"] is None
+        rows[0]["hardware_key"] = "2x_b200"  # A raw cohort claim cannot replace the receipt.
+    result = tmp_path / "benchmark_test_results.json"
+    _write_results(result, "2026-11-28T00:00:00Z", "distributed", rows)
+
+    data = load_benchmark_data(data_file=result)
+
+    if placement == "same":
+        (current,) = data["benchmarks"]
+        assert current["hardware_key"] == "2x_b200" and current["speedup"] == 2.0
+    elif placement == "baseline_only":
+        (current,) = data["current_outcomes"]
+        assert current["status"] == "failed_error"
+        assert current["hardware_attribution_scope"] == "measured_baseline"
+    else:
+        assert data["current_outcomes"] == []
+        (diagnostic,) = data["unattributed_history"]
+        assert diagnostic["status"] == "unattributed"
+        assert "measured" in diagnostic["hardware_attribution_error"]
 
 
 def test_normalized_rows_are_filtered_at_analysis_and_report_boundaries(tmp_path: Path) -> None:

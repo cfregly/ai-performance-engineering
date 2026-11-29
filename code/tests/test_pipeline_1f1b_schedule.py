@@ -37,6 +37,7 @@ from ch04.pipeline_parallel_common import (
     write_pipeline_child_result,
 )
 from core.harness.benchmark_harness import BenchmarkConfig
+from core.harness.torchrun_runtime_provenance import collect_torchrun_measured_devices
 
 _WORLD_SIZE = 2
 _MICROBATCHES = 8
@@ -166,6 +167,7 @@ def _gloo_worker(
             with (
                 stdout_path.open("w", encoding="utf-8") as stdout_handle,
                 redirect_stdout(stdout_handle),
+                collect_torchrun_measured_devices(enabled=True) as devices,
             ):
                 assert write_pipeline_child_result(
                     verify_input=verify_input,
@@ -174,6 +176,7 @@ def _gloo_worker(
                     time_per_iter_ms=elapsed_ms,
                     reference_verified=True,
                 )
+                assert devices == {torch.device("cpu")}
                 if rank == 0:
                     print(f"rank0 time_per_iter_ms: {elapsed_ms:.9f}", flush=True)
             dist.barrier()

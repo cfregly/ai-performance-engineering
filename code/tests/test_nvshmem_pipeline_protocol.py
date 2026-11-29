@@ -29,6 +29,7 @@ from ch04.nvshmem_pipeline_result import (
     NVSHMEMPipelineWorkloadResult,
     write_nvshmem_pipeline_child_result,
 )
+from core.harness.torchrun_runtime_provenance import collect_torchrun_measured_devices
 
 
 def _gloo_pipeline_worker(rank: int, rendezvous_path: str, output_path: str) -> None:
@@ -73,6 +74,9 @@ def _gloo_pipeline_worker(rank: int, rendezvous_path: str, output_path: str) -> 
         )
         engine.run_1f1b_schedule(input_batches)
         engine.finish_transfers()
+        with collect_torchrun_measured_devices(enabled=True) as devices:
+            engine.record_measured_rank_device(input_batches)
+            assert devices == {device}
         inputs, actual, reference, parameter_count = _gather_pipeline_verification(
             rank=rank,
             world_size=2,

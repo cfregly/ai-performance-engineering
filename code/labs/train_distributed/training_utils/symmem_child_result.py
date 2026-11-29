@@ -11,6 +11,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from core.benchmark.verification import PrecisionFlags
+from core.harness.torchrun_runtime_provenance import record_torchrun_measured_devices
 from labs.train_distributed.training_utils.child_result import (
     TorchrunChildResultContract,
     child_result_requested,
@@ -144,6 +145,7 @@ def publish_symmem_child_result(
             f"{parameter_count} != {SYMMEM_TRAINING_PARAMETER_COUNT}"
         )
 
+    record_torchrun_measured_devices(final_training_input)
     probe = final_training_input.detach().clone()
     changed_probe = probe.detach().clone()
     changed_probe[0, 0].add_(1.0)

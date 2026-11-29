@@ -380,11 +380,13 @@ def _succeeded_bench(**identity: str) -> dict[str, Any]:
     return {
         **identity,
         "status": "succeeded",
+        "hardware_key": "b200",
         "baseline_time_ms": 2.0,
         "optimizations": [
             {
                 **comparison_receipts(),
                 "status": "succeeded",
+                "hardware_key": "b200",
                 "speedup": 2.0,
                 "time_ms": 1.0,
                 "file": "optimized_performance.py",

@@ -18,6 +18,7 @@ import torch
 import torch.distributed as dist
 
 from core.benchmark.verification import InputSignature, PrecisionFlags
+from core.harness.torchrun_runtime_provenance import record_torchrun_measured_devices
 from labs.train_distributed.training_utils.child_result import (
     CONTRACT_ENV,
     ITERATIONS_ENV,
@@ -587,6 +588,7 @@ def write_pipeline_child_result(
     metadata_path = result_dir / f"rank-{rank}.meta.json"
     if any(path.exists() for path in (input_path, output_path, metadata_path)):
         raise RuntimeError(f"Refusing to overwrite pipeline child result for rank {rank}")
+    record_torchrun_measured_devices(verified_input, verified_output)
     stored_input_bytes = _atomic_save_tensor(verified_input, input_path)
     stored_output_bytes = _atomic_save_tensor(verified_output, output_path)
     metadata = {

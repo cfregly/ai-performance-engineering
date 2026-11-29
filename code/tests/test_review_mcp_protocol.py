@@ -384,7 +384,10 @@ def test_mcp_exports_keep_superseded_measurements_in_history(
         latest,
         "later",
         "2026-03-02T00:00:00Z",
-        _benchmark_row("test_case", 99.0, "failed_verification", comparison_verified=False),
+        {
+            **_benchmark_row("test_case", 99.0, "failed_verification", comparison_verified=False),
+            "hardware_attribution_scope": "measured_baseline",
+        },
         **cohort,
     )
 
@@ -400,10 +403,12 @@ def test_mcp_exports_keep_superseded_measurements_in_history(
         (row,) = csv.DictReader(stream)
     assert row["speedup"] == "1.20"
     assert row["evidence_scope"] == "historical"
+    assert (row["hardware_key"], row["validity_profile"]) == ("b200", "strict")
     diagnostic = json.loads(row["newer_diagnostic"])
     assert diagnostic["status"] == "failed_verification"
     assert diagnostic["run_id"] == "later"
     assert diagnostic["source_file"] == str(latest)
+    assert diagnostic["hardware_attribution_scope"] == "measured_baseline"
 
     md_path = tmp_path / "export.md"
     exported_md = _call_registered_tool(
@@ -411,9 +416,10 @@ def test_mcp_exports_keep_superseded_measurements_in_history(
     )
     assert exported_md["isError"] is False
     markdown = md_path.read_text(encoding="utf-8")
-    assert "Newer diagnostic" in markdown
+    assert "Hardware Key | Validity Profile" in markdown
     assert "1.20x" in markdown
-    assert "| failed_verification · later · 2026-03-02T00:00:00Z | historical |" in markdown
+    assert "failed_verification (later, 2026-03-02T00:00:00Z, Hardware measured in baseline only)" in markdown
+    assert "| historical | b200 | strict |" in markdown
     assert "99.00x" not in markdown
 
     json_path = tmp_path / "export.json"
@@ -426,6 +432,26 @@ def test_mcp_exports_keep_superseded_measurements_in_history(
     (historical,) = payload["superseded_benchmarks"]
     assert historical["speedup"] == 1.2
     assert historical["newer_diagnostic"] == diagnostic
+
+
+def test_mcp_markdown_distinguishes_validity_profiles_for_one_benchmark(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(mcp_server, "_context_snapshot", lambda: {})
+    monkeypatch.setattr(performance_analyzer, "get_bench_roots", lambda **_kwargs: [tmp_path])
+    for profile in ("strict", "portable"):
+        _write_benchmark_run(
+            tmp_path / "artifacts" / profile / "benchmark_test_results.json",
+            profile, "2026-03-01T00:00:00Z", _benchmark_row("test_case", 1.2),
+            hardware_key="b200", validity_profile=profile,
+        )
+    path = tmp_path / "cohorts.md"
+
+    result = _call_registered_tool("benchmark_export", {"format": "markdown", "output": str(path)})
+
+    assert result["isError"] is False
+    markdown = path.read_text()
+    assert markdown.count("ch_test:test_case") == 2
+    assert "| current | b200 | portable |" in markdown
+    assert "| current | b200 | strict |" in markdown
 
 
 @pytest.mark.parametrize("include_context", [False, True])

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import signal
 import sys
 import tempfile
 
@@ -50,7 +51,8 @@ def main() -> int:
             result_path = args.json_out or Path(directory) / "result.json"
             result = invoke_native(workload, binary=args.binary, json_out=result_path,
                                    dump_output=args.dump_output, launcher=args.launcher,
-                                   launcher_args=tuple(args.launcher_arg))
+                                   launcher_args=tuple(args.launcher_arg),
+                                   cooperative_cancellation=True)
     except (NativeUnavailable, ValueError, RuntimeError, OSError) as error:
         skipped = isinstance(error, NativeUnavailable)
         result = {"schema": SCHEMA, "status": "skipped" if skipped else "failed", "reason": str(error)}
@@ -76,5 +78,23 @@ def main() -> int:
     return 0
 
 
+def _run_standalone() -> int:
+    """Let the MPI launcher clean up on terminal or targeted cancellation."""
+    cancellation_signal = signal.SIGINT
+
+    def interrupt_on_term(signum, _frame):
+        nonlocal cancellation_signal
+        cancellation_signal = signum
+        raise KeyboardInterrupt
+
+    previous_handler = signal.signal(signal.SIGTERM, interrupt_on_term)
+    try:
+        return main()
+    except KeyboardInterrupt:
+        return 128 + cancellation_signal
+    finally:
+        signal.signal(signal.SIGTERM, previous_handler)
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(_run_standalone())

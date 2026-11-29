@@ -169,6 +169,28 @@ def test_real_torchrun_leaves_unreported_warmup_unknown(tmp_path: Path) -> None:
     assert RunProvenance.from_dict(provenance.to_dict()) == provenance
 
 
+def test_real_torchrun_preserves_fractional_measurement_timeout(tmp_path: Path) -> None:
+    script_path = tmp_path / "cpu_worker_hangs.py"
+    script_path.write_text(
+        "import threading\nthreading.Event().wait()\n",
+        encoding="utf-8",
+    )
+    harness, config = _cpu_harness(iterations=1)
+    config.measurement_timeout_seconds = 0.25
+
+    result = harness._benchmark_with_torchrun(
+        _CpuTorchrunTarget(
+            script_path,
+            timing_iterations_per_sample=1,
+        ),
+        config,
+    )
+
+    assert result.timeout_stage == "measurement"
+    assert result.timeout_limit_seconds == pytest.approx(0.25)
+    assert "Torchrun launch exceeded timeout" in result.errors
+
+
 def test_real_torchrun_rejects_missing_declared_worker_timing(tmp_path: Path) -> None:
     script_path = tmp_path / "cpu_worker_without_timing.py"
     script_path.write_text(

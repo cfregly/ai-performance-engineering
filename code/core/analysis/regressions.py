@@ -91,6 +91,8 @@ def compare_suite_summaries(
             continue
         baseline_cohort = tier1_cohort(previous)
         current_cohort = tier1_cohort(current_target)
+        current_status = str(current_target.get("status", "unknown"))
+        previous_status = str(previous.get("status", "unknown"))
         cohort_available = all(baseline_cohort.values()) and all(current_cohort.values())
         if not cohort_available or baseline_cohort != current_cohort:
             incomparable_targets.append(
@@ -99,13 +101,13 @@ def compare_suite_summaries(
                     "reason": "cohort_mismatch" if cohort_available else "cohort_unavailable",
                     "baseline_cohort": baseline_cohort,
                     "current_cohort": current_cohort,
+                    "baseline_status": previous_status,
+                    "current_status": current_status,
                 }
             )
             continue
         optimization_goal = _normalized_optimization_goal(current_target, previous)
 
-        current_status = str(current_target.get("status", "unknown"))
-        previous_status = str(previous.get("status", "unknown"))
         if previous_status == "succeeded" and current_status != "succeeded":
             regressions.append(
                 {
@@ -302,15 +304,18 @@ def render_regression_summary(
         lines.extend([
             "## Unmatched or Unavailable Cohorts",
             "",
-            "| Target | Baseline hardware and validity | Current hardware and validity |",
-            "| --- | --- | --- |",
+            "| Target | Baseline hardware and validity | Current hardware and validity | Baseline status | Current status |",
+            "| --- | --- | --- | --- | --- |",
         ])
         for row in comparison["incomparable_targets"]:
             baseline_cohort = row["baseline_cohort"]
             current_cohort = row["current_cohort"]
             baseline_label = ", ".join(value or "unavailable" for value in baseline_cohort.values())
             current_label = ", ".join(value or "unavailable" for value in current_cohort.values())
-            lines.append(f"| `{row['target']}` | {baseline_label} | {current_label} |")
+            lines.append(
+                f"| `{row['target']}` | {baseline_label} | {current_label} | "
+                f"{row.get('baseline_status', 'unknown')} | {row.get('current_status', 'unknown')} |"
+            )
         lines.append("")
 
     if comparison.get("advisory_history_run_ids"):

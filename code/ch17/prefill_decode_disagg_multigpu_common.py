@@ -30,6 +30,7 @@ from core.harness.benchmark_harness import (
     TorchrunLaunchSpec,
 )
 from core.profiling.nvtx_helper import nvtx_range
+from core.harness.torchrun_runtime_provenance import record_torchrun_measured_devices
 
 
 class HandoffMode(str, Enum):
@@ -715,6 +716,7 @@ def _run_torchrun_worker(
         if is_prefill:
             if prompts is None:
                 raise RuntimeError("Prefill prompts are unavailable for verification")
+            record_torchrun_measured_devices(prompts)
             reference_output = _build_prefill_reference_output(
                 cfg,
                 model,
@@ -722,6 +724,7 @@ def _run_torchrun_worker(
                 handoff_mode,
             )
         elif last_decode_outputs:
+            record_torchrun_measured_devices(*last_decode_outputs)
             timed_output = torch.stack(last_decode_outputs, dim=0)
         else:
             timed_output = torch.empty(

@@ -10,10 +10,12 @@ import os
 from pathlib import Path
 from uuid import UUID
 import shutil
+import signal
 import subprocess
 from typing import Any
 
 from core.benchmark.skip_reason import extract_native_skip_reason
+from core.utils.cooperative_subprocess import run_cooperative_process
 
 
 LAB_DIR = Path(__file__).resolve().parent
@@ -222,6 +224,7 @@ def invoke_native(
     capture_dir: Path | None = None,
     launcher: str = "mpirun",
     launcher_args: tuple[str, ...] = (),
+    cooperative_cancellation: bool = False,
 ) -> dict[str, Any]:
     """Run to completion and validate fresh named dumps or measured capture artifacts."""
     arguments = workload.arguments()
@@ -289,13 +292,16 @@ def invoke_native(
     environment.pop("AISP_CAPTURE_DIR", None)
     if capture_dir is not None:
         environment["AISP_CAPTURE_DIR"] = str(capture_dir)
-    completed = subprocess.run(
-        command,
-        capture_output=True,
-        text=True,
-        check=False,
-        env=environment,
-    )
+    if cooperative_cancellation and os.name == "posix":
+        # MPI owns its ranks, which can have their own process groups.
+        captured = run_cooperative_process(
+            command, env=environment, start_new_session=False, cancellation_signal=signal.SIGTERM,
+        )
+        completed = subprocess.CompletedProcess(
+            command, captured["returncode"], captured["stdout"], captured["stderr"],
+        )
+    else:
+        completed = subprocess.run(command, capture_output=True, text=True, check=False, env=environment)
     if completed.returncode != 0:
         reason = extract_native_skip_reason(completed.stdout, completed.stderr, exit_code=completed.returncode)
         if reason is not None:

@@ -482,8 +482,9 @@ class UpdateResult:
 # =============================================================================
 
 
-# Version 3 requires evidence produced after the measured-work and output checks changed.
-COMPARISON_VERIFICATION_VERSION = 3
+# Version 4 retires results produced with inventory-based torchrun attribution.
+COMPARISON_VERIFICATION_VERSION = 4
+_FULL_GPU_UUID = re.compile(r"GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 
 def _is_current_comparison_version(value: Any) -> bool:
@@ -701,6 +702,150 @@ def compute_speedup(baseline_time_ms: float, optimized_time_ms: float) -> float:
 def _slugify(text: str) -> str:
     slug = re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
     return slug or "unknown"
+
+
+def transfer_device_set(receipt: object) -> Optional[set[tuple[Optional[int], int, str, str]]]:
+    """Read the verified full-device identities from one arm of a transfer."""
+    if not isinstance(receipt, list) or len(receipt) < 2:
+        return None
+    devices = set()
+    for device in receipt:
+        if not isinstance(device, dict):
+            return None
+        ordinal, uuid, model = (device.get(key) for key in ("ordinal", "uuid", "model"))
+        rank = device.get("rank")
+        if (
+            type(ordinal) is not int or ordinal < 0
+            or not isinstance(uuid, str)
+            or _FULL_GPU_UUID.fullmatch(uuid) is None
+            or not isinstance(model, str) or not model.strip()
+        ):
+            return None
+        if "rank" in device and (
+            type(rank) is not int or not 0 <= rank < len(receipt)
+            or device.get("single_node") is not True
+            or device.get("shared_group_size") != len(receipt)
+        ):
+            return None
+        devices.add((rank, ordinal, uuid, model.strip()))
+    ranks = {rank for rank, _, _, _ in devices}
+    if ranks == {None}:
+        if len({ordinal for _, ordinal, _, _ in devices}) != len(receipt):
+            return None
+    elif ranks != set(range(len(receipt))):
+        return None
+    if len({uuid for _, _, uuid, _ in devices}) != len(receipt):
+        return None
+    return devices
+
+
+def verified_transfer_hardware_cohort(
+    result: Dict[str, Any], variants: List[Dict[str, Any]], *, require_optimizations: bool = True,
+) -> tuple[Optional[str], Optional[str]]:
+    """Resolve a transfer cohort from complete matched device receipts."""
+    raw_baseline = result.get("baseline_transfer_cuda_devices")
+    if isinstance(raw_baseline, list) and any(
+        isinstance(device, dict) and device.get("single_node") is False for device in raw_baseline
+    ):
+        return None, "Jacobi hardware attribution requires all measured ranks to share one node"
+    baseline = transfer_device_set(raw_baseline)
+    if baseline is None:
+        return None, "The baseline transfer capture lacks complete CUDA device identities"
+    models = {model for _, _, _, model in baseline}
+    if len(models) != 1:
+        return None, "The measured transfer devices have different GPU models"
+    if not variants and require_optimizations:
+        return None, "No admitted optimization retained transfer device identities"
+    for optimization in variants:
+        if transfer_device_set(optimization.get("transfer_cuda_devices")) != baseline:
+            return None, (
+                "An optimized transfer lacks the same CUDA device identities as the baseline transfer"
+            )
+    model_key = _slugify(next(iter(models))).removeprefix("nvidia_")
+    if model_key and model_key != "unknown":
+        return f"{len(baseline)}x_{model_key}", None
+    return None, "The measured transfer GPU model could not be identified"
+
+
+def has_transfer_device_receipts(result: Dict[str, Any], variants: List[Dict[str, Any]]) -> bool:
+    return "baseline_transfer_cuda_devices" in result or any("transfer_cuda_devices" in opt for opt in variants)
+
+
+def _torchrun_device_roster(receipt: object) -> Optional[tuple[str, tuple[str, ...]]]:
+    if not isinstance(receipt, dict) or receipt.get("error"):
+        return None
+    world_size = receipt.get("world_size")
+    ranks = receipt.get("devices_by_rank")
+    if type(world_size) is not int or world_size < 1 or not isinstance(ranks, dict) or len(ranks) != world_size:
+        return None
+    devices = [ranks.get(str(rank)) for rank in range(world_size)]
+    if any(not isinstance(device, dict) for device in devices):
+        return None
+    if all(device.get("device_type") == "cpu" for device in devices):
+        return ("cpu", ("cpu",) * world_size) if receipt.get("hardware_key") == "cpu" else None
+
+    uuids = []
+    models = set()
+    for device in devices:
+        ordinal, uuid, model = (device.get(key) for key in ("ordinal", "uuid", "model"))
+        if (
+            device.get("device_type") != "cuda"
+            or type(ordinal) is not int or ordinal < 0
+            or not isinstance(uuid, str) or _FULL_GPU_UUID.fullmatch(uuid) is None
+            or uuid == "GPU-00000000-0000-0000-0000-000000000000"
+            or not isinstance(model, str) or not model.strip()
+        ):
+            return None
+        uuids.append(uuid)
+        models.add(model.strip())
+    if len(set(uuids)) != world_size or len(models) != 1:
+        return None
+    model_key = _slugify(next(iter(models))).removeprefix("nvidia_")
+    if model_key in {"", "unknown", "unavailable", "nvidia"}:
+        return None
+    key = f"{world_size}x_{model_key}" if world_size > 1 else model_key
+    return (key, tuple(uuids)) if key == receipt.get("hardware_key") else None
+
+
+def is_torchrun_result(result: Dict[str, Any]) -> bool:
+    """Identify a torchrun result, including an attempt without device evidence."""
+    return "torchrun_attempt" in result or "torchrun_hardware" in result
+
+
+def verified_torchrun_hardware_cohort(
+    result: Dict[str, Any], variants: List[Dict[str, Any]], *, require_optimizations: bool = True,
+) -> tuple[Optional[str], Optional[str], bool]:
+    """Match rank placement and identify failures attributed using only the baseline."""
+    baseline = _torchrun_device_roster(result.get("torchrun_hardware"))
+    if baseline is None:
+        return None, "The baseline lacks a complete measured torchrun device roster", False
+    measured = [
+        _torchrun_device_roster(variant.get("torchrun_hardware"))
+        for variant in variants
+        if require_optimizations or "torchrun_hardware" in variant
+    ]
+    if (require_optimizations and not measured) or any(roster is None for roster in measured):
+        return None, "An optimization lacks a complete measured torchrun device roster", False
+    if any(roster != baseline for roster in measured):
+        return None, "An optimization placed torchrun ranks on different measured devices", False
+    return baseline[0], None, not measured
+
+
+def resolve_measured_expectation_cohort(
+    result: Dict[str, Any], admitted: List[Dict[str, Any]],
+) -> tuple[Optional[str], Optional[str]]:
+    """Resolve the hardware shared by the measured baseline and admitted variants."""
+    if has_transfer_device_receipts(result, admitted):
+        return verified_transfer_hardware_cohort(result, admitted)
+    if is_torchrun_result(result) or any(is_torchrun_result(opt) for opt in admitted):
+        hardware, error, _ = verified_torchrun_hardware_cohort(result, admitted)
+        return hardware, error
+    key = result.get("hardware_key")
+    if not isinstance(key, str) or key in {"unknown", "unavailable"} or not re.fullmatch(r"[a-z0-9]+(?:_[a-z0-9]+)*", key):
+        return None, "The baseline has no measured hardware cohort"
+    if any(opt.get("hardware_key") != key for opt in admitted):
+        return None, "An admitted optimization lacks the same measured hardware cohort as the baseline"
+    return key, None
 
 
 def detect_expectation_key() -> str:

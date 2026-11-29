@@ -23,6 +23,7 @@ from core.analysis.performance_analyzer import (
     read_benchmark_json,
 )
 from core.benchmark.expectations import has_verified_comparison_summary
+from core.profile_artifacts import hardware_attribution_label
 
 # Try to import PDF libraries
 try:
@@ -295,12 +296,16 @@ class ReportGenerator:
             notes = [
                 text for text in (item.get("story_note") or item.get("notes"), item.get("error")) if text
             ]
+            if label := hardware_attribution_label(item):
+                notes.append(f"{label}.")
             if item.get("measurement_source") == "legacy_speedup_only":
                 notes.append("Historical speedup. Optimized timing unavailable.")
             if isinstance(newer, dict) and newer.get("status"):
                 source = newer.get("run_id") or newer.get("source_file") or "unknown source"
                 timestamp = newer.get("source_timestamp") or "unknown time"
                 notes.append(f"Newer result {newer['status']} from {source} at {timestamp}.")
+                if label := hardware_attribution_label(newer):
+                    notes.append(f"{label}.")
             benchmarks.append(BenchmarkData(
                 name=item["name"],
                 chapter=chapter,

@@ -21,6 +21,7 @@ from ch04.reinit_comm_multigpu_result import (
     write_reinit_comm_child_result,
 )
 from core.harness.benchmark_harness import LaunchVia
+from core.harness.torchrun_runtime_provenance import collect_torchrun_measured_devices
 
 
 @pytest.mark.parametrize(
@@ -88,16 +89,18 @@ def test_child_callback_exposes_all_rank_inputs_and_outputs(
     inputs = (torch.tensor([[1.25]]), torch.tensor([[2.5]]))
     expected = torch.tensor([[3.75]])
     for rank, input_tensor in enumerate(inputs):
-        assert write_reinit_comm_child_result(
-            variant=variant,
-            rank=rank,
-            world_size=2,
-            iterations=5,
-            warmup=5,
-            input_tensor=input_tensor,
-            output=expected,
-            time_per_iter_ms=1.25,
-        )
+        with collect_torchrun_measured_devices(enabled=True) as devices:
+            assert write_reinit_comm_child_result(
+                variant=variant,
+                rank=rank,
+                world_size=2,
+                iterations=5,
+                warmup=5,
+                input_tensor=input_tensor,
+                output=expected,
+                time_per_iter_ms=1.25,
+            )
+            assert devices == {torch.device("cpu")}
     finish_wall_ns = time.time_ns() + 1_000_000
     finish_monotonic_ns = time.monotonic_ns() + 1_000_000
     benchmark.consume_reinit_comm_child_results(

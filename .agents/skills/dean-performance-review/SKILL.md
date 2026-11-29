@@ -182,6 +182,9 @@ until a matched rerun supplies replacement evidence.
 Exercise the normal, portable, and saved-run expectation writers and Tier-1
 promotion with mismatched measurements. Check the observed device count in the
 selected expectation file as well as the GPU model.
+For a failed distributed arm, test an absent optimized receipt, an incomplete
+receipt, and a different rank assignment on the same GPU model. Verify the
+attribution shown beside the failure and its effect on retained results.
 
 When inputs, outputs, or admission semantics change, advance the comparison
 verification version. Feed a receipt from the previous contract to the report
@@ -198,6 +201,9 @@ writing the same buffer could hide lost work.
 For worker changes, check the selected factory path and merged run settings
 inside the actual child. Loading the same module name from two checkouts can
 expose stale module selection.
+When setup changes workload metadata, recover the work count from the worker's
+reported rates and mean time. Check explicit empty fields and older payloads
+through the normal parent transport.
 Exercise native work that hangs during teardown. Verify the configured stage
 limit reaches the parent and the worker exits. Give profiling its configured
 budget and check that lengthy provenance work leaves that budget intact.

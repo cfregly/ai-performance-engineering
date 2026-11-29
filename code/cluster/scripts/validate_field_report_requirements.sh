@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+VALIDATOR_HELPER="${SCRIPT_DIR}/field_report_validation.py"
 REPORT="${ROOT_DIR}/cluster/field-report.md"
 NOTES="${ROOT_DIR}/cluster/field-report-notes.md"
 TEMPLATE="${ROOT_DIR}/cluster/docs/field-report-template.md"
@@ -14,8 +16,7 @@ NOTES_LINK_BASE=""
 PACKAGE_ONLY=0
 
 usage() {
-  cat <<'USAGE'
-Usage: cluster/scripts/validate_field_report_requirements.sh [options]
+  printf '%s\n' 'Usage: cluster/scripts/validate_field_report_requirements.sh [options]
 
 Options:
   --repo-root <path>        Override repo root (default: auto-detect from script path)
@@ -29,8 +30,7 @@ Options:
   --package-only          Validate the package without checking stale run artifacts
   --canonical-run-id <id>  Expected canonical run id (optional)
   --allow-run-id <id>      Additional run id to keep during stale-artifact cleanup checks (repeatable)
-  -h, --help               Show this help
-USAGE
+  -h, --help               Show this help'
 }
 
 while [[ $# -gt 0 ]]; do
@@ -127,6 +127,16 @@ warn() {
 fail() {
   echo "FAIL: $1"
   failures=$((failures + 1))
+}
+
+fail_lines() {
+  local prefix="$1"
+  local line
+  while IFS= read -r line; do
+    if [[ -n "$line" ]]; then
+      fail "${prefix}${line}"
+    fi
+  done < <(printf '%s\n' "$2")
 }
 
 require_file() {
@@ -329,68 +339,12 @@ else
 fi
 
 # Validate local markdown links (report+notes+template+runbook) point to existing artifacts.
-check_local_links() {
-  python3 - "$@" <<'PY'
-import os
-import re
-import sys
-from pathlib import Path
-from urllib.parse import unquote, urlsplit
-
-root, published, report_base, notes_base = map(Path, sys.argv[1:5])
-report, notes, template, runbook = map(Path, sys.argv[5:])
-published_destination = root.resolve() / "cluster" / "published" / "current"
-files = ((report, report_base), (notes, notes_base), (template, template.parent), (runbook, runbook.parent))
-
-def is_placeholder(target: str) -> bool:
-    return any(x in target for x in ("<RUN_ID>", "<run_id>", "<hosts>", "<label>", "${", "{RUN_ID}", "<"))
-
-def iter_links(text: str):
-    link_pattern = re.compile(
-        r'''(?:\]\(\s*|^[ \t]*\[[^\]\n]+\]:[ \t]+)(?:<([^>\n]+)>|([^\s)<>]+))'''
-        r'''|\b(?:href|src)\s*=\s*["']([^"']+)["']''',
-        re.MULTILINE | re.IGNORECASE,
-    )
-    for angle_link, markdown_link, html_link in link_pattern.findall(text):
-        yield angle_link or markdown_link or html_link
-
-missing = []
-for path, base in files:
-    text = path.read_text(encoding="utf-8", errors="replace")
-    for raw in iter_links(text):
-        try:
-            url = urlsplit(raw)
-        except ValueError:
-            missing.append((str(path), raw, "invalid URL"))
-            continue
-        if url.scheme or url.netloc or not url.path:
-            continue
-        if is_placeholder(url.path):
-            continue
-        target = unquote(url.path)
-        tpath = Path(target)
-        resolved = Path(os.path.abspath(base / tpath))
-        if resolved.is_relative_to(published_destination):
-            resolved = published / resolved.relative_to(published_destination)
-        if not resolved.exists():
-            missing.append((str(path), target, str(resolved)))
-
-if missing:
-    for doc, target, resolved in missing:
-        print(f"MISSING_LINK {doc} target={target} resolved={resolved}")
-    sys.exit(2)
-
-print("LINKS ok")
-PY
-}
-link_check_out="$(check_local_links "$ROOT_DIR" "$PUBLISHED_ROOT" "$REPORT_LINK_BASE" "$NOTES_LINK_BASE" "$REPORT" "$NOTES" "$TEMPLATE" "$RUNBOOK")" || link_rc=$?
-link_rc="${link_rc:-0}"
+link_rc=0
+link_check_out="$(python3 "$VALIDATOR_HELPER" links "$ROOT_DIR" "$PUBLISHED_ROOT" "$REPORT_LINK_BASE" "$NOTES_LINK_BASE" "$REPORT" "$NOTES" "$TEMPLATE" "$RUNBOOK")" || link_rc=$?
 if [[ "$link_rc" -eq 0 ]]; then
   pass "local link check passed (${link_check_out})"
 elif [[ -n "$link_check_out" ]]; then
-  while IFS= read -r line; do
-    [[ -n "$line" ]] && fail "local link missing: ${line}"
-  done <<< "$link_check_out"
+  fail_lines "local link missing: " "$link_check_out"
 else
   fail "local link validator failed (exit ${link_rc})"
 fi
@@ -427,22 +381,7 @@ if [[ -n "$CANONICAL_RUN_ID" ]]; then
   fi
 fi
 
-published_run_id="$(python3 - "$PUBLISHED_ROOT/manifest.json" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-try:
-    manifest = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-    run_id = manifest.get("run_id") if isinstance(manifest, dict) else None
-    if not isinstance(run_id, str) or not run_id:
-        raise ValueError("missing run ID")
-    print(run_id)
-except (OSError, ValueError) as exc:
-    print(f"Invalid published manifest: {exc}", file=sys.stderr)
-    sys.exit(1)
-PY
-)" || published_run_id=""
+published_run_id="$(python3 "$VALIDATOR_HELPER" manifest-run-id "$PUBLISHED_ROOT/manifest.json")" || published_run_id=""
 if [[ -n "$published_run_id" && "$published_run_id" == "$report_run_id" && "$published_run_id" == "$notes_run_id" ]]; then
   pass "published manifest, report, and notes identify the same run (${published_run_id})"
 else
@@ -469,123 +408,11 @@ else
     hygiene_args+=("${ALLOW_RUN_IDS[@]}")
   fi
   stale_rc=0
-  stale_output="$(python3 - "${hygiene_args[@]}" <<'PY'
-import pathlib
-import json
-import re
-import sys
-
-root = pathlib.Path(sys.argv[1])
-report_path = pathlib.Path(sys.argv[2])
-notes_path = pathlib.Path(sys.argv[3])
-report = report_path.read_text(encoding="utf-8")
-notes = notes_path.read_text(encoding="utf-8")
-canonical = sys.argv[4]
-allow = set(sys.argv[5:])
-
-link_targets = []
-resolved_link_targets = []
-for doc_path, text in ((report_path, report), (notes_path, notes)):
-    for m in re.finditer(r'\[[^\]]+\]\(([^)]+)\)', text):
-        t = m.group(1).strip()
-        if not t or t.startswith('#') or '://' in t or t.startswith('mailto:'):
-            continue
-        t = t.split()[0]
-        t = t.split('#', 1)[0]
-        if t:
-            link_targets.append(t)
-            resolved = (doc_path.parent / t).resolve()
-            if resolved.exists():
-                resolved_link_targets.append(str(resolved))
-
-manifest_runs = []
-flat_structured = root / "cluster" / "results" / "structured"
-if flat_structured.exists():
-    for p in flat_structured.glob("*_manifest.json"):
-        name = p.name
-        if re.match(r"20\d{2}-\d{2}-\d{2}_", name):
-            manifest_runs.append(name[:-len("_manifest.json")])
-
-runs_root = root / "cluster" / "runs"
-if runs_root.exists():
-    for p in runs_root.iterdir():
-        if not p.is_dir():
-            continue
-        if re.match(r"20\d{2}-\d{2}-\d{2}_", p.name) and (p / "manifest.json").exists():
-            manifest_runs.append(p.name)
-
-published_root = root / "cluster" / "published" / "current"
-published_manifest = published_root / "manifest.json"
-published_manifest_run_id = None
-if published_manifest.exists():
-    try:
-        published_manifest_run_id = json.loads(published_manifest.read_text()).get("run_id")
-    except Exception:
-        published_manifest_run_id = None
-    if isinstance(published_manifest_run_id, str) and re.match(r"20\d{2}-\d{2}-\d{2}_", published_manifest_run_id):
-        manifest_runs.append(published_manifest_run_id)
-
-stale = []
-for run_id in sorted(set(manifest_runs)):
-    if run_id == canonical or run_id in allow:
-        continue
-    linked = any(run_id in target for target in link_targets) or any(run_id in target for target in resolved_link_targets)
-    if linked:
-        continue
-
-    structured = list((root / "cluster" / "results" / "structured").glob(f"{run_id}*"))
-    raw = list((root / "cluster" / "results" / "raw").glob(f"{run_id}*"))
-    figures = list((root / "cluster" / "docs" / "figures").glob(f"{run_id}*"))
-    run_dir = root / "cluster" / "runs" / run_id
-    run_dir_present = run_dir.exists()
-    published_structured = list((published_root / "structured").glob(f"{run_id}*"))
-    published_raw = list((published_root / "raw").glob(f"{run_id}*"))
-    published_figures = list((published_root / "figures").glob(f"{run_id}*"))
-    published_manifest_present = int(published_manifest_run_id == run_id)
-    total = (
-        len(structured)
-        + len(raw)
-        + len(figures)
-        + (1 if run_dir_present else 0)
-        + len(published_structured)
-        + len(published_raw)
-        + len(published_figures)
-        + published_manifest_present
-    )
-    if total > 0:
-        stale.append(
-            (
-                run_id,
-                len(structured),
-                len(raw),
-                len(figures),
-                int(run_dir_present),
-                len(published_structured),
-                len(published_raw),
-                len(published_figures),
-                published_manifest_present,
-                total,
-            )
-        )
-
-if stale:
-    for run_id, s_cnt, r_cnt, f_cnt, run_dir_present, p_s_cnt, p_r_cnt, p_f_cnt, p_manifest, total in stale:
-        print(
-            f"STALE {run_id} structured={s_cnt} raw={r_cnt} figures={f_cnt} "
-            f"run_dir={run_dir_present} published_structured={p_s_cnt} published_raw={p_r_cnt} "
-            f"published_figures={p_f_cnt} published_manifest={p_manifest} total={total}"
-        )
-    sys.exit(2)
-
-print("STALE none")
-PY
-)" || stale_rc=$?
+  stale_output="$(python3 "$VALIDATOR_HELPER" stale-artifacts "${hygiene_args[@]}")" || stale_rc=$?
   if [[ "$stale_rc" -eq 0 ]]; then
     pass "stale-artifact hygiene check passed (${stale_output})"
   elif [[ "$stale_rc" -eq 2 && -n "$stale_output" ]]; then
-    while IFS= read -r line; do
-      [[ -n "$line" ]] && fail "stale artifacts detected: ${line}"
-    done <<< "$stale_output"
+    fail_lines "stale artifacts detected: " "$stale_output"
   else
     fail "stale-artifact hygiene check failed (exit ${stale_rc})"
   fi

@@ -11,11 +11,16 @@ from typing import Any, Callable, Dict, Iterator, List, Optional
 # Find the repo root
 CODE_ROOT = Path(__file__).parent.parent.parent
 from core.benchmark.expectations import (
+    COMPARISON_VERIFICATION_VERSION,
     SPEEDUP_TOLERANCE,
     _slugify,
     comparison_summary_evidence,
+    has_transfer_device_receipts,
     has_verified_comparison,
     has_verified_comparison_summary,
+    is_torchrun_result,
+    verified_torchrun_hardware_cohort,
+    verified_transfer_hardware_cohort,
 )
 from core.discovery import get_bench_roots
 
@@ -299,6 +304,13 @@ def _normalize_benchmark(
             row["status"] = "unqualified"
         row["error"] = row["error"] or reason
 
+    versions = [record.get("comparison_verification_version") for record in (bench, *optimizations)]
+    if not row["comparison_verified"] and any(
+        type(version) is int and 0 < version < COMPARISON_VERIFICATION_VERSION for version in versions
+    ):
+        row["evidence_scope"] = "unattributed_history"
+        row["error"] = bench.get("error") or "Historical comparison lacks current hardware attribution evidence"
+
     if "optimizations" in bench:
         row["optimizations"] = []
         for opt in optimizations:
@@ -398,7 +410,7 @@ def _recorded_baseline_manifests(data: dict, run_dir: Path, run_id: Optional[str
 
 def _reported_cohort(
     data: dict, bench: dict, manifests: list[dict], run_start_profile: Optional[str]
-) -> tuple[Optional[str], Optional[str]]:
+) -> tuple[Optional[str], Optional[str], Optional[str]]:
     records = (data, bench)
     hardware_keys = {
         key for record in records
@@ -451,8 +463,25 @@ def _reported_cohort(
         # A per-target hardware record can explicitly be unknown. The run
         # header or initial manifest can describe a different device.
         hardware_key = _recorded_hardware_key(bench.get("hardware_key"))
+    attribution_error = bench.get("hardware_attribution_error")
+    optimizations = bench.get("optimizations", [])
+    transfer = has_transfer_device_receipts(bench, optimizations)
+    if transfer or is_torchrun_result(bench) or any(is_torchrun_result(opt) for opt in optimizations):
+        succeeded = has_success_status(bench.get("status"))
+        variants = measured_optimizations(bench) if succeeded else optimizations
+        if transfer:
+            if not succeeded:
+                variants = [opt for opt in variants if "transfer_cuda_devices" in opt]
+            observed, error = verified_transfer_hardware_cohort(bench, variants, require_optimizations=succeeded)
+        else:
+            observed, error, _ = verified_torchrun_hardware_cohort(bench, variants, require_optimizations=succeeded)
+        if error or observed != hardware_key:
+            hardware_key = None
+            attribution_error = (
+                attribution_error or error or "The benchmark hardware key disagrees with its measured devices"
+            )
     validity_profile = next(iter(profiles)) if len(profiles) == 1 else None
-    return hardware_key, validity_profile
+    return hardware_key, validity_profile, attribution_error
 
 
 def _cohort_key(row: dict) -> tuple[Optional[str], Optional[str]]:
@@ -533,22 +562,27 @@ def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[
                     ingest_errors.append({"source_file": str(path), "error": str(exc)})
                     continue
 
-                hardware_key, validity_profile = _reported_cohort(
+                hardware_key, validity_profile, attribution_error = _reported_cohort(
                     data, bench, manifests.get(f"{chapter}:{row['name']}", []), run_start_profile
                 )
+                if row.get("evidence_scope") == "unattributed_history":
+                    hardware_key = None
                 if hardware_key is not None:
                     row["hardware_key"] = hardware_key
-                    if bench.get("hardware_attribution_scope") == "measured_baseline":
-                        row["hardware_attribution_scope"] = "measured_baseline"
+                    scope = bench.get("hardware_attribution_scope")
+                    if scope in ("measured_baseline", "selected_baseline"):
+                        row["hardware_attribution_scope"] = scope
                 if validity_profile is not None:
                     row["validity_profile"] = validity_profile
                 qualified = is_qualified_benchmark(row)
                 if hardware_key is None or validity_profile is None:
                     row["evidence_scope"] = "unattributed_history"
+                    if isinstance(attribution_error, str) and attribution_error:
+                        row["hardware_attribution_error"] = attribution_error
                     if qualified:
                         row["status"] = "unattributed"
                         reason = "Verified measurement lacks a complete hardware and validity cohort"
-                        details = [reason, row.get("error"), bench.get("hardware_attribution_error")]
+                        details = [reason, row.get("error"), attribution_error]
                         row["error"] = ". ".join(detail for detail in details if isinstance(detail, str) and detail)
                     diagnostics.append(row)
                     unattributed_outcomes.append(row)
@@ -578,11 +612,10 @@ def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[
             latest_outcomes[key] = rejected
         elif timestamp > qualified[0]:
             latest_outcomes[key] = rejected
+            fields = ("status", "error", "run_id", "source_file", "source_timestamp", "hardware_attribution_scope")
             superseded_benchmarks.append({
                 **qualified[1],
-                "newer_diagnostic": {
-                    name: rejected[name] for name in ("status", "error", "run_id", "source_file", "source_timestamp")
-                },
+                "newer_diagnostic": {name: rejected[name] for name in fields if name in rejected},
             })
 
     current_outcomes = list(latest_outcomes.values())

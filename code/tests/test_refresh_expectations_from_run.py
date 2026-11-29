@@ -22,6 +22,7 @@ def _write_json(path: Path, payload: dict) -> None:
 def _verified_optimization(time_ms: float) -> dict:
     return {
         "status": "succeeded",
+        "hardware_key": "b200",
         "time_ms": time_ms,
         **comparison_receipts(),
     }
@@ -473,6 +474,7 @@ def test_saved_run_cli_binds_preview_to_exact_measured_hardware(
 ) -> None:
     row = _preview_row("succeeded")
     row["hardware_key"] = measured_key
+    row["optimizations"][0]["hardware_key"] = measured_key
     entry = row["expectation"]["entry"]
     entry["provenance"]["hardware_key"] = preview_key
     entry["metadata"] = {"comparison_verification_version": COMPARISON_VERIFICATION_VERSION}
@@ -503,10 +505,13 @@ def test_saved_run_cli_binds_preview_to_exact_measured_hardware(
         assert "measured hardware cohort" in summary["records"][0]["message"]
 
 
-@pytest.mark.parametrize("hardware_key", [None, "2x_b200"])
+@pytest.mark.parametrize("hardware_key", [None, "2x_b200", "missing"])
 def test_refresh_rejects_a_conflicting_recorded_variant_cohort(tmp_path: Path, hardware_key: str | None) -> None:
     row = _preview_row("succeeded")
-    row["optimizations"][0]["hardware_key"] = hardware_key
+    if hardware_key == "missing":
+        del row["optimizations"][0]["hardware_key"]
+    else:
+        row["optimizations"][0]["hardware_key"] = hardware_key
     results = _write_preview(tmp_path, row)
 
     summary = refresh_expectations_from_run(results_json=results, repo_root=tmp_path)
@@ -559,6 +564,7 @@ def test_refresh_resolves_saved_transfer_rank_hardware(
 def test_refresh_rejects_old_and_contradictory_verification(tmp_path: Path) -> None:
     for receipt_update in (
         {"comparison_verification_version": None},
+        {"comparison_verification_version": 3},
         {"verification": {"passed": False}},
         {"input_verification": None, "verification": None},
     ):
@@ -702,6 +708,7 @@ def test_refresh_reconciles_hardware_key_with_the_matched_measuring_gpu_model(
 ) -> None:
     row = _preview_row("succeeded")
     row["hardware_key"] = hardware_key
+    row["optimizations"][0]["hardware_key"] = hardware_key
     row["expectation"]["entry"]["provenance"]["hardware_key"] = hardware_key
     manifest = {
         "run_id": "measured",

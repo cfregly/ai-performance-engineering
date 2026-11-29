@@ -1,4 +1,4 @@
-"""Decode ragged batches with per-shape workspaces and modeled KV compaction counts."""
+"""Decode ragged batches with eager outputs and modeled allocator and KV counters."""
 
 from __future__ import annotations
 
@@ -101,7 +101,7 @@ class BaselineDecodeDriver:
     """
     Decode loop without buckets or preallocation.
 
-    Ragged batches can allocate a new workspace and trigger modeled KV compaction.
+    Each step allocates a new output and advances the modeled KV compaction count.
     """
 
     def __init__(
@@ -184,7 +184,7 @@ def format_metrics(label: str, metrics: DecodeMetrics, backend: str = "torch") -
     mb = metrics.allocator_bytes / (1024 * 1024)
     return (
         f"[{label}] backend={backend}, steps={metrics.steps}, tokens={metrics.tokens}, "
-        f"new_decode_shapes={metrics.unique_decode_shapes}, allocator_mb={mb:.1f}, "
+        f"new_decode_shapes={metrics.unique_decode_shapes}, modeled_allocator_mb={mb:.1f}, "
         f"compactions={metrics.compactions}"
     )
 
@@ -196,7 +196,7 @@ def export_prom_metrics(
     port: int,
     duration_s: int,
 ) -> None:
-    """Expose graph/allocator counters alongside vLLM metrics naming style."""
+    """Expose graph and modeled allocator counters with vLLM-style names."""
     try:
         from prometheus_client import Counter, Gauge, start_http_server
     except Exception as exc:  # pragma: no cover - optional dependency
@@ -208,9 +208,9 @@ def export_prom_metrics(
         "Number of decode output shapes first encountered by the demo driver.",
         ["variant", "backend"],
     )
-    allocator_bytes = Gauge(
-        "vllm:decode_allocator_bytes",
-        "Bytes attributed to decode workspaces in the demo driver.",
+    modeled_allocator_bytes = Gauge(
+        "vllm:decode_modeled_allocator_bytes",
+        "Modeled bytes attributed to decode outputs and workspaces in the demo driver.",
         ["variant", "backend"],
     )
     kv_compactions = Counter(
@@ -221,7 +221,7 @@ def export_prom_metrics(
 
     start_http_server(port)
     unique_decode_shapes.labels(variant=label, backend=backend).inc(metrics.unique_decode_shapes)
-    allocator_bytes.labels(variant=label, backend=backend).set(metrics.allocator_bytes)
+    modeled_allocator_bytes.labels(variant=label, backend=backend).set(metrics.allocator_bytes)
     kv_compactions.labels(variant=label, backend=backend).inc(metrics.compactions)
 
     if duration_s > 0:
@@ -268,7 +268,7 @@ def main() -> None:
 class VLLMDecodeGraphsBenchmark(VerificationPayloadMixin, BaseBenchmark):
     """
     Runs the ragged decode driver under the harness so we capture graph
-    output shapes, allocator growth, and modeled KV compaction counts.
+    output shapes, modeled output allocation, and modeled KV compaction counts.
     """
 
     def __init__(self, steps: int = 32, hidden: int = 192, seed: int = 42) -> None:
@@ -369,7 +369,7 @@ class VLLMDecodeGraphsBenchmark(VerificationPayloadMixin, BaseBenchmark):
             "vllm_decode_graphs.steps": float(self._last_metrics.steps),
             "vllm_decode_graphs.tokens": float(self._last_metrics.tokens),
             "vllm_decode_graphs.unique_decode_shapes": float(self._last_metrics.unique_decode_shapes),
-            "vllm_decode_graphs.allocator_mb": float(self._last_metrics.allocator_bytes) / (1024 * 1024),
+            "vllm_decode_graphs.modeled_allocator_mb": float(self._last_metrics.allocator_bytes) / (1024 * 1024),
             "vllm_decode_graphs.compactions": float(self._last_metrics.compactions),
         }
 

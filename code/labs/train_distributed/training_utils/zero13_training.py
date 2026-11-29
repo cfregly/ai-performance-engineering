@@ -24,6 +24,7 @@ from torch.distributed.fsdp import (
 from torch.nn.parallel import DistributedDataParallel
 
 from core.benchmark.gpu_requirements import require_min_gpus
+from core.harness.torchrun_runtime_provenance import record_torchrun_measured_devices
 from labs.train_distributed.training_utils.child_result import (
     child_result_requested,
     write_training_child_result,
@@ -669,6 +670,7 @@ def run_zero13_training(
                 )
             torch.cuda.synchronize(device)
             local_elapsed_ms = (perf_counter() - start) * 1000.0
+            record_torchrun_measured_devices(x, y, losses)
             elapsed_ms = torch.tensor(local_elapsed_ms, dtype=torch.float64, device=device)
             dist.all_reduce(elapsed_ms, op=dist.ReduceOp.MAX)
             if rank == 0:

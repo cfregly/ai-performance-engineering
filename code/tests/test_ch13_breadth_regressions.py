@@ -69,7 +69,7 @@ def test_pool_projection_fuses_bias_and_reuses_full_output_storage(with_bias):
         assert next_actual.data_ptr() == pointer
 
 
-def test_regional_pair_verifies_latest_measured_output_for_each_bucket():
+def test_regional_pair_verifies_first_and_every_measured_output_for_each_bucket():
     from ch13.baseline_regional_compile import (
         BaselineFullGraphCompileBenchmark,
         TinyTransformerBlock as FullBlock,
@@ -109,8 +109,13 @@ def test_regional_pair_verifies_latest_measured_output_for_each_bucket():
             benchmark.benchmark_fn()
             benchmark.finalize_iteration_metrics()
             assert benchmark.output.shape == (2, seq, 16)
-            assert benchmark._verify_outputs[seq] is benchmark.output
-            expected_outputs[seq] = benchmark.output.reshape(-1)
+            expected_outputs.setdefault(seq, benchmark.output.detach().clone().reshape(-1))
+            retained = benchmark._verify_outputs[seq]
+            assert (
+                retained.untyped_storage().data_ptr()
+                != benchmark.output.untyped_storage().data_ptr()
+            )
+            torch.testing.assert_close(retained, expected_outputs[seq], rtol=0, atol=0)
 
         benchmark.capture_verification_payload()
         captured_inputs = benchmark.get_verify_inputs()

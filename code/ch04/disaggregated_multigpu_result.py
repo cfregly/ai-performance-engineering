@@ -14,6 +14,7 @@ from typing import Any, cast
 import torch
 
 from core.benchmark.verification import InputSignature, PrecisionFlags
+from core.harness.torchrun_runtime_provenance import record_torchrun_measured_devices
 
 RESULT_CALLBACK = "consume_disaggregated_child_results"
 RESULT_DIR_ENV = "AISP_DISAGGREGATED_RESULT_DIR"
@@ -394,6 +395,7 @@ def write_disaggregated_child_result(
     result_dir = Path(cast(str, result_dir_value))
     if result_dir.is_symlink() or not result_dir.is_dir():
         raise RuntimeError("Disaggregated child-result directory must be prepared and regular")
+    record_torchrun_measured_devices(prefill_input, decode_input, timed_output)
     payload = {
         "schema": RESULT_SCHEMA,
         "token": token,

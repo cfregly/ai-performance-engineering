@@ -40,6 +40,8 @@ The repository does not track a generated canonical history package. GitHub Acti
 
 The selected anchor must be renewed before its evidence reaches 60 days old. A reviewed manual acceptance dispatch creates a new evidence-bound anchor. The promotion utility requires a requester, a nonblank public note, an exact HTTPS Actions run URL, the clean benchmark commit, and the immutable evidence artifact name and digest. Evidence expires after 90 days. If the renewal window is missed and the old evidence expires, normal restore fails closed and an operator must use the audited bootstrap recovery path.
 
+To change the canonical hardware or validity profile, update the runner preflight and the suite version in a reviewed change. Retain the prior history package. On `main`, run the protected bootstrap with `bootstrap_history`, `accept_history_anchor`, and an `acceptance_note` naming the new cohort. Ordinary anchor acceptance requires the existing cohort. The bootstrap establishes an anchor for the new suite version from a complete measured run and its immutable evidence.
+
 ## Current Tier-1 Targets
 | Category | Target | Why it is here |
 | --- | --- | --- |

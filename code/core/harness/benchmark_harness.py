@@ -1441,7 +1441,7 @@ class BenchmarkConfig:
     # Per-stage timeouts (in seconds)
     setup_timeout_seconds: Optional[int] = field(default_factory=lambda: _get_default_value("setup_timeout_seconds", 60))
     warmup_timeout_seconds: Optional[int] = field(default_factory=lambda: _get_default_value("warmup_timeout_seconds", None))
-    measurement_timeout_seconds: int = field(default_factory=lambda: _get_default_value("measurement_timeout_seconds", 180))
+    measurement_timeout_seconds: float = field(default_factory=lambda: _get_default_value("measurement_timeout_seconds", 180))
     enable_gpu_memory_logging: bool = field(default_factory=lambda: _get_default_value("enable_gpu_memory_logging", False))
     gpu_memory_log_interval_seconds: float = field(default_factory=lambda: _get_default_value("gpu_memory_log_interval_seconds", 5.0))
     gpu_memory_log_path: Optional[str] = field(default_factory=lambda: _get_default_value("gpu_memory_log_path", None))
@@ -1789,7 +1789,7 @@ class BenchmarkConfig:
             # If timeout_seconds wasn't explicitly changed, sync it
             self.timeout_seconds = self.measurement_timeout_seconds
     
-    def get_effective_timeout(self, stage: str) -> Optional[int]:
+    def get_effective_timeout(self, stage: str) -> Optional[float]:
         """Get effective timeout for a given stage, accounting for multiplier.
         
         Args:
@@ -1959,14 +1959,14 @@ class BenchmarkTimingView:
     cuda_graph_warmup_iters: int
     setup_timeout_seconds: Optional[int]
     warmup_timeout_seconds: Optional[int]
-    measurement_timeout_seconds: int
+    measurement_timeout_seconds: float
     profiling_timeout_seconds: Optional[int]
     nsys_timeout_seconds: int
     ncu_timeout_seconds: int
     proton_timeout_seconds: int
     timeout_multiplier: float
 
-    def timeout_for(self, stage: str) -> Optional[int]:
+    def timeout_for(self, stage: str) -> Optional[float]:
         return {
             "setup": self.setup_timeout_seconds,
             "warmup": self.warmup_timeout_seconds,
@@ -2090,7 +2090,7 @@ def _build_timing_view_from_mapping(values: Dict[str, Any]) -> BenchmarkTimingVi
         cuda_graph_warmup_iters=int(values["cuda_graph_warmup_iters"]),
         setup_timeout_seconds=cast(Optional[int], values.get("setup_timeout_seconds")),
         warmup_timeout_seconds=cast(Optional[int], values.get("warmup_timeout_seconds")),
-        measurement_timeout_seconds=int(values["measurement_timeout_seconds"]),
+        measurement_timeout_seconds=float(values["measurement_timeout_seconds"]),
         profiling_timeout_seconds=cast(Optional[int], values.get("profiling_timeout_seconds")),
         nsys_timeout_seconds=int(values["nsys_timeout_seconds"]),
         ncu_timeout_seconds=int(values["ncu_timeout_seconds"]),
@@ -4365,6 +4365,8 @@ class BenchmarkHarness:
         proton_metrics: Dict[str, float] = {}
         times_ms: List[float] = []
         child_timing: Optional[TimingStats] = None
+        child_throughput_reported = False
+        child_throughput: Optional[ThroughputStats] = None
         inference_timing_data: Optional[Dict[str, List[float]]] = None
         seed_metadata = copy.deepcopy(getattr(self, "_seed_info", None))
         child_custom_metrics: Optional[Dict[str, float]] = None
@@ -4726,6 +4728,11 @@ class BenchmarkHarness:
                     if result_success and benchmark_result is not None:
                         # Deserialize Pydantic BenchmarkResult from JSON
                         child_gpu_metrics = getattr(benchmark_result, "gpu_metrics", None)
+                        child_throughput_reported = (
+                            "throughput" in benchmark_result.model_fields_set
+                        )
+                        if benchmark_result.throughput is not None:
+                            child_throughput = benchmark_result.throughput.model_copy(deep=True)
                         
                         # Preserve the child's measured summary when raw samples
                         # are unavailable. Synthesized samples would invent tail
@@ -4923,8 +4930,7 @@ class BenchmarkHarness:
                     exc=exc,
                 )
         
-        # Don't raise if we already returned a timeout result
-        if not times_ms and child_timing is None and 'timeout_result' not in locals():
+        if not times_ms and child_timing is None:
             # Build comprehensive error message with context
             config_summary = (
                 f"iterations={config.iterations}, warmup={config.warmup}, "
@@ -5047,7 +5053,13 @@ class BenchmarkHarness:
             result.story_metadata = copy.deepcopy(child_story_metadata)
         if child_runtime_env is not None:
             result.runtime_env = child_runtime_env
-        self._attach_throughput_metrics(result, benchmark)
+        if child_throughput_reported:
+            # Setup runs only in the worker, so the parent object may describe a
+            # different workload than the one that produced the measured timing.
+            # Preserve an explicit null. Only an absent legacy field may fall back.
+            result.throughput = child_throughput
+        else:
+            self._attach_throughput_metrics(result, benchmark)
         
         # Add inference timing if available
         if inference_timing_data and inference_timing_data.get("ttft_times_ms") and inference_timing_data.get("tpot_times_ms"):

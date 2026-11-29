@@ -10,7 +10,7 @@ import core.harness.run_benchmarks as run_benchmarks_module
 import pytest
 from cli.aisp import app
 from core.analysis.history_index import resolve_history_entry_path, update_history_index
-from core.analysis.regressions import compare_suite_summaries
+from core.analysis.regressions import compare_suite_summaries, render_regression_summary
 from core.analysis.trends import build_trend_snapshot
 from core.benchmark.suites.tier1 import (
     _confirm_speedup_regressions,
@@ -208,6 +208,25 @@ def test_tier1_retained_comparison_requires_a_matched_cohort(
         assert diagnostic["current_cohort"] == {"hardware_key": hardware_key, "validity_profile": validity_profile}
         if validity_profile == "strict":
             assert len(comparison["incomparable_targets"]) == 1
+
+
+def test_tier1_reports_a_failure_with_unknown_cohort_without_a_numeric_regression() -> None:
+    previous = {"run_id": "earlier", "targets": [{
+        "target": "ch04:distributed", "status": "succeeded", **MEASURED_COHORT,
+    }]}
+    current = {"run_id": "later", "targets": [{
+        "target": "ch04:distributed", "status": "failed_error", "validity_profile": "strict",
+    }]}
+
+    comparison = compare_suite_summaries(current, previous)
+
+    assert comparison["regressions"] == []
+    (diagnostic,) = comparison["incomparable_targets"]
+    assert diagnostic["reason"] == "cohort_unavailable"
+    assert (diagnostic["baseline_status"], diagnostic["current_status"]) == ("succeeded", "failed_error")
+    assert "| b200, strict | unavailable, strict | succeeded | failed_error |" in render_regression_summary(
+        current, previous, comparison,
+    )
 
 
 def test_build_tier1_suite_summary_and_history_artifacts(tmp_path: Path) -> None:

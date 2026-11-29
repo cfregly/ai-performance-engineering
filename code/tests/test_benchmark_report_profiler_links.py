@@ -111,13 +111,15 @@ def test_report_treats_profiler_rejection_as_diagnostic(tmp_path: Path) -> None:
     rejected["error"] = "Required profiler capture failed"
     rejected["best_llm_patch"] = {"variant_name": "rejected_patch", "actual_speedup": 98.0}
     provisional = measured_result("provisional", 1.0, 50.0, "provisional")
+    unattributed = measured_result("unattributed", 1.0, 70.0, "succeeded")
+    unattributed.update(hardware_key=None, hardware_attribution_error="Measured rank receipts are incomplete")
     results = [
         {
             "chapter": "ch01",
             "status": "completed",
-            "benchmarks": [measured_result("qualified", 5.0, 2.0, "succeeded"), rejected, provisional],
+            "benchmarks": [measured_result("qualified", 5.0, 2.0, "succeeded"), rejected, provisional, unattributed],
             "summary": {
-                "total_benchmarks": 3, "successful": 1, "failed": 1, "average_speedup": 50.5, "max_speedup": 99.0,
+                "total_benchmarks": 4, "successful": 1, "failed": 1, "average_speedup": 50.5, "max_speedup": 99.0,
             },
         },
         {
@@ -135,12 +137,14 @@ def test_report_treats_profiler_rejection_as_diagnostic(tmp_path: Path) -> None:
     report = report_path.read_text(encoding="utf-8")
     assert "**Average speedup:** 3.00x" in report
     assert "**Best speedup:** 4.00x" in report
-    assert "| ch01 | PASS | 3 | 1 | 1 | 2.00x | 2.00x |" in report
+    assert "| ch01 | PASS | 4 | 1 | 1 | 2.00x | 2.00x |" in report
     assert "| ch01 | PASS | 1 | 1 | 0 | 4.00x | 4.00x |" in report
     assert "Run status `failed_profiler`.\n- Required profiler capture failed" in report
     assert "Run status `provisional`." in report
     assert "Recorded speedup was 99.00x." in report
     assert "Recorded speedup was 50.00x." in report
+    assert "Measured rank receipts are incomplete" in report
+    assert "optimized_unattributed.py" not in report
     assert "optimized_profiler_rejected.py" not in report
     assert "optimized_provisional.py" not in report
     assert "rejected_patch" not in report

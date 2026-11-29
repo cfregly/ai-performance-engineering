@@ -29,6 +29,7 @@ from core.benchmark.verification import (
     signature_workload_dict,
 )
 from core.harness.benchmark_harness import LaunchVia
+from core.harness.torchrun_runtime_provenance import collect_torchrun_measured_devices
 
 FACTORIES = (
     ("baseline", "fp16", False),
@@ -120,12 +121,15 @@ def _gloo_worker(
         for variant, compression, comm_only in FACTORIES:
             contract = _contract(variant, compression, comm_only)
             rng_before = torch.random.get_rng_state().clone()
-            _, output, reference, receipt = execute_workload(
-                contract,
-                rank=rank,
-                device=torch.device("cpu"),
-                publish_result=contract == result_contract,
-            )
+            with collect_torchrun_measured_devices(enabled=True) as devices:
+                published = contract == result_contract
+                _, output, reference, receipt = execute_workload(
+                    contract,
+                    rank=rank,
+                    device=torch.device("cpu"),
+                    publish_result=published,
+                )
+                assert devices == ({torch.device("cpu")} if published else set())
             torch.testing.assert_close(
                 output,
                 reference,

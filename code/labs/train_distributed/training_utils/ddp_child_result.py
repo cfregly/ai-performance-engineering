@@ -9,6 +9,7 @@ from typing import Any
 import torch
 
 from core.benchmark.verification import PrecisionFlags
+from core.harness.torchrun_runtime_provenance import record_torchrun_measured_devices
 from labs.train_distributed.training_utils.child_result import (
     TorchrunChildResultContract,
     child_result_requested,
@@ -185,6 +186,7 @@ def publish_ddp_child_result(
         raise RuntimeError("DDP child verification model has no valid vocabulary size") from exc
 
     inputs = _actual_final_batch(final_batch)
+    record_torchrun_measured_devices(*(final_batch[name] for name in inputs))
     changed_inputs = _sensitivity_input(inputs, vocab_size=vocab_size)
     candidate_training = candidate_model.training
     reference_training = reference_model.training

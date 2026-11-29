@@ -281,7 +281,7 @@ def test_regional_triton_verification_captures_every_scheduled_shape(
 
 
 @pytest.mark.parametrize("benchmark_type", REGIONAL_BENCHMARK_TYPES)
-def test_regional_triton_timing_keeps_one_shape_per_scheduled_iteration(
+def test_regional_triton_timing_keeps_one_shape_and_first_output_per_scheduled_iteration(
     benchmark_type,
 ) -> None:
     benchmark = _configure_regional_contract_control(benchmark_type)
@@ -290,7 +290,7 @@ def test_regional_triton_timing_keeps_one_shape_per_scheduled_iteration(
 
     def record_shape(value: torch.Tensor) -> torch.Tensor:
         seen_shapes.append(tuple(value.shape))
-        return reused_output[:value.numel()].view_as(value).copy_(value + len(seen_shapes))
+        return reused_output[:value.numel()].view_as(value).copy_(value + value.shape[1])
 
     benchmark._compiled_model = record_shape
     benchmark._verify_all_shapes = False
@@ -316,12 +316,11 @@ def test_regional_triton_timing_keeps_one_shape_per_scheduled_iteration(
         "sequence_lengths",
     ]
     assert benchmark.get_verify_inputs()["sequence_lengths"].tolist() == [4, 5, 2, 3] * 2
-    last_visit = {length: index for index, (_, length, _) in enumerate(seen_shapes, start=1)}
     torch.testing.assert_close(
         benchmark.get_verify_output(),
         torch.cat(
             [
-                (benchmark.inputs[seq_len] + last_visit[seq_len]).reshape(-1)
+                (benchmark.inputs[seq_len] + seq_len).reshape(-1)
                 for seq_len in benchmark.sequence_schedule
             ]
         ),

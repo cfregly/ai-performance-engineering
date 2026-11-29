@@ -18,13 +18,19 @@ COMPILE_MODE = "reduce-overhead" if torch.cuda.is_available() else "default"
 class DecodeKernel:
     """Light wrapper so callers can introspect the backend type."""
 
-    fn: Callable[[torch.Tensor, torch.Tensor, Optional[torch.Tensor]], torch.Tensor]
+    fn: Callable[..., torch.Tensor]
     backend: str
 
     def __call__(
-        self, tokens: torch.Tensor, kv: torch.Tensor, mask: Optional[torch.Tensor]
+        self,
+        tokens: torch.Tensor,
+        kv: torch.Tensor,
+        mask: Optional[torch.Tensor],
+        output: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        return self.fn(tokens, kv, mask)
+        if output is None:
+            return self.fn(tokens, kv, mask)
+        return self.fn(tokens, kv, mask, output)
 
 
 class VLLMDecodeKernel:
@@ -111,7 +117,11 @@ class VLLMDecodeKernel:
         self.max_batch = batch
 
     def __call__(
-        self, tokens: torch.Tensor, kv: torch.Tensor, mask: Optional[torch.Tensor]
+        self,
+        tokens: torch.Tensor,
+        kv: torch.Tensor,
+        mask: Optional[torch.Tensor],
+        output: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         batch = tokens.size(0)
         self.ensure_capacity(batch)
@@ -122,11 +132,24 @@ class VLLMDecodeKernel:
             .to(torch.float16)
             .contiguous()
         )
-        out = torch.empty(
-            (batch, self.num_heads, self.head_size),
-            device=self.device,
-            dtype=torch.float16,
-        )
+        if output is None:
+            flat = torch.empty(
+                (batch, self.hidden),
+                device=self.device,
+                dtype=torch.float16,
+            )
+        else:
+            expected_shape = (batch, self.hidden)
+            if tuple(output.shape) != expected_shape:
+                raise ValueError(
+                    f"decode output shape {tuple(output.shape)} does not match {expected_shape}"
+                )
+            if output.device != self.key_cache.device or output.dtype != torch.float16:
+                raise ValueError("decode output must match the vLLM cache device and float16 dtype")
+            if not output.is_contiguous():
+                raise ValueError("decode output must be contiguous")
+            flat = output
+        out = flat.view(batch, self.num_heads, self.head_size)
 
         self._unified_attention(
             q=query,
@@ -148,7 +171,6 @@ class VLLMDecodeKernel:
             alibi_slopes=None,
         )
 
-        flat = out.view(batch, self.hidden)
         if mask is not None:
             flat.masked_fill_(~mask[:, None], float("-inf"))
         return flat

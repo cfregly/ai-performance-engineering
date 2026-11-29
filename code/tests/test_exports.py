@@ -53,7 +53,11 @@ def test_speedup_exports_require_a_verified_origin(tmp_path: Path, monkeypatch):
         assert rows["with_baseline"]["Baseline Time (ms)"] == "10.0000"
         assert rows["with_baseline"]["Optimized Time (ms)"] == "5.0000"
 
-    html = generate_html_report(core.load_benchmark_data(), {}, {}, {}, {}, {})
+    html = generate_html_report(
+        core.load_benchmark_data(), {"gpu": {"name": "NVIDIA H100"}, "architecture": "Hopper"}, {}, {}, {}, {},
+    )
+    assert "<title>GPU Performance Report</title>" in html
+    assert "| Generated" not in html and "Report host NVIDIA H100 · Hopper" in html
     assert "legacy_cuda</td><td>n/a</td><td>n/a</td>" not in html
     assert "with_baseline</td><td>10.00 ms</td><td>5.00 ms</td>" in html
 

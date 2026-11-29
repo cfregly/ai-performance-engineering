@@ -161,9 +161,8 @@ def run_once(*, batch, heads, seqlen, head_dim, dtype, causal=True):
 
 
 def benchmark(*, batch, heads, seqlen, head_dim, dtype, repeat=10):
-    if not _using_cuda():
-        seqlen = min(seqlen, 2048)
-        repeat = min(repeat, 3)
+    if repeat < 1:
+        raise ValueError("repeat must be at least 1")
     q, k, v, scale, block_mask = _attention_case(
         batch=batch,
         heads=heads,
@@ -174,7 +173,7 @@ def benchmark(*, batch, heads, seqlen, head_dim, dtype, repeat=10):
     attention = _flex_attention_callable()
     for _ in range(3):
         _run_attention(attention, q, k, v, scale, block_mask)
-    count = max(repeat, 1)
+    count = repeat
     if _using_cuda():
         torch.cuda.synchronize()
         start = torch.cuda.Event(enable_timing=True)
@@ -195,8 +194,15 @@ def benchmark(*, batch, heads, seqlen, head_dim, dtype, repeat=10):
     print(
         f"FlexAttention ({mode}): "
         f"{avg_ms:.1f} ms (device={_DEVICE}, B={batch}, H={heads}, Q={seqlen}, "
-        f"D={head_dim}, dtype={dtype})"
+        f"D={head_dim}, dtype={dtype}, repeats={repeat})"
     )
+
+
+def _positive_int(value: str) -> int:
+    parsed = int(value)
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return parsed
 
 
 def _parse_args():
@@ -207,6 +213,12 @@ def _parse_args():
     parser.add_argument("--heads", type=int, default=16)
     parser.add_argument("--seqlen", type=int, default=8192)
     parser.add_argument("--head-dim", type=int, default=128)
+    parser.add_argument(
+        "--repeat",
+        type=_positive_int,
+        default=10,
+        help="Number of measured benchmark repetitions (default: 10)",
+    )
     parser.add_argument(
         "--dtype",
         choices=["fp16", "bf16", "fp32"],
@@ -234,18 +246,14 @@ def main() -> None:
     args = _parse_args()
     _ensure_environment(args.device)
     dtype = _resolve_dtype(args.dtype)
-    seqlen = args.seqlen
     if not _using_cuda():
         if dtype is not torch.float32:
             print("CPU mode uses float32.")
             dtype = torch.float32
-        if seqlen > 2048:
-            print(f"Reducing sequence length from {seqlen} to 2048 for CPU mode.")
-            seqlen = 2048
     max_err = run_once(
         batch=args.batch,
         heads=args.heads,
-        seqlen=seqlen,
+        seqlen=args.seqlen,
         head_dim=args.head_dim,
         dtype=dtype,
     )
@@ -253,9 +261,10 @@ def main() -> None:
     benchmark(
         batch=args.batch,
         heads=args.heads,
-        seqlen=seqlen,
+        seqlen=args.seqlen,
         head_dim=args.head_dim,
         dtype=dtype,
+        repeat=args.repeat,
     )
 
 

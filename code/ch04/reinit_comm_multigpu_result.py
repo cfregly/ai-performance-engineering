@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, cast
 import torch
 
 from core.benchmark.verification import InputSignature, PrecisionFlags
+from core.harness.torchrun_runtime_provenance import record_torchrun_measured_devices
 
 if TYPE_CHECKING:
     from core.harness.benchmark_harness import BenchmarkConfig, TorchrunLaunchSpec
@@ -325,6 +326,7 @@ def write_reinit_comm_child_result(
         raise RuntimeError("Reinit-comm worker rank topology is invalid")
     if not math.isfinite(time_per_iter_ms) or time_per_iter_ms <= 0:
         raise RuntimeError("Reinit-comm worker host timing must be finite and positive")
+    record_torchrun_measured_devices(input_tensor, output)
     input_cpu = _require_scalar("input", input_tensor.detach().cpu(), path=Path("worker"))
     output_cpu = _require_scalar("output", output.detach().cpu(), path=Path("worker"))
     signature = _input_signature(world_size)

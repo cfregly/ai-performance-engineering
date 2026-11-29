@@ -44,6 +44,7 @@ from core.optimization.moe_inference import (  # noqa: E402
     allocate_kv_cache,
     env_override_int,
 )
+from core.harness.torchrun_runtime_provenance import record_torchrun_measured_devices
 from core.profiling.nvtx_helper import nvtx_range
 from core.utils.worker_seed import apply_worker_seed
 
@@ -935,10 +936,12 @@ def _run_torchrun_worker(
         if is_prefill:
             if prompts is None:
                 raise RuntimeError("Prefill prompts are unavailable for verification")
+            record_torchrun_measured_devices(prompts)
             rank_output = _build_prefill_reference_output(cfg, model, prompts, device)
         else:
             if len(last_outputs) != cfg.requests_per_rank:
                 raise RuntimeError("Timed decode outputs do not cover every request")
+            record_torchrun_measured_devices(*last_outputs)
             rank_output = torch.cat(last_outputs, dim=0)
         _write_torchrun_rank_result(
             contract,

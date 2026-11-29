@@ -8,8 +8,10 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -23,7 +25,7 @@ from core.benchmark.verify_runner import (
     VerifyRunner,
     _OutputToleranceSnapshot,
 )
-from core.harness.run_benchmarks import _verified_transfer_cohort
+from core.benchmark.expectations import verified_transfer_hardware_cohort
 from core.profiling import gpu_telemetry
 from labs.multi_gpu_communication import native_benchmark
 from labs.multi_gpu_communication import native_common
@@ -434,19 +436,19 @@ int main(int argc, char** argv) {
     elif assignment == "multi_node":
         assert all(not device["single_node"] for device in devices)
         assert lookups == []
-        cohort, error = _verified_transfer_cohort({"baseline_transfer_cuda_devices": devices}, [])
+        cohort, error = verified_transfer_hardware_cohort({"baseline_transfer_cuda_devices": devices}, [])
         assert cohort is None and "one node" in error
     else:
         assert lookups == [device["uuid"] for device in devices]
         assert [(device["rank"], device["ordinal"]) for device in devices] == [(0, 0), (1, 0)]
         assert "transfer_cuda_devices" not in benchmark.get_native_capture_receipt()
         baseline = {"baseline_transfer_cuda_devices": devices}
-        cohort, error = _verified_transfer_cohort(baseline, [{"transfer_cuda_devices": devices[::-1]}])
+        cohort, error = verified_transfer_hardware_cohort(baseline, [{"transfer_cuda_devices": devices[::-1]}])
         assert (cohort, error) == ("2x_b200", None)
         swapped = [
             {**left, "uuid": right["uuid"]} for left, right in zip(devices, reversed(devices), strict=True)
         ]
-        cohort, error = _verified_transfer_cohort(baseline, [{"transfer_cuda_devices": swapped}])
+        cohort, error = verified_transfer_hardware_cohort(baseline, [{"transfer_cuda_devices": swapped}])
         assert cohort is None and "same CUDA device identities" in error
 
     benchmark.prepare_timed_iteration()
@@ -652,3 +654,102 @@ def test_jacobi_rejects_incomplete_rank_device_records(fault: str) -> None:
 
     with pytest.raises(RuntimeError, match="incomplete rank device identities|multiple ranks"):
         native_common.read_rank_device_roster(records)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Standalone cancellation uses POSIX process groups")
+@pytest.mark.parametrize("cancel_signal", [signal.SIGINT, signal.SIGTERM])
+def test_standalone_jacobi_waits_for_mpi_ranks_to_be_reaped(
+    tmp_path: Path, cancel_signal: signal.Signals,
+) -> None:
+    launcher = tmp_path / "local_mpi"
+    launcher.write_text(
+        f"#!{sys.executable}\n"
+        """
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+
+root = Path(__file__).parent
+if sys.argv[1] == "--rank":
+    rank = sys.argv[2]
+
+    def finish(signum, frame):
+        (root / f"rank-{rank}.cleaned").write_text(str(signum))
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, finish)
+    marker = root / f"rank-{rank}.json"
+    temporary = marker.with_suffix(".tmp")
+    temporary.write_text(json.dumps([os.getpid(), os.getpgrp(), os.getppid()]))
+    temporary.replace(marker)
+    while True:
+        signal.pause()
+
+ranks = []
+
+def terminate_job(signum, frame):
+    for rank in ranks:
+        rank.send_signal(signum)
+
+signal.signal(signal.SIGTERM, terminate_job)
+for rank in range(2):
+    ranks.append(subprocess.Popen(
+        [sys.executable, __file__, "--rank", str(rank)], process_group=0,
+    ))
+for rank in ranks:
+    if rank.wait() != 0:
+        raise SystemExit(1)
+(root / "launcher-cleaned").write_text(str(os.getpgrp()))
+""",
+        encoding="utf-8",
+    )
+    launcher.chmod(0o755)
+    _write_fixture_receipt(launcher)
+    result_path = tmp_path / "result.json"
+    command = [
+        sys.executable, str(LAB_ROOT / "run_lab_multi_gpu_communication.py"),
+        "--backend", "mpi", "--launcher", str(launcher),
+        "--binary", str(launcher), "--json-out", str(result_path),
+    ]
+    ready = [tmp_path / f"rank-{rank}.json" for rank in range(2)]
+    ranks_reaped = False
+    with (tmp_path / "standalone.log").open("w+", encoding="utf-8") as messages:
+        cli = subprocess.Popen(
+            command, stdout=messages, stderr=subprocess.STDOUT, start_new_session=True,
+        )
+        try:
+            while cli.poll() is None and not all(path.is_file() for path in ready):
+                time.sleep(0.02)
+            messages.seek(0)
+            assert all(path.is_file() for path in ready), messages.read()
+            ranks = [json.loads(path.read_text()) for path in ready]
+            assert all(pid == pgid != cli.pid for pid, pgid, _ in ranks)
+            assert {os.getpgid(parent) for _, _, parent in ranks} == {cli.pid}
+
+            cli.send_signal(cancel_signal)
+
+            assert cli.wait() == 128 + cancel_signal
+            assert (tmp_path / "launcher-cleaned").read_text() == str(cli.pid)
+            ranks_reaped = True
+            assert all(
+                (tmp_path / f"rank-{rank}.cleaned").read_text() == str(signal.SIGTERM.value)
+                for rank in range(2)
+            )
+            assert not result_path.exists()
+        finally:
+            if not ranks_reaped:
+                for marker in ready:
+                    if marker.is_file():
+                        rank_pid, _, _ = json.loads(marker.read_text())
+                        try:
+                            os.kill(rank_pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                try:
+                    os.killpg(cli.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                cli.wait()

@@ -1,4 +1,4 @@
-"""Optimized decode loop with bucketed shapes, workspaces, and modeled compaction counts."""
+"""Optimized decode with bucketed shapes, reusable outputs, and modeled counters."""
 
 from __future__ import annotations
 
@@ -58,11 +58,11 @@ class BucketWorkspace:
     batch: int
     hidden: int
     device: str = DEVICE
+    output_slots: int = 1
     tokens_kv: torch.Tensor | None = None
     tokens: torch.Tensor | None = None
     kv: torch.Tensor | None = None
     logits: torch.Tensor | None = None
-    tmp: torch.Tensor | None = None
     stream: torch.cuda.Stream | None = None
     initialized: bool = False
 
@@ -73,36 +73,35 @@ class BucketWorkspace:
             raise RuntimeError("workspace is missing its matched token and KV inputs")
         if tuple(self.tokens_kv.shape) != (2, self.batch, self.hidden):
             raise RuntimeError("workspace token and KV inputs do not match its physical bucket")
+        if self.output_slots < 1:
+            raise RuntimeError("workspace must retain at least one decode output")
         dtype = self.tokens_kv.dtype
         self.tokens = self.tokens_kv[0]
         self.kv = self.tokens_kv[1]
+        output_shape = (self.output_slots, self.batch, self.hidden)
         if self.tokens_kv.is_cuda:
             self.stream = torch.cuda.Stream(device=self.tokens_kv.device)
             with torch.cuda.stream(self.stream):
                 self.logits = torch.empty(
-                    (self.batch, self.hidden),
+                    output_shape,
                     device=self.tokens_kv.device,
                     dtype=dtype,
                 )
-                self.tmp = torch.empty_like(self.logits)
             self.stream.synchronize()
         else:
             self.logits = torch.empty(
-                (self.batch, self.hidden),
+                output_shape,
                 device=self.tokens_kv.device,
                 dtype=dtype,
             )
-            self.tmp = torch.empty_like(self.logits)
         self.initialized = True
 
     @property
     def bytes(self) -> int:
-        if self.logits is None or self.tmp is None or self.tokens is None or self.kv is None:
+        if self.logits is None or self.tokens_kv is None:
             return 0
-        return (
-            (self.logits.numel() + self.tmp.numel()) * self.logits.element_size()
-            + self.tokens.numel() * self.tokens.element_size()
-            + self.kv.numel() * self.kv.element_size()
+        return self.logits.numel() * self.logits.element_size() + (
+            self.tokens_kv.numel() * self.tokens_kv.element_size()
         )
 
 
@@ -148,7 +147,7 @@ class LazyKVLayout:
 
 class OptimizedDecodeDriver:
     """
-    Decode loop that keeps shapes stable, preallocates per-bucket workspaces, and lazily compacts KV.
+    Keep shapes stable, preallocate complete per-bucket outputs, and model lazy KV compaction.
     """
 
     def __init__(
@@ -164,6 +163,10 @@ class OptimizedDecodeDriver:
         self.kv_layout = LazyKVLayout()
         self.workspaces: Dict[int, BucketWorkspace] = {}
         self.seen_shapes: set[Tuple[int, int]] = set()
+        self._output_slots_by_bucket: Dict[int, int] = {}
+        for batch_size in self.trace:
+            bucket = pick_bucket(batch_size)
+            self._output_slots_by_bucket[bucket] = self._output_slots_by_bucket.get(bucket, 0) + 1
         self._vllm_kernel = self._resolve_vllm_kernel()
         if self._vllm_kernel is None:
             raise RuntimeError("FAIL FAST: optimized decode driver requires the vLLM kernel")
@@ -176,7 +179,7 @@ class OptimizedDecodeDriver:
             seed=setup_seed,
         )
         self._seq_lens_profiles: Dict[Tuple[int, int], torch.Tensor] = {}
-        self._trace_schedule: list[Tuple[int, BucketWorkspace, Optional[torch.Tensor]]] = []
+        self._trace_schedule: list[Tuple[int, BucketWorkspace, int, Optional[torch.Tensor]]] = []
         self._verification_seq_lens: list[torch.Tensor] = []
         self._last_logits: list[Optional[torch.Tensor]] = [None] * len(self.trace)
         self._prepare_trace_schedule()
@@ -196,6 +199,7 @@ class OptimizedDecodeDriver:
             self.workspaces[bucket] = BucketWorkspace(
                 batch=bucket,
                 hidden=self.hidden,
+                output_slots=self._output_slots_by_bucket[bucket],
                 tokens_kv=self.input_bank[bucket],
             )
         return self.workspaces[bucket]
@@ -217,27 +221,30 @@ class OptimizedDecodeDriver:
     def _prepare_trace_schedule(self) -> None:
         self._trace_schedule = []
         self._verification_seq_lens = []
+        next_output_slot: Dict[int, int] = {}
         for batch_size in self.trace:
             bucket = pick_bucket(batch_size)
             workspace = self.workspace_for(bucket)
+            output_slot = next_output_slot.get(bucket, 0)
+            next_output_slot[bucket] = output_slot + 1
             seq_lens_profile = (
                 self.seq_lens_profile(batch_size, bucket)
                 if self._vllm_kernel is not None
                 else None
             )
-            self._trace_schedule.append((batch_size, workspace, seq_lens_profile))
+            self._trace_schedule.append((batch_size, workspace, output_slot, seq_lens_profile))
             if seq_lens_profile is None:
                 raise RuntimeError("vLLM seq_lens profile missing from trace schedule")
             self._verification_seq_lens.append(seq_lens_profile)
 
     def run(self) -> DecodeMetrics:
         metrics = DecodeMetrics()
-        for batch_size, ws, seq_lens_profile in self._trace_schedule:
+        for batch_size, ws, output_slot, seq_lens_profile in self._trace_schedule:
             step_idx = metrics.steps
             was_initialized = ws.initialized
             ws.ensure()
 
-            if ws.tokens is None or ws.kv is None or ws.tokens_kv is None:
+            if ws.tokens is None or ws.kv is None or ws.tokens_kv is None or ws.logits is None:
                 raise RuntimeError("workspace not initialized")
             if self._vllm_kernel is not None:
                 if seq_lens_profile is None:
@@ -248,10 +255,10 @@ class OptimizedDecodeDriver:
                 seq_lens = self._vllm_kernel.seq_lens
                 bucket = ws.batch
                 seq_lens[:bucket].copy_(seq_lens_profile)
-            # Release this step's previous result before the kernel allocates its
-            # replacement. This keeps steady-state allocator reuse unchanged.
-            self._last_logits[step_idx] = None
-            logits = self.decode_kernel(ws.tokens, ws.kv, None)
+            output = ws.logits[output_slot]
+            logits = self.decode_kernel(ws.tokens, ws.kv, None, output)
+            if logits.data_ptr() != output.data_ptr():
+                raise RuntimeError("decode kernel did not reuse the selected output workspace")
             self._last_logits[step_idx] = logits
 
             shape_key = (logits.shape[0], logits.shape[1])
@@ -320,7 +327,7 @@ def main() -> None:
 class OptimizedVLLMDecodeGraphsBenchmark(VerificationPayloadMixin, BaseBenchmark):
     """
     Measure bucketed decode on the baseline's request trace. The driver runs
-    with fixed bucket shapes, reusable workspaces, and deferred modeled KV compaction.
+    with fixed bucket shapes, reusable complete outputs, and modeled KV compaction.
     """
 
     def __init__(self, steps: int = 32, hidden: int = 192, seed: int = 42) -> None:
@@ -415,7 +422,7 @@ class OptimizedVLLMDecodeGraphsBenchmark(VerificationPayloadMixin, BaseBenchmark
             "vllm_decode_graphs.steps": float(self._last_metrics.steps),
             "vllm_decode_graphs.tokens": float(self._last_metrics.tokens),
             "vllm_decode_graphs.unique_decode_shapes": float(self._last_metrics.unique_decode_shapes),
-            "vllm_decode_graphs.allocator_mb": float(self._last_metrics.allocator_bytes) / (1024 * 1024),
+            "vllm_decode_graphs.modeled_allocator_mb": float(self._last_metrics.allocator_bytes) / (1024 * 1024),
             "vllm_decode_graphs.compactions": float(self._last_metrics.compactions),
         }
 

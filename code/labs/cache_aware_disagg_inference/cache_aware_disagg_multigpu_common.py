@@ -28,6 +28,7 @@ from core.harness.benchmark_harness import (
     WorkloadMetadata,
 )
 from core.profiling.nvtx_helper import nvtx_range
+from core.harness.torchrun_runtime_provenance import record_torchrun_measured_devices
 from core.utils.worker_seed import apply_worker_seed
 from labs.cache_aware_disagg_inference.cache_aware_disagg_multigpu_result import (
     CACHE_AWARE_METRICS_PATH_ENV,
@@ -883,6 +884,9 @@ def _run_torchrun_worker(
     if rank < prefill_ranks:
         if prompts is None:
             raise RuntimeError(f"Prefill prompts are missing on rank {rank}")
+        for plan in plans:
+            if plan.prefill_rank == rank and plan.warm_chunks < plan.total_chunks:
+                record_torchrun_measured_devices(prompt_chunks[plan.local_request_idx][plan.warm_chunks])
         with torch.inference_mode():
             for plan in plans:
                 if plan.prefill_rank != rank:
@@ -898,6 +902,8 @@ def _run_torchrun_worker(
         if rank == 0:
             verification_plan = _verification_prompt_plan(plans)
             verification_prompt = prompts[verification_plan.local_request_idx].detach()
+    elif final_actual_outputs:
+        record_torchrun_measured_devices(*final_actual_outputs.values())
     expected_local_reference_ids = {
         plan.global_request_idx for plan in plans if plan.prefill_rank == rank
     }

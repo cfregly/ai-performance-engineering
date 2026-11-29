@@ -78,6 +78,7 @@ from ch04.nvshmem_pipeline_result import NVSHMEMPipelineWorkloadResult
 from ch04.nvshmem_profile_ranges import selected_nvtx_range
 from core.benchmark.gpu_requirements import require_min_gpus, warn_optimal_gpu_count
 from core.common.device_utils import resolve_local_rank
+from core.harness.torchrun_runtime_provenance import record_torchrun_measured_devices
 from core.optimization.symmetric_memory_patch import (
     SymmetricMemoryHandle,
     symmetric_memory_available,
@@ -682,6 +683,15 @@ class NVSHMEMPipelineEngine:
         self.forward_transfer.finish()
         self.backward_transfer.finish()
 
+    def record_measured_rank_device(self, input_batches: list[torch.Tensor] | None) -> None:
+        """Witness a rank's live operand after the complete 1F1B schedule."""
+        if self.stage_id == 0:
+            record_torchrun_measured_devices(*(input_batches or ()))
+        else:
+            forward = self.forward_transfer
+            # A completed forward receive advances the cursor past its slot.
+            record_torchrun_measured_devices(forward.buffers[forward._recv_idx - 1])
+
 
 # ============================================================================
 # Interleaved Pipeline Schedule
@@ -894,6 +904,7 @@ def demo_1f1b_pipeline(
     torch.cuda.synchronize(device)
     elapsed = time.perf_counter() - start_time
 
+    engine.record_measured_rank_device(input_batches)
     pipeline_inputs, actual_output, reference_output, parameter_count = (
         _gather_pipeline_verification(
             rank=rank,

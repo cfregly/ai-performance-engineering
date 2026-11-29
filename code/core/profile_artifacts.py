@@ -52,12 +52,24 @@ def _csv_cohort(row: Dict[str, Any]) -> str:
     return f'"{fields[0]}","{fields[1]}"'
 
 
+def hardware_attribution_label(row: Dict[str, Any]) -> str:
+    scope = row.get("hardware_attribution_scope")
+    if scope == "measured_baseline":
+        return "Hardware measured in baseline only"
+    if scope == "selected_baseline":
+        return "Baseline device selected before measurement"
+    return ""
+
+
 def newer_benchmark_result_label(row: Dict[str, Any]) -> str:
     """Describe a more recent unqualified outcome beside a historical measurement."""
     newer = row.get("newer_diagnostic")
     if not isinstance(newer, dict) or not newer.get("status"):
         return ""
-    details = [newer.get("run_id") or newer.get("source_file"), newer.get("source_timestamp")]
+    details = [
+        newer.get("run_id") or newer.get("source_file"), newer.get("source_timestamp"),
+        hardware_attribution_label(newer),
+    ]
     source = ", ".join(str(value) for value in details if value)
     return f"{newer['status']} ({source})" if source else str(newer["status"])
 
@@ -75,6 +87,24 @@ def benchmark_export_rows(data: Dict[str, Any]) -> List[Tuple[str, Dict[str, Any
             current.append(("current", row))
     historical.extend(("historical", row) for row in data.get("superseded_benchmarks", []))
     return current + historical
+
+
+def export_benchmarks_markdown(data: Dict[str, Any]) -> str:
+    """Render the shared benchmark table used by the CLI and MCP exports."""
+    lines = [
+        "| Benchmark | Speedup | Baseline (ms) | Type | Newer Result | Evidence Scope | Hardware Key | Validity Profile |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+    for scope, row in benchmark_export_rows(data):
+        baseline = row.get("baseline_time_ms")
+        baseline_label = f"{baseline:.3f}" if baseline is not None else "n/a"
+        newer = newer_benchmark_result_label(row).replace("|", r"\|").replace("\n", " ")
+        lines.append(
+            f"| {row.get('chapter')}:{row.get('name')} | {row.get('speedup', 0):.2f}x | "
+            f"{baseline_label} | {row.get('type', 'python')} | {newer} | {scope} | "
+            f"{row.get('hardware_key') or ''} | {row.get('validity_profile') or ''} |"
+        )
+    return "\n".join(lines)
 
 
 def export_benchmarks_csv(data: Dict[str, Any]) -> str:

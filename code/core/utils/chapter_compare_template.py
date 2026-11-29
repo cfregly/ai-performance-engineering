@@ -755,26 +755,18 @@ def profile_template(
             
             logger.info(f"     📦 {num_opts} optimization(s) tested")
         
-        # Overall stats
-        def get_speedup_for_filter(s: Dict[str, Any]) -> bool:
-            val = s.get('best_speedup', 1.0)
-            return float(val) > 1.0 if isinstance(val, (int, float)) else False
-        
-        def get_speedup_for_sum(s: Dict[str, Any]) -> float:
-            val = s.get('best_speedup', 1.0)
-            return float(val) if isinstance(val, (int, float)) else 1.0
-        
-        successful = [s for s in summary_data if get_speedup_for_filter(s)]
-        avg_speedup = sum(get_speedup_for_sum(s) for s in successful) / len(successful) if successful else 0
-        best_overall = max(summary_data, key=get_speedup_for_sum)
+        verified = [item for item in summary_data if get_speedup(item) > 0]
+        improved = sum(get_speedup(item) > 1.0 for item in verified)
         
         logger.info("\n" + "-" * 80)
         logger.info(f"📊 Overall Stats:")
         logger.info(f"   • Examples tested: {len(summary_data)}")
-        logger.info(f"   • Successful optimizations: {len(successful)}")
-        if successful:
+        logger.info(f"   • Examples with a verified speedup above 1x: {improved}")
+        if verified:
+            avg_speedup = sum(map(get_speedup, verified)) / len(verified)
+            best_overall = verified[0]
             logger.info(f"   • Average speedup: {avg_speedup:.2f}x")
-            logger.info(f"   • Best improvement: {best_overall['example']} ({best_overall['best_speedup']:.2f}x)")
+            logger.info(f"   • Largest speedup: {best_overall['example']} ({best_overall['best_speedup']:.2f}x)")
         logger.info("=" * 80)
     
     logger.info("")

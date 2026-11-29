@@ -214,18 +214,31 @@ int main() {
     printf("============================================================\n");
     printf("Device: %s (SM %d.%d)\n", prop.name, prop.major, prop.minor);
     
-    // FAIL FAST
     if (prop.major < 9) {
-        fprintf(stderr, "\nERROR: DSMEM requires SM 9.0+ (Hopper/Blackwell)\n");
-        fprintf(stderr, "Use optimized_atomic_reduction.cu instead\n");
-        return 1;
+        fprintf(stderr,
+                "\nSKIPPED: DSMEM requires SM 9.0+ (current: SM %d.%d)\n",
+                prop.major,
+                prop.minor);
+        return 3;
     }
     
     int cluster_supported = 0;
-    cudaDeviceGetAttribute(&cluster_supported, cudaDevAttrClusterLaunch, 0);
-    if (!cluster_supported) {
-        fprintf(stderr, "\nERROR: Device does not support cluster launch\n");
+    cudaError_t capability_error =
+        cudaDeviceGetAttribute(&cluster_supported, cudaDevAttrClusterLaunch, 0);
+    if (capability_error != cudaSuccess) {
+        fprintf(stderr,
+                "\nERROR: Cannot query thread block cluster capability on %s: %s\n",
+                prop.name,
+                cudaGetErrorString(capability_error));
         return 1;
+    }
+    if (!cluster_supported) {
+        fprintf(stderr,
+                "\nSKIPPED: Thread block clusters unsupported on %s (SM %d.%d).\n",
+                prop.name,
+                prop.major,
+                prop.minor);
+        return 3;
     }
     printf("Cluster launch: SUPPORTED\n");
     

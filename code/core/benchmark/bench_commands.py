@@ -4614,7 +4614,7 @@ if TYPER_AVAILABLE:
         output: Optional[Path] = Option(None, "--output", "-o", help="Output file path"),
     ):
         """Export benchmark results to csv/markdown/json."""
-        from core.profile_artifacts import benchmark_export_rows, newer_benchmark_result_label
+        from core.profile_artifacts import benchmark_export_rows, export_benchmarks_markdown, newer_benchmark_result_label
 
         analyzer = _get_analyzer(data_file)
         data = analyzer._load_data()  # type: ignore[attr-defined]  # lightweight export
@@ -4624,20 +4624,7 @@ if TYPER_AVAILABLE:
         if fmt == "json":
             out_path.write_text(json.dumps(data, indent=2))
         elif fmt == "markdown":
-            lines = [
-                "| Benchmark | Speedup | Baseline (ms) | Type | Newer Result | Evidence Scope | Hardware Key | Validity Profile |",
-                "|---|---|---|---|---|---|---|---|",
-            ]
-            for scope, b in benchmark_export_rows(data):
-                baseline = b.get("baseline_time_ms")
-                baseline_label = f"{baseline:.3f}" if baseline is not None else "n/a"
-                newer = newer_benchmark_result_label(b).replace("|", r"\|").replace("\n", " ")
-                lines.append(
-                    f"| {b.get('chapter')}:{b.get('name')} | {b.get('speedup', 0):.2f}x | "
-                    f"{baseline_label} | {b.get('type', 'python')} | {newer} | {scope} | "
-                    f"{b.get('hardware_key') or ''} | {b.get('validity_profile') or ''} |"
-                )
-            out_path.write_text("\n".join(lines))
+            out_path.write_text(export_benchmarks_markdown(data))
         elif fmt == "csv":
             import csv
 

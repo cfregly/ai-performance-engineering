@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -276,27 +277,40 @@ def test_promotion_excludes_only_mutable_legacy_watcher_receipts(tmp_path: Path)
     assert json.loads((run / "manifest.json").read_text()) == source_manifest
 
 
-def test_field_report_validator_rejects_a_malformed_url_and_checks_other_links(tmp_path: Path) -> None:
+@pytest.mark.parametrize("shell", ["bash", "/bin/bash"], ids=["path-bash", "system-bash"])
+def test_field_report_validator_rejects_a_malformed_url_and_checks_other_links(tmp_path: Path, shell: str) -> None:
+    if shutil.which(shell) is None:
+        pytest.skip(f"{shell} is unavailable")
     cluster = tmp_path / "cluster"
     docs = cluster / "docs"
     docs.mkdir(parents=True)
     report = cluster / "field-report.md"
-    report.write_text("Canonical run: `example`.\n\n[Broken URL](http://[x)\n\n[Missing](missing.json)\n")
+    report.write_text(
+        "Canonical run: `example`.\n\n"
+        "[Broken URL](http://[x)\n\n[Missing](missing.json)\n"
+        "[Staged](published/current/structured/linked%20artifact.json)\n"
+    )
     (cluster / "field-report-notes.md").write_text("Canonical run: `example`.\n")
     (docs / "field-report-template.md").write_text("# Template\n")
     (docs / "advanced-runbook.md").write_text("# Runbook\n")
-    _write_json(cluster / "published" / "current" / "manifest.json", {"run_id": "example"})
+    candidate = tmp_path / "candidate"
+    _write_json(candidate / "manifest.json", {"run_id": "example"})
+    _write_json(candidate / "structured" / "linked artifact.json", {})
     validator = Path(__file__).resolve().parents[1] / "cluster" / "scripts" / "validate_field_report_requirements.sh"
 
     result = subprocess.run(
-        ["bash", str(validator), "--repo-root", str(tmp_path), "--package-only"],
+        [shell, str(validator), "--repo-root", str(tmp_path), "--published-root", str(candidate), "--package-only"],
         check=False,
         capture_output=True,
         text=True,
+        env={key: value for key, value in os.environ.items() if key != "BASH_COMPAT"},
     )
     assert result.returncode == 1
     assert "target=http://[x resolved=invalid URL" in result.stdout
     assert "target=missing.json" in result.stdout
+    assert "target=published/current/structured/linked artifact.json" not in result.stdout
+    assert "published manifest, report, and notes identify the same run (example)" in result.stdout
+    assert "Stale-artifact hygiene: not requested" in result.stdout
 
 
 def test_field_report_validator_fails_when_hygiene_check_cannot_read_report(tmp_path: Path) -> None:

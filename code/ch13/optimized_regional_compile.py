@@ -188,6 +188,47 @@ class OptimizedRegionalCompileBenchmark(VerificationPayloadMixin, BaseBenchmark)
         self._step += 1
         return seq
 
+    def _output_slice(self, seq_len: int) -> torch.Tensor:
+        if self._verify_output_buffer is None:
+            raise RuntimeError("Verification output buffer is not initialized")
+        seq_index = self.sequence_schedule.index(seq_len)
+        start = sum(
+            self.inputs[scheduled].numel()
+            for scheduled in self.sequence_schedule[:seq_index]
+        )
+        end = start + self.inputs[seq_len].numel()
+        return self._verify_output_buffer[start:end]
+
+    def _retain_measured_output(self, seq_len: int, output: torch.Tensor) -> None:
+        destination = self._output_slice(seq_len)
+        expected_shape = self.inputs[seq_len].shape
+        if output.shape != expected_shape:
+            raise RuntimeError(
+                f"Unexpected output shape for sequence bucket {seq_len}: "
+                f"expected {tuple(expected_shape)}, got {tuple(output.shape)}"
+            )
+        candidate = output.reshape(-1)
+        if destination.numel() != candidate.numel():
+            raise RuntimeError(f"Unexpected output size for sequence bucket {seq_len}")
+        if destination.untyped_storage().data_ptr() == output.untyped_storage().data_ptr():
+            raise RuntimeError(
+                f"Measured output aliases verification storage for sequence bucket {seq_len}"
+            )
+        retained = self._verify_outputs.get(seq_len)
+        if retained is not None:
+            if not torch.equal(retained, candidate):
+                raise RuntimeError(
+                    f"Repeated measured output changed for sequence bucket {seq_len}"
+                )
+            return
+        destination.copy_(candidate)
+        self._verify_outputs[seq_len] = destination
+        self._verify_sequence_lengths = [
+            scheduled
+            for scheduled in self.sequence_schedule
+            if scheduled in self._verify_outputs
+        ]
+
     def prepare_timed_iteration(self) -> None:
         self.output = None
         self._latest_sequence_length = None
@@ -205,13 +246,8 @@ class OptimizedRegionalCompileBenchmark(VerificationPayloadMixin, BaseBenchmark)
             raise RuntimeError("timed iteration must produce an output")
         seq_len = self._latest_sequence_length
         self._latest_sequence_length = None
-        self._verify_outputs[seq_len] = self.output
+        self._retain_measured_output(seq_len, self.output)
         self._measured_sequence_lengths.append(seq_len)
-        self._verify_sequence_lengths = [
-            scheduled
-            for scheduled in self.sequence_schedule
-            if scheduled in self._verify_outputs
-        ]
         return None
 
     def benchmark_fn(self) -> None:
@@ -278,7 +314,13 @@ class OptimizedRegionalCompileBenchmark(VerificationPayloadMixin, BaseBenchmark)
         for seq_len in self.sequence_schedule:
             output = self._verify_outputs[seq_len]
             next_offset = offset + output.numel()
-            output_buffer[offset:next_offset].copy_(output.reshape(-1))
+            destination = output_buffer[offset:next_offset]
+            if self._verify_all_shapes:
+                destination.copy_(output.reshape(-1))
+            elif output.data_ptr() != destination.data_ptr():
+                raise RuntimeError(
+                    f"Measured output snapshot lost packed-buffer custody for sequence bucket {seq_len}"
+                )
             offset = next_offset
         verify_output = output_buffer[:offset]
         verify_inputs = {

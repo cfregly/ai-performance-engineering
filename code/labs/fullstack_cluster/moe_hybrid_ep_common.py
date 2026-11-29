@@ -29,6 +29,7 @@ from core.harness.benchmark_harness import (
     TorchrunLaunchSpec,
 )
 from core.optimization.moe_inference import resolve_dtype
+from core.harness.torchrun_runtime_provenance import record_torchrun_measured_devices
 from core.profiling.nvtx_helper import nvtx_range
 from labs.fullstack_cluster.moe_hybrid_ep_result import (
     MOE_HYBRID_EP_RESULT_CALLBACK,
@@ -1760,6 +1761,9 @@ def run_cli(*, optimized: bool, argv: Optional[Sequence[str]] = None) -> Dict[st
         final_step = step_history[-1]
         if final_step.output is None or final_step.route_assignments is None:
             raise RuntimeError("Measured hybrid-EP step did not retain its full final output")
+        record_torchrun_measured_devices(
+            trainer.inputs, trainer.targets, final_step.output, final_step.route_assignments,
+        )
         verify_output = final_step.output.detach().to(device="cpu").contiguous()
         route_assignments = (
             final_step.route_assignments.detach().to(device="cpu").contiguous()

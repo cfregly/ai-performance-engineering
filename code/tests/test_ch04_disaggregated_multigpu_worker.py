@@ -24,6 +24,7 @@ from ch04.disaggregated_multigpu_worker import (
 )
 from ch04.optimized_disaggregated_multigpu import OptimizedDisaggregatedBenchmark
 from core.harness.benchmark_harness import LaunchVia
+from core.harness.torchrun_runtime_provenance import collect_torchrun_measured_devices
 
 
 def _tiny_contract(variant: str) -> DisaggregatedResultContract:
@@ -82,14 +83,16 @@ def _gloo_rank(
             ),
             dim=1,
         )
-        write_disaggregated_child_result(
-            contract=contract,
-            rank=rank,
-            prefill_input=prefill_input,
-            decode_input=decode_input,
-            reference_output=reference,
-            timed_output=timed,
-        )
+        with collect_torchrun_measured_devices(enabled=True) as devices:
+            assert write_disaggregated_child_result(
+                contract=contract,
+                rank=rank,
+                prefill_input=prefill_input,
+                decode_input=decode_input,
+                reference_output=reference,
+                timed_output=timed,
+            )
+            assert devices == {torch.device("cpu")}
         dist.barrier()
     finally:
         dist.destroy_process_group()

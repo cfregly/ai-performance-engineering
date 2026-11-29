@@ -10178,9 +10178,13 @@ def test_ch18_optimized_vllm_decode_workspace_drops_unused_mask_buffer() -> None
     assert "mask:" not in workspace_section
     assert "torch.ones(self.batch, dtype=torch.bool" not in workspace_section
     assert "self.mask.numel()" not in workspace_section
+    assert "tmp:" not in workspace_section
+    assert "self.tmp" not in workspace_section
+    assert "output_slots: int = 1" in workspace_section
+    assert "output_shape = (self.output_slots, self.batch, self.hidden)" in workspace_section
     assert "self._seq_lens_profiles: Dict[Tuple[int, int], torch.Tensor] = {}" in source
     assert (
-        "self._trace_schedule: list[Tuple[int, BucketWorkspace, Optional[torch.Tensor]]] = []"
+        "self._trace_schedule: list[Tuple[int, BucketWorkspace, int, Optional[torch.Tensor]]] = []"
         in source
     )
     assert "self._prepare_trace_schedule()" in source
@@ -10189,8 +10193,13 @@ def test_ch18_optimized_vllm_decode_workspace_drops_unused_mask_buffer() -> None
     assert "for batch_size in self.trace:" in source
     assert "workspace = self.workspace_for(bucket)" in source
     assert "self.seq_lens_profile(batch_size, bucket)" in source
-    assert "self._trace_schedule.append((batch_size, workspace, seq_lens_profile))" in source
-    assert "for batch_size, ws, seq_lens_profile in self._trace_schedule:" in source
+    assert (
+        "self._trace_schedule.append((batch_size, workspace, output_slot, seq_lens_profile))"
+        in source
+    )
+    assert "for batch_size, ws, output_slot, seq_lens_profile in self._trace_schedule:" in source
+    assert "output = ws.logits[output_slot]" in source
+    assert "self.decode_kernel(ws.tokens, ws.kv, None, output)" in source
     assert "seq_lens[:bucket].copy_(self.seq_lens_profile(batch_size, bucket))" not in source
     assert "seq_lens[:bucket].copy_(seq_lens_profile)" in source
     run_section = source.split("def run(self) -> DecodeMetrics:", maxsplit=1)[1].split(

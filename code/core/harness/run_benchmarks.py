@@ -133,7 +133,12 @@ from core.benchmark.expectations import (
     UPDATE_EXPECTATIONS_HELP_TEXT,
     METRIC_DIRECTIONS,
     THROUGHPUT_METRIC_DIRECTIONS,
+    has_transfer_device_receipts,
     has_verified_comparison,
+    is_torchrun_result,
+    resolve_measured_expectation_cohort,
+    verified_torchrun_hardware_cohort,
+    verified_transfer_hardware_cohort,
     select_best_optimization,
     compute_speedup,
 )
@@ -518,112 +523,54 @@ def _append_benchmark_result(
 ) -> None:
     """Attach normalized failure metadata before persisting a benchmark row."""
     _attach_failure_metadata(result_entry)
-    _bind_verified_transfer_hardware(result_entry)
+    _bind_comparison_hardware(result_entry)
     benchmark_results.append(result_entry)
 
 
-def _transfer_device_set(receipt: object) -> Optional[set[tuple[Optional[int], int, str, str]]]:
-    if not isinstance(receipt, list) or len(receipt) < 2:
-        return None
-    devices = set()
-    for device in receipt:
-        if not isinstance(device, dict):
-            return None
-        ordinal, uuid, model = (device.get(key) for key in ("ordinal", "uuid", "model"))
-        rank = device.get("rank")
-        if (
-            type(ordinal) is not int or ordinal < 0
-            or not isinstance(uuid, str)
-            or re.fullmatch(r"GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", uuid) is None
-            or not isinstance(model, str) or not model.strip()
-        ):
-            return None
-        if "rank" in device and (
-            type(rank) is not int or not 0 <= rank < len(receipt)
-            or device.get("single_node") is not True
-            or device.get("shared_group_size") != len(receipt)
-        ):
-            return None
-        devices.add((rank, ordinal, uuid, model.strip()))
-    ranks = {rank for rank, _, _, _ in devices}
-    if ranks == {None}:
-        if len({ordinal for _, ordinal, _, _ in devices}) != len(receipt):
-            return None
-    elif ranks != set(range(len(receipt))):
-        return None
-    if len({uuid for _, _, uuid, _ in devices}) != len(receipt):
-        return None
-    return devices
-
-
-def _verified_transfer_cohort(
-    result: Dict[str, Any], variants: List[Dict[str, Any]], *, require_optimizations: bool = True,
-) -> tuple[Optional[str], Optional[str]]:
-    raw_baseline = result.get("baseline_transfer_cuda_devices")
-    if isinstance(raw_baseline, list) and any(
-        isinstance(device, dict) and device.get("single_node") is False for device in raw_baseline
-    ):
-        return None, "Jacobi hardware attribution requires all measured ranks to share one node"
-    baseline = _transfer_device_set(raw_baseline)
-    if baseline is None:
-        return None, "The baseline transfer capture lacks complete CUDA device identities"
-    models = {model for _, _, _, model in baseline}
-    if len(models) != 1:
-        return None, "The measured transfer devices have different GPU models"
-    if not variants and require_optimizations:
-        return None, "No admitted optimization retained transfer device identities"
-    for optimization in variants:
-        if _transfer_device_set(optimization.get("transfer_cuda_devices")) != baseline:
-            return None, (
-                "An optimized transfer lacks the same CUDA device identities as the baseline transfer"
-            )
-    model_key = _slugify(next(iter(models))).removeprefix("nvidia_")
-    if model_key and model_key != "unknown":
-        return f"{len(baseline)}x_{model_key}", None
-    return None, "The measured transfer GPU model could not be identified"
-
-
-def _bind_verified_transfer_hardware(result: Dict[str, Any]) -> None:
-    """Attribute measured transfers and failures that follow a proven baseline."""
-    if "baseline_transfer_cuda_devices" not in result:
-        return
+def _bind_comparison_hardware(result: Dict[str, Any]) -> None:
+    """Attribute transfers and torchrun rows from the measured device receipts."""
+    optimizations = result.get("optimizations", [])
+    transfer = has_transfer_device_receipts(result, optimizations)
     status = str(result.get("status") or "")
-    if status == "succeeded":
+    failed = status == "failed" or status.startswith("failed_")
+    if not transfer and not (is_torchrun_result(result) or any(is_torchrun_result(opt) for opt in optimizations)):
+        hardware_key = result.get("hardware_key")
+        if failed and hardware_key is not None and not any(
+            opt.get("hardware_key") == hardware_key and _coerce_positive_float(opt.get("time_ms")) is not None
+            for opt in optimizations
+        ):
+            result["hardware_attribution_scope"] = (
+                "measured_baseline" if _coerce_positive_float(result.get("baseline_time_ms")) is not None
+                else "selected_baseline"
+            )
+        return
+    succeeded = status == "succeeded"
+    if succeeded:
         if qualified_speedup(result) is None:
             result["hardware_key"] = None
             return
-        variants = measured_optimizations(result)
-    elif status == "failed" or status.startswith("failed_"):
-        # A failed arm may stop before emitting a receipt. A complete receipt
-        # from different devices prevents attributing that failure to this cohort.
-        variants = [
-            variant for variant in result.get("optimizations", [])
-            if _transfer_device_set(variant.get("transfer_cuda_devices")) is not None
-        ]
-    else:
+        optimizations = measured_optimizations(result)
+    elif not failed:
         return
 
-    hardware, error = _verified_transfer_cohort(result, variants, require_optimizations=status == "succeeded")
+    if transfer:
+        # A failed arm can stop before emitting a receipt. Check every receipt
+        # that did arrive, including incomplete or conflicting assignments.
+        if not succeeded:
+            optimizations = [opt for opt in optimizations if "transfer_cuda_devices" in opt]
+        hardware, error = verified_transfer_hardware_cohort(result, optimizations, require_optimizations=succeeded)
+        baseline_only = not optimizations
+    else:
+        hardware, error, baseline_only = verified_torchrun_hardware_cohort(
+            result, optimizations, require_optimizations=succeeded,
+        )
     result["hardware_key"] = hardware
-    if hardware is not None and status != "succeeded":
+    if hardware is not None and baseline_only:
         result["hardware_attribution_scope"] = "measured_baseline"
+    else:
+        result.pop("hardware_attribution_scope", None)
     if error:
-        result["hardware_attribution_error"] = error
-
-
-def _expectation_cohort(
-    result: Dict[str, Any], admitted: List[Dict[str, Any]],
-) -> tuple[Optional[str], Optional[str]]:
-    """Resolve the hardware shared by the measured baseline and admitted variants."""
-    if "baseline_transfer_cuda_devices" in result or any("transfer_cuda_devices" in opt for opt in admitted):
-        return _verified_transfer_cohort(result, admitted)
-    key = result.get("hardware_key")
-    if not isinstance(key, str) or key == "unknown" or not re.fullmatch(r"[a-z0-9]+(?:_[a-z0-9]+)*", key):
-        return None, "The baseline has no measured hardware cohort"
-    if any(opt.get("hardware_key") != key for opt in admitted):
-        return None, "An admitted optimization lacks the same measured hardware cohort as the baseline"
-    return key, None
-
+        result.setdefault("hardware_attribution_error", error)
 
 
 PROGRESS_TOTAL_PHASES = max(PROGRESS_PHASES.values())
@@ -8469,7 +8416,7 @@ def _test_chapter_impl(
                 expectations_store = None
                 old_entry = None
                 if admitted:
-                    hardware_key, attribution_error = _expectation_cohort(result_entry, admitted)
+                    hardware_key, attribution_error = resolve_measured_expectation_cohort(result_entry, admitted)
                     result_entry["hardware_key"] = hardware_key
                     if attribution_error:
                         result_entry["hardware_attribution_error"] = attribution_error
@@ -11118,6 +11065,12 @@ def generate_markdown_report(
     bench_root: Optional[Path] = None,
 ) -> None:
     """Generate markdown summary report."""
+    from core.profile_artifacts import hardware_attribution_label
+
+    def attributed_speedup(benchmark: dict) -> Optional[float]:
+        if "hardware_key" in benchmark and benchmark["hardware_key"] in (None, "", "unknown", "unavailable"):
+            return None
+        return qualified_speedup(benchmark)
 
     report_root = _resolve_report_root(bench_root)
     report_dir = output_path.parent
@@ -11128,7 +11081,7 @@ def generate_markdown_report(
             speedups = [
                 speedup
                 for benchmark in result.get('benchmarks', [])
-                if (speedup := qualified_speedup(benchmark)) is not None
+                if (speedup := attributed_speedup(benchmark)) is not None
             ]
         chapter_results.append((result, speedups))
     has_llm_details = any(
@@ -11296,7 +11249,9 @@ def generate_markdown_report(
                 f.write("\n")
                 
                 bench_status = bench.get('status')
-                admitted_speedup = qualified_speedup(bench)
+                admitted_speedup = attributed_speedup(bench)
+                if label := hardware_attribution_label(bench):
+                    f.write(f"- {label}.\n")
                 if bench_status == 'failed_error':
                     f.write(f"- Failed: {bench.get('error', 'Unknown error')}\n")
                 elif bench_status == 'failed_verification':
@@ -11312,7 +11267,10 @@ def generate_markdown_report(
                 elif admitted_speedup is None:
                     status = bench_status or "unknown"
                     f.write(f"- Run status `{status}`.\n")
-                    reason = bench.get('error') or bench.get('skip_reason') or "No qualified optimization measurement."
+                    reason = (
+                        bench.get('error') or bench.get('skip_reason') or bench.get("hardware_attribution_error")
+                        or "No qualified optimization measurement."
+                    )
                     f.write(f"- {reason}\n")
                     recorded_speedup = _coerce_positive_float(bench.get("best_speedup"))
                     has_evidence = bool(measured_optimizations(bench))

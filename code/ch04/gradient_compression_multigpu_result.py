@@ -22,6 +22,7 @@ from core.benchmark.distributed_work_contract import (
     validate_distributed_work_receipts,
 )
 from core.benchmark.verification import DistributedTopology, InputSignature, PrecisionFlags
+from core.harness.torchrun_runtime_provenance import record_torchrun_measured_devices
 
 RESULT_CALLBACK = "consume_gradient_compression_child_results"
 RESULT_DIR_ENV = "AISP_GRADIENT_COMPRESSION_RESULT_DIR"
@@ -733,6 +734,7 @@ def write_gradient_compression_child_result(
     input_name = f"rank-{rank}-input.pt"
     output_name = f"rank-{rank}-output.pt"
     reference_name = "rank-0-reference.pt" if rank == 0 else None
+    record_torchrun_measured_devices(initial_input, timed_output)
     _save_tensor_atomic(result_dir, input_name, initial_input)
     _save_tensor_atomic(result_dir, output_name, timed_output)
     if reference_name is not None:

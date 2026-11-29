@@ -18,6 +18,7 @@ import torch
 import torch.nn.functional as functional
 
 from core.benchmark.verification import PrecisionFlags, hash_verification_inputs
+from core.harness.torchrun_runtime_provenance import collect_torchrun_measured_devices
 from core.harness.benchmark_harness import (
     BaseBenchmark,
     BenchmarkConfig,
@@ -368,12 +369,14 @@ def test_ddp_post_training_result_uses_actual_batch_full_outputs_and_step_count(
     for key, value in environment.items():
         monkeypatch.setenv(key, value)
 
-    path = publish_ddp_child_result(
-        candidate_model=candidate,
-        reference_model=reference,
-        final_batch=final_batch,
-        completed_iterations=3,
-    )
+    with collect_torchrun_measured_devices(enabled=True) as devices:
+        path = publish_ddp_child_result(
+            candidate_model=candidate,
+            reference_model=reference,
+            final_batch=final_batch,
+            completed_iterations=3,
+        )
+        assert devices == {torch.device("cpu")}
     finish_monotonic_ns = time.monotonic_ns()
     finish_wall_ns = time.time_ns()
     assert path == result_dir / "rank-0.pt"

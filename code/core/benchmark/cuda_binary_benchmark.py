@@ -69,9 +69,7 @@ def _confirm_full_gpu_uuids(devices: list[dict]) -> list[dict]:
         for device in devices:
             uuid = f"GPU-{device['uuid']}"
             handle = nvml.nvmlDeviceGetHandleByUUID(uuid)
-            observed_uuid = nvml.nvmlDeviceGetUUID(handle)
-            if isinstance(observed_uuid, bytes):
-                observed_uuid = observed_uuid.decode("utf-8")
+            observed_uuid = gpu_telemetry.normalize_gpu_uuid(nvml.nvmlDeviceGetUUID(handle))
             if observed_uuid != uuid:
                 return devices
             confirmed.append({**device, "uuid": uuid})

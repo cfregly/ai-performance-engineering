@@ -61,7 +61,8 @@ def test_parse_compare_cli_args_help_exits() -> None:
 
 
 @pytest.mark.parametrize("verified", [False, True])
-def test_chapter_comparison_requires_a_verified_ratio(monkeypatch, tmp_path, capsys, verified) -> None:
+@pytest.mark.parametrize("optimized_ms", [2.0, 8.0])
+def test_chapter_comparison_requires_a_verified_ratio(monkeypatch, tmp_path, capsys, verified, optimized_ms) -> None:
     baseline = tmp_path / "baseline_example.py"
     optimized = tmp_path / "optimized_example_variant.py"
     monkeypatch.setattr(compare.torch.cuda, "is_available", lambda: True)
@@ -80,7 +81,7 @@ def test_chapter_comparison_requires_a_verified_ratio(monkeypatch, tmp_path, cap
             assert config.capture_input_hashes is True
 
         def benchmark_with_manifest(self, path):
-            elapsed = 4.0 if path == baseline else 2.0
+            elapsed = 4.0 if path == baseline else optimized_ms
             throughput = SimpleNamespace(tokens_per_s=100 / elapsed, requests_per_s=10 / elapsed)
             result = SimpleNamespace(errors=[], timing=SimpleNamespace(mean_ms=elapsed), memory=None, throughput=throughput)
             return SimpleNamespace(result=result)
@@ -88,24 +89,26 @@ def test_chapter_comparison_requires_a_verified_ratio(monkeypatch, tmp_path, cap
     def verify_pair(actual_baseline, actual_optimized, baseline_run, optimized_run):
         assert actual_baseline == baseline and actual_optimized == optimized
         assert baseline_run.result.timing.mean_ms == 4.0
-        assert optimized_run.result.timing.mean_ms == 2.0
+        assert optimized_run.result.timing.mean_ms == optimized_ms
         if not verified:
             raise compare.VerifiedComparisonError("output_mismatch", "Measured output differs")
-        return {"speedup": 2.0}
+        return {"speedup": 4.0 / optimized_ms}
 
     monkeypatch.setattr(compare, "BenchmarkHarness", Harness)
     monkeypatch.setattr(compare, "compare_verified_benchmark_runs", verify_pair)
     metrics = compare.profile_template("ch09", tmp_path)["metrics"]
-    expected = 2.0 if verified else None
-    assert metrics["example_variant_optimized_time"] == expected
+    expected = 4.0 / optimized_ms if verified else None
+    assert metrics["example_variant_optimized_time"] == (optimized_ms if verified else None)
     assert metrics["example_variant_speedup"] == expected
     assert metrics["speedup"] == metrics["average_speedup"] == expected
     assert metrics.get("example_baseline_tokens_per_s") == (25.0 if verified else None)
-    assert metrics.get("tokens_per_s") == (50.0 if verified else None)
-    assert metrics.get("requests_per_s") == (5.0 if verified else None)
+    assert metrics.get("tokens_per_s") == (max(25.0, 100 / optimized_ms) if verified else None)
+    assert metrics.get("requests_per_s") == (max(2.5, 10 / optimized_ms) if verified else None)
     output = capsys.readouterr().out
     assert any("baseline_example.py" in message for message in logged) is verified
     assert ("Summary of verified comparisons" in output) is verified
+    if expected is not None:
+        assert any(f"Average speedup: {expected:.2f}x" in message for message in logged)
 
 
 def test_chapter_speedup_average_counts_each_verified_technique_once() -> None:

@@ -23,6 +23,7 @@ from core.analysis.performance_analyzer import (
     requires_variant_evidence,
 )
 from core.benchmark.expectations import (
+    resolve_measured_expectation_cohort,
     NON_OVERRIDABLE_ISSUE_TYPES,
     ExpectationEntry,
     ExpectationsStore,
@@ -204,15 +205,7 @@ def _ineligible_reason(bench: dict, expectation: dict, *, accept_regressions: bo
 
 
 def _saved_measured_hardware(bench: dict, admitted: List[dict]) -> str:
-    from core.harness.run_benchmarks import _expectation_cohort
-
-    has_transfer_receipt = "baseline_transfer_cuda_devices" in bench or any(
-        "transfer_cuda_devices" in opt for opt in admitted
-    )
-    # Older saved rows recorded the measured key only on the baseline. Every
-    # recorded variant key must agree, and transfer rows require both receipts.
-    variants = admitted if has_transfer_receipt else [opt for opt in admitted if "hardware_key" in opt]
-    hardware_key, attribution_error = _expectation_cohort(bench, variants)
+    hardware_key, attribution_error = resolve_measured_expectation_cohort(bench, admitted)
     if hardware_key in {None, "unknown", "unavailable"}:
         raise ValueError(attribution_error or "The benchmark has no measured hardware cohort")
     if bench.get("hardware_key") not in (None, hardware_key):

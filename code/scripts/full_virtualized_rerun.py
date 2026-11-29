@@ -22,6 +22,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from core.analysis.performance_analyzer import is_finite_measurement, measured_optimizations
 from core.benchmark.expectations import (
+    resolve_measured_expectation_cohort,
     ABSOLUTE_TOLERANCE,
     RELATIVE_TOLERANCE,
     ExpectationEntry,
@@ -714,10 +715,7 @@ def _best_optimization(bench: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
 
 def _measured_expectation_cohort(bench: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
-    # Queue operations only need the harness when processing measured results.
-    from core.harness.run_benchmarks import _expectation_cohort
-
-    key, error = _expectation_cohort(bench, measured_optimizations(bench))
+    key, error = resolve_measured_expectation_cohort(bench, measured_optimizations(bench))
     if key in {"unknown", "unavailable"}:
         return None, "The baseline has no measured hardware cohort"
     if key is not None and bench.get("hardware_key") not in (None, key):

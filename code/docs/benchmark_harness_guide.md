@@ -116,6 +116,20 @@ expires, the parent terminates the worker's process group with `os.killpg`.
 - Multi-GPU targets (`multi_gpu_required=True`) return `SKIPPED` instead of hanging when launched with a single process.
 - Example: `PYTHONPATH=. python -m cli.aisp bench run --targets labs/train_distributed:ddp_multigpu --launch-via torchrun --nproc-per-node 2 --target-extra-arg 'labs/train_distributed:ddp_multigpu=--compile'`.
 
+##### Measured hardware
+
+Run artifacts record requested ranks and visible devices as launch context. A hardware cohort requires a device receipt from the operands used during the measured workload on every rank. Each active GPU must have a distinct full-device UUID, the same model, and be on the same node. The same rule applies to one-rank launches. Missing receipts keep the timing as diagnostic evidence and prevent measured-cohort expectation updates.
+
+Torchrun workers record measured tensor devices for the following paths.
+
+- Chapter 4 gradient fusion, symmetric-memory perf, disaggregated prefill/decode, gradient compression, communicator reinitialization, the GPipe and 1F1B toy pair, the DDP overlap pair, and the NVSHMEM 1F1B pipeline, training, collective, and symmetric-ring workers.
+- Chapter 15 disaggregated inference and Chapter 17 distributed prefill/decode. Prefill ranks record their measured prompts. Decode ranks record actual timed results. Idle decode ranks leave the cohort unavailable.
+- The distributed-training lab's plain DDP, Symmetric Memory, and ZeRO-1 and ZeRO-3 workers. The full-stack hybrid MoE worker captures live step inputs and outputs on single-node launches. The cache-aware disaggregation worker records live prefill chunks and actual decode outputs when every rank has one of those operands.
+
+The Chapter 4 tensor parallel, TorchComms, and `pipeline_parallel_multigpu` demos, and the Chapter 13 context, expert, and sequence parallel demos, verify using a separate surrogate. The distributed-training lab's DDP Flash, DDP compression, FSDP, FSDP2, ZeRO-2, and pipeline routes and the multi-GPU decode demo also lack measured-child hardware or comparison evidence. These launches remain diagnostic.
+
+The Chapter 4 data-parallel and continuous-batching pairs, Chapter 5 multi-GPU reduction, Chapter 15 KV-cache pool and continuous-batching pairs, NVSHMEM IBGDA microbenchmark, and the dynamic-router and NVSHMEM device labs use other execution paths. They need device evidence from their actual multi-GPU work to enter hardware-cohort comparisons.
+
 ---
 
 ### 3. **⚠️ CRITICAL: Warmup Requirements**

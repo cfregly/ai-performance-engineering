@@ -170,11 +170,27 @@ class BaselineRegionalTritonBenchmark(VerificationPayloadMixin, BaseBenchmark):
 
     def _retain_output(self, seq_len: int, output: torch.Tensor) -> None:
         destination = self._output_slice(seq_len)
-        if destination.numel() != output.numel():
+        expected_shape = self.inputs[seq_len].shape
+        if output.shape != expected_shape:
+            raise RuntimeError(
+                f"Unexpected output shape for sequence bucket {seq_len}: "
+                f"expected {tuple(expected_shape)}, got {tuple(output.shape)}"
+            )
+        candidate = output.reshape(-1)
+        if destination.numel() != candidate.numel():
             raise RuntimeError(f"Unexpected output size for sequence bucket {seq_len}")
-        destination.copy_(output.reshape(-1))
-        if seq_len not in self._verify_sequence_lengths:
-            self._verify_sequence_lengths.append(seq_len)
+        if destination.untyped_storage().data_ptr() == output.untyped_storage().data_ptr():
+            raise RuntimeError(
+                f"Measured output aliases verification storage for sequence bucket {seq_len}"
+            )
+        if seq_len in self._verify_sequence_lengths:
+            if not torch.equal(destination, candidate):
+                raise RuntimeError(
+                    f"Repeated measured output changed for sequence bucket {seq_len}"
+                )
+            return
+        destination.copy_(candidate)
+        self._verify_sequence_lengths.append(seq_len)
 
     def prepare_timed_iteration(self) -> None:
         self.output = None

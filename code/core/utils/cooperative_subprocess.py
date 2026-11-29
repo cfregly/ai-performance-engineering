@@ -25,8 +25,10 @@ def run_cooperative_process(
     *,
     env: Mapping[str, str] | None = None,
     cwd: str | Path | None = None,
+    start_new_session: bool = True,
+    cancellation_signal: signal.Signals = signal.SIGINT,
 ) -> dict[str, Any]:
-    """Capture output without a deadline and forward one SIGINT on cancellation."""
+    """Capture output without a deadline and forward one signal on cancellation."""
     if os.name != "posix":
         raise RuntimeError("SKIPPED: cooperative subprocess execution requires POSIX process groups")
     if isinstance(command, (str, bytes)) or not command or any(not isinstance(value, str) for value in command):
@@ -40,18 +42,23 @@ def run_cooperative_process(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-        start_new_session=True,
+        start_new_session=start_new_session,
     )
+    process_group_id = process.pid if start_new_session else os.getpgrp()
     cancellation = None
     try:
         stdout, stderr = process.communicate()
     except KeyboardInterrupt:
         cancellation = {
-            "signal": "SIGINT", "process_group_id": process.pid,
+            "signal": cancellation_signal.name, "process_group_id": process_group_id,
             "status": "waiting_for_cleanup", "repeated_interrupts": 0,
         }
         try:
-            os.killpg(process.pid, signal.SIGINT)
+            if start_new_session:
+                os.killpg(process_group_id, cancellation_signal)
+            else:
+                # The group belongs to the caller. Only the launcher owns its job.
+                process.send_signal(cancellation_signal)
             cancellation["signal_forwarded"] = True
         except ProcessLookupError:
             cancellation["signal_forwarded"] = False
@@ -70,7 +77,10 @@ def run_cooperative_process(
         "duration_seconds": time.perf_counter() - started,
         "timeout_seconds": None, "timeout_hit": False,
         "cancelled": cancellation is not None,
-        "execution": {"process_id": process.pid, "process_group_id": process.pid, "start_new_session": True},
+        "execution": {
+            "process_id": process.pid, "process_group_id": process_group_id,
+            "start_new_session": start_new_session,
+        },
     }
     if cancellation is not None:
         result["cancellation"] = cancellation

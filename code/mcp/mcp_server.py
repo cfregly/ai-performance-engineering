@@ -5652,6 +5652,7 @@ def tool_benchmark_report(params: Dict[str, Any]) -> Dict[str, Any]:
 def tool_benchmark_export(params: Dict[str, Any]) -> BenchmarkExportResult:
     """Export benchmark results without spawning the bench CLI."""
     from core.analysis.performance_analyzer import load_benchmark_data
+    from core.profile_artifacts import benchmark_export_rows, export_benchmarks_markdown
 
     include_context, context_level = extract_context_opts(params)
     fmt = normalize_param("format", params.get("format"), "csv")
@@ -5680,7 +5681,6 @@ def tool_benchmark_export(params: Dict[str, Any]) -> BenchmarkExportResult:
         return make_error(f"Failed to load benchmark data: {exc}", include_context, context_level)
     benchmarks = data.get("benchmarks", [])
     superseded = data.get("superseded_benchmarks", [])
-    export_rows = [("current", row) for row in benchmarks] + [("historical", row) for row in superseded]
     output_path = Path(output) if output else Path(f"benchmark_export.{fmt}")
     _ensure_dir(output_path)
 
@@ -5688,34 +5688,19 @@ def tool_benchmark_export(params: Dict[str, Any]) -> BenchmarkExportResult:
         if fmt == "json":
             output_path.write_text(json.dumps(data, indent=2))
         elif fmt == "markdown":
-            lines = [
-                "| Benchmark | Speedup | Baseline (ms) | Type | Newer diagnostic | Evidence scope |",
-                "|---|---|---|---|---|---|",
-            ]
-            for scope, b in export_rows:
-                baseline = b.get("baseline_time_ms")
-                baseline_label = f"{baseline:.3f}" if baseline is not None else "N/A"
-                newer = b.get("newer_diagnostic") or {}
-                newer_label = " · ".join(
-                    str(newer[field])
-                    for field in ("status", "run_id", "source_timestamp")
-                    if newer.get(field)
-                )
-                newer_label = " ".join(newer_label.split()).replace("|", "\\|")
-                lines.append(
-                    f"| {b.get('chapter')}:{b.get('name')} | {b.get('speedup', 0):.2f}x | "
-                    f"{baseline_label} | {b.get('type', 'python')} | {newer_label} | {scope} |"
-                )
-            output_path.write_text("\n".join(lines))
+            output_path.write_text(export_benchmarks_markdown(data))
         else:  # csv
             import csv
 
             with output_path.open("w", newline="") as f:
                 writer = csv.writer(f)
                 writer.writerow(
-                    ["benchmark", "speedup", "baseline_ms", "type", "newer_diagnostic", "evidence_scope"]
+                    [
+                        "benchmark", "speedup", "baseline_ms", "type", "newer_diagnostic", "evidence_scope",
+                        "hardware_key", "validity_profile",
+                    ]
                 )
-                for scope, b in export_rows:
+                for scope, b in benchmark_export_rows(data):
                     baseline = b.get("baseline_time_ms")
                     newer = b.get("newer_diagnostic")
                     writer.writerow(
@@ -5726,6 +5711,8 @@ def tool_benchmark_export(params: Dict[str, Any]) -> BenchmarkExportResult:
                             b.get("type", "python"),
                             json.dumps(newer) if newer else "",
                             scope,
+                            b.get("hardware_key"),
+                            b.get("validity_profile"),
                         ]
                     )
     except OSError as exc:
