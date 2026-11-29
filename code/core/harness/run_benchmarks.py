@@ -6557,7 +6557,13 @@ def _test_chapter_impl(
         
             if is_informational_example(chapter_name, example_name):
                 informational_skipped += 1
-                logger.info("    ℹ️ Informational systems demo - documented for reference, not benchmarked.")
+                skip_reason = "Informational example is documented but not benchmarked"
+                result_entry["status"] = "skipped"
+                result_entry["error"] = skip_reason
+                result_entry["skip_reason"] = skip_reason
+                result_entry["informational"] = True
+                _append_benchmark_result(benchmark_results, result_entry)
+                logger.info("    ℹ️ %s.", skip_reason)
                 emit_event(
                     event_logger,
                     logger,
@@ -6654,8 +6660,10 @@ def _test_chapter_impl(
 
             unavailable_reason = getattr(baseline_benchmark, "comparison_unavailable_reason", None)
             if unavailable_reason:
+                unavailable_reason = str(unavailable_reason).strip()
                 result_entry["status"] = "comparison_unavailable"
                 result_entry["error"] = unavailable_reason
+                result_entry["comparison_unavailable_reason"] = unavailable_reason
                 _append_benchmark_result(benchmark_results, result_entry)
                 logger.info("    %s", unavailable_reason)
                 emit_event(
@@ -7421,11 +7429,13 @@ def _test_chapter_impl(
                 optimized_benchmark = load_benchmark(optimized_path)
                 unavailable_reason = getattr(optimized_benchmark, "comparison_unavailable_reason", None)
                 if unavailable_reason:
+                    unavailable_reason = str(unavailable_reason).strip()
                     result_entry["optimizations"].append({
                         "file": opt_name,
                         "technique": technique,
                         "status": "comparison_unavailable",
                         "error": unavailable_reason,
+                        "comparison_unavailable_reason": unavailable_reason,
                     })
                     logger.info("    %s", unavailable_reason)
                     emit_event(
@@ -8538,6 +8548,7 @@ def _test_chapter_impl(
                 result_entry.update(
                     status="comparison_unavailable",
                     error=message,
+                    comparison_unavailable_reason=message,
                     optimization_goal=None,
                     best_speedup=None,
                     best_memory_savings_pct=None,
@@ -9102,6 +9113,7 @@ def _test_chapter_impl(
             ):
                 result_entry["status"] = "comparison_unavailable"
                 result_entry["error"] = " ".join(dict.fromkeys(unavailable_reasons))
+                result_entry["comparison_unavailable_reason"] = result_entry["error"]
             elif baseline_ok and (all_skipped_opt or not optimizations):
                 profiler_failures = _collect_required_profiler_failures(
                     result_entry,

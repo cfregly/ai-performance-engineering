@@ -1574,8 +1574,10 @@ def _execute_benchmarks(
         def _record_result(
             result: Dict[str, Any],
             only_examples: Optional[List[str]],
+            chapter_id: str,
         ) -> None:
             timestamp = datetime.now(timezone.utc).isoformat()
+            result["chapter"] = normalize_target_label(chapter_id)
             result.setdefault("execution_scope", _benchmark_execution_scope(only_examples))
             for row in result.get("benchmarks", []):
                 row.setdefault("attempt_timestamp", timestamp)
@@ -1611,7 +1613,7 @@ def _execute_benchmarks(
                     failure_kind="preflight",
                     issues=unit_preflight_issues,
                 )
-                _record_result(result, only_examples)
+                _record_result(result, only_examples, chapter_id)
                 continue
 
             active_checkpoint = ChapterDeadlineCheckpoint()
@@ -1694,6 +1696,17 @@ def _execute_benchmarks(
                         else None
                     ),
                 )
+                active_result = active_checkpoint.active_result
+                if (
+                    isinstance(active_result, dict)
+                    and active_result.get("attempt_state") == "not_launched"
+                ):
+                    for failure in result["benchmarks"]:
+                        if failure["example"] != active_result.get("example"):
+                            continue
+                        failure["attempt_state"] = "not_launched"
+                        if "type" in active_result:
+                            failure["type"] = active_result["type"]
                 emit_event(
                     event_logger,
                     logger,
@@ -1705,7 +1718,7 @@ def _execute_benchmarks(
                 )
             if result is None:
                 raise RuntimeError("Benchmark unit returned neither a result nor an exception")
-            _record_result(result, only_examples)
+            _record_result(result, only_examples, chapter_id)
 
         progress_recorder.emit(
             ProgressEvent(

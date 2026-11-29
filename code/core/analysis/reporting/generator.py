@@ -243,6 +243,19 @@ def _incomplete_run_policy_label(run: dict) -> str:
     return labels.get(str(policy), "Policy not recorded")
 
 
+def _hardware_unknown_policy_label(failure: dict) -> str:
+    labels = {
+        "matching_attributed_outcome": "Matching attributed outcome",
+        "matching_recorded_workload": (
+            "Matching attributed outcome with the same recorded workload"
+        ),
+        "requires_recorded_workload": (
+            "Manual review, requested workload unavailable"
+        ),
+    }
+    return labels.get(str(failure.get("retirement_policy")), "Policy not recorded")
+
+
 def _has_recorded_incomplete_cohort(run: dict) -> bool:
     return all(
         run.get(field) is not None
@@ -299,6 +312,27 @@ def _incomplete_run_pdf_lines(incomplete_runs: list[dict]) -> list[str]:
         policy = _incomplete_run_policy_label(run)
         cohort = _incomplete_run_cohort_label(run)
         lines.append(f"{source} | {status} | {timestamp} | {scopes} | {policy} | {cohort}")
+    return lines
+
+
+def _hardware_unknown_failure_pdf_lines(failures: list[dict]) -> list[str]:
+    lines = []
+    for failure in failures:
+        benchmark = str(
+            failure.get("benchmark")
+            or f"{failure.get('chapter', '')}:{failure.get('name', '')}"
+        ).strip(":")
+        source = str(failure.get("run_id") or failure.get("source_file") or "unknown source")
+        status = str(failure.get("status") or "unknown").replace("_", " ")
+        requested = failure.get("requested_world_size")
+        if requested is None:
+            requested = failure.get("requested_local_world_size")
+        requested_label = str(requested) if requested is not None else "not recorded"
+        policy = _hardware_unknown_policy_label(failure)
+        error = str(failure.get("error") or "No error recorded")
+        lines.append(
+            f"{benchmark} | {status} | {requested_label} | {source} | {policy} | {error}"
+        )
     return lines
 
 
@@ -684,14 +718,17 @@ class ReportGenerator:
                 requested_label = str(requested) if requested is not None else "not recorded"
                 rows.append(
                     f"<tr><td>{escape(benchmark)}</td><td>{escape(status)}</td>"
-                    f"<td>{escape(requested_label)}</td><td>{escape(source)}</td>"
+                    f"<td>{escape(requested_label)}</td>"
+                    f"<td>{escape(_hardware_unknown_policy_label(failure))}</td>"
+                    f"<td>{escape(source)}</td>"
                     f"<td>{escape(error)}</td></tr>"
                 )
             hardware_unknown_section = f"""
             <div class="section">
                 <h2 class="section-title">Current Hardware-Unknown Failures</h2>
                 <table>
-                    <thead><tr><th>Benchmark</th><th>Status</th><th>Requested Size</th><th>Source</th><th>Error</th></tr></thead>
+                    <thead><tr><th>Benchmark</th><th>Status</th><th>Requested Size</th>
+                    <th>Retirement Policy</th><th>Source</th><th>Error</th></tr></thead>
                     <tbody>{"".join(rows)}</tbody>
                 </table>
             </div>
@@ -1123,17 +1160,12 @@ class ReportGenerator:
         if hardware_unknown_failures:
             story.append(Spacer(1, 20))
             story.append(Paragraph("Current Hardware-Unknown Failures", heading_style))
-            for failure in hardware_unknown_failures:
-                benchmark = failure.get("benchmark") or (
-                    f"{failure.get('chapter', '')}:{failure.get('name', '')}"
-                )
-                source = failure.get("run_id") or failure.get("source_file") or "unknown source"
-                status = str(failure.get("status") or "unknown").replace("_", " ")
-                error = failure.get("error") or "No error recorded"
-                story.append(Paragraph(
-                    escape(f"{benchmark} | {status} | {source} | {error}"),
-                    styles["Normal"],
-                ))
+            story.append(Paragraph(
+                "Benchmark | Status | Requested Size | Source | Retirement Policy | Error",
+                styles["Normal"],
+            ))
+            for line in _hardware_unknown_failure_pdf_lines(hardware_unknown_failures):
+                story.append(Paragraph(escape(line), styles["Normal"]))
         
         if diagnostics:
             story.append(Spacer(1, 20))

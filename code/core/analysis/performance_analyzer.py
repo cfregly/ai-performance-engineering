@@ -304,6 +304,22 @@ def _normalize_benchmark(
     attempt_state = bench.get("attempt_state")
     if attempt_state not in (None, "not_launched"):
         raise ValueError(f"Invalid attempt_state for {chapter}:{name} in {source}")
+    baseline_device = bench.get("baseline_device")
+    if not isinstance(baseline_device, str) or not baseline_device.strip():
+        baseline_device = None
+    comparison_unavailable_reason = bench.get("comparison_unavailable_reason")
+    if (
+        not isinstance(comparison_unavailable_reason, str)
+        or not comparison_unavailable_reason.strip()
+    ):
+        raw_error = bench.get("error")
+        comparison_unavailable_reason = (
+            raw_error
+            if bench.get("status") == "comparison_unavailable"
+            and isinstance(raw_error, str)
+            and raw_error.strip()
+            else None
+        )
 
     row = {
         "name": name,
@@ -339,6 +355,13 @@ def _normalize_benchmark(
         "source_timestamp": timestamp,
         "run_id": run_id,
         **({"attempt_state": attempt_state} if attempt_state is not None else {}),
+        **({"baseline_device": baseline_device.strip()} if baseline_device is not None else {}),
+        **(
+            {"comparison_unavailable_reason": comparison_unavailable_reason.strip()}
+            if comparison_unavailable_reason is not None
+            else {}
+        ),
+        **({"informational": True} if bench.get("informational") is True else {}),
         **(
             {"type_recorded": False}
             if not type_recorded and attempt_state == "not_launched"
@@ -505,6 +528,9 @@ def _attributed_outcome_detail(row: dict) -> dict:
         "measured_world_size",
         "run_hardware_inventory",
         "execution_filters",
+        "baseline_device",
+        "comparison_unavailable_reason",
+        "informational",
     )
     return {
         "status": row.get("reported_status", row.get("status", "unknown")),
@@ -797,6 +823,8 @@ def _newer_unattributed_attempt(row: dict) -> dict:
         detail["retirement_policy"] = "matching_attributed_outcome"
     elif _intended_workload(row)[0] is None:
         detail["retirement_policy"] = "requires_recorded_workload"
+    else:
+        detail["retirement_policy"] = "matching_recorded_workload"
     return detail
 
 
@@ -977,7 +1005,7 @@ def _incomplete_retirement_policy(
     return "manual_review_missing_cohort"
 
 
-def _is_terminal_capability_outcome(outcome: dict) -> bool:
+def _is_terminal_skip_outcome(outcome: dict) -> bool:
     status = str(outcome.get("reported_status", outcome.get("status")) or "").strip().lower()
     if status.startswith("skipped_hardware"):
         return True
@@ -987,6 +1015,25 @@ def _is_terminal_capability_outcome(outcome: dict) -> bool:
         and isinstance(skip_reason, str)
         and bool(skip_reason.strip())
     )
+
+
+def _is_terminal_comparison_unavailable(outcome: dict) -> bool:
+    status = str(outcome.get("reported_status", outcome.get("status")) or "").strip().lower()
+    reason = outcome.get("comparison_unavailable_reason")
+    return (
+        status == "comparison_unavailable"
+        and isinstance(reason, str)
+        and bool(reason.strip())
+    )
+
+
+def _is_terminal_executed_failure(outcome: dict) -> bool:
+    """Accept only a failed attempt with an explicit pre-setup device binding."""
+    status = outcome.get("reported_status", outcome.get("status"))
+    if not _is_failed_status(status) or outcome.get("attempt_state") == "not_launched":
+        return False
+    baseline_device = outcome.get("baseline_device")
+    return isinstance(baseline_device, str) and bool(baseline_device.strip())
 
 
 def _incomplete_run_allows_outcome(incomplete_run: dict, outcome: dict) -> bool:
@@ -999,7 +1046,11 @@ def _incomplete_run_allows_outcome(incomplete_run: dict, outcome: dict) -> bool:
     if inventory is None or outcome.get("run_hardware_inventory") != inventory:
         return False
     if outcome.get("hardware_key") is None:
-        return _is_terminal_capability_outcome(outcome)
+        return (
+            _is_terminal_skip_outcome(outcome)
+            or _is_terminal_comparison_unavailable(outcome)
+            or _is_terminal_executed_failure(outcome)
+        )
     return _inventory_allows_outcome(incomplete_run, outcome)
 
 

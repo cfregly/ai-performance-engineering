@@ -42,6 +42,19 @@ def _write_pair(chapter_dir: Path, example: str) -> None:
     (chapter_dir / f"optimized_{example}.py").write_text(source, encoding="utf-8")
 
 
+def _write_held_pair(chapter_dir: Path, example: str, reason: str) -> None:
+    chapter_dir.mkdir(parents=True, exist_ok=True)
+    source = (
+        "class HeldBenchmark:\n"
+        "    allow_cpu = True\n"
+        f"    comparison_unavailable_reason = {reason!r}\n\n"
+        "def get_benchmark():\n"
+        "    return HeldBenchmark()\n"
+    )
+    (chapter_dir / f"baseline_{example}.py").write_text(source, encoding="utf-8")
+    (chapter_dir / f"optimized_{example}.py").write_text(source, encoding="utf-8")
+
+
 def _prepare_cpu_control(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
     monkeypatch.setattr(bench_commands, "BENCHMARK_AVAILABLE", True)
@@ -403,6 +416,119 @@ def test_legacy_unsized_failure_keeps_unknown_workload_policy(
     (current,) = data["unattributed_failures"]
     assert current["run_id"] == "legacy"
     assert current["retirement_policy"] == "requires_recorded_workload"
+
+
+def test_hardware_unknown_policies_render_and_reach_json_surfaces(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scope = {
+        "validity_profile": "strict",
+        "hardware_inventory": B200_INVENTORY,
+        "execution_filters": FULL_EXECUTION_FILTERS,
+    }
+    legacy_path = tmp_path / "artifacts" / "legacy" / "benchmark_test_results.json"
+    sized_path = tmp_path / "artifacts" / "sized" / "benchmark_test_results.json"
+    _write_run(
+        legacy_path,
+        run_id="legacy-unsized",
+        timestamp="2026-11-29T10:00:00Z",
+        chapter="labs_demo",
+        benchmarks=[
+            {
+                "example": "legacy",
+                "status": "failed_error",
+                "hardware_key": None,
+                "error": "Historical failure without requested workload",
+                "optimizations": [],
+            }
+        ],
+        run_state=scope,
+    )
+    _write_run(
+        sized_path,
+        run_id="sized-failure",
+        timestamp="2026-11-29T11:00:00Z",
+        chapter="labs_demo",
+        benchmarks=[
+            {
+                "example": "sized",
+                "status": "failed_error",
+                "hardware_key": None,
+                "error": "Two workers stopped before hardware attribution",
+                "python_attempt": {"requested_device_count": 2},
+                "optimizations": [],
+            }
+        ],
+        run_state=scope,
+    )
+
+    data = load_benchmark_data(bench_roots=[tmp_path])
+    failures = {row["benchmark"]: row for row in data["unattributed_failures"]}
+    assert failures["labs_demo:legacy"]["retirement_policy"] == (
+        "requires_recorded_workload"
+    )
+    assert failures["labs_demo:sized"]["retirement_policy"] == (
+        "matching_recorded_workload"
+    )
+
+    html_path = generate_report(data, tmp_path / "hardware-unknown-policy.html", format="html")
+    html = html_path.read_text(encoding="utf-8")
+    assert "Retirement Policy" in html
+    assert "Manual review, requested workload unavailable" in html
+    assert "Matching attributed outcome with the same recorded workload" in html
+
+    pdf_lines = report_generator._hardware_unknown_failure_pdf_lines(
+        data["unattributed_failures"]
+    )
+    assert any("Manual review, requested workload unavailable" in line for line in pdf_lines)
+    assert any(
+        "Matching attributed outcome with the same recorded workload" in line
+        for line in pdf_lines
+    )
+    try:
+        from pypdf import PdfReader
+    except ImportError:
+        PdfReader = None
+    if report_generator.REPORTLAB_AVAILABLE and PdfReader is not None:
+        pdf_path = generate_report(data, tmp_path / "hardware-unknown-policy.pdf", format="pdf")
+        pdf_text = " ".join(
+            "\n".join(page.extract_text() or "" for page in PdfReader(pdf_path).pages).split()
+        )
+        assert "Current Hardware-Unknown Failures" in pdf_text
+        assert "Retirement Policy" in pdf_text
+        assert "Manual review, requested workload unavailable" in pdf_text
+        assert "Matching attributed outcome with the same recorded workload" in pdf_text
+
+    class BenchmarkService:
+        @staticmethod
+        def data() -> dict:
+            return data
+
+    class Engine:
+        benchmark = BenchmarkService()
+
+    monkeypatch.setattr(handlers, "get_engine", lambda: Engine())
+    overview = handlers.benchmark_overview({})
+    api_policies = {
+        row["benchmark"]: row["hardware_unknown_attempt"]["retirement_policy"]
+        for row in overview["hardware_unknown_attempts"]
+    }
+    assert api_policies == {
+        "labs_demo:legacy": "requires_recorded_workload",
+        "labs_demo:sized": "matching_recorded_workload",
+    }
+
+    cli = CliRunner().invoke(
+        bench_commands.app,
+        ["triage", "--data-file", str(sized_path), "--json"],
+    )
+    assert cli.exit_code == 0, cli.output
+    cli_payload = json.loads(cli.stdout)
+    (cli_attempt,) = cli_payload["hardware_unknown_attempts"]
+    assert cli_attempt["hardware_unknown_attempt"]["retirement_policy"] == (
+        "matching_recorded_workload"
+    )
 
 
 def test_preflight_retry_has_the_same_details_in_reports_and_triage(tmp_path: Path) -> None:
@@ -1100,6 +1226,115 @@ def test_real_selected_target_interruption_before_launch_retires_after_sized_suc
     assert history["selected-before-launch"]["superseded_by"]["run_id"] == "sized-success"
 
 
+def test_real_unit_exception_keeps_named_no_launch_identity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bench_root = tmp_path / "bench"
+    _write_pair(bench_root / "labs" / "demo", "selected")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    monkeypatch.setattr(bench_commands, "BENCHMARK_AVAILABLE", True)
+    monkeypatch.setattr(bench_commands, "TEST_FUNCTIONS_AVAILABLE", True)
+    monkeypatch.setattr(bench_commands, "dump_environment_and_capabilities", lambda: None)
+    monkeypatch.setattr(bench_commands, "get_gpu_state", lambda **_kwargs: {})
+    monkeypatch.setattr(run_benchmarks_module, "dump_environment_and_capabilities", lambda: None)
+    monkeypatch.setattr(run_benchmarks_module, "get_gpu_state", lambda **_kwargs: {})
+    monkeypatch.setattr(run_benchmarks_module, "reset_gpu_state", lambda: None)
+    monkeypatch.setattr(run_benchmarks_module, "clean_build_directories", lambda _path: None)
+    monkeypatch.setattr(
+        run_benchmarks_module,
+        "_reap_benchmark_process_leftovers",
+        lambda *_args, **_kwargs: None,
+    )
+
+    actual_torch = run_benchmarks_module.torch
+
+    class CudaGate:
+        def __getattr__(self, name):
+            return getattr(actual_torch.cuda, name)
+
+        @staticmethod
+        def is_available() -> bool:
+            return True
+
+        @staticmethod
+        def device_count() -> int:
+            return 1
+
+    class TorchGate:
+        cuda = CudaGate()
+
+        def __getattr__(self, name):
+            return getattr(actual_torch, name)
+
+    monkeypatch.setattr(run_benchmarks_module, "torch", TorchGate())
+    checkpoint = None
+
+    def run_real_chapter(**kwargs):
+        nonlocal checkpoint
+        checkpoint = kwargs["deadline_checkpoint"]
+        return run_benchmarks_module._test_chapter_impl(**kwargs)
+
+    def fail_reset_after_entry_is_published(*, allow_cuda_context: bool = False) -> None:
+        del allow_cuda_context
+        if checkpoint is None or checkpoint.active_result is None:
+            return
+        assert checkpoint.active_result["example"] == "selected"
+        assert checkpoint.active_result["type"] == "python"
+        assert checkpoint.active_result["attempt_state"] == "not_launched"
+        raise RuntimeError("Synthetic reset failure before device binding")
+
+    monkeypatch.setattr(bench_commands, "test_chapter", run_real_chapter)
+    monkeypatch.setattr(run_benchmarks_module, "reset_cuda_state", fail_reset_after_entry_is_published)
+
+    result = bench_commands._execute_benchmarks(
+        targets=["labs/demo:selected"],
+        bench_root=bench_root,
+        output_format="json",
+        profile_type="none",
+        suite_timeout=0,
+        validity_profile="portable",
+        artifacts_dir=str(tmp_path / "artifacts"),
+        run_id="unit-exception-before-binding",
+        exit_on_failure=False,
+    )
+    source = Path(result["output_json"])
+    payload = json.loads(source.read_text(encoding="utf-8"))
+    (failed,) = payload["results"][0]["benchmarks"]
+    assert failed["example"] == "selected"
+    assert failed["type"] == "python"
+    assert failed["attempt_state"] == "not_launched"
+    assert "baseline_device" not in failed
+
+    success = {
+        **_qualified_result("selected"),
+        "validity_profile": "portable",
+        "python_attempt": {"requested_device_count": 1},
+    }
+    _write_run(
+        tmp_path / "artifacts" / "later-success" / "benchmark_test_results.json",
+        run_id="later-sized-success",
+        timestamp="2099-11-29T11:00:00Z",
+        chapter="labs_demo",
+        benchmarks=[success],
+        run_state={
+            "validity_profile": "portable",
+            "hardware_inventory": payload["hardware_inventory"],
+            "execution_filters": FULL_EXECUTION_FILTERS,
+        },
+    )
+
+    data = load_benchmark_data(bench_roots=[tmp_path])
+
+    assert data["unattributed_failures"] == []
+    history = {row["run_id"]: row for row in data["unattributed_attempt_history"]}
+    assert history["unit-exception-before-binding"]["type"] == "python"
+    assert history["unit-exception-before-binding"]["attempt_state"] == "not_launched"
+    assert history["unit-exception-before-binding"]["superseded_by"]["run_id"] == (
+        "later-sized-success"
+    )
+
+
 def test_device_binding_retires_no_launch_checkpoint_before_harness_work() -> None:
     device = run_benchmarks_module.torch.device("cpu")
     result = {"attempt_state": "not_launched"}
@@ -1292,6 +1527,320 @@ def test_same_cohort_capability_skip_retires_only_its_incomplete_target(
     assert retired["incomplete_runs"] == []
     history = {run["run_id"]: run for run in retired["incomplete_run_history"]}
     assert history["pending-timeout"]["superseded_by"]["run_id"] == "matching-capability-skip"
+
+
+def test_real_reasoned_hold_and_informational_skip_retire_pending_targets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bench_root = tmp_path / "bench"
+    chapter_dir = bench_root / "labs" / "demo"
+    hold_reason = "Held until a matched accuracy calibration is available"
+    informational_reason = "Informational example is documented but not benchmarked"
+    _write_held_pair(chapter_dir, "held", hold_reason)
+    _write_pair(chapter_dir, "info")
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    monkeypatch.setattr(bench_commands, "BENCHMARK_AVAILABLE", True)
+    monkeypatch.setattr(bench_commands, "TEST_FUNCTIONS_AVAILABLE", True)
+    monkeypatch.setattr(bench_commands, "dump_environment_and_capabilities", lambda: None)
+    monkeypatch.setattr(bench_commands, "get_gpu_state", lambda **_kwargs: {})
+    monkeypatch.setattr(run_benchmarks_module, "dump_environment_and_capabilities", lambda: None)
+    monkeypatch.setattr(run_benchmarks_module, "get_gpu_state", lambda **_kwargs: {})
+    monkeypatch.setattr(run_benchmarks_module, "reset_cuda_state", lambda **_kwargs: None)
+    monkeypatch.setattr(run_benchmarks_module, "reset_gpu_state", lambda: None)
+    monkeypatch.setattr(run_benchmarks_module, "clean_build_directories", lambda _path: None)
+    monkeypatch.setattr(
+        run_benchmarks_module,
+        "_reap_benchmark_process_leftovers",
+        lambda *_args, **_kwargs: None,
+    )
+
+    actual_torch = run_benchmarks_module.torch
+
+    class CudaGate:
+        def __getattr__(self, name):
+            return getattr(actual_torch.cuda, name)
+
+        @staticmethod
+        def is_available() -> bool:
+            return True
+
+        @staticmethod
+        def device_count() -> int:
+            return 1
+
+    class TorchGate:
+        cuda = CudaGate()
+
+        def __getattr__(self, name):
+            return getattr(actual_torch, name)
+
+    monkeypatch.setattr(run_benchmarks_module, "torch", TorchGate())
+    monkeypatch.setattr(
+        run_benchmarks_module,
+        "is_informational_example",
+        lambda _chapter, example: example == "info",
+    )
+    real_test_chapter = bench_commands.test_chapter
+
+    def run_real_chapter(**kwargs):
+        kwargs["enforce_environment_validation"] = False
+        return real_test_chapter(**kwargs)
+
+    monkeypatch.setattr(bench_commands, "test_chapter", run_real_chapter)
+    writer_root = tmp_path / "writer-root"
+    result = bench_commands._execute_benchmarks(
+        targets=["labs/demo:held", "labs/demo:info"],
+        bench_root=bench_root,
+        output_format="json",
+        profile_type="none",
+        suite_timeout=0,
+        validity_profile="portable",
+        artifacts_dir=str(writer_root / "artifacts"),
+        run_id="terminal-nonexecution-rows",
+        exit_on_failure=False,
+    )
+    payload = json.loads(Path(result["output_json"]).read_text(encoding="utf-8"))
+    assert {chapter["chapter"] for chapter in payload["results"]} == {"labs_demo"}
+    rows = {
+        row["example"]: row
+        for chapter in payload["results"]
+        for row in chapter["benchmarks"]
+    }
+    assert rows["held"]["status"] == "comparison_unavailable"
+    assert rows["held"]["comparison_unavailable_reason"] == hold_reason
+    assert rows["held"]["attempt_state"] == "not_launched"
+    assert rows["info"]["status"] == "skipped"
+    assert rows["info"]["skip_reason"] == informational_reason
+    assert rows["info"]["informational"] is True
+    assert rows["info"]["attempt_state"] == "not_launched"
+
+    scope = {
+        "validity_profile": "portable",
+        "hardware_inventory": payload["hardware_inventory"],
+        "execution_filters": FULL_EXECUTION_FILTERS,
+    }
+    control_root = tmp_path / "control-root"
+    for run_id, example in (("held-timeout", "held"), ("info-timeout", "info")):
+        _write_run(
+            control_root / "artifacts" / run_id / "benchmark_test_results.json",
+            run_id=run_id,
+            timestamp="2000-01-01T10:00:00Z",
+            chapter="labs_demo",
+            benchmarks=[],
+            run_state={
+                "status": "timed_out",
+                "suite_timeout": {
+                    "seconds": 60,
+                    "interrupted": None,
+                    "not_run": [{"chapter": "labs_demo", "examples": [example]}],
+                },
+                **scope,
+            },
+        )
+    _write_run(
+        control_root / "artifacts" / "unreasoned-hold" / "benchmark_test_results.json",
+        run_id="unreasoned-hold",
+        timestamp="2000-01-01T11:00:00Z",
+        chapter="labs_demo",
+        benchmarks=[
+            {
+                "example": "held",
+                "type": "python",
+                "status": "comparison_unavailable",
+                "hardware_key": None,
+                "optimizations": [],
+            }
+        ],
+        run_state=scope,
+    )
+
+    controls = load_benchmark_data(bench_roots=[control_root])
+    assert {run["run_id"] for run in controls["incomplete_runs"]} == {
+        "held-timeout",
+        "info-timeout",
+    }
+
+    retired = load_benchmark_data(bench_roots=[control_root, writer_root])
+    assert retired["incomplete_runs"] == []
+    history = {run["run_id"]: run for run in retired["incomplete_run_history"]}
+    held_by = history["held-timeout"]["superseded_by"]
+    assert held_by["status"] == "comparison_unavailable"
+    assert held_by["comparison_unavailable_reason"] == hold_reason
+    info_by = history["info-timeout"]["superseded_by"]
+    assert info_by["status"] == "skipped"
+    assert info_by["skip_reason"] == informational_reason
+
+
+def test_historic_reasoned_hold_retires_matching_incomplete_target(
+    tmp_path: Path,
+) -> None:
+    scope = {
+        "validity_profile": "strict",
+        "hardware_inventory": B200_INVENTORY,
+        "execution_filters": FULL_EXECUTION_FILTERS,
+    }
+    _write_run(
+        tmp_path / "artifacts" / "timeout" / "benchmark_test_results.json",
+        run_id="held-timeout",
+        timestamp="2026-11-29T10:00:00Z",
+        chapter="labs_demo",
+        benchmarks=[],
+        run_state={
+            "status": "timed_out",
+            "suite_timeout": {
+                "seconds": 60,
+                "interrupted": None,
+                "not_run": [{"chapter": "labs_demo", "examples": ["held"]}],
+            },
+            **scope,
+        },
+    )
+    reason = "Held until a matched output policy is available"
+    _write_run(
+        tmp_path / "artifacts" / "historic-hold" / "benchmark_test_results.json",
+        run_id="historic-reasoned-hold",
+        timestamp="2026-11-29T11:00:00Z",
+        chapter="labs_demo",
+        benchmarks=[
+            {
+                "example": "held",
+                "type": "python",
+                "status": "comparison_unavailable",
+                "hardware_key": None,
+                "error": reason,
+                "optimizations": [],
+            }
+        ],
+        run_state=scope,
+    )
+
+    data = load_benchmark_data(bench_roots=[tmp_path])
+
+    assert data["incomplete_runs"] == []
+    (history,) = data["incomplete_run_history"]
+    assert history["superseded_by"]["comparison_unavailable_reason"] == reason
+
+
+def test_executed_terminal_failure_retires_only_matching_incomplete_target(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scope = {
+        "validity_profile": "strict",
+        "hardware_inventory": B200_INVENTORY,
+        "execution_filters": FULL_EXECUTION_FILTERS,
+    }
+    timeout = {
+        "seconds": 60,
+        "interrupted": None,
+        "not_run": [{"chapter": "labs_demo", "examples": ["pending"]}],
+    }
+    _write_run(
+        tmp_path / "artifacts" / "timeout" / "benchmark_test_results.json",
+        run_id="pending-timeout",
+        timestamp="2026-11-29T10:00:00Z",
+        chapter="labs_demo",
+        benchmarks=[],
+        run_state={"status": "timed_out", "suite_timeout": timeout, **scope},
+    )
+
+    def failure(**fields: object) -> dict:
+        return {
+            "example": "pending",
+            "type": "python",
+            "status": "failed_error",
+            "hardware_key": None,
+            "error": "The selected attempt failed after device binding",
+            "optimizations": [],
+            **fields,
+        }
+
+    controls = [
+        (
+            "unproven-failure",
+            "2026-11-29T11:00:00Z",
+            failure(),
+            scope,
+        ),
+        (
+            "no-launch-failure",
+            "2026-11-29T11:10:00Z",
+            failure(attempt_state="not_launched", baseline_device="cuda:0"),
+            scope,
+        ),
+        (
+            "nonterminal-row",
+            "2026-11-29T11:20:00Z",
+            failure(status="running", baseline_device="cuda:0"),
+            scope,
+        ),
+        (
+            "unrelated-failure",
+            "2026-11-29T11:30:00Z",
+            failure(example="other", baseline_device="cuda:0"),
+            scope,
+        ),
+        (
+            "mismatched-cohort-failure",
+            "2026-11-29T11:40:00Z",
+            failure(baseline_device="cuda:0"),
+            {**scope, "hardware_inventory": H100_INVENTORY},
+        ),
+    ]
+    for run_id, timestamp, row, run_state in controls:
+        _write_run(
+            tmp_path / "artifacts" / run_id / "benchmark_test_results.json",
+            run_id=run_id,
+            timestamp=timestamp,
+            chapter="labs_demo",
+            benchmarks=[row],
+            run_state=run_state,
+        )
+
+    still_current = load_benchmark_data(bench_roots=[tmp_path])
+    assert [run["run_id"] for run in still_current["incomplete_runs"]] == [
+        "pending-timeout"
+    ]
+
+    _write_run(
+        tmp_path / "artifacts" / "matching-failure" / "benchmark_test_results.json",
+        run_id="matching-executed-failure",
+        timestamp="2026-11-29T12:00:00Z",
+        chapter="labs_demo",
+        benchmarks=[failure(baseline_device="cuda:0")],
+        run_state=scope,
+    )
+
+    retired = load_benchmark_data(bench_roots=[tmp_path])
+
+    assert retired["incomplete_runs"] == []
+    history = {run["run_id"]: run for run in retired["incomplete_run_history"]}
+    superseding = history["pending-timeout"]["superseded_by"]
+    assert superseding["run_id"] == "matching-executed-failure"
+    assert superseding["status"] == "failed_error"
+    assert superseding["baseline_device"] == "cuda:0"
+
+    report = generate_report(retired, tmp_path / "terminal-failure-report.html", format="html")
+    html = report.read_text(encoding="utf-8")
+    assert "Current Hardware-Unknown Failures" in html
+    assert "The selected attempt failed after device binding" in html
+
+    class BenchmarkService:
+        @staticmethod
+        def data() -> dict:
+            return retired
+
+    class Engine:
+        benchmark = BenchmarkService()
+
+    monkeypatch.setattr(handlers, "get_engine", lambda: Engine())
+    api = handlers.benchmark_data({"status": "failed"})
+    assert api["incomplete_runs"] == []
+    assert any(
+        row.get("run_id") == "matching-executed-failure" for row in api["benchmarks"]
+    )
 
 
 def test_unknown_scope_policy_is_visible_and_compare_does_not_relabel_other_chapters(

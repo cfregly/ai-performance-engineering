@@ -341,6 +341,7 @@ def test_newer_unattributed_attempt_is_visible_without_retiring_the_cohort(
         "requested_local_world_size": 2,
         "requested_nodes": "1",
         "requested_world_size": 2,
+        "retirement_policy": "matching_recorded_workload",
     }
     assert "hardware_key" not in attempt
     assert benchmark_export_rows(data) == [("current", qualified)]
