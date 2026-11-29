@@ -24,7 +24,10 @@ from core.benchmark.numerical_accuracy import (
 
 
 _SEED = 42
-_REQUIRED_FP8 = "Requires CUDA, Hopper or newer, and PyTorch row-wise E4M3 scaled matmul"
+_REQUIRED_FP8 = (
+    "Requires CUDA, Hopper or newer, and PyTorch row-wise E4M3 scaled matmul "
+    "with and without bias"
+)
 _FP16_LIMITS = ScaleInvariantAccuracyLimits(relative_l2=0.01, normalized_max_abs=0.01)
 # A 12-layer dequantized CPU control measured 0.053 relative L2 and 0.062 normalized max error.
 _FP8_LIMITS = ScaleInvariantAccuracyLimits(relative_l2=0.075, normalized_max_abs=0.10)
@@ -67,10 +70,14 @@ def check_fp8_support() -> bool:
     scales = torch.ones((128, 1), dtype=torch.float32, device="cuda")
     bias = torch.zeros(128, dtype=torch.bfloat16, device="cuda")
     try:
-        torch._scaled_mm(
-            inputs, inputs.t(), scales, scales.t(), bias=bias,
-            out_dtype=torch.bfloat16, use_fast_accum=False,
-        )
+        # The comparison converts both biased transformer projections and the
+        # bias-free language-model head. Admit SM 12.x only when both kernel
+        # forms are available.
+        for probe_bias in (bias, None):
+            torch._scaled_mm(
+                inputs, inputs.t(), scales, scales.t(), bias=probe_bias,
+                out_dtype=torch.bfloat16, use_fast_accum=False,
+            )
         torch.cuda.synchronize()
     except RuntimeError as exc:
         detail = str(exc)
@@ -293,7 +300,7 @@ def print_summary(results: Dict[str, BenchmarkResult]):
             print(f"  Relative L2 {errors['relative_l2']:.4%}, normalized max error {errors['normalized_max_abs']:.4%}")
 
 
-def main():
+def main() -> int:
     """Main benchmark"""
     import argparse
     parser = argparse.ArgumentParser(description='FP8 Quantization Benchmark')
@@ -307,7 +314,7 @@ def main():
     
     if not check_fp8_support():
         print(f"SKIPPED: {_REQUIRED_FP8}")
-        return
+        return 3
 
     results = run_precision_comparison(
         batch_size=args.batch,
@@ -324,7 +331,8 @@ def main():
         with open(args.output, 'w') as f:
             json.dump({k: v.to_dict() for k, v in results.items()}, f, indent=2)
         print(f"\n[OK] Results saved to {args.output}")
+    return 0
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())
