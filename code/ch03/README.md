@@ -57,7 +57,8 @@ The power tools finish input allocation and warmup before measurement. The selec
 GPU's NVML cumulative energy covers only the timed GEMMs. Energy attribution also requires
 an exact UUID-bound calibration receipt. The receipt records observed counter-transition
 intervals and the accepted fraction of window time that may lie at the two counter
-boundaries. The minimum window is `2 * max_transition_interval / boundary_fraction`.
+boundaries. The minimum window is
+`2 * max_interval_upper_bound / boundary_fraction`.
 Both the timed work and its enclosing counter window must meet that minimum.
 The tools do not increase the iteration count or repeat a sweep. A shorter window keeps
 the requested workload's output and throughput, then withholds energy and perf-per-watt.
@@ -68,11 +69,13 @@ average on newer GPUs. Treat labeled sampled power as a diagnostic, not as count
 
 Create the calibration receipt under representative steady load. Poll
 `nvmlDeviceGetTotalEnergyConsumption` for the selected UUID with monotonic timestamps.
-Retain every timestamp and millijoule reading in `counter_samples`. The loader derives the
-longest interval between observed counter changes and rejects decreasing counters, unordered
-timestamps and receipts with fewer than two transitions. Start with frequent reads, then
-confirm that the polling interval is shorter than the observed changes so each derived
-interval remains a conservative upper bound. Choose
+Retain every timestamp and millijoule reading in `counter_samples`. A transition can happen
+after its preceding poll and remain unseen until the first changed poll. For each adjacent
+transition pair, the loader therefore bounds the interval from the prior transition's
+preceding poll through the next transition's first changed poll. It uses the largest such
+upper bound and rejects decreasing counters, unordered timestamps and receipts with fewer
+than two transitions. This bound applies only to the retained UUID, driver, workload,
+device settings and polling conditions. It is not a universal device cadence. Choose
 `maximum_boundary_time_fraction` from the comparison's accepted time-scope uncertainty.
 Do not infer this cadence from `--sample-interval` or from NVML power samples.
 

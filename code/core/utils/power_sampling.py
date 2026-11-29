@@ -39,10 +39,13 @@ class _EnergyReading:
 class EnergyCounterCalibration:
     """Observed cumulative-counter cadence and its accepted boundary budget.
 
-    A counter read can lag the physical accumulation boundary by as much as one
-    observed update period at each end of a window. The minimum window therefore
-    covers two update periods divided by the accepted fraction of boundary time.
-    This is a time-scope bound. It is not a bound on energy error when power varies.
+    Each retained transition is bracketed by its preceding poll and first changed
+    poll. An adjacent transition interval is bounded above from the prior
+    transition's preceding poll to the next transition's first changed poll. The
+    maximum of those bounds applies only to the retained calibration conditions.
+    The minimum window covers two bounded periods divided by the accepted fraction
+    of boundary time. This is a time-scope bound. It is not a bound on energy error
+    when power varies.
     """
 
     device_uuid: str
@@ -104,7 +107,14 @@ def load_energy_counter_calibration(path: Path | str) -> EnergyCounterCalibratio
         payload = json.loads(raw_bytes)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError(f"Invalid energy counter calibration JSON at {receipt_path}: {exc}") from exc
-    if not isinstance(payload, dict) or payload.get("schema_version") != 1:
+    if not isinstance(payload, dict):
+        raise ValueError("Energy counter calibration requires schema_version 1.")
+    schema_version = payload.get("schema_version")
+    if (
+        isinstance(schema_version, bool)
+        or not isinstance(schema_version, int)
+        or schema_version != 1
+    ):
         raise ValueError("Energy counter calibration requires schema_version 1.")
     samples = payload.get("counter_samples")
     if not isinstance(samples, list) or len(samples) < 3:
@@ -138,18 +148,22 @@ def load_energy_counter_calibration(path: Path | str) -> EnergyCounterCalibratio
         for left, right in zip(parsed_samples, parsed_samples[1:], strict=False)
     ):
         raise ValueError("Energy counter samples must not decrease.")
-    transition_times = [
-        right[0]
+    transition_brackets = [
+        (left[0], right[0])
         for left, right in zip(parsed_samples, parsed_samples[1:], strict=False)
         if right[1] > left[1]
     ]
-    if len(transition_times) < 2:
+    if len(transition_brackets) < 2:
         raise ValueError(
             "Energy counter calibration requires at least two observed counter transitions."
         )
-    observed_intervals = [
-        right - left
-        for left, right in zip(transition_times, transition_times[1:], strict=False)
+    observed_interval_upper_bounds = [
+        next_first_changed_s - prior_preceding_poll_s
+        for (prior_preceding_poll_s, _), (_, next_first_changed_s) in zip(
+            transition_brackets,
+            transition_brackets[1:],
+            strict=False,
+        )
     ]
     boundary_fraction = payload.get("maximum_boundary_time_fraction")
     if isinstance(boundary_fraction, bool) or not isinstance(boundary_fraction, (int, float)):
@@ -158,12 +172,12 @@ def load_energy_counter_calibration(path: Path | str) -> EnergyCounterCalibratio
         )
     return EnergyCounterCalibration(
         device_uuid=str(payload.get("device_uuid") or ""),
-        observed_max_update_period_s=max(observed_intervals),
+        observed_max_update_period_s=max(observed_interval_upper_bounds),
         maximum_boundary_time_fraction=float(boundary_fraction),
         source=str(receipt_path),
         source_sha256=hashlib.sha256(raw_bytes).hexdigest(),
         calibration_sample_count=len(parsed_samples),
-        observed_transition_count=len(transition_times),
+        observed_transition_count=len(transition_brackets),
     )
 
 

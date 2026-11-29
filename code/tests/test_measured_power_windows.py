@@ -237,7 +237,9 @@ def test_energy_is_withheld_without_an_observed_cadence_receipt(monkeypatch) -> 
     assert "no energy counter calibration receipt" in metrics["measurement_reason"]
 
 
-def test_energy_calibration_receipt_uses_longest_observed_transition(tmp_path: Path) -> None:
+def test_energy_calibration_receipt_uses_conservative_transition_bracket(
+    tmp_path: Path,
+) -> None:
     receipt = tmp_path / "counter-calibration.json"
     receipt.write_text(
         json.dumps(
@@ -260,13 +262,40 @@ def test_energy_calibration_receipt_uses_longest_observed_transition(tmp_path: P
     calibration = power_sampling.load_energy_counter_calibration(receipt)
 
     assert calibration.device_uuid == GPU_UUIDS[0]
-    assert calibration.observed_max_update_period_s == pytest.approx(0.1)
+    assert calibration.observed_max_update_period_s == pytest.approx(0.198)
     assert calibration.required_window_periods == pytest.approx(20.0)
-    assert calibration.minimum_window_s == pytest.approx(2.0)
+    assert calibration.minimum_window_s == pytest.approx(3.96)
     assert calibration.source == str(receipt.resolve())
     assert len(calibration.source_sha256) == 64
     assert calibration.calibration_sample_count == 5
     assert calibration.observed_transition_count == 3
+
+
+def test_energy_calibration_receipt_rejects_boolean_schema_version(
+    tmp_path: Path,
+) -> None:
+    receipt = tmp_path / "counter-calibration.json"
+    receipt.write_text(
+        json.dumps(
+            {
+                "schema_version": True,
+                "device_uuid": GPU_UUIDS[0],
+                "counter_samples": [
+                    {"monotonic_s": 0.0, "energy_millijoules": 1_000},
+                    {"monotonic_s": 0.1, "energy_millijoules": 2_000},
+                    {"monotonic_s": 0.2, "energy_millijoules": 3_000},
+                ],
+                "maximum_boundary_time_fraction": 0.1,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="Energy counter calibration requires schema_version 1",
+    ):
+        power_sampling.load_energy_counter_calibration(receipt)
 
 
 def test_power_samples_remain_diagnostic_even_with_a_long_window(monkeypatch) -> None:
