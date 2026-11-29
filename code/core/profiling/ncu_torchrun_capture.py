@@ -1047,21 +1047,35 @@ def _write_json(path: Path, value: Any) -> None:
     os.replace(temporary, path)
 
 
-def _group_exists(pgid: int) -> tuple[bool, str | None]:
+def _group_exists(pgid: int) -> tuple[bool, OSError | None]:
     try:
         os.killpg(pgid, 0)
         return True, None
     except ProcessLookupError:
         return False, None
-    except (PermissionError, OSError) as exc:
-        return True, f"process-group inspection failed: {exc}"
+    except OSError as exc:
+        return True, exc
 
 
 def _wait_group(process: subprocess.Popen[Any], timeout: float) -> tuple[bool, str | None]:
     deadline = time.monotonic() + timeout
     while True:
         process.poll()  # Reap an exited leader while independently checking descendants.
-        exists, error = _group_exists(process.pid)
+        exists, inspection_error = _group_exists(process.pid)
+        if (
+            sys.platform == "darwin"
+            and isinstance(inspection_error, PermissionError)
+            and process.poll() is not None
+        ):
+            # XNU excludes zombie members from killpg probes. Reaping this owned
+            # leader lets a second probe distinguish an empty group from a real
+            # permission failure without treating EPERM as disappearance.
+            exists, inspection_error = _group_exists(process.pid)
+        error = (
+            f"process-group inspection failed: {inspection_error}"
+            if inspection_error is not None
+            else None
+        )
         if error or not exists or time.monotonic() >= deadline:
             return not exists, error
         time.sleep(0.05)

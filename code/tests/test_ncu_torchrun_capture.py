@@ -16,13 +16,14 @@ import json
 import math
 import os
 import re
+import select
 import signal
 import socket
 import subprocess
 import sys
 import time
 from collections.abc import Sequence
-from contextlib import nullcontext, suppress
+from contextlib import closing, nullcontext, suppress
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -3010,6 +3011,75 @@ def test_process_group_cleanup_reaps_running_timed_out_leader_after_kill(
     assert drained, errors
     assert errors == []
     assert process.returncode == -signal.SIGKILL
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin zombie PGID semantics")
+def test_group_wait_rechecks_after_owned_leader_becomes_a_darwin_zombie(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    process = subprocess.Popen(
+        [sys.executable, "-c", "import signal; signal.pause()"],
+        start_new_session=True,
+    )
+    real_poll = process.poll
+    try:
+        with closing(select.kqueue()) as queue:
+            event = select.kevent(
+                process.pid,
+                filter=select.KQ_FILTER_PROC,
+                flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                fflags=select.KQ_NOTE_EXIT,
+            )
+            queue.control([event], 0)
+
+            def poll_then_exit_owned_leader() -> int | None:
+                returncode = real_poll()
+                assert returncode is None
+                monkeypatch.setattr(process, "poll", real_poll)
+                os.kill(process.pid, signal.SIGKILL)
+                notifications = queue.control(None, 1)
+                assert notifications[0].ident == process.pid
+                return returncode
+
+            monkeypatch.setattr(process, "poll", poll_then_exit_owned_leader)
+            drained, error = ncu_capture._wait_group(process, 0.0)
+    finally:
+        monkeypatch.setattr(process, "poll", real_poll)
+        if real_poll() is None:
+            process.kill()
+        process.wait()
+
+    assert drained is True
+    assert error is None
+    assert process.returncode == -signal.SIGKILL
+
+
+def test_group_wait_keeps_a_live_permission_failure_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    process = subprocess.Popen(
+        [sys.executable, "-c", "import signal; signal.pause()"],
+        start_new_session=True,
+    )
+    inspected_pgids: list[int] = []
+
+    def deny_group_inspection(pgid: int) -> tuple[bool, OSError | None]:
+        inspected_pgids.append(pgid)
+        return True, PermissionError(errno.EPERM, os.strerror(errno.EPERM))
+
+    monkeypatch.setattr(ncu_capture, "_group_exists", deny_group_inspection)
+    try:
+        drained, error = ncu_capture._wait_group(process, 0.0)
+
+        assert drained is False
+        assert error is not None
+        assert "process-group inspection failed" in error
+        assert "Operation not permitted" in error
+        assert process.poll() is None
+        assert inspected_pgids == [process.pid]
+    finally:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
 
 
 def test_marker_scan_matches_only_the_exact_capture_owner(tmp_path: Path) -> None:
