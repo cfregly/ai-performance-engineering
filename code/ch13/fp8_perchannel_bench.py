@@ -228,10 +228,11 @@ def get_benchmark() -> BaseBenchmark:
     return OptimizedFP8PerChannelBenchmark()
 
 
-def main() -> None:
+def main() -> int:
     """Run the chapter tool through the shared standalone benchmark helper."""
     if not torch.cuda.is_available():
-        raise RuntimeError("CUDA required for ch13 FP8 per-channel tool")
+        print("SKIPPED: CUDA required for ch13 FP8 per-channel tool")
+        return 3
 
     from core.harness.benchmark_harness import benchmark_main
 
@@ -241,7 +242,8 @@ def main() -> None:
         warmup=10,
         name="ch13_fp8_perchannel_tool",
     )
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

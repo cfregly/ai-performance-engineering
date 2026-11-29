@@ -33,7 +33,8 @@ try:
     TE_AVAILABLE = True
 except Exception as exc:
     TE_AVAILABLE = False
-    logger.warning(f"Transformer Engine not available, using fallback: {exc}")
+    if torch.cuda.is_available():
+        logger.warning(f"Transformer Engine not available, using fallback: {exc}")
 
 
 class CalibrationFreeFP8Linear(nn.Module):
@@ -400,10 +401,11 @@ def get_benchmark() -> BaseBenchmark:
     return _FP8CalibrationFreeBenchmark()
 
 
-def main() -> None:
+def main() -> int:
     """Run the chapter tool through the shared standalone benchmark helper."""
     if not torch.cuda.is_available():
-        raise RuntimeError("CUDA required for ch19 calibration-free FP8 tool")
+        print("SKIPPED: CUDA required for ch19 calibration-free FP8 tool")
+        return 3
 
     from core.harness.benchmark_harness import benchmark_main
 
@@ -413,7 +415,8 @@ def main() -> None:
         warmup=5,
         name="ch19_fp8_calibration_free_tool",
     )
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

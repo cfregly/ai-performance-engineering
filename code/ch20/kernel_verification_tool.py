@@ -360,10 +360,11 @@ def get_benchmark() -> BaseBenchmark:
     return BaselineKernelVerificationBenchmark()
 
 
-def main() -> None:
+def main() -> int:
     """Run the chapter tool through the shared standalone benchmark helper."""
     if not torch.cuda.is_available():
-        raise RuntimeError("CUDA required for ch20 kernel verification tool")
+        print("SKIPPED: CUDA required for ch20 kernel verification tool")
+        return 3
 
     from core.harness.benchmark_harness import benchmark_main
 
@@ -373,7 +374,8 @@ def main() -> None:
         warmup=5,
         name="ch20_kernel_verification_tool",
     )
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
