@@ -1875,7 +1875,11 @@ def _execute_benchmarks(
                     })
                     interrupted_row_written = True
                 if rows or active_checkpoint.manifests:
-                    statuses = [str(row.get("status") or "unknown") for row in rows]
+                    statuses = [
+                        str(row.get("status") or "unknown")
+                        for row in rows
+                        if row.get("informational") is not True
+                    ]
                     all_results.append({
                         "chapter": chapter,
                         "status": "interrupted_suite_timeout" if timed_out else "interrupted",
@@ -1883,10 +1887,11 @@ def _execute_benchmarks(
                         "benchmarks": rows,
                         "manifests": active_checkpoint.manifests,
                         "summary": {
-                            "total_benchmarks": len(rows),
+                            "total_benchmarks": len(statuses),
                             "successful": statuses.count("succeeded"),
                             "failed": sum(status == "failed" or status.startswith("failed_") for status in statuses),
                             "total_skipped": sum(status.startswith("skipped") for status in statuses),
+                            "informational": len(rows) - len(statuses),
                         },
                     })
                 next_unit += 1

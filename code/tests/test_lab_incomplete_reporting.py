@@ -1616,6 +1616,15 @@ def test_real_reasoned_hold_and_informational_skip_retire_pending_targets(
     assert rows["info"]["skip_reason"] == informational_reason
     assert rows["info"]["informational"] is True
     assert rows["info"]["attempt_state"] == "not_launched"
+    summaries = {
+        chapter["benchmarks"][0]["example"]: chapter["summary"]
+        for chapter in payload["results"]
+    }
+    assert summaries["info"]["informational"] == 1
+    assert summaries["info"]["total_benchmarks"] == 0
+    assert summaries["info"]["total_skipped"] == 0
+    assert summaries["held"]["total_benchmarks"] == 1
+    assert summaries["held"]["comparison_unavailable"] == 1
 
     scope = {
         "validity_profile": "portable",

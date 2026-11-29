@@ -424,6 +424,7 @@ def _validate_expectation_policy(
 
 def _iter_discovered_targets(active_bench_root: Path) -> List[Dict[str, Any]]:
     from core.benchmark.bench_commands import _collect_benchmark_routing, _expectation_example_key
+    from core.benchmark.informational_benchmarks import is_informational_example
 
     discovered: Dict[str, Dict[str, Any]] = {}
     chapter_dirs = discover_all_chapters(active_bench_root, bench_roots=[active_bench_root])
@@ -431,6 +432,8 @@ def _iter_discovered_targets(active_bench_root: Path) -> List[Dict[str, Any]]:
         chapter_id = chapter_slug(chapter_dir, active_bench_root, bench_root=active_bench_root)
         benchmark_routing = _collect_benchmark_routing(chapter_dir)
         for baseline_path, _optimized_paths, example_name in discover_benchmarks(chapter_dir):
+            if is_informational_example(chapter_id, example_name):
+                continue
             bench_type = "cuda" if is_cuda_binary_benchmark_file(baseline_path) else "python"
             example_key = _expectation_example_key(example_name, bench_type)
             target = f"{chapter_id}:{example_name}"

@@ -11,6 +11,8 @@ from ch08.tcgen05_custom_vs_cublas_benchmark_base import Tcgen05CustomVsCublasBa
 from ch08.threshold_tma_benchmark_base import ThresholdBenchmarkBaseTMA
 from ch08.tiling_benchmark_base import TilingBenchmarkBase
 from ch15.speculative_decoding_benchmarks import SpeculativeDecodingBenchmark
+from core.benchmark.e2e_sweep import discover_benchmark_e2e_inventory
+from core.benchmark.informational_benchmarks import is_informational_example
 from core.discovery import chapter_slug, discover_all_chapters, discover_benchmarks
 from core.harness.run_benchmarks import INFORMATIONAL_BENCHMARKS
 from scripts.canonical_queue_batches import (
@@ -55,6 +57,19 @@ def _registered_targets() -> set[str]:
         for _, _, example in discover_benchmarks(chapter_dir):
             targets.add(f"{chapter_id}:{example}")
     return targets
+
+
+def test_e2e_inventory_schedules_runnable_comparisons() -> None:
+    discovered = _registered_targets()
+    informational = {
+        target for target in discovered if is_informational_example(*target.split(":", 1))
+    }
+    assert informational
+
+    inventory = discover_benchmark_e2e_inventory(REPO_ROOT)
+    scheduled = set(inventory["single_gpu"]) | set(inventory["multi_gpu"])
+    assert scheduled == discovered - informational
+    assert {row["target"] for row in inventory["targets"]} == scheduled
 
 
 def test_ch02_cublas_setup_keeps_warmup_symmetric() -> None:

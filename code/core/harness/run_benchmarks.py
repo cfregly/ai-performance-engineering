@@ -6414,7 +6414,6 @@ def _test_chapter_impl(
     failed_no_speedup = 0
     skipped_hw = 0
     skipped_distributed = 0
-    informational_skipped = 0
     speedups = []
     # Check GPU count for distributed benchmark detection
     num_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
@@ -6556,7 +6555,6 @@ def _test_chapter_impl(
             )
         
             if is_informational_example(chapter_name, example_name):
-                informational_skipped += 1
                 skip_reason = "Informational example is documented but not benchmarked"
                 result_entry["status"] = "skipped"
                 result_entry["error"] = skip_reason
@@ -9591,8 +9589,11 @@ def _test_chapter_impl(
 
     # Final status counts must be derived from finalized benchmark entries.
     # Per-optimization counters can over/under-count failure classes.
+    reported_benchmarks = [bench for bench in benchmark_results if bench.get("informational") is not True]
+    total_benchmarks = len(reported_benchmarks)
+    informational_skipped = len(benchmark_results) - total_benchmarks
     final_status_counts: Dict[str, int] = {}
-    for bench in benchmark_results:
+    for bench in reported_benchmarks:
         raw_status = str(bench.get("status", "unknown") or "unknown").strip().lower() or "unknown"
         final_status_counts[raw_status] = final_status_counts.get(raw_status, 0) + 1
 
@@ -9624,7 +9625,7 @@ def _test_chapter_impl(
     logger.info("\n" + "-" * 80)
     logger.info(f"{chapter_name.upper()} SUMMARY")
     logger.info(
-        f"Benchmarks: {len(benchmark_results)} | Succeeded: {successful_final} | "
+        f"Benchmarks: {total_benchmarks} | Succeeded: {successful_final} | "
         f"Failed: {total_failed} (errors={failed_error_final}, verification={failed_verification_final}, "
         f"regressions={failed_regression_final}, no_speedup={failed_no_speedup_final}, "
         f"profiler={failed_profiler_final}, expectation_invalid={failed_expectation_invalid_final}, "
@@ -9644,7 +9645,7 @@ def _test_chapter_impl(
         "chapter_end",
         chapter=chapter_name,
         status="completed",
-        total_benchmarks=len(benchmark_results),
+        total_benchmarks=total_benchmarks,
         successful=successful_final,
         failed=total_failed,
         failed_error=failed_error_final,
@@ -9670,7 +9671,7 @@ def _test_chapter_impl(
         'benchmarks': benchmark_results,
         'manifests': manifest_entries,
         'summary': {
-            'total_benchmarks': len(benchmark_results),
+            'total_benchmarks': total_benchmarks,
             'successful': successful_final,
             'failed': total_failed,
             'failed_error': failed_error_final,
