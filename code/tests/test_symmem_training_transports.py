@@ -113,6 +113,45 @@ def test_symmem_child_help_is_available_without_cuda() -> None:
     assert "--disable-symmetric" not in completed.stdout
 
 
+@pytest.mark.parametrize("mode", ["async_grad", "lockfree"])
+def test_unverified_gradient_demos_hold_before_distributed_setup(monkeypatch, capsys, mode) -> None:
+    monkeypatch.setattr(sys, "argv", [str(CHILD), "--demo", mode])
+    monkeypatch.setattr(
+        training, "init_distributed",
+        lambda **_: pytest.fail("An unverified gradient demo started distributed work"),
+    )
+
+    assert training.run_main_with_skip_status(training.main) == 3
+    assert "peer gradient delivery" in capsys.readouterr().out
+
+
+def test_default_symmem_demo_uses_verified_optimizer_transport(monkeypatch) -> None:
+    monkeypatch.setattr(sys, "argv", [str(CHILD)])
+    calls = []
+    monkeypatch.setattr(training, "demo_custom_optimizer", lambda **kwargs: calls.append(kwargs))
+    monkeypatch.setattr(training.dist, "barrier", lambda: None)
+    monkeypatch.setattr(training.dist, "get_rank", lambda: 1)
+    monkeypatch.setattr(training.dist, "is_initialized", lambda: False)
+
+    assert training.run_main_with_skip_status(training.main) == 0
+    assert calls[0]["transport"] == "symmetric-memory"
+
+
+def test_zero_demo_uses_only_the_current_steps_gradient() -> None:
+    trainer = object.__new__(training.ZeROStyleSymmetricMemoryTrainer)
+    trainer.fsdp_model = torch.nn.Linear(1, 1, bias=False)
+    with torch.no_grad():
+        trainer.fsdp_model.weight.fill_(1.0)
+    trainer.optimizer_state_buffers = {
+        "weight_momentum": SimpleNamespace(buffer=torch.zeros(1, 1)),
+    }
+
+    trainer.training_step(torch.tensor([[2.0]]))
+    trainer.training_step(torch.tensor([[3.0]]))
+
+    torch.testing.assert_close(trainer.fsdp_model.weight.detach(), torch.tensor([[0.932]]))
+
+
 @pytest.mark.parametrize("transport", ["nccl-broadcast", "symmetric-memory"])
 def test_symmem_transports_report_explicit_cuda_capability_failure(transport: str) -> None:
     completed = _run_child(

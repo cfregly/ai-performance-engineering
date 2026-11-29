@@ -5,36 +5,19 @@ from __future__ import annotations
 Advanced Symmetric Memory Training Techniques for multi-GPU B200
 =========================================================
 
-Production-grade advanced training patterns leveraging PyTorch 2.10
-torch.distributed.nn.SymmetricMemory for ultra-low latency cross-GPU access.
-
-This file demonstrates sophisticated patterns that go beyond basic gradient sync:
-- Async gradient aggregation server (non-blocking gradient collection)
-- Lock-free gradient accumulation (atomic-free via timestamp versioning)
-- Custom optimizer step with symmetric buffers (eliminate broadcast overhead)
-- Mixed-precision training with FP8 symmetric tensors
-- Activation checkpointing with shared memory
-- ZeRO-style optimizer state sharding with symmetric access
+This file demonstrates optimizer parameter exchange through PyTorch symmetric
+memory and an FSDP example with local state in symmetric buffers. The async
+gradient server and lock-free accumulator are prototypes. Their CLI modes are
+held until they verify that every rank consumes the correct peer gradients.
 
 Hardware Requirements:
 - >=2 NVIDIA Blackwell B200 GPUs (NVLink 5.0 @ 1800 GB/s per pair)
 - CUDA 13.0+, PyTorch 2.10+
 - torch.distributed.nn.SymmetricMemory support
 
-Performance Targets:
-- Gradient sync latency: < 100μs (vs ~500μs with NCCL for small models)
-- Optimizer step overlap: 90%+ compute/communication overlap
-- Memory overhead: < 10% vs baseline FSDP
-
 Usage:
-    # Async gradient server
-    torchrun --nproc_per_node=<num_gpus> symmetric_memory_training_advanced.py --demo async_grad
-
-    # Lock-free accumulation
-    torchrun --nproc_per_node=<num_gpus> symmetric_memory_training_advanced.py --demo lockfree
-
     # Custom optimizer
-    torchrun --nproc_per_node=<num_gpus> symmetric_memory_training_advanced.py --demo optimizer
+    torchrun --nproc_per_node=<num_gpus> symmetric_memory_training_advanced.py --demo optimizer --transport symmetric-memory
 
     # ZeRO-style sharding
     torchrun --nproc_per_node=<num_gpus> symmetric_memory_training_advanced.py --demo zero
@@ -799,21 +782,7 @@ def demo_custom_optimizer(
 
 
 class ZeROStyleSymmetricMemoryTrainer:
-    """
-    ZeRO-inspired optimizer state sharding with symmetric memory.
-    
-    ZeRO Stage 1: Shard optimizer states across ranks
-    ZeRO Stage 2: Also shard gradients
-    ZeRO Stage 3: Also shard parameters (FSDP)
-    
-    This implementation combines FSDP (Stage 3) with symmetric memory for
-    fast cross-rank access to optimizer states and gradients.
-    
-    Benefits vs pure FSDP:
-    - Faster optimizer state access (symmetric memory vs NCCL gather)
-    - Enable hybrid update patterns (local + global updates)
-    - Reduce AllGather overhead for small models
-    """
+    """Use FSDP sharding with a local momentum buffer per parameter shard."""
 
     def __init__(self, model: nn.Module, world_size: int, rank: int):
         self.model = model
@@ -832,55 +801,35 @@ class ZeROStyleSymmetricMemoryTrainer:
         self._initialize_optimizer_states()
 
     def _initialize_optimizer_states(self) -> None:
-        """Initialize symmetric memory buffers for optimizer states."""
-        if not symmetric_memory_available():
-            return
-        
+        """Allocate each local momentum buffer in symmetric memory."""
         for name, param in self.fsdp_model.named_parameters():
             if param.requires_grad:
-                    # Create momentum and variance buffers (for Adam-like optimizers)
-                    momentum = torch.zeros_like(param.data)
-                    handle = maybe_create_symmetric_memory_handle(momentum)
-                    if handle is not None:
-                        self.optimizer_state_buffers[f"{name}_momentum"] = handle
+                momentum = torch.zeros_like(param.data)
+                self.optimizer_state_buffers[f"{name}_momentum"] = create_symmetric_memory_handle(momentum)
 
     def training_step(self, batch: torch.Tensor) -> torch.Tensor:
         """
         Perform one training step with ZeRO-style sharding + symmetric memory.
         """
-        # Forward
+        self.fsdp_model.zero_grad(set_to_none=True)
         output = self.fsdp_model(batch)
         loss = output.sum()
         
         # Backward
         loss.backward()
         
-        # Optimizer step with symmetric memory access
-        # (In practice, you'd use a proper optimizer here)
         with torch.no_grad():
             for name, param in self.fsdp_model.named_parameters():
                 if param.grad is not None:
-                    momentum_key = f"{name}_momentum"
-                    if momentum_key in self.optimizer_state_buffers:
-                        momentum_buffer = self.optimizer_state_buffers[momentum_key].buffer
-                        momentum_buffer.mul_(0.9).add_(param.grad)
-                        param.data.add_(momentum_buffer, alpha=-0.01)
-                    else:
-                        # Fallback: simple SGD
-                        param.data.add_(param.grad, alpha=-0.01)
+                    momentum = self.optimizer_state_buffers[f"{name}_momentum"].buffer
+                    momentum.mul_(0.9).add_(param.grad)
+                    param.data.add_(momentum, alpha=-0.01)
         
         return loss
 
 
 def demo_zero_style_sharding() -> None:
-    """
-    Demonstrate ZeRO-style optimizer state sharding with symmetric memory.
-    
-    Educational: This pattern is most effective for:
-    - Medium to large models (1B-100B parameters)
-    - When memory is constrained
-    - Want benefits of FSDP + symmetric memory for optimizer states
-    """
+    """Demonstrate FSDP with local momentum updates in symmetric buffers."""
     rank, world_size, device = init_distributed(require_symmetric_memory=True)
     
     # Create model
@@ -924,8 +873,8 @@ def main() -> None:
     parser.add_argument(
         "--demo",
         choices=["async_grad", "lockfree", "optimizer", "zero"],
-        default="async_grad",
-        help="Which advanced pattern to demonstrate",
+        default="optimizer",
+        help="Training demo. The async_grad and lockfree prototypes report a capability hold.",
     )
     parser.add_argument(
         "--transport",
@@ -955,12 +904,11 @@ def main() -> None:
     if args.demo != "optimizer" and args.transport != "symmetric-memory":
         parser.error("--transport=nccl-broadcast is only valid with --demo=optimizer")
 
+    if args.demo in {"async_grad", "lockfree"}:
+        raise RuntimeError(f"SKIPPED: {args.demo} lacks verified peer gradient delivery.")
+
     try:
-        if args.demo == "async_grad":
-            demo_async_gradient_server()
-        elif args.demo == "lockfree":
-            demo_lockfree_accumulation()
-        elif args.demo == "optimizer":
+        if args.demo == "optimizer":
             demo_custom_optimizer(
                 steps=args.steps,
                 batch_size=args.batch_size,
@@ -971,7 +919,7 @@ def main() -> None:
                 transport=args.transport,
                 seed=args.seed,
             )
-        elif args.demo == "zero":
+        else:
             demo_zero_style_sharding()
 
         dist.barrier()
