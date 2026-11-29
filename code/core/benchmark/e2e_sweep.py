@@ -6110,9 +6110,10 @@ def run_benchmark_e2e_sweep(
     if hasattr(signal, "SIGHUP"):
         abort_signals.append(signal.SIGHUP)
 
-    for signum in abort_signals:
-        previous_handlers[signum] = signal.getsignal(signum)
-        signal.signal(signum, _handle_abort_signal)
+    if threading.current_thread() is threading.main_thread():
+        for signum in abort_signals:
+            previous_handlers[signum] = signal.getsignal(signum)
+            signal.signal(signum, _handle_abort_signal)
 
     try:
         if run_tier1:

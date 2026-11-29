@@ -8,6 +8,7 @@ import signal
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -61,6 +62,25 @@ def _resume_provenance(tmp_path: Path, *, gpu_count: int = 0) -> dict[str, objec
         "gpu_count": gpu_count,
         "bench_root_identity": e2e_sweep._bench_root_identity(tmp_path),
     }
+
+
+def test_e2e_worker_thread_can_finalize_an_empty_plan(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(e2e_sweep, "_repo_root", lambda: tmp_path)
+    monkeypatch.setattr(e2e_sweep, "detect_expectation_key", lambda: "cpu")
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        attempt = worker.submit(
+            e2e_sweep.run_benchmark_e2e_sweep,
+            run_id="thread-local-control",
+            run_tier1=False,
+            run_full_sweep=False,
+            run_cluster=False,
+            run_fabric=False,
+            auto_resume=False,
+        )
+        result = attempt.result()
+
+    assert result["run_state"] == "completed"
+    assert (e2e_sweep.e2e_run_dir("thread-local-control", tmp_path) / "summary.json").is_file()
 
 
 def _resume_contract(tmp_path: Path, **overrides: object) -> dict[str, object]:
