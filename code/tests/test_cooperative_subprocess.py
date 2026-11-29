@@ -101,6 +101,117 @@ def test_owner_registration_failure_prevents_process_launch(
     assert spawned is False
 
 
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")
+def test_unhandled_owner_abort_reaps_the_real_child(tmp_path, monkeypatch) -> None:
+    marker = tmp_path / "restored"
+    monkeypatch.setenv("AISP_ABORT_TEST_MARKER", str(marker))
+    script = (
+        "import os, signal\n"
+        "from pathlib import Path\n"
+        "def restore(*_):\n"
+        "    Path(os.environ['AISP_ABORT_TEST_MARKER']).touch()\n"
+        "    raise SystemExit(23)\n"
+        "signal.signal(signal.SIGTERM, restore)\n"
+        "print('ready', flush=True)\n"
+        "signal.pause()\n"
+    )
+    real_popen = subprocess.Popen
+    spawned = []
+    abort = SystemExit(47)
+
+    def spawn(*args, **kwargs):
+        child = real_popen(*args, **kwargs)
+        spawned.append(child)
+        assert child.stdout.readline() == "ready\n"
+        communicate = child.communicate
+
+        def interrupt_wait():
+            child.communicate = communicate
+            raise abort
+
+        child.communicate = interrupt_wait
+        return child
+
+    monkeypatch.setattr(cooperative_subprocess.subprocess, "Popen", spawn)
+    try:
+        with pytest.raises(SystemExit) as error:
+            cooperative_subprocess.run_cooperative_process(
+                [sys.executable, "-c", script], cancellation_signal=None,
+            )
+        assert error.value is abort
+        assert spawned[0].poll() == 23
+        assert marker.exists()
+    finally:
+        for child in spawned:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")
+def test_configured_hard_deadline_reaps_a_child_after_owner_cancels(monkeypatch) -> None:
+    real_popen = subprocess.Popen
+    real_killpg = os.killpg
+    spawned = []
+    signals = []
+    states = []
+
+    def spawn(*args, **kwargs):
+        child = real_popen(*args, **kwargs)
+        spawned.append(child)
+        assert child.stdout.readline() == "ready\n"
+        communicate = child.communicate
+        deadline_reached = False
+
+        def reach_configured_deadline(timeout=None):
+            nonlocal deadline_reached
+            if not deadline_reached:
+                deadline_reached = True
+                assert timeout is not None
+                raise subprocess.TimeoutExpired(child.args, timeout)
+            assert signals == [signal.SIGTERM, signal.SIGKILL]
+            return communicate()
+
+        child.communicate = reach_configured_deadline
+        return child
+
+    def signal_group(group, signum):
+        signals.append(signum)
+        real_killpg(group, signum)
+
+    def publish(state, details):
+        states.append(state)
+        if state == "started":
+            details["cancel"](signal.SIGTERM)
+
+    monkeypatch.setattr(cooperative_subprocess.subprocess, "Popen", spawn)
+    monkeypatch.setattr(cooperative_subprocess.os, "killpg", signal_group)
+    try:
+        with pytest.raises(cooperative_subprocess.CooperativeProcessInterrupted) as error:
+            cooperative_subprocess.run_cooperative_process(
+                [
+                    sys.executable, "-c",
+                    "import signal\n"
+                    "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                    "print('ready', flush=True)\n"
+                    "signal.pause()",
+                ],
+                cancellation_signal=None,
+                timeout_seconds=10,
+                deadline_signal=signal.SIGKILL,
+                state_callback=publish,
+            )
+        assert states == ["starting", "started", "deadline_reached", "cleanup_completed"]
+        assert error.value.result["timeout_hit"] is True
+        assert error.value.result["returncode"] == -signal.SIGKILL
+        assert error.value.result["cancellation"]["received_signal"] == signal.SIGTERM.name
+    finally:
+        for child in spawned:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+
+
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX child signal defaults")
 @pytest.mark.parametrize("signum", cooperative_subprocess.PROCESS_TERMINATION_SIGNALS)
 def test_owned_child_does_not_inherit_ignored_termination(signum) -> None:

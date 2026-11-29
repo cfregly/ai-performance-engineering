@@ -241,7 +241,12 @@ def test_run_with_queue_records_start_and_returns_artifact_paths(
     monkeypatch.setattr(mcp_server, "_QUEUE_DIR", queue_dir)
     monkeypatch.setattr(mcp_server, "_QUEUE_SCRIPT_PATH", queue_script)
     monkeypatch.setattr(mcp_server, "_QUEUE_LOG_PATH", queue_log)
-    monkeypatch.setattr(mcp_server, "_wait_for_idle", lambda: True)
+
+    def ready_to_launch(*, shutdown_event) -> bool:
+        assert shutdown_event is mcp_server.JOB_STORE.shutdown_event
+        return True
+
+    monkeypatch.setattr(mcp_server, "_wait_for_idle", ready_to_launch)
 
     def _wait_for_stop(stop_event, _overlap_event, **_kwargs) -> None:
         stop_event.wait(timeout=1.0)

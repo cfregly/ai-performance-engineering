@@ -210,7 +210,7 @@ def run_cooperative_process(
     cancellation_signal: signal.Signals | None = signal.SIGINT,
     signal_forward_map: Mapping[signal.Signals, signal.Signals] | None = None,
     deadline_signal: signal.Signals = signal.SIGTERM,
-    interrupt_signals: Sequence[signal.Signals] = (signal.SIGINT,),
+    interrupt_signals: Sequence[signal.Signals] = (signal.SIGINT, *PROCESS_TERMINATION_SIGNALS),
     state_callback: Callable[[str, dict[str, Any]], None] | None = None,
     pass_fds: Sequence[int] = (),
 ) -> dict[str, Any]:
@@ -231,6 +231,7 @@ def run_cooperative_process(
     }
     started = time.perf_counter()
     deadline = started + timeout_seconds if timeout_seconds is not None else None
+    hard_deadline = deadline_signal == getattr(signal, "SIGKILL", None)
     process: subprocess.Popen[str] | None = None
     received_signals: list[int] = []
     owner_signals: list[int] = []
@@ -253,6 +254,17 @@ def run_cooperative_process(
                 raise
             state_callback_errors.append(f"{state}: {type(exc).__name__}: {exc}")
 
+    def signal_child(child: subprocess.Popen[str], signum: signal.Signals) -> bool:
+        try:
+            if start_new_session:
+                os.killpg(child.pid, signum)
+            else:
+                # The group belongs to the caller. Only signal the owned job.
+                child.send_signal(signum)
+            return True
+        except ProcessLookupError:
+            return False
+
     def forward_once(signum: signal.Signals) -> None:
         nonlocal forwarded_signal, pending_forward_signal
         with process_lock:
@@ -262,15 +274,13 @@ def run_cooperative_process(
                 pending_forward_signal = signum
                 return
             pending_forward.pop("pending", False)
-            try:
-                if start_new_session:
-                    os.killpg(process.pid, signum)
-                else:
-                    # The group belongs to the caller. Only the launcher owns its job.
-                    process.send_signal(signum)
+            if signal_child(process, signum):
                 forwarded_signal = signum
-            except ProcessLookupError:
-                pass
+
+    def deadline_is_active() -> bool:
+        return deadline is not None and not timeout_hit and (
+            hard_deadline or not (received_signals or owner_signals)
+        )
 
     def mapped_cancellation(signum: signal.Signals) -> signal.Signals:
         return forward_map.get(signum, cancellation_signal or signum)
@@ -345,13 +355,13 @@ def run_cooperative_process(
             while True:
                 try:
                     forward_cancellation()
-                    if deadline is not None and not received_signals and not timeout_hit:
+                    if deadline is not None and deadline_is_active():
                         stdout, stderr = process.communicate(timeout=max(0, deadline - time.perf_counter()))
                     else:
                         stdout, stderr = process.communicate()
                     break
                 except subprocess.TimeoutExpired:
-                    if not received_signals:
+                    if deadline_is_active():
                         timeout_hit = True
                         notify_state(
                             "deadline_reached",
@@ -359,20 +369,33 @@ def run_cooperative_process(
                             signal=deadline_signal.name,
                             reached_at=time.time(),
                         )
-                        forward_once(deadline_signal)
+                        with process_lock:
+                            if hard_deadline and forwarded_signal is not None:
+                                if forwarded_signal != deadline_signal:
+                                    signal_child(process, deadline_signal)
+                            else:
+                                forward_once(deadline_signal)
                 except KeyboardInterrupt:
                     # Keep the explicit exception route for callers outside the main thread.
                     receive_interrupt(signal.SIGINT, None)
+    except BaseException:
+        if process is not None and process.poll() is None:
+            with defer_process_signals():
+                forward_once(cancellation_signal or signal.SIGTERM)
+                process.communicate()
+        raise
     finally:
         for signum, previous in previous_handlers.items():
             signal.signal(signum, previous)
-        notify_state(
-            "cleanup_completed",
-            process_id=process.pid if process is not None else None,
-            returncode=process.poll() if process is not None else None,
-            launch_skipped=process is None,
-            finished_at=time.time(),
-        )
+        returncode = process.poll() if process is not None else None
+        if process is None or returncode is not None:
+            notify_state(
+                "cleanup_completed",
+                process_id=process.pid if process is not None else None,
+                returncode=returncode,
+                launch_skipped=process is None,
+                finished_at=time.time(),
+            )
 
     process_group_id = (
         process.pid

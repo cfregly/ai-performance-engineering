@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import selectors
 import signal
 import socket
 import subprocess
@@ -248,6 +249,128 @@ def test_owner_shutdown_stops_in_process_queue_lock_wait(
     assert record["note"] == "Job did not launch because its owner was shutting down."
     assert record["cancellation"]["signal"] == signal.SIGTERM.name
     assert record["cancellation"]["cleanup_status"] == "not_started"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX process sessions")
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP], ids=["SIGTERM", "SIGHUP"])
+def test_sync_ncu_reaps_the_profiler_before_stdio_server_exits(
+    tmp_path: Path, signum: signal.Signals,
+) -> None:
+    marker = tmp_path / "ncu-cleanup.txt"
+    fake_ncu = tmp_path / "ncu"
+    fake_ncu.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, signal, socket, sys\n"
+        "from pathlib import Path\n"
+        "if sys.argv[1:] == ['--version']:\n"
+        "    print('Nsight Compute fixture')\n"
+        "    raise SystemExit(0)\n"
+        "if sys.argv[1:] == ['--list-sets']:\n"
+        "    print('full Full metrics')\n"
+        "    raise SystemExit(0)\n"
+        "if '--export' not in sys.argv:\n"
+        "    raise SystemExit(f'Unsupported fixture command: {sys.argv[1:]}')\n"
+        "def restore(signum, frame):\n"
+        "    Path(os.environ['AISP_NCU_MARKER']).write_text(signal.Signals(signum).name)\n"
+        "    raise SystemExit(23)\n"
+        "for signum in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):\n"
+        "    signal.signal(signum, restore)\n"
+        "with socket.socket(socket.AF_UNIX) as ready:\n"
+        "    ready.connect(os.environ['AISP_NCU_READY'])\n"
+        "    ready.sendall((json.dumps({'pid': os.getpid(), 'argv': sys.argv[1:]}) + '\\n').encode())\n"
+        "signal.pause()\n",
+        encoding="utf-8",
+    )
+    fake_ncu.chmod(0o755)
+    owner = (
+        "import os, sys\n"
+        "from pathlib import Path\n"
+        "from mcp import mcp_server\n"
+        "queue_dir = Path(os.environ['AISP_NCU_QUEUE_DIR'])\n"
+        "mcp_server._QUEUE_DIR = queue_dir\n"
+        "mcp_server._QUEUE_SCRIPT_PATH = queue_dir / 'bench_queue.sh'\n"
+        "mcp_server._QUEUE_LOG_PATH = queue_dir / 'queue.log'\n"
+        "mcp_server._cuda_precheck = lambda: {'ok': True}\n"
+        "mcp_server._snapshot_processes = lambda: []\n"
+        "sys.argv = ['mcp_server', '--serve']\n"
+        "mcp_server.main()\n"
+    )
+    request = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "profile_ncu",
+            "arguments": {
+                "command": [sys.executable, "-c", "raise SystemExit(0)"],
+                "output_dir": str(tmp_path / "profiles"),
+                "run_id": "sync-ncu-custody",
+                "force_lineinfo": False,
+            },
+        },
+    }
+    child_pid = None
+    with (
+        tempfile.TemporaryDirectory(prefix="aisp-sync-ncu-", dir="/tmp") as socket_dir,
+        socket.socket(socket.AF_UNIX) as ready,
+        selectors.DefaultSelector() as events,
+        (tmp_path / "server-stderr.log").open("w+", encoding="utf-8") as stderr,
+    ):
+        environment = os.environ.copy()
+        environment.update(
+            PATH=str(tmp_path) + os.pathsep + environment.get("PATH", ""),
+            PYTHONPATH=str(CODE_ROOT),
+            AISP_NCU_READY=str(Path(socket_dir) / "ready.sock"),
+            AISP_NCU_MARKER=str(marker),
+            AISP_NCU_QUEUE_DIR=str(tmp_path / "queue"),
+        )
+        ready.bind(environment["AISP_NCU_READY"])
+        ready.listen(1)
+        process = subprocess.Popen(
+            [sys.executable, "-c", owner],
+            cwd=CODE_ROOT,
+            env=environment,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=stderr,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            assert process.stdin is not None and process.stdout is not None
+            events.register(ready, selectors.EVENT_READ)
+            events.register(process.stdout, selectors.EVENT_READ)
+            process.stdin.write(json.dumps(request) + "\n")
+            process.stdin.flush()
+            ready_events = [key.fileobj for key, _ in events.select()]
+            if ready not in ready_events:
+                line = process.stdout.readline()
+                response = json.loads(line) if line else {}
+                content = (response.get("result") or {}).get("content") or []
+                problem = json.loads(content[0]["text"]) if content else response
+                pytest.fail(f"Profiler did not launch: {problem.get('result') or problem.get('error')}")
+            connection, _ = ready.accept()
+            with connection, connection.makefile("r", encoding="utf-8") as ready_stream:
+                capture = json.loads(ready_stream.readline())
+            child_pid = int(capture["pid"])
+            assert "--export" in capture["argv"]
+
+            process.send_signal(signum)
+            exit_code = process.wait()
+            stderr.seek(0)
+            assert exit_code == 128 + signum, stderr.read()
+            assert marker.exists(), f"Profiler did not receive {signum.name}"
+            assert marker.read_text(encoding="utf-8") == signum.name
+            with pytest.raises(ProcessLookupError):
+                os.kill(child_pid, 0)
+            child_pid = None
+        finally:
+            if child_pid is not None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(child_pid, signal.SIGKILL)
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+            process.communicate()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX process sessions")

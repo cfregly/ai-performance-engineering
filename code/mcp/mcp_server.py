@@ -11068,7 +11068,11 @@ from core.tools.tools_commands import DIAGNOSTIC_TOOLS
     },
 )
 def tool_tools_trace_replay(params: Dict[str, Any]) -> Dict[str, Any]:
-    from core.utils.cooperative_subprocess import CooperativeProcessInterrupted, run_cooperative_process
+    from core.utils.cooperative_subprocess import (
+        PROCESS_TERMINATION_SIGNALS,
+        CooperativeProcessInterrupted,
+        run_cooperative_process,
+    )
 
     include_context, context_level = extract_context_opts(params)
     args = params.get("args", ["--help"])
@@ -11076,8 +11080,12 @@ def tool_tools_trace_replay(params: Dict[str, Any]) -> Dict[str, Any]:
         return make_error("args must be a list of strings", include_context, context_level)
     command = [sys.executable, "-m", "cli.aisp", "tools", "trace-replay", "--", *args]
     try:
-        result = run_cooperative_process(command, env=_subprocess_env(), cwd=CODE_ROOT)
+        result = run_cooperative_process(
+            command, env=_subprocess_env(), cwd=CODE_ROOT, cancellation_signal=None,
+        )
     except CooperativeProcessInterrupted as exc:
+        if _owner_cleanup_signal(exc) in PROCESS_TERMINATION_SIGNALS:
+            raise
         result = exc.result
         result["success"] = False
         result["error"] = "Cancelled after the owned CLI completed cleanup"

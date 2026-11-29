@@ -1239,7 +1239,7 @@ class NsightAutomation:
             self.last_run.update(
                 {
                     "status": "cancelled",
-                    "timeout_hit": False,
+                    "timeout_hit": exc.result["timeout_hit"],
                     "stdout": exc.result.get("stdout", ""),
                     "stderr": exc.result.get("stderr", ""),
                     "returncode": exc.result.get("returncode"),
