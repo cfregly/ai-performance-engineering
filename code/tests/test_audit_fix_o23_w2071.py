@@ -10,6 +10,7 @@ calls the real setup().
 from __future__ import annotations
 
 import json
+import signal
 
 import pytest
 import torch
@@ -189,11 +190,13 @@ def test_cli_graph_mode_reaches_child_and_failure_is_not_reported_as_latency(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     _use_cpu_subprocess_harness(monkeypatch)
+    sigterm_handler = signal.getsignal(signal.SIGTERM)
 
     with pytest.raises(RuntimeError) as excinfo:
         _run_cli("--graph-mode", "piecewise")
 
     message = str(excinfo.value)
+    assert signal.getsignal(signal.SIGTERM) == sigterm_handler
     assert message.startswith("Optimized MoE inference benchmark failed:")
     assert "CUDA graph mode 'piecewise' is unsupported" in message
     assert "mean latency" not in capsys.readouterr().out

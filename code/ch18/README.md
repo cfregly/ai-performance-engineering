@@ -45,7 +45,7 @@ Result status: the earlier `vllm_decode_graphs` expectations are retired because
 
 The legacy-named `vllm_decode_graphs` pair measures eager vLLM unified attention. The baseline submits each ragged active batch and allocates a new output. The optimized arm rounds each batch to a fixed bucket, copies the sequence lengths with inactive padded rows, and supplies a distinct reusable output slot. `modeled_output_mib` sums the output tensor footprints for one replay, including the optimized arm's padded rows. `modeled_compactions` counts decisions in the host-side KV policy model. Use a device trace to measure actual launches and copies.
 
-Before each timed replay, both arms poison the output storage retained from the prior replay. The ragged baseline records the poisoned addresses and byte spans, releases each tensor before its timed replacement, and requires the new output to fit inside a poisoned span. The optimized arm rewrites its explicit reusable slots. Post-timing checks require every active row from every step to be finite before a comparison can qualify.
+Before each timed replay, both arms poison the output storage retained from the prior replay. The ragged baseline records each poisoned start address and byte span, then releases the tensor before its timed replacement. The new output must start at one of those addresses and fit within that span. The optimized arm rewrites its explicit reusable slots. Post-timing checks require every active row from every step to be finite before a comparison can qualify.
 
 The earlier `tensor_cores` result is retired pending matched FP32 and BF16 output calibration on B200.
 

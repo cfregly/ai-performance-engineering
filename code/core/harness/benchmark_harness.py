@@ -4647,6 +4647,7 @@ class BenchmarkHarness:
         runner = VerifyRunner()
         return runner.gate_perf(benchmark_path)
     
+    @unwind_on_process_termination()
     def _benchmark_with_subprocess(
         self,
         benchmark: BaseBenchmark,
@@ -4826,7 +4827,6 @@ class BenchmarkHarness:
         
         try:
             import signal
-            child_streams.enter_context(unwind_on_process_termination())
             stdout_file = child_streams.enter_context(tempfile.TemporaryFile())
             stderr_file = child_streams.enter_context(tempfile.TemporaryFile())
             benchmark_stdout_file = child_streams.enter_context(tempfile.TemporaryFile())
