@@ -150,6 +150,9 @@ in full. Use a completed-work counter when fewer iterations could produce the
 same final values. When outputs occupy distinct slots, retain and check each
 slot and test an omitted write after the first slot. Clear reused destinations
 before timing and check each measured sample before the next can overwrite it.
+For an optional measurement hook, record the precision scopes and forward calls
+in both paths. Check that inference mode covers warmup, measured work, and the
+hook itself.
 For peer transfers, use distinct source and receive storage and test a later
 chunk copied from the wrong device. Check that the selected backend implements
 the fence on the stream being timed. Delay a peer inside one measured sample

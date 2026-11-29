@@ -7706,12 +7706,15 @@ def test_base_benchmark_nvtx_range_caches_config_flag() -> None:
 def test_cleanup_process_group_escalates_when_group_survives(monkeypatch: pytest.MonkeyPatch) -> None:
     signals: list[int] = []
 
-    def _fake_killpg(_pgid: int, sig: int) -> None:
-        if sig == 0:
-            return
+    def _fake_killpg(pgid: int, sig: int) -> None:
+        assert pgid == 4242
         signals.append(sig)
 
     monkeypatch.setattr("core.harness.benchmark_harness.os.killpg", _fake_killpg)
+    monkeypatch.setattr(
+        "core.harness.benchmark_harness._process_group_has_live_members",
+        lambda pgid: pgid == 4242,
+    )
 
     _cleanup_process_group(4242, grace_seconds=0.0)
 
@@ -16672,9 +16675,6 @@ def test_ch16_gpt_large_benchmark_uses_inference_mode() -> None:
     assert "with torch.inference_mode():" in validation_function
     assert "torch.no_grad()" not in benchmark_function
     assert "torch.no_grad()" not in validation_function
-    assert benchmark_function.count("with ctx_factory():") == 2
-    assert "for _ in range(warmup):\n        with ctx_factory():" not in benchmark_function
-    assert "for _ in range(iters):\n        with ctx_factory():" not in benchmark_function
     assert "from core.benchmark.utils import scalar_tensor_to_float" in source
     assert "scalar_tensor_to_float((ref - out).abs().max())" in validation_function
     assert "torch.max(torch.abs(ref.to(devices[0]) - out.to(devices[0]))).item()" not in source

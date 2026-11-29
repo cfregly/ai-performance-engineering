@@ -273,17 +273,27 @@ def test_gpt_power_hook_excludes_warmup_and_counts_timed_tokens() -> None:
 
     class Model(nn.Module):
         def forward(self, inputs):
+            assert torch.is_inference_mode_enabled()
             events.append("forward")
             return inputs + 1
+
+    @contextmanager
+    def precision():
+        assert torch.is_inference_mode_enabled()
+        events.append("enter precision")
+        yield
+        events.append("exit precision")
 
     original_start = sampler.start
     original_stop = sampler.stop
 
     def start(**kwargs):
+        assert torch.is_inference_mode_enabled()
         events.append("start")
         original_start(**kwargs)
 
     def stop(**kwargs):
+        assert torch.is_inference_mode_enabled()
         events.append("stop")
         return original_stop(**kwargs)
 
@@ -295,18 +305,23 @@ def test_gpt_power_hook_excludes_warmup_and_counts_timed_tokens() -> None:
         warmup=2,
         iters=3,
         devices=[torch.device("cpu")],
+        precision_ctx_factory=precision,
         power_sampler=sampler,
     )
 
     assert output.shape == (2, 3)
     assert metrics["throughput"] > 0
     assert events == [
+        "enter precision",
         "forward",
         "forward",
+        "exit precision",
         "start",
+        "enter precision",
         "forward",
         "forward",
         "forward",
+        "exit precision",
         "stop",
     ]
     stop_kwargs = sampler.events[-1][1]
@@ -315,9 +330,20 @@ def test_gpt_power_hook_excludes_warmup_and_counts_timed_tokens() -> None:
 
 
 def test_uninstrumented_gpt_timing_does_not_enter_power_helper(monkeypatch) -> None:
+    events = []
+
     class Model(nn.Module):
         def forward(self, inputs):
+            assert torch.is_inference_mode_enabled()
+            events.append("forward")
             return inputs + 1
+
+    @contextmanager
+    def precision():
+        assert torch.is_inference_mode_enabled()
+        events.append("enter precision")
+        yield
+        events.append("exit precision")
 
     def unexpected_power_measurement(*args, **kwargs):
         raise AssertionError("ordinary benchmark timing entered the power helper")
@@ -329,10 +355,20 @@ def test_uninstrumented_gpt_timing_does_not_enter_power_helper(monkeypatch) -> N
         warmup=1,
         iters=2,
         devices=[torch.device("cpu")],
+        precision_ctx_factory=precision,
     )
 
     assert output.shape == (1, 2)
     assert metrics["avg_ms"] > 0
+    assert events == [
+        "enter precision",
+        "forward",
+        "exit precision",
+        "enter precision",
+        "forward",
+        "forward",
+        "exit precision",
+    ]
 
 
 def test_gpt_workload_instruments_only_the_selected_compiled_phase(monkeypatch) -> None:
