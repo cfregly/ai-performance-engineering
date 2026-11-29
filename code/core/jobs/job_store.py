@@ -312,6 +312,31 @@ class JobStore:
             if isinstance(owner, dict):
                 owner.update(fields)
 
+    def publish_current_owner_state(self, state: str, details: Dict[str, Any]) -> None:
+        """Map cooperative process state onto the current background job."""
+        if state == "starting":
+            owner = dict(details)
+            cancel = owner.pop("cancel")
+            self.register_current_owner(cancel, **owner)
+            return
+        if state == "started":
+            owner = dict(details)
+            owner.pop("cancel", None)
+            self.update_current_owner_process(**owner)
+            return
+        if state == "deadline_reached":
+            self.update_current_owner(
+                deadline={
+                    **details,
+                    "reached": True,
+                    "cleanup_status": "waiting_for_owner_cleanup",
+                },
+                note="MCP deadline reached. Waiting for owned process cleanup.",
+            )
+            return
+        if state == "cleanup_completed":
+            self.complete_current_owner(**details)
+
     def complete_current_owner(self, **metadata: Any) -> None:
         """Record cleanup completion and forget the current owner's cancel handle."""
         job_id = getattr(self._worker_context, "job_id", None)

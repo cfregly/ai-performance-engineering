@@ -735,28 +735,7 @@ _TOOLS_CLI_DEADLINE_DESCRIPTION = (
 
 def _publish_job_owner_state(state: str, details: Dict[str, Any]) -> None:
     """Publish one managed child owned by the current background job."""
-    if state == "starting":
-        owner = dict(details)
-        cancel = owner.pop("cancel")
-        JOB_STORE.register_current_owner(cancel, **owner)
-        return
-    if state == "started":
-        owner = dict(details)
-        owner.pop("cancel", None)
-        JOB_STORE.update_current_owner_process(**owner)
-        return
-    if state == "deadline_reached":
-        JOB_STORE.update_current_owner(
-            deadline={
-                **details,
-                "reached": True,
-                "cleanup_status": "waiting_for_owner_cleanup",
-            },
-            note="MCP deadline reached. Waiting for owned process cleanup.",
-        )
-        return
-    if state == "cleanup_completed":
-        JOB_STORE.complete_current_owner(**details)
+    JOB_STORE.publish_current_owner_state(state, details)
 
 
 def _run_cooperative_cli(command: List[str], timeout: Optional[int]) -> Dict[str, Any]:
@@ -5442,8 +5421,11 @@ def tool_benchmark_targets(params: Dict[str, Any]) -> Dict[str, Any]:
                 },
                 "suite_timeout": {
                     "type": "integer",
-                    "description": "Benchmark suite timeout in seconds",
-                    "default": 14400,
+                    "description": (
+                        "Optional benchmark suite timeout in seconds. "
+                        "Omit it or set 0 for no API deadline."
+                    ),
+                    "default": 0,
                 },
                 "full_sweep_suite_timeout": {
                     "type": "integer",

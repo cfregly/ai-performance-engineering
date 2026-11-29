@@ -45,6 +45,7 @@ _STATE_HEARTBEAT_SECONDS = 60.0
 _E2E_WATCHER_POLL_SECONDS = 15
 _E2E_WATCHER_MAX_AUTO_RESUMES = 3
 _E2E_WATCHER_SUPERVISED_ENV = "AISP_E2E_WATCHER_SUPERVISED"
+_E2E_WATCHER_OWNER_PROCESS_GROUP = "owner_process_group"
 _E2E_CONTRACT_SCHEMA_VERSION = "1.0"
 _E2E_RESULT_EVIDENCE_SCHEMA_VERSION = "1.0"
 _BENCHMARK_RESULT_RELATIVE_PATH = "results/benchmark_test_results.json"
@@ -2602,6 +2603,117 @@ def _append_cli_repeatable_arg(cmd: List[str], flag: str, values: Optional[List[
             cmd.extend([flag, str(value).strip()])
 
 
+def build_benchmark_e2e_command(
+    options: Dict[str, Any],
+    *,
+    python_executable: Optional[str] = None,
+) -> List[str]:
+    """Build the public ``run-e2e`` command for one parsed API request."""
+    supported = {
+        "run_tier1",
+        "run_full_sweep",
+        "run_cluster",
+        "run_fabric",
+        "cluster_preset",
+        "hosts",
+        "labels",
+        "ssh_user",
+        "ssh_key",
+        "bench_root",
+        "profile_type",
+        "suite_timeout",
+        "full_sweep_suite_timeout",
+        "timeout_seconds",
+        "artifacts_dir",
+        "validity_profile",
+        "single_gpu",
+        "iterations",
+        "warmup",
+        "gpu_sm_clock_mhz",
+        "gpu_mem_clock_mhz",
+        "accept_regressions",
+        "update_expectations",
+        "allow_mixed_provenance",
+        "allow_portable_expectations_update",
+        "auto_resume",
+        "max_auto_resumes",
+        "watch_poll_interval_seconds",
+        "run_id",
+        "resume",
+        "dry_run",
+    }
+    unsupported = sorted(set(options) - supported)
+    if unsupported:
+        raise ValueError(
+            "run-e2e CLI does not support parsed option(s): " + ", ".join(unsupported)
+        )
+
+    run_id = str(options.get("run_id") or "").strip()
+    if not run_id:
+        raise ValueError("run-e2e CLI requires an explicit run_id")
+    cmd: List[str] = [
+        python_executable or sys.executable,
+        "-m",
+        "cli.aisp",
+        "bench",
+        "run-e2e",
+        "--run-id",
+        run_id,
+    ]
+
+    boolean_pairs = [
+        ("run_tier1", "--run-tier1", "--no-run-tier1", True),
+        ("run_full_sweep", "--run-full-sweep", "--no-run-full-sweep", False),
+        ("run_cluster", "--run-cluster", "--no-run-cluster", True),
+        ("run_fabric", "--run-fabric", "--no-run-fabric", True),
+        ("auto_resume", "--auto-resume", "--no-auto-resume", True),
+    ]
+    for field_name, positive_flag, negative_flag, default_value in boolean_pairs:
+        value = bool(options.get(field_name, default_value))
+        cmd.append(positive_flag if value else negative_flag)
+
+    one_way_flags = [
+        ("single_gpu", "--single-gpu"),
+        ("accept_regressions", "--accept-regressions"),
+        ("update_expectations", "--update-expectations"),
+        ("allow_mixed_provenance", "--allow-mixed-provenance"),
+        ("allow_portable_expectations_update", "--allow-portable-expectations-update"),
+        ("resume", "--resume"),
+        ("dry_run", "--dry-run"),
+    ]
+    for field_name, flag in one_way_flags:
+        if bool(options.get(field_name, False)):
+            cmd.append(flag)
+
+    scalar_flags = [
+        ("cluster_preset", "--cluster-preset", "common-answer-fast"),
+        ("ssh_user", "--ssh-user", None),
+        ("ssh_key", "--ssh-key", None),
+        ("bench_root", "--bench-root", None),
+        ("profile_type", "--profile", "minimal"),
+        ("suite_timeout", "--suite-timeout", None),
+        ("full_sweep_suite_timeout", "--full-sweep-suite-timeout", None),
+        ("timeout_seconds", "--timeout-seconds", None),
+        ("artifacts_dir", "--artifacts-dir", None),
+        ("validity_profile", "--validity-profile", "strict"),
+        ("iterations", "--iterations", None),
+        ("warmup", "--warmup", None),
+        ("gpu_sm_clock_mhz", "--gpu-sm-clock-mhz", None),
+        ("gpu_mem_clock_mhz", "--gpu-mem-clock-mhz", None),
+        ("max_auto_resumes", "--max-auto-resumes", 3),
+        ("watch_poll_interval_seconds", "--watch-poll-interval-seconds", 15),
+    ]
+    for field_name, flag, default_value in scalar_flags:
+        value = options.get(field_name, default_value)
+        if field_name in {"suite_timeout", "full_sweep_suite_timeout"} and value is None:
+            value = 0
+        _append_cli_scalar_arg(cmd, flag, value)
+
+    _append_cli_repeatable_arg(cmd, "--hosts", options.get("hosts"))
+    _append_cli_repeatable_arg(cmd, "--labels", options.get("labels"))
+    return cmd
+
+
 def build_benchmark_e2e_resume_command(
     run_id: str,
     *,
@@ -3941,6 +4053,10 @@ def _watcher_status_payload(
             "poll_interval_seconds": poll_interval_seconds,
             "max_auto_resumes": max_auto_resumes,
             "auto_resume_count": auto_resume_count,
+            "owner_process_group": (
+                os.environ.get(_E2E_WATCHER_SUPERVISED_ENV)
+                == _E2E_WATCHER_OWNER_PROCESS_GROUP
+            ),
             "last_action": last_action,
             "last_snapshot": compact_snapshot,
         }
@@ -4190,6 +4306,7 @@ def watch_benchmark_e2e_sweep_run(
     repo_root: Optional[Path] = None,
     poll_interval_seconds: int = _E2E_WATCHER_POLL_SECONDS,
     max_auto_resumes: int = _E2E_WATCHER_MAX_AUTO_RESUMES,
+    start_new_session: bool = True,
 ) -> Dict[str, Any]:
     root = Path(repo_root or _repo_root()).resolve()
     run_dir = e2e_run_dir(run_id, root)
@@ -4233,7 +4350,7 @@ def watch_benchmark_e2e_sweep_run(
             cwd=str(root),
             stdout=log_handle,
             stderr=subprocess.STDOUT,
-            start_new_session=True,
+            start_new_session=start_new_session,
         )
     _write_json(
         status_path,
@@ -4245,6 +4362,7 @@ def watch_benchmark_e2e_sweep_run(
             "poll_interval_seconds": int(poll_interval_seconds),
             "max_auto_resumes": int(max_auto_resumes),
             "auto_resume_count": 0,
+            "owner_process_group": not start_new_session,
         },
     )
     return {
@@ -4255,7 +4373,104 @@ def watch_benchmark_e2e_sweep_run(
         "watch_command": cmd,
         "watch_status_path": str(status_path),
         "launch_log_path": str(launch_log_path),
+        "owner_process_group": not start_new_session,
     }
+
+
+def _record_owned_watcher_cancellation(
+    *,
+    run_id: str,
+    run_dir: Path,
+    watcher_info: Optional[Dict[str, Any]],
+    signal_name: str,
+) -> Optional[Dict[str, Any]]:
+    """Reap an owner-group watcher and persist its terminal cancellation receipt."""
+    if not watcher_info or not watcher_info.get("owner_process_group"):
+        return None
+    watcher_pid = watcher_info.get("watcher_pid")
+    if isinstance(watcher_pid, bool) or not isinstance(watcher_pid, int) or watcher_pid <= 0:
+        return None
+
+    cleanup_status = "completed"
+    returncode: Optional[int] = None
+    try:
+        waited_pid, wait_status = os.waitpid(watcher_pid, 0)
+        if waited_pid == watcher_pid:
+            returncode = os.waitstatus_to_exitcode(wait_status)
+    except ChildProcessError:
+        if _pid_is_live(watcher_pid):
+            cleanup_status = "not_reaped"
+
+    status_path = e2e_watcher_status_path(run_dir)
+    receipt = {
+        "signal": signal_name,
+        "cleanup_status": cleanup_status,
+        "returncode": returncode,
+        "completed_at": _utc_now(),
+    }
+    status = dict(_read_json_if_exists(status_path) or {})
+    status.update(
+        {
+            "run_id": run_id,
+            "timestamp": _utc_now(),
+            "watcher_pid": watcher_pid,
+            "watch_state": "owner_cancelled",
+            "owner_process_group": True,
+            "cancellation": receipt,
+        }
+    )
+    _write_json(status_path, status)
+    _append_event(
+        run_dir / "events.jsonl",
+        "watcher_owner_cancelled",
+        run_id=run_id,
+        watcher_pid=watcher_pid,
+        **receipt,
+    )
+    return receipt
+
+
+def _record_owned_watcher_terminal_cleanup(
+    *,
+    run_id: str,
+    run_dir: Path,
+    watcher_info: Optional[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Wait for an owner-group watcher to observe the terminal run state and exit."""
+    if not watcher_info or not watcher_info.get("owner_process_group"):
+        return None
+    watcher_pid = watcher_info.get("watcher_pid")
+    if isinstance(watcher_pid, bool) or not isinstance(watcher_pid, int) or watcher_pid <= 0:
+        return None
+
+    cleanup_status = "completed"
+    returncode: Optional[int] = None
+    try:
+        waited_pid, wait_status = os.waitpid(watcher_pid, 0)
+        if waited_pid == watcher_pid:
+            returncode = os.waitstatus_to_exitcode(wait_status)
+    except ChildProcessError:
+        if _pid_is_live(watcher_pid):
+            cleanup_status = "not_reaped"
+
+    receipt = {
+        "cleanup_status": cleanup_status,
+        "returncode": returncode,
+        "completed_at": _utc_now(),
+    }
+    status_path = e2e_watcher_status_path(run_dir)
+    status = dict(_read_json_if_exists(status_path) or {})
+    status["owner_process_group"] = True
+    status["ownership_cleanup"] = receipt
+    _write_json(status_path, status)
+    _append_event(
+        run_dir / "events.jsonl",
+        "watcher_owner_cleanup_completed",
+        run_id=run_id,
+        watcher_pid=watcher_pid,
+        **receipt,
+    )
+    return receipt
 
 
 def _find_stage(stages: List[Dict[str, Any]], name: str) -> Dict[str, Any]:
@@ -6085,13 +6300,29 @@ def run_benchmark_e2e_sweep(
     _write_json(target_inventory_path, inventory)
     _append_run_event("run_resumed" if resume else "run_started", run_id=resolved_run_id)
     _persist_state()
-    if auto_resume and not dry_run and not os.environ.get(_E2E_WATCHER_SUPERVISED_ENV):
+    watcher_supervision = os.environ.get(_E2E_WATCHER_SUPERVISED_ENV)
+    watcher_in_owner_process_group = (
+        watcher_supervision == _E2E_WATCHER_OWNER_PROCESS_GROUP
+    )
+    owned_watcher_info: Optional[Dict[str, Any]] = None
+    if (
+        auto_resume
+        and not dry_run
+        and (not watcher_supervision or watcher_in_owner_process_group)
+    ):
         watcher_info = watch_benchmark_e2e_sweep_run(
             run_id=resolved_run_id,
             repo_root=repo_root,
             poll_interval_seconds=watch_poll_interval_seconds,
             max_auto_resumes=max_auto_resumes,
+            start_new_session=not watcher_in_owner_process_group,
         )
+        if (
+            watcher_in_owner_process_group
+            and watcher_info.get("success")
+            and not watcher_info.get("already_running")
+        ):
+            owned_watcher_info = watcher_info
         if watcher_info.get("success"):
             _append_run_event(
                 "watcher_armed",
@@ -6758,6 +6989,12 @@ def run_benchmark_e2e_sweep(
             == "succeeded",
         )
         run_finished_event_emitted = True
+        _persist_state()
+        _record_owned_watcher_terminal_cleanup(
+            run_id=resolved_run_id,
+            run_dir=run_dir,
+            watcher_info=owned_watcher_info,
+        )
         return attach_benchmark_e2e_status_hints(_persist_state(), resolved_run_id)
     except (_E2EAbort, KeyboardInterrupt) as exc:
         error = str(exc)
@@ -6770,6 +7007,14 @@ def run_benchmark_e2e_sweep(
         run_state = "aborted"
         resume_available = True
         _abort_current_stage(error)
+        signal_name = str(abort_signal.get("signal") or "").strip()
+        if signal_name:
+            _record_owned_watcher_cancellation(
+                run_id=resolved_run_id,
+                run_dir=run_dir,
+                watcher_info=owned_watcher_info,
+                signal_name=signal_name,
+            )
     except Exception as exc:
         error = str(exc)
         crash = {

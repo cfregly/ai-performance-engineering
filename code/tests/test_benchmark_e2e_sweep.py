@@ -4,6 +4,7 @@ import contextlib
 import getpass
 import hashlib
 import json
+import os
 import signal
 import subprocess
 import threading
@@ -81,6 +82,235 @@ def test_e2e_worker_thread_can_finalize_an_empty_plan(tmp_path: Path, monkeypatc
 
     assert result["run_state"] == "completed"
     assert (e2e_sweep.e2e_run_dir("thread-local-control", tmp_path) / "summary.json").is_file()
+
+
+def _write_async_cpu_control_pair(chapter_dir: Path) -> None:
+    source = '''from __future__ import annotations
+import torch
+from core.benchmark.verification_mixin import VerificationPayloadMixin
+from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig
+
+class AsyncCpuControlBenchmark(VerificationPayloadMixin, BaseBenchmark):
+    allow_cpu = True
+    signature_equivalence_group = "async_e2e_cpu_control"
+
+    def __init__(self):
+        super().__init__()
+        self.device = torch.device("cpu")
+        self.input = torch.arange(4, dtype=torch.float32)
+        self.output = None
+        self.register_workload_metadata(samples_per_iteration=4.0)
+
+    def setup(self):
+        self.output = None
+
+    def benchmark_fn(self):
+        self.output = self.input + 1.0
+
+    def capture_verification_payload(self):
+        if self.output is None:
+            raise RuntimeError("benchmark_fn did not execute")
+        self._set_verification_payload(
+            inputs={"input": self.input},
+            output=self.output,
+            batch_size=4,
+            output_tolerance=(0.0, 0.0),
+        )
+
+    def validate_result(self):
+        expected = self.input + 1.0
+        if self.output is None or not torch.equal(self.output, expected):
+            return "CPU control output mismatch"
+        return None
+
+    def get_config(self):
+        return BenchmarkConfig(
+            device=self.device,
+            iterations=1,
+            warmup=0,
+            adaptive_iterations=False,
+            min_run_time_ms=0.0,
+            min_total_duration_ms=0.0,
+            enable_memory_tracking=False,
+        )
+
+def get_benchmark():
+    return AsyncCpuControlBenchmark()
+'''
+    (chapter_dir / "baseline_async_cpu.py").write_text(source, encoding="utf-8")
+    (chapter_dir / "optimized_async_cpu.py").write_text(source, encoding="utf-8")
+
+
+def test_public_async_e2e_owns_nonempty_cpu_sweep_with_suite_deadline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bench_root = tmp_path / "bench"
+    chapter_dir = bench_root / "ch99"
+    chapter_dir.mkdir(parents=True)
+    _write_async_cpu_control_pair(chapter_dir)
+
+    job_store = handlers.JobStore(max_workers=1)
+    monkeypatch.setattr(handlers.JobStore, "get", lambda: job_store)
+    run_id = f"async-public-cpu-{time.time_ns()}"
+
+    ticket = mcp_server.tool_benchmark_e2e_sweep(
+        {
+            "async": True,
+            "run_id": run_id,
+            "run_tier1": False,
+            "run_full_sweep": True,
+            "run_cluster": False,
+            "run_fabric": False,
+            "bench_root": str(bench_root),
+            "profile": "none",
+            "suite_timeout": 5,
+            "full_sweep_suite_timeout": 5,
+            "artifacts_dir": str(tmp_path / "artifacts"),
+            "validity_profile": "portable",
+            "iterations": 1,
+            "warmup": 0,
+            "auto_resume": False,
+        }
+    )
+    job_store.wait_for_completion()
+    record = job_store.get_status(ticket["job_id"])
+
+    assert record is not None
+    assert record["result"]["run_id"] == run_id
+    assert record["result"]["run_state"] == "completed"
+    assert record["result"]["success"] is False
+    assert record["result"]["contract"]["suite_timeout"] == 5
+    assert record["result"]["contract"]["full_sweep_suite_timeout"] == 5
+    assert record["result"]["inventory"]["counts"]["total"] == 1
+    assert "signal only works in main thread" not in json.dumps(record["result"])
+    full_stage = next(
+        stage for stage in record["result"]["stages"] if stage["name"] == "full_sweep"
+    )
+    assert full_stage["status"] != "planned"
+    assert full_stage["attempts"]
+    assert record["owner_process"]["cleanup_status"] == "completed"
+
+
+def test_async_e2e_result_decoder_selects_requested_terminal_result() -> None:
+    expected = {
+        "success": False,
+        "run_id": "requested-run",
+        "run_state": "completed",
+        "overall_status": "failed",
+        "error": "structured failure",
+    }
+    output = (
+        "mixed CLI log\n"
+        + json.dumps(expected, indent=2)
+        + "\n"
+        + json.dumps({"run_id": "diagnostic", "message": "later JSON-shaped log"})
+    )
+
+    assert handlers._last_benchmark_e2e_result(
+        output,
+        expected_run_id="requested-run",
+    ) == expected
+    assert (
+        handlers._last_benchmark_e2e_result(
+            output,
+            expected_run_id="other-run",
+        )
+        is None
+    )
+
+
+@pytest.mark.skipif(e2e_sweep.fcntl is None, reason="requires POSIX file locking")
+@pytest.mark.parametrize(
+    "signum",
+    [signal.SIGTERM, signal.SIGHUP],
+    ids=["sigterm", "sighup"],
+)
+def test_public_async_e2e_shutdown_stops_default_auto_resume_watcher(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    signum: signal.Signals,
+) -> None:
+    bench_root = tmp_path / "bench"
+    chapter_dir = bench_root / "ch99"
+    chapter_dir.mkdir(parents=True)
+    _write_async_cpu_control_pair(chapter_dir)
+
+    job_store = handlers.JobStore(max_workers=1)
+    monkeypatch.setattr(handlers.JobStore, "get", lambda: job_store)
+    run_id = f"async-watcher-{signum.name.lower()}-{time.time_ns()}"
+    run_dir = e2e_sweep.e2e_run_dir(run_id)
+    summary_path = run_dir / "summary.json"
+    watcher_status_path = e2e_sweep.e2e_watcher_status_path(run_dir)
+    queue_lock_path = (
+        e2e_sweep._repo_root() / "artifacts" / "parallel_runs" / "queue.runner.lock"
+    )
+    queue_lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_handle = queue_lock_path.open("a+", encoding="utf-8")
+    e2e_sweep.fcntl.flock(lock_handle.fileno(), e2e_sweep.fcntl.LOCK_EX)
+    try:
+        ticket = mcp_server.tool_benchmark_e2e_sweep(
+            {
+                "async": True,
+                "run_id": run_id,
+                "run_tier1": False,
+                "run_full_sweep": True,
+                "run_cluster": False,
+                "run_fabric": False,
+                "bench_root": str(bench_root),
+                "profile": "none",
+                "artifacts_dir": str(tmp_path / "artifacts"),
+                "validity_profile": "portable",
+                "iterations": 1,
+                "warmup": 0,
+                "watch_poll_interval_seconds": 1,
+            }
+        )
+        while True:
+            running_record = job_store.get_status(ticket["job_id"])
+            if running_record is not None and running_record["status"] == "error":
+                pytest.fail(f"Async E2E job exited before watcher launch: {running_record}")
+            if watcher_status_path.is_file():
+                watcher_status = e2e_sweep._read_json_if_exists(watcher_status_path) or {}
+                summary = e2e_sweep._read_json_if_exists(summary_path) or {}
+                if (
+                    watcher_status.get("owner_process_group") is True
+                    and summary.get("current_stage") == "full_sweep"
+                    and summary.get("current_bucket") == "single_gpu"
+                ):
+                    break
+            time.sleep(0.01)
+
+        assert running_record is not None
+        process_id = running_record["owner_process"]["process_id"]
+        watcher_pid = watcher_status["watcher_pid"]
+        job_store.wait_for_owner_cleanup(signum, reason="test E2E owner shutdown")
+    finally:
+        e2e_sweep.fcntl.flock(lock_handle.fileno(), e2e_sweep.fcntl.LOCK_UN)
+        lock_handle.close()
+
+    record = job_store.get_status(ticket["job_id"])
+    terminal_watcher = json.loads(watcher_status_path.read_text(encoding="utf-8"))
+    events = [
+        json.loads(line)
+        for line in (run_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+    assert record is not None
+    assert record["status"] == "error"
+    assert record["cancellation"]["signal"] == signum.name
+    assert record["cancellation"]["cleanup_status"] == "completed"
+    assert record["owner_process"]["cleanup_status"] == "completed"
+    assert terminal_watcher["watch_state"] == "owner_cancelled"
+    assert terminal_watcher["cancellation"]["signal"] == signum.name
+    assert terminal_watcher["cancellation"]["cleanup_status"] == "completed"
+    assert any(event.get("event") == "watcher_owner_cancelled" for event in events)
+    assert not any(event.get("event") == "auto_resume_started" for event in events)
+    with pytest.raises(ProcessLookupError):
+        os.kill(process_id, 0)
+    with pytest.raises(ProcessLookupError):
+        os.kill(watcher_pid, 0)
 
 
 def _resume_contract(tmp_path: Path, **overrides: object) -> dict[str, object]:
@@ -1334,6 +1564,123 @@ def test_e2e_contract_redacts_tokens_key_paths_and_bench_root(tmp_path: Path) ->
     )
     assert "--ssh-key" not in resume_command
     assert "--bench-root" not in resume_command
+
+
+def test_build_benchmark_e2e_command_preserves_public_request_options(tmp_path: Path) -> None:
+    command = e2e_sweep.build_benchmark_e2e_command(
+        {
+            "run_tier1": False,
+            "run_full_sweep": True,
+            "run_cluster": False,
+            "run_fabric": False,
+            "cluster_preset": "core-system",
+            "hosts": ["host-a", "host-b"],
+            "labels": ["a", "b"],
+            "ssh_user": "runner",
+            "ssh_key": "/keys/id",
+            "bench_root": tmp_path / "bench",
+            "profile_type": "none",
+            "suite_timeout": 17,
+            "full_sweep_suite_timeout": 23,
+            "timeout_seconds": 29,
+            "artifacts_dir": str(tmp_path / "artifacts"),
+            "validity_profile": "portable",
+            "single_gpu": True,
+            "iterations": 2,
+            "warmup": 1,
+            "gpu_sm_clock_mhz": 1000,
+            "gpu_mem_clock_mhz": 2000,
+            "accept_regressions": True,
+            "update_expectations": True,
+            "allow_mixed_provenance": True,
+            "allow_portable_expectations_update": True,
+            "auto_resume": False,
+            "max_auto_resumes": 4,
+            "watch_poll_interval_seconds": 7,
+            "run_id": "async-options",
+            "resume": True,
+            "dry_run": True,
+        },
+        python_executable="/python",
+    )
+
+    assert command[:7] == [
+        "/python",
+        "-m",
+        "cli.aisp",
+        "bench",
+        "run-e2e",
+        "--run-id",
+        "async-options",
+    ]
+    for flag in (
+        "--no-run-tier1",
+        "--run-full-sweep",
+        "--no-run-cluster",
+        "--no-run-fabric",
+        "--no-auto-resume",
+        "--single-gpu",
+        "--accept-regressions",
+        "--update-expectations",
+        "--allow-mixed-provenance",
+        "--allow-portable-expectations-update",
+        "--resume",
+        "--dry-run",
+    ):
+        assert flag in command
+    for flag, value in (
+        ("--cluster-preset", "core-system"),
+        ("--ssh-user", "runner"),
+        ("--ssh-key", "/keys/id"),
+        ("--bench-root", str(tmp_path / "bench")),
+        ("--profile", "none"),
+        ("--suite-timeout", "17"),
+        ("--full-sweep-suite-timeout", "23"),
+        ("--timeout-seconds", "29"),
+        ("--artifacts-dir", str(tmp_path / "artifacts")),
+        ("--validity-profile", "portable"),
+        ("--iterations", "2"),
+        ("--warmup", "1"),
+        ("--gpu-sm-clock-mhz", "1000"),
+        ("--gpu-mem-clock-mhz", "2000"),
+        ("--max-auto-resumes", "4"),
+        ("--watch-poll-interval-seconds", "7"),
+    ):
+        assert command[command.index(flag) + 1] == value
+    host_values = [
+        command[index + 1] for index, value in enumerate(command) if value == "--hosts"
+    ]
+    label_values = [
+        command[index + 1] for index, value in enumerate(command) if value == "--labels"
+    ]
+    assert host_values == [
+        "host-a",
+        "host-b",
+    ]
+    assert label_values == [
+        "a",
+        "b",
+    ]
+
+
+def test_build_benchmark_e2e_command_rejects_unmapped_options() -> None:
+    with pytest.raises(ValueError, match="unsupported_option"):
+        e2e_sweep.build_benchmark_e2e_command(
+            {"run_id": "async-options", "unsupported_option": True}
+        )
+
+
+def test_build_benchmark_e2e_command_disables_omitted_api_deadlines() -> None:
+    command = e2e_sweep.build_benchmark_e2e_command(
+        {
+            "run_id": "async-no-deadline",
+            "suite_timeout": None,
+            "full_sweep_suite_timeout": None,
+        }
+    )
+
+    assert command[command.index("--suite-timeout") + 1] == "0"
+    assert command[command.index("--full-sweep-suite-timeout") + 1] == "0"
 
 
 def test_persisted_e2e_artifacts_redact_runtime_secrets_and_custom_bench_root(
@@ -4469,10 +4816,15 @@ def test_run_benchmark_e2e_sweep_rejects_non_local_hosts_without_ssh_credentials
 
 
 def test_benchmark_e2e_sweep_handler_returns_async_ticket(monkeypatch) -> None:
-    monkeypatch.setattr(
-        "core.benchmark.e2e_sweep.run_benchmark_e2e_sweep",
-        lambda **kwargs: {"success": True, "run_id": kwargs["run_id"]},
-    )
+    captured_command: list[str] = []
+
+    def _fake_owned_cli(command, *, job_store, expected_run_id):
+        captured_command.extend(command)
+        return {"success": True, "run_id": expected_run_id}
+
+    job_store = handlers.JobStore(max_workers=1)
+    monkeypatch.setattr(handlers.JobStore, "get", lambda: job_store)
+    monkeypatch.setattr(handlers, "_run_owned_benchmark_e2e_cli", _fake_owned_cli)
 
     ticket = handlers.benchmark_e2e_sweep(
         {
@@ -4495,9 +4847,12 @@ def test_benchmark_e2e_sweep_handler_returns_async_ticket(monkeypatch) -> None:
         "run-e2e-status", "--run-id", "handler_async_e2e"
     ]
 
-    record = handlers.JobStore.get().get_status(ticket["job_id"])
-    if record is not None:
-        handlers.JobStore.get().update_job(ticket["job_id"], status="completed")
+    job_store.wait_for_completion()
+    record = job_store.get_status(ticket["job_id"])
+    assert record is not None
+    assert record["status"] == "completed"
+    assert record["result"] == {"success": True, "run_id": "handler_async_e2e"}
+    assert captured_command[-2:] == ["--watch-poll-interval-seconds", "15"]
 
 
 def test_tool_benchmark_e2e_sweep_delegates_to_handler(monkeypatch) -> None:
@@ -6059,6 +6414,58 @@ def test_watch_benchmark_e2e_sweep_run_launches_detached_watcher(
     assert captured["cwd"] == str(repo_root)
     assert captured["start_new_session"] is True
     assert captured["stdout_name"].endswith(f"{run_id}_watcher.launch.log")
+    assert result["owner_process_group"] is False
+
+
+def test_watcher_keeps_auto_resume_for_recoverable_failure(monkeypatch, tmp_path: Path) -> None:
+    run_id = "e2e_watch_recoverable"
+    run_dir = e2e_sweep.e2e_run_dir(run_id, tmp_path)
+    run_dir.mkdir(parents=True)
+    snapshots = iter(
+        [
+            {
+                "success": False,
+                "run_id": run_id,
+                "inferred_state": "aborted_resume_available",
+                "resume_available": True,
+                "actions": {"resume_command": ["python", "resume-e2e"]},
+            },
+            {
+                "success": True,
+                "run_id": run_id,
+                "inferred_state": "completed",
+                "overall_status": "succeeded",
+                "resume_available": False,
+                "actions": {},
+            },
+        ]
+    )
+    calls: list[dict[str, object]] = []
+
+    monkeypatch.setattr(
+        e2e_sweep,
+        "inspect_benchmark_e2e_sweep_run",
+        lambda **_kwargs: next(snapshots),
+    )
+
+    def _fake_call(command, *, cwd, env):
+        calls.append({"command": command, "cwd": cwd, "env": env})
+        return 0
+
+    monkeypatch.setattr(e2e_sweep.subprocess, "call", _fake_call)
+
+    result = e2e_sweep.watch_benchmark_e2e_sweep_foreground(
+        run_id=run_id,
+        repo_root=tmp_path,
+        poll_interval_seconds=1,
+        max_auto_resumes=1,
+    )
+
+    assert result["success"] is True
+    assert result["auto_resume_count"] == 1
+    assert calls[0]["command"] == ["python", "resume-e2e"]
+    assert calls[0]["cwd"] == str(tmp_path)
+    assert calls[0]["env"][e2e_sweep._E2E_WATCHER_SUPERVISED_ENV] == "1"
 
 
 def test_benchmark_e2e_status_handler_and_tool(monkeypatch) -> None:

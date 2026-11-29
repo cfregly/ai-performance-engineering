@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import signal
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -18,6 +20,77 @@ class BenchmarkRequestError(ValueError):
 
 class BenchmarkInputNotFoundError(FileNotFoundError):
     """An explicitly selected benchmark input file does not exist."""
+
+
+def _last_benchmark_e2e_result(
+    text: str,
+    *,
+    expected_run_id: str,
+) -> Optional[Dict[str, Any]]:
+    """Return the final terminal result for the requested run from mixed CLI output."""
+    decoder = json.JSONDecoder()
+    starts = [0] if text.startswith("{") else []
+    starts.extend(
+        index + 1 for index in range(len(text) - 1) if text[index : index + 2] == "\n{"
+    )
+    for start in reversed(starts):
+        try:
+            value, _end = decoder.raw_decode(text, start)
+        except json.JSONDecodeError:
+            continue
+        if (
+            isinstance(value, dict)
+            and value.get("run_id") == expected_run_id
+            and value.get("run_state") in {"completed", "aborted"}
+            and isinstance(value.get("overall_status"), str)
+            and bool(str(value.get("overall_status") or "").strip())
+            and type(value.get("success")) is bool
+        ):
+            return value
+    return None
+
+
+def _run_owned_benchmark_e2e_cli(
+    command: List[str],
+    *,
+    job_store: JobStore,
+    expected_run_id: str,
+) -> Dict[str, Any]:
+    """Run one E2E CLI child owned by the active async job."""
+    from core.benchmark.e2e_sweep import (
+        _E2E_WATCHER_OWNER_PROCESS_GROUP,
+        _E2E_WATCHER_SUPERVISED_ENV,
+    )
+    from core.utils.cooperative_subprocess import (
+        PROCESS_TERMINATION_SIGNALS,
+        run_cooperative_process,
+    )
+
+    env = dict(os.environ)
+    env[_E2E_WATCHER_SUPERVISED_ENV] = _E2E_WATCHER_OWNER_PROCESS_GROUP
+    completed = run_cooperative_process(
+        command,
+        env=env,
+        cwd=Path(__file__).resolve().parents[2],
+        start_new_session=os.name == "posix",
+        timeout_seconds=None,
+        cancellation_signal=None,
+        interrupt_signals=(signal.SIGINT, *PROCESS_TERMINATION_SIGNALS),
+        state_callback=job_store.publish_current_owner_state,
+    )
+    result = _last_benchmark_e2e_result(
+        str(completed.get("stdout") or ""),
+        expected_run_id=expected_run_id,
+    )
+    if result is not None:
+        return result
+
+    stderr = str(completed.get("stderr") or "").strip()
+    detail = f": {stderr}" if stderr else ""
+    raise RuntimeError(
+        f"run-e2e CLI returned no terminal JSON result for run {expected_run_id!r} "
+        f"(exit code {completed.get('returncode')}){detail}"
+    )
 
 
 def _require_param(params: Dict[str, Any], name: str) -> Any:
@@ -842,6 +915,7 @@ def compare_benchmark_files(baseline_path: Path, candidate_path: Path, *, top: i
 def benchmark_e2e_sweep(params: Dict[str, Any]) -> Dict[str, Any]:
     from core.benchmark.e2e_sweep import (
         attach_benchmark_e2e_status_hints,
+        build_benchmark_e2e_command,
         build_benchmark_e2e_progress_surface_hint,
         build_benchmark_e2e_status_actions,
         e2e_progress_path,
@@ -899,9 +973,15 @@ def benchmark_e2e_sweep(params: Dict[str, Any]) -> Dict[str, Any]:
         kwargs["run_id"] = resolved_run_id
         run_dir = e2e_run_dir(resolved_run_id)
         status_actions = build_benchmark_e2e_status_actions(resolved_run_id)
-        ticket = JobStore.get().queue_job(
+        job_store = JobStore.get()
+        command = build_benchmark_e2e_command(kwargs)
+        ticket = job_store.queue_job(
             "benchmark_e2e_sweep",
-            lambda: run_benchmark_e2e_sweep(**kwargs),
+            lambda: _run_owned_benchmark_e2e_cli(
+                command,
+                job_store=job_store,
+                expected_run_id=resolved_run_id,
+            ),
             arguments=params,
             run_metadata={
                 "run_id": resolved_run_id,
