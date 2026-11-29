@@ -20,6 +20,9 @@ from core.harness.suite_deadline import SuiteDeadlineExceeded
 PROCESS_TERMINATION_SIGNALS = tuple(
     getattr(signal, name) for name in ("SIGTERM", "SIGHUP") if hasattr(signal, name)
 )
+PROCESS_QUIT_SIGNALS = tuple(
+    getattr(signal, name) for name in ("SIGQUIT",) if hasattr(signal, name)
+)
 
 
 def reset_child_termination_signals(*, include_sigint: bool = False) -> None:
@@ -125,16 +128,27 @@ def run_cooperative_process(
     capture_output: bool = True,
     timeout_seconds: float | None = None,
     cancellation_signal: signal.Signals | None = signal.SIGINT,
+    signal_forward_map: Mapping[signal.Signals, signal.Signals] | None = None,
     deadline_signal: signal.Signals = signal.SIGTERM,
     interrupt_signals: Sequence[signal.Signals] = (signal.SIGINT,),
     state_callback: Callable[[str, dict[str, Any]], None] | None = None,
+    pass_fds: Sequence[int] = (),
 ) -> dict[str, Any]:
     """Reap an owned child, giving its cleanup time to finish after cancellation."""
     if start_new_session and os.name != "posix":
         raise RuntimeError("SKIPPED: cooperative subprocess execution requires POSIX process groups")
     if isinstance(command, (str, bytes)) or not command or any(not isinstance(value, str) for value in command):
         raise ValueError("command must be a nonempty argument vector of strings")
+    inherited_fds = tuple(pass_fds)
+    if any(type(fd) is not int or fd < 0 for fd in inherited_fds):
+        raise ValueError("pass_fds must contain nonnegative integer file descriptors")
+    if inherited_fds and os.name != "posix":
+        raise RuntimeError("SKIPPED: explicit file descriptor inheritance requires POSIX")
     argv = list(command)
+    forward_map = {
+        signal.Signals(received): signal.Signals(forwarded)
+        for received, forwarded in (signal_forward_map or {}).items()
+    }
     started = time.perf_counter()
     deadline = started + timeout_seconds if timeout_seconds is not None else None
     process: subprocess.Popen[str] | None = None
@@ -175,7 +189,8 @@ def run_cooperative_process(
 
     def forward_cancellation() -> None:
         if received_signals:
-            forward_once(cancellation_signal or active_interrupt())
+            received = active_interrupt()
+            forward_once(forward_map.get(received, cancellation_signal or received))
 
     def receive_interrupt(signum: int, _frame: Any) -> None:
         received_signals.append(signum)
@@ -193,6 +208,9 @@ def run_cooperative_process(
         inherited_ignore = os.name == "posix" and any(
             signal.getsignal(signum) == signal.SIG_IGN for signum in PROCESS_TERMINATION_SIGNALS
         )
+        popen_options: dict[str, Any] = {}
+        if inherited_fds:
+            popen_options["pass_fds"] = inherited_fds
         process = subprocess.Popen(
             argv,
             cwd=cwd,
@@ -202,6 +220,7 @@ def run_cooperative_process(
             text=True,
             start_new_session=start_new_session,
             preexec_fn=reset_child_termination_signals if inherited_ignore else None,
+            **popen_options,
         )
         notify_state(
             "started",
@@ -288,7 +307,12 @@ def run_interactive_cooperative_process(
             start_new_session=os.name == "posix",
             capture_output=False,
             cancellation_signal=None,
-            interrupt_signals=(signal.SIGINT, *PROCESS_TERMINATION_SIGNALS),
+            signal_forward_map={signum: signal.SIGTERM for signum in PROCESS_QUIT_SIGNALS},
+            interrupt_signals=(
+                signal.SIGINT,
+                *PROCESS_TERMINATION_SIGNALS,
+                *PROCESS_QUIT_SIGNALS,
+            ),
         )
     except CooperativeProcessInterrupted as exc:
         received = signal.Signals[exc.result["cancellation"]["received_signal"]]

@@ -155,8 +155,13 @@ def test_public_launchers_wait_for_owned_cleanup_and_retain_output(tmp_path, sur
     ],
 )
 @pytest.mark.parametrize(
-    "signum",
-    (signal.SIGINT, *tuple(signal.Signals(item) for item in (signal.SIGHUP, signal.SIGTERM))),
+    ("signum", "expected_child_signal"),
+    (
+        (signal.SIGINT, signal.SIGINT),
+        (signal.SIGHUP, signal.SIGHUP),
+        (signal.SIGTERM, signal.SIGTERM),
+        (signal.SIGQUIT, signal.SIGTERM),
+    ),
     ids=lambda item: item.name,
 )
 def test_registered_clock_owner_waits_for_restoration_before_signal_exit(
@@ -164,6 +169,7 @@ def test_registered_clock_owner_waits_for_restoration_before_signal_exit(
     surface: str,
     entry: str,
     signum: signal.Signals,
+    expected_child_signal: signal.Signals,
 ) -> None:
     marker = tmp_path / "owned-state-restored.txt"
     fixture = tmp_path / "clock_owner_fixture.py"
@@ -174,7 +180,7 @@ def test_registered_clock_owner_waits_for_restoration_before_signal_exit(
         "connection.connect(os.environ['AISP_CLOCK_OWNER_TEST_SOCKET'])\n"
         "def restore(signum, frame):\n"
         "    time.sleep(0.55)\n"
-        "    Path(os.environ['AISP_CLOCK_OWNER_TEST_MARKER']).write_text('restored')\n"
+        "    Path(os.environ['AISP_CLOCK_OWNER_TEST_MARKER']).write_text(signal.Signals(signum).name)\n"
         "    print('owned state restored', flush=True)\n"
         "    print('owned stderr restored', file=sys.stderr, flush=True)\n"
         "    raise SystemExit(23)\n"
@@ -233,7 +239,7 @@ def test_registered_clock_owner_waits_for_restoration_before_signal_exit(
                 child_pid = ready["pid"]
                 os.killpg(process.pid, signum)
                 process.wait()
-                assert marker.read_text(encoding="utf-8") == "restored"
+                assert marker.read_text(encoding="utf-8") == expected_child_signal.name
                 stdout, stderr = process.communicate()
                 assert process.returncode == 128 + int(signum), (stdout, stderr)
                 assert "clock owner ready" in stdout

@@ -28,6 +28,32 @@ def test_interactive_launcher_streams_output_and_preserves_exit_code(capfd) -> N
     assert captured.err == "interactive stderr\n"
 
 
+@pytest.mark.skipif(os.name != "posix", reason="pass_fds requires POSIX descriptor inheritance")
+def test_owned_process_inherits_explicit_file_descriptors() -> None:
+    read_fd, write_fd = os.pipe()
+    try:
+        os.write(write_fd, b"owned descriptor payload")
+        os.close(write_fd)
+        write_fd = -1
+
+        result = cooperative_subprocess.run_cooperative_process(
+            [
+                sys.executable,
+                "-c",
+                "import os, sys; print(os.read(int(sys.argv[1]), 4096).decode())",
+                str(read_fd),
+            ],
+            pass_fds=(read_fd,),
+        )
+    finally:
+        os.close(read_fd)
+        if write_fd >= 0:
+            os.close(write_fd)
+
+    assert result["returncode"] == 0, result["stderr"]
+    assert result["stdout"] == "owned descriptor payload\n"
+
+
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX child signal defaults")
 @pytest.mark.parametrize("signum", cooperative_subprocess.PROCESS_TERMINATION_SIGNALS)
 def test_owned_child_does_not_inherit_ignored_termination(signum) -> None:
