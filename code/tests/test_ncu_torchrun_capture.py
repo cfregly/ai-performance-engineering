@@ -3054,31 +3054,88 @@ def test_group_wait_rechecks_after_owned_leader_becomes_a_darwin_zombie(
     assert process.returncode == -signal.SIGKILL
 
 
-def test_group_wait_keeps_a_live_permission_failure_fail_closed(
+@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin exit transition")
+@pytest.mark.parametrize("denied_signal", [0, signal.SIGTERM], ids=["probe", "signal"])
+def test_darwin_cleanup_checks_an_exiting_owned_group_within_existing_grace(
     monkeypatch: pytest.MonkeyPatch,
+    denied_signal: int,
 ) -> None:
     process = subprocess.Popen(
         [sys.executable, "-c", "import signal; signal.pause()"],
         start_new_session=True,
     )
+    real_poll = process.poll
+    real_killpg = os.killpg
+    exit_started = False
+    observed_pending_exit = False
+
+    def poll_during_exit() -> int | None:
+        nonlocal observed_pending_exit
+        if exit_started and not observed_pending_exit:
+            observed_pending_exit = True
+            return None
+        return real_poll()
+
+    def deny_during_exit(pgid: int, signum: int) -> None:
+        nonlocal exit_started
+        if pgid == process.pid and signum == denied_signal and not exit_started:
+            exit_started = True
+            os.kill(pgid, signal.SIGKILL)
+            raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
+        real_killpg(pgid, signum)
+
+    monkeypatch.setattr(process, "poll", poll_during_exit)
+    monkeypatch.setattr(os, "killpg", deny_during_exit)
+    try:
+        sent, drained, errors = _drain_owned_process_group(process)
+    finally:
+        monkeypatch.setattr(process, "poll", real_poll)
+        if real_poll() is None:
+            process.kill()
+        process.wait()
+
+    assert exit_started
+    assert drained, errors
+    assert errors == []
+    assert sent == []
+    assert process.returncode == -signal.SIGKILL
+
+
+@pytest.mark.parametrize("reap_before_probe", [False, True], ids=["live", "reaped"])
+def test_group_wait_keeps_a_permission_failure_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+    reap_before_probe: bool,
+) -> None:
+    process = subprocess.Popen(
+        [sys.executable, "-c", "import signal; signal.pause()"],
+        start_new_session=True,
+    )
+    real_killpg = os.killpg
     inspected_pgids: list[int] = []
 
-    def deny_group_inspection(pgid: int) -> tuple[bool, OSError | None]:
-        inspected_pgids.append(pgid)
-        return True, PermissionError(errno.EPERM, os.strerror(errno.EPERM))
+    def deny_group_inspection(pgid: int, signum: int) -> None:
+        if pgid == process.pid and signum == 0:
+            inspected_pgids.append(pgid)
+            raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
+        real_killpg(pgid, signum)
 
-    monkeypatch.setattr(ncu_capture, "_group_exists", deny_group_inspection)
+    monkeypatch.setattr(os, "killpg", deny_group_inspection)
     try:
+        if reap_before_probe:
+            process.kill()
+            process.wait()
         drained, error = ncu_capture._wait_group(process, 0.0)
 
         assert drained is False
         assert error is not None
         assert "process-group inspection failed" in error
         assert "Operation not permitted" in error
-        assert process.poll() is None
-        assert inspected_pgids == [process.pid]
+        assert (process.poll() is not None) is reap_before_probe
+        expected_probes = 2 if sys.platform == "darwin" and reap_before_probe else 1
+        assert inspected_pgids == [process.pid] * expected_probes
     finally:
-        os.killpg(process.pid, signal.SIGKILL)
+        if process.poll() is None:
+            process.kill()
         process.wait()
 
 

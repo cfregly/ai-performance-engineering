@@ -1071,13 +1071,22 @@ def _wait_group(process: subprocess.Popen[Any], timeout: float) -> tuple[bool, s
             # leader lets a second probe distinguish an empty group from a real
             # permission failure without treating EPERM as disappearance.
             exists, inspection_error = _group_exists(process.pid)
-        error = (
-            f"process-group inspection failed: {inspection_error}"
-            if inspection_error is not None
-            else None
-        )
-        if error or not exists or time.monotonic() >= deadline:
-            return not exists, error
+        if not exists:
+            return True, None
+        remaining = deadline - time.monotonic()
+        if inspection_error is not None:
+            if (
+                sys.platform != "darwin"
+                or not isinstance(inspection_error, PermissionError)
+                or remaining <= 0
+            ):
+                return False, f"process-group inspection failed: {inspection_error}"
+            # An exiting member can be unsignalable before its parent can
+            # reap it. Use the existing grace period to check the same group.
+            time.sleep(min(0.05, remaining))
+            continue
+        if remaining <= 0:
+            return False, None
         time.sleep(0.05)
 
 
@@ -1104,7 +1113,11 @@ def _drain_owned_process_group(
         except ProcessLookupError:
             exists = False
             break
-        except (PermissionError, OSError) as exc:
+        except OSError as exc:
+            if sys.platform == "darwin" and isinstance(exc, PermissionError):
+                drained, _ = _wait_group(process, wait)
+                if drained:
+                    break
             errors.append(f"{label} failed: {exc}")
             break
         drained, error = _wait_group(process, wait)
