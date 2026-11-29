@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from core.analysis.performance_analyzer import load_benchmark_data, benchmark_triage_fields
+from core.benchmark.target_overrides import normalize_target_label
 from core.engine import get_engine
 from core.jobs import JobStore
 
@@ -199,6 +200,11 @@ def _build_summary(
         ),
         "unattributed_failure_count": raw_summary.get("unattributed_failure_count", 0),
         "unattributed_status_counts": raw_summary.get("unattributed_status_counts", {}),
+        "incomplete_run_count": raw_summary.get("incomplete_run_count", 0),
+        "incomplete_run_history_count": raw_summary.get("incomplete_run_history_count", 0),
+        "incomplete_superseded_run_count": raw_summary.get(
+            "incomplete_superseded_run_count", 0
+        ),
     }
 
 
@@ -385,6 +391,7 @@ def benchmark_data(params: Dict[str, Any]) -> Dict[str, Any]:
         "ingest_errors": data.get("ingest_errors", []),
         "summary": _build_summary(outcomes, raw_summary),
         "incomplete_runs": data.get("incomplete_runs", []),
+        "incomplete_run_history": data.get("incomplete_run_history", []),
         "benchmarks": paged,
         "pagination": {
             "page": page,
@@ -623,38 +630,55 @@ def compare_benchmark_files(baseline_path: Path, candidate_path: Path, *, top: i
                 "incomplete_source_file": incomplete_run.get("source_file"),
                 "incomplete_source_timestamp": incomplete_run.get("source_timestamp"),
             }
-            for group in receipt.get("not_run", []):
+            not_run = receipt.get("not_run", [])
+            if not isinstance(not_run, list):
+                not_run = []
+            for group in not_run:
                 if not isinstance(group, dict) or not isinstance(group.get("chapter"), str):
                     continue
-                examples = group.get("examples", [])
-                if not examples:
-                    targets[(group["chapter"], None)] = {
+                chapter = normalize_target_label(group["chapter"].strip())
+                examples = group.get("examples")
+                chapter_scope = (
+                    group.get("scope") == "chapter"
+                    or examples is None
+                    or examples == []
+                )
+                if chapter_scope:
+                    targets[(chapter, None)] = {
                         **shared,
                         "incomplete_status": "not_run",
                     }
+                    continue
+                if not isinstance(examples, list):
+                    continue
                 for example in examples:
                     if isinstance(example, str):
-                        targets[(group["chapter"], example)] = {
+                        targets[(chapter, example)] = {
                             **shared,
                             "incomplete_status": "not_run",
                         }
             interrupted = receipt.get("interrupted")
-            if (
-                isinstance(interrupted, dict)
-                and isinstance(interrupted.get("chapter"), str)
-                and isinstance(interrupted.get("example"), str)
-            ):
-                targets[(interrupted["chapter"], interrupted["example"])] = {
-                    **shared,
-                    "incomplete_status": "interrupted",
-                }
+            if isinstance(interrupted, dict) and isinstance(interrupted.get("chapter"), str):
+                chapter = normalize_target_label(interrupted["chapter"].strip())
+                example = interrupted.get("example")
+                if isinstance(example, str) and example:
+                    targets[(chapter, example)] = {
+                        **shared,
+                        "incomplete_status": "interrupted",
+                    }
+                elif interrupted.get("scope") == "chapter" or not receipt.get("not_run"):
+                    targets[(chapter, None)] = {
+                        **shared,
+                        "incomplete_status": "interrupted",
+                    }
         return targets
 
     def incomplete_target(
         targets: dict[tuple[str, str | None], dict[str, Any]],
         key: tuple[str, str, str, str, str],
     ) -> dict[str, Any] | None:
-        return targets.get((key[0], key[1])) or targets.get((key[0], None))
+        chapter = normalize_target_label(key[0])
+        return targets.get((chapter, key[1])) or targets.get((chapter, None))
 
     def cohort_key(row: dict) -> tuple[str, str, str, str, str]:
         return (

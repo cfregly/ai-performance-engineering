@@ -22,6 +22,7 @@ from core.benchmark.expectations import (
     verified_torchrun_hardware_cohort,
     verified_transfer_hardware_cohort,
 )
+from core.benchmark.target_overrides import normalize_target_label
 from core.discovery import get_bench_roots
 
 
@@ -201,22 +202,32 @@ def _story_note(story_metadata: Dict[str, Any]) -> str:
 
 def _requested_attempt_size(bench: dict) -> dict:
     attempt = bench.get("torchrun_attempt")
-    if not isinstance(attempt, dict):
+    if isinstance(attempt, dict):
+        local_world_size = attempt.get("requested_local_world_size")
+        nodes = attempt.get("requested_nodes")
+        details = {}
+        if type(local_world_size) is int and local_world_size > 0:
+            details["requested_local_world_size"] = local_world_size
+        if isinstance(nodes, (str, int)) and not isinstance(nodes, bool) and str(nodes).strip():
+            details["requested_nodes"] = nodes
+        if (
+            "requested_local_world_size" in details
+            and str(nodes).isdigit()
+            and int(nodes) > 0
+        ):
+            details["requested_world_size"] = local_world_size * int(nodes)
+        return details
+
+    python_attempt = bench.get("python_attempt")
+    if not isinstance(python_attempt, dict):
         return {}
-    local_world_size = attempt.get("requested_local_world_size")
-    nodes = attempt.get("requested_nodes")
-    details = {}
-    if type(local_world_size) is int and local_world_size > 0:
-        details["requested_local_world_size"] = local_world_size
-    if isinstance(nodes, (str, int)) and not isinstance(nodes, bool) and str(nodes).strip():
-        details["requested_nodes"] = nodes
-    if (
-        "requested_local_world_size" in details
-        and str(nodes).isdigit()
-        and int(nodes) > 0
-    ):
-        details["requested_world_size"] = local_world_size * int(nodes)
-    return details
+    requested_device_count = python_attempt.get("requested_device_count")
+    if type(requested_device_count) is not int or requested_device_count <= 0:
+        return {}
+    return {
+        "requested_local_world_size": requested_device_count,
+        "requested_world_size": requested_device_count,
+    }
 
 
 def _measured_attempt_size(bench: dict) -> dict:
@@ -789,6 +800,70 @@ def benchmark_triage_fields(data: dict) -> dict:
         ],
         "unattributed_failures": data.get("unattributed_failures", []),
         "incomplete_runs": data.get("incomplete_runs", []),
+        "incomplete_run_history": data.get("incomplete_run_history", []),
+    }
+
+
+def _incomplete_run_scopes(run: dict) -> list[tuple[str, Optional[str]]]:
+    """Read current and historical incomplete receipts into canonical target scopes."""
+    receipt_key = "suite_timeout" if run.get("status") == "timed_out" else "suite_interruption"
+    receipt = run.get(receipt_key)
+    if not isinstance(receipt, dict):
+        return []
+
+    scopes: list[tuple[str, Optional[str]]] = []
+
+    def add(chapter: object, example: object = None) -> None:
+        if not isinstance(chapter, str) or not chapter.strip():
+            return
+        canonical_chapter = normalize_target_label(chapter.strip())
+        normalized_example = example.strip() if isinstance(example, str) and example.strip() else None
+        scope = (canonical_chapter, normalized_example)
+        if scope not in scopes:
+            scopes.append(scope)
+
+    interrupted = receipt.get("interrupted")
+    interrupted_chapter = None
+    if isinstance(interrupted, dict):
+        interrupted_chapter = interrupted.get("chapter")
+        interrupted_example = interrupted.get("example")
+        if isinstance(interrupted_example, str) and interrupted_example.strip():
+            add(interrupted_chapter, interrupted_example)
+        elif interrupted.get("scope") == "chapter":
+            add(interrupted_chapter)
+
+    not_run = receipt.get("not_run", [])
+    if isinstance(not_run, list):
+        for group in not_run:
+            if not isinstance(group, dict):
+                continue
+            examples = group.get("examples")
+            chapter_scope = group.get("scope") == "chapter" or examples is None or examples == []
+            if chapter_scope:
+                add(group.get("chapter"))
+                continue
+            if not isinstance(examples, list):
+                continue
+            for example in examples:
+                add(group.get("chapter"), example)
+    if interrupted_chapter is not None and not scopes:
+        # Historical receipts used a null example without stating whether the
+        # interruption happened before chapter discovery.
+        add(interrupted_chapter)
+    return scopes
+
+
+def _incomplete_scope_label(scope: tuple[str, Optional[str]]) -> str:
+    chapter, example = scope
+    return f"{chapter}:{example}" if example is not None else f"{chapter}:*"
+
+
+def _incomplete_run_detail(run: dict) -> dict:
+    return {
+        "status": run.get("status"),
+        "run_id": run.get("run_id"),
+        "source_file": run.get("source_file"),
+        "source_timestamp": run.get("source_timestamp"),
     }
 
 
@@ -812,7 +887,9 @@ def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[
     attributed_events: Dict[tuple, List[tuple[float, dict]]] = defaultdict(list)
     unattributed_outcomes = []
     diagnostics = []
-    incomplete_runs = []
+    incomplete_run_events: list[tuple[float, dict]] = []
+    result_events_by_target: Dict[tuple[str, str], List[tuple[float, dict]]] = defaultdict(list)
+    chapter_completion_events: Dict[str, List[tuple[float, dict]]] = defaultdict(list)
     ingest_errors: List[dict] = []
     latest = (float("-inf"), "")
     for path in dict.fromkeys(paths):
@@ -826,13 +903,35 @@ def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[
             status = data.get("status")
             if status in ("timed_out", "interrupted"):
                 receipt_key = "suite_timeout" if status == "timed_out" else "suite_interruption"
-                incomplete_runs.append({
+                incomplete_run_events.append((timestamp[0], {
                     "run_id": run_id,
                     "source_file": str(path),
                     "source_timestamp": timestamp[1],
                     "status": status,
                     receipt_key: _object(data.get(receipt_key)),
-                })
+                }))
+            for chapter_result in data.get("results", []):
+                if not isinstance(chapter_result, dict):
+                    continue
+                chapter_name = chapter_result.get("chapter")
+                execution_scope = chapter_result.get("execution_scope")
+                if (
+                    chapter_result.get("status") != "completed"
+                    or not isinstance(chapter_name, str)
+                    or not isinstance(execution_scope, dict)
+                    or execution_scope.get("scope") != "chapter"
+                ):
+                    continue
+                chapter_completion_events[normalize_target_label(chapter_name)].append((
+                    timestamp[0],
+                    {
+                        "status": "completed",
+                        "run_id": run_id,
+                        "source_file": str(path),
+                        "source_timestamp": timestamp[1],
+                        "scope": "chapter",
+                    },
+                ))
             run_dir = path.parent.parent if path.parent.name == "results" else path.parent
             manifests = _recorded_baseline_manifests(data, run_dir, run_id)
             run_start_profile = _run_start_profile(path, run_dir, run_id)
@@ -843,8 +942,13 @@ def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[
                     attempt_timestamp = (
                         _source_timestamp(bench, path, attempt=True) if "attempt_timestamp" in bench else timestamp
                     )
+                    canonical_chapter = normalize_target_label(chapter)
                     row = _normalize_benchmark(
-                        chapter, bench, source=path, run_id=run_id, timestamp=attempt_timestamp[1]
+                        canonical_chapter,
+                        bench,
+                        source=path,
+                        run_id=run_id,
+                        timestamp=attempt_timestamp[1],
                     )
                 except ValueError as exc:
                     if data_file is not None:
@@ -852,6 +956,11 @@ def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[
                     ingest_errors.append({"source_file": str(path), "error": str(exc)})
                     continue
 
+                manifest_entries = list(
+                    manifests.get(f"{canonical_chapter}:{row['name']}", [])
+                )
+                if canonical_chapter != chapter:
+                    manifest_entries.extend(manifests.get(f"{chapter}:{row['name']}", []))
                 (
                     hardware_key,
                     validity_profile,
@@ -860,7 +969,7 @@ def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[
                 ) = _reported_cohort(
                     data,
                     bench,
-                    manifests.get(f"{chapter}:{row['name']}", []),
+                    manifest_entries,
                     run_start_profile,
                 )
                 history_reason = _comparison_history_reason(
@@ -891,6 +1000,8 @@ def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[
                         row["hardware_attribution_scope"] = scope
                 if validity_profile is not None:
                     row["validity_profile"] = validity_profile
+                result_event = (attempt_timestamp[0], row)
+                result_events_by_target[(row["chapter"], row["name"])].append(result_event)
                 qualified = is_qualified_benchmark(row)
                 if (
                     hardware_key is not None
@@ -940,6 +1051,80 @@ def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[
             continue
 
         latest = max(latest, timestamp)
+
+    incomplete_scope_events: Dict[
+        tuple[str, Optional[str]], List[tuple[float, dict]]
+    ] = defaultdict(list)
+    for incomplete_timestamp, incomplete_run in incomplete_run_events:
+        detail = _incomplete_run_detail(incomplete_run)
+        for scope in _incomplete_run_scopes(incomplete_run):
+            incomplete_scope_events[scope].append((incomplete_timestamp, detail))
+
+    incomplete_runs = []
+    incomplete_run_history = []
+
+    def incomplete_event_order(event: tuple[float, dict]) -> tuple:
+        return (
+            event[0],
+            str(event[1].get("run_id") or ""),
+            str(event[1].get("source_file") or ""),
+        )
+
+    for incomplete_timestamp, incomplete_run in sorted(
+        incomplete_run_events,
+        key=lambda event: incomplete_event_order((event[0], _incomplete_run_detail(event[1]))),
+    ):
+        scopes = _incomplete_run_scopes(incomplete_run)
+        remaining_scopes = []
+        superseded_scopes = []
+        superseding_events: list[tuple[float, dict]] = []
+        for scope in scopes:
+            chapter, example = scope
+            if example is None:
+                candidates = [
+                    event
+                    for event in chapter_completion_events.get(chapter, [])
+                    if event[0] > incomplete_timestamp
+                ]
+                candidates.extend(
+                    event
+                    for event in incomplete_scope_events.get((chapter, None), [])
+                    if event[0] > incomplete_timestamp
+                )
+            else:
+                candidates = [
+                    (event_timestamp, _attributed_outcome_detail(row))
+                    for event_timestamp, row in result_events_by_target.get((chapter, example), [])
+                    if event_timestamp > incomplete_timestamp
+                ]
+                candidates.extend(
+                    event
+                    for key in (scope, (chapter, None))
+                    for event in incomplete_scope_events.get(key, [])
+                    if event[0] > incomplete_timestamp
+                )
+            if candidates:
+                superseded_scopes.append(_incomplete_scope_label(scope))
+                superseding_events.append(max(candidates, key=incomplete_event_order))
+            else:
+                remaining_scopes.append(_incomplete_scope_label(scope))
+
+        superseded = bool(scopes) and not remaining_scopes
+        history_entry = {
+            **incomplete_run,
+            "recency": "superseded" if superseded else "current",
+            "target_scopes": [_incomplete_scope_label(scope) for scope in scopes],
+            "remaining_targets": remaining_scopes,
+            "superseded_targets": superseded_scopes,
+        }
+        if superseded:
+            history_entry["superseded_by"] = max(
+                superseding_events,
+                key=incomplete_event_order,
+            )[1]
+        else:
+            incomplete_runs.append(incomplete_run)
+        incomplete_run_history.append(history_entry)
 
     latest_outcomes = {key: row for key, (_, row) in selected.items()}
     superseded_benchmarks = []
@@ -1079,6 +1264,7 @@ def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[
         "unattributed_attempt_history": unattributed_attempt_history,
         "unattributed_failures": unattributed_failures,
         "incomplete_runs": incomplete_runs,
+        "incomplete_run_history": incomplete_run_history,
         "ingest_errors": ingest_errors,
         "aggregated": True,
         "source_count": len(benchmarks),
@@ -1093,6 +1279,11 @@ def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[
             ),
             "unattributed_failure_count": len(unattributed_failures),
             "unattributed_status_counts": dict(sorted(unattributed_status_counts.items())),
+            "incomplete_run_count": len(incomplete_runs),
+            "incomplete_run_history_count": len(incomplete_run_history),
+            "incomplete_superseded_run_count": (
+                len(incomplete_run_history) - len(incomplete_runs)
+            ),
             "diagnostic_rows": len(diagnostics),
         },
     }

@@ -129,7 +129,7 @@ from core.benchmark.artifact_manager import (
 )
 from core.benchmark.defaults import BenchmarkDefaults, get_defaults, set_defaults
 from core.benchmark.expectations import UPDATE_EXPECTATIONS_HELP_TEXT
-from core.benchmark.target_overrides import parse_target_extra_args
+from core.benchmark.target_overrides import normalize_target_label, parse_target_extra_args
 from core.benchmark.run_manifest import get_git_info, get_gpu_state
 from core.harness.validity_profile import (
     VALIDITY_PROFILE_CHOICES,
@@ -754,7 +754,7 @@ def _isolated_benchmark_failure_result(
     ]
     failure_count = max(1, len(benchmark_failures))
     result: Dict[str, Any] = {
-        "chapter": chapter_id,
+        "chapter": normalize_target_label(chapter_id),
         "status": status,
         "reason": error,
         "error": error,
@@ -785,6 +785,20 @@ def _isolated_benchmark_failure_result(
         result["preflight_failed"] = True
         result["preflight_issues"] = list(preflight_issues)
     return result
+
+
+def _incomplete_chapter_group(chapter: str, examples: Optional[List[str]]) -> Dict[str, Any]:
+    """Describe pending work without using an empty list for chapter-wide scope."""
+    canonical_chapter = normalize_target_label(chapter)
+    if examples:
+        return {"chapter": canonical_chapter, "examples": list(examples)}
+    return {"chapter": canonical_chapter, "examples": None, "scope": "chapter"}
+
+
+def _benchmark_execution_scope(examples: Optional[List[str]]) -> Dict[str, Any]:
+    if examples:
+        return {"scope": "examples", "examples": list(examples)}
+    return {"scope": "chapter"}
 
 
 def _run_test_chapter_with_failure_boundary(
@@ -1542,8 +1556,12 @@ def _execute_benchmarks(
         heartbeat_thread = threading.Thread(target=_heartbeat_loop, daemon=True)
         heartbeat_thread.start()
 
-        def _record_result(result: Dict[str, Any]) -> None:
+        def _record_result(
+            result: Dict[str, Any],
+            only_examples: Optional[List[str]],
+        ) -> None:
             timestamp = datetime.now(timezone.utc).isoformat()
+            result.setdefault("execution_scope", _benchmark_execution_scope(only_examples))
             for row in result.get("benchmarks", []):
                 row.setdefault("attempt_timestamp", timestamp)
             all_results.append(result)
@@ -1578,7 +1596,7 @@ def _execute_benchmarks(
                     failure_kind="preflight",
                     issues=unit_preflight_issues,
                 )
-                _record_result(result)
+                _record_result(result, only_examples)
                 continue
 
             active_checkpoint = ChapterDeadlineCheckpoint()
@@ -1665,7 +1683,7 @@ def _execute_benchmarks(
                 )
             if result is None:
                 raise RuntimeError("Benchmark unit returned neither a result nor an exception")
-            _record_result(result)
+            _record_result(result, only_examples)
 
         progress_recorder.emit(
             ProgressEvent(
@@ -1749,23 +1767,51 @@ def _execute_benchmarks(
             if active_unit is not None and active_unit[0] == next_unit:
                 active_checkpoint = active_unit[1]
                 path, requested = execution_units[next_unit]
-                chapter = chapter_slug(path, active_bench_root, bench_root=active_bench_root)
+                chapter = normalize_target_label(
+                    chapter_slug(path, active_bench_root, bench_root=active_bench_root)
+                )
                 rows = list(active_checkpoint.results)
                 finished = active_checkpoint.finished_examples | {row["example"] for row in rows}
                 active = active_checkpoint.active_result
                 example = active["example"] if active is not None else None
                 if example in finished:
                     example = None
-                pending_receipt["interrupted"] = {"chapter": chapter, "example": example}
+                chapter_wide = (
+                    active is None
+                    and not active_checkpoint.planned_examples
+                    and not requested
+                    and not finished
+                )
+                pending_receipt["interrupted"] = {
+                    "chapter": chapter,
+                    "example": example,
+                    **({"scope": "chapter"} if chapter_wide else {}),
+                }
                 pending = [
                     name for name in active_checkpoint.planned_examples or requested or []
                     if name not in finished and name != example
                 ]
                 if pending:
-                    pending_receipt["not_run"].append({"chapter": chapter, "examples": pending})
+                    pending_receipt["not_run"].append(
+                        _incomplete_chapter_group(chapter, pending)
+                    )
+                elif chapter_wide:
+                    pending_receipt["not_run"].append(
+                        _incomplete_chapter_group(chapter, None)
+                    )
                 if example is not None:
                     rows.append({
-                        **{key: active[key] for key in ("example", "type", "baseline_file", "torchrun_attempt") if key in active},
+                        **{
+                            key: active[key]
+                            for key in (
+                                "example",
+                                "type",
+                                "baseline_file",
+                                "torchrun_attempt",
+                                "python_attempt",
+                            )
+                            if key in active
+                        },
                         "status": "failed_suite_timeout" if timed_out else "failed_interrupted",
                         "error": error,
                         "validity_profile": validity_profile,
@@ -1779,6 +1825,7 @@ def _execute_benchmarks(
                     all_results.append({
                         "chapter": chapter,
                         "status": "interrupted_suite_timeout" if timed_out else "interrupted",
+                        "execution_scope": _benchmark_execution_scope(requested),
                         "benchmarks": rows,
                         "manifests": active_checkpoint.manifests,
                         "summary": {
@@ -1790,7 +1837,10 @@ def _execute_benchmarks(
                     })
                 next_unit += 1
             pending_receipt["not_run"].extend(
-                {"chapter": chapter_slug(path, active_bench_root, bench_root=active_bench_root), "examples": examples or []}
+                _incomplete_chapter_group(
+                    chapter_slug(path, active_bench_root, bench_root=active_bench_root),
+                    examples,
+                )
                 for path, examples in execution_units[next_unit:]
             )
             receipt = {"suite_timeout" if timed_out else "suite_interruption": pending_receipt}
@@ -4895,6 +4945,44 @@ if TYPER_AVAILABLE:
                 for row in rows:
                     detail = f" ({row['error']})" if row["error"] else ""
                     typer.echo(f"  {side} {row['key']} ({row['type']}): {row['status']}{detail}")
+
+        incomplete_runs = [
+            (side, run)
+            for side in ("baseline", "candidate")
+            for run in comparison[side]["incomplete_runs"]
+        ]
+        if incomplete_runs:
+            typer.echo("\nIncomplete runs")
+            for side, run in incomplete_runs:
+                source = run.get("run_id") or run.get("source_file") or "unknown source"
+                status = str(run.get("status") or "unknown").replace("_", " ")
+                typer.echo(f"  {side} {source}: {status}")
+
+        incomplete_targets = [
+            (side, row)
+            for side in ("baseline", "candidate")
+            for row in comparison["incomplete_benchmarks"][side]
+        ]
+        if incomplete_targets:
+            typer.echo("\nIncomplete targets")
+            for side, row in incomplete_targets:
+                source = row.get("incomplete_run_id") or row.get("incomplete_source_file")
+                source_detail = f" in {source}" if source else ""
+                status = str(row.get("incomplete_status") or "incomplete").replace("_", " ")
+                typer.echo(f"  {side} {row['key']}: {status}{source_detail}")
+
+        for heading, rows in (
+            ("Added targets", comparison["added_benchmarks"]),
+            ("Removed targets", comparison["removed_benchmarks"]),
+        ):
+            if not rows:
+                continue
+            typer.echo(f"\n{heading}")
+            for row in rows:
+                label = row["key"] if row["type"] == "python" else f"{row['key']} ({row['type']})"
+                typer.echo(
+                    f"  {label} [{row['hardware_key']}, {row['validity_profile']}]"
+                )
 
         typer.echo(
             f"\nCompared {comparison['overlap']['comparable']} results "

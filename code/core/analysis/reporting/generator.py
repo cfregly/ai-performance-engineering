@@ -155,6 +155,65 @@ def _qualified_cohort_summary(qualified: List[BenchmarkData]) -> list[tuple[str,
     ]
 
 
+def _report_run_state(data: object) -> tuple[list[dict], list[dict], int]:
+    if not isinstance(data, dict):
+        return [], [], 0
+    incomplete_runs = data.get("incomplete_runs", [])
+    hardware_unknown_failures = data.get("unattributed_failures", [])
+    summary = data.get("summary", {})
+    if not isinstance(incomplete_runs, list) or any(
+        not isinstance(item, dict) for item in incomplete_runs
+    ):
+        raise ValueError("Expected incomplete run records in report input 'incomplete_runs'")
+    if not isinstance(hardware_unknown_failures, list) or any(
+        not isinstance(item, dict) for item in hardware_unknown_failures
+    ):
+        raise ValueError(
+            "Expected failure records in report input 'unattributed_failures'"
+        )
+    history_count = (
+        summary.get("unattributed_history_count", 0) if isinstance(summary, dict) else 0
+    )
+    if type(history_count) is not int or history_count < 0:
+        raise ValueError("Expected a non-negative unattributed history count in report input")
+    return incomplete_runs, hardware_unknown_failures, history_count
+
+
+def _incomplete_run_scope_labels(run: dict) -> list[str]:
+    receipt_key = "suite_timeout" if run.get("status") == "timed_out" else "suite_interruption"
+    receipt = run.get(receipt_key)
+    if not isinstance(receipt, dict):
+        return []
+    labels = []
+    interrupted = receipt.get("interrupted")
+    if isinstance(interrupted, dict) and isinstance(interrupted.get("chapter"), str):
+        example = interrupted.get("example")
+        label = (
+            f"{interrupted['chapter']}:{example}"
+            if isinstance(example, str) and example
+            else f"{interrupted['chapter']}:*"
+        )
+        labels.append(label)
+    not_run = receipt.get("not_run", [])
+    if isinstance(not_run, list):
+        for group in not_run:
+            if not isinstance(group, dict) or not isinstance(group.get("chapter"), str):
+                continue
+            examples = group.get("examples")
+            if group.get("scope") == "chapter" or examples is None or examples == []:
+                label = f"{group['chapter']}:*"
+                if label not in labels:
+                    labels.append(label)
+                continue
+            if isinstance(examples, list):
+                for example in examples:
+                    if isinstance(example, str) and example:
+                        label = f"{group['chapter']}:{example}"
+                        if label not in labels:
+                            labels.append(label)
+    return labels
+
+
 class ReportGenerator:
     """
     Generate PDF and HTML reports from benchmark data.
@@ -214,13 +273,30 @@ class ReportGenerator:
         
         # Generate HTML first
         ingest_errors = data.get("ingest_errors", []) if isinstance(data, dict) else []
-        html_content = self._generate_html(benchmarks, template, ingest_errors=ingest_errors)
+        incomplete_runs, hardware_unknown_failures, unattributed_history_count = (
+            _report_run_state(data)
+        )
+        html_content = self._generate_html(
+            benchmarks,
+            template,
+            ingest_errors=ingest_errors,
+            incomplete_runs=incomplete_runs,
+            hardware_unknown_failures=hardware_unknown_failures,
+            unattributed_history_count=unattributed_history_count,
+        )
         
         # Convert to PDF
         if self.pdf_method == "weasyprint":
             self._generate_pdf_weasyprint(html_content, output_path)
         elif self.pdf_method == "reportlab":
-            self._generate_pdf_reportlab(benchmarks, output_path, ingest_errors=ingest_errors)
+            self._generate_pdf_reportlab(
+                benchmarks,
+                output_path,
+                ingest_errors=ingest_errors,
+                incomplete_runs=incomplete_runs,
+                hardware_unknown_failures=hardware_unknown_failures,
+                unattributed_history_count=unattributed_history_count,
+            )
         elif self.pdf_method == "wkhtmltopdf":
             self._generate_pdf_wkhtmltopdf(html_content, output_path)
         else:
@@ -248,7 +324,17 @@ class ReportGenerator:
             benchmarks = data
         
         ingest_errors = data.get("ingest_errors", []) if isinstance(data, dict) else []
-        html_content = self._generate_html(benchmarks, template, ingest_errors=ingest_errors)
+        incomplete_runs, hardware_unknown_failures, unattributed_history_count = (
+            _report_run_state(data)
+        )
+        html_content = self._generate_html(
+            benchmarks,
+            template,
+            ingest_errors=ingest_errors,
+            incomplete_runs=incomplete_runs,
+            hardware_unknown_failures=hardware_unknown_failures,
+            unattributed_history_count=unattributed_history_count,
+        )
         output_path.write_text(html_content)
         
         return output_path
@@ -351,12 +437,21 @@ class ReportGenerator:
         return benchmarks
     
     def _generate_html(
-        self, benchmarks: List[BenchmarkData], template: str, *, ingest_errors: Optional[List[dict]] = None
+        self,
+        benchmarks: List[BenchmarkData],
+        template: str,
+        *,
+        ingest_errors: Optional[List[dict]] = None,
+        incomplete_runs: Optional[List[dict]] = None,
+        hardware_unknown_failures: Optional[List[dict]] = None,
+        unattributed_history_count: int = 0,
     ) -> str:
         """Generate HTML content for the report."""
         
+        incomplete_runs = incomplete_runs or []
+        hardware_unknown_failures = hardware_unknown_failures or []
         total = sum(b.status != "superseded" and not b.unattributed for b in benchmarks)
-        unattributed_count = sum(b.unattributed for b in benchmarks)
+        unattributed_count = unattributed_history_count or sum(b.unattributed for b in benchmarks)
         qualified, diagnostics, avg_speedup, best_speedup, successful = _report_summary(benchmarks)
         cohorts = _qualified_cohort_summary(qualified)
 
@@ -435,6 +530,66 @@ class ReportGenerator:
             diagnostics_section += (
                 f'<div class="section"><h2 class="section-title">Input Errors</h2><ul>{messages}</ul></div>'
             )
+
+        incomplete_section = ""
+        if incomplete_runs:
+            rows = []
+            for run in incomplete_runs:
+                source = str(run.get("run_id") or run.get("source_file") or "unknown source")
+                status = str(run.get("status") or "unknown").replace("_", " ")
+                timestamp = str(run.get("source_timestamp") or "unknown time")
+                scopes = ", ".join(_incomplete_run_scope_labels(run)) or "scope unavailable"
+                receipt_key = (
+                    "suite_timeout" if run.get("status") == "timed_out" else "suite_interruption"
+                )
+                receipt = run.get(receipt_key)
+                error = receipt.get("error") if isinstance(receipt, dict) else None
+                rows.append(
+                    f"<tr><td>{escape(source)}</td><td>{escape(status)}</td>"
+                    f"<td>{escape(timestamp)}</td><td>{escape(scopes)}</td>"
+                    f"<td>{escape(str(error or ''))}</td></tr>"
+                )
+            incomplete_section = f"""
+            <div class="section">
+                <h2 class="section-title">Incomplete Runs</h2>
+                <table>
+                    <thead><tr><th>Run</th><th>Status</th><th>Timestamp</th><th>Incomplete Scope</th><th>Reason</th></tr></thead>
+                    <tbody>{"".join(rows)}</tbody>
+                </table>
+            </div>
+            """
+
+        hardware_unknown_section = ""
+        if hardware_unknown_failures:
+            rows = []
+            for failure in hardware_unknown_failures:
+                benchmark = str(
+                    failure.get("benchmark")
+                    or f"{failure.get('chapter', '')}:{failure.get('name', '')}"
+                ).strip(":")
+                source = str(
+                    failure.get("run_id") or failure.get("source_file") or "unknown source"
+                )
+                status = str(failure.get("status") or "unknown").replace("_", " ")
+                error = str(failure.get("error") or "No error recorded")
+                requested = failure.get("requested_world_size")
+                if requested is None:
+                    requested = failure.get("requested_local_world_size")
+                requested_label = str(requested) if requested is not None else "not recorded"
+                rows.append(
+                    f"<tr><td>{escape(benchmark)}</td><td>{escape(status)}</td>"
+                    f"<td>{escape(requested_label)}</td><td>{escape(source)}</td>"
+                    f"<td>{escape(error)}</td></tr>"
+                )
+            hardware_unknown_section = f"""
+            <div class="section">
+                <h2 class="section-title">Current Hardware-Unknown Failures</h2>
+                <table>
+                    <thead><tr><th>Benchmark</th><th>Status</th><th>Requested Size</th><th>Source</th><th>Error</th></tr></thead>
+                    <tbody>{"".join(rows)}</tbody>
+                </table>
+            </div>
+            """
 
         cohort_summary = ""
         if cohorts:
@@ -632,7 +787,15 @@ class ReportGenerator:
             </div>
             <div class="summary-card">
                 <div class="summary-value">{unattributed_count}</div>
-                <div class="summary-label">Unattributed History</div>
+                <div class="summary-label">Unattributed History (All Rows)</div>
+            </div>
+            <div class="summary-card">
+                <div class="summary-value">{len(incomplete_runs)}</div>
+                <div class="summary-label">Incomplete Runs</div>
+            </div>
+            <div class="summary-card">
+                <div class="summary-value">{len(hardware_unknown_failures)}</div>
+                <div class="summary-label">Current Hardware-Unknown Failures</div>
             </div>
         </div>
         {cohort_summary}
@@ -670,6 +833,8 @@ class ReportGenerator:
             </div>
         </div>
         
+        {incomplete_section}
+        {hardware_unknown_section}
         {diagnostics_section}
 
         <div class="footer">
@@ -702,10 +867,19 @@ class ReportGenerator:
             Path(html_path).unlink()
     
     def _generate_pdf_reportlab(
-        self, benchmarks: List[BenchmarkData], output_path: Path, *, ingest_errors: Optional[List[dict]] = None
+        self,
+        benchmarks: List[BenchmarkData],
+        output_path: Path,
+        *,
+        ingest_errors: Optional[List[dict]] = None,
+        incomplete_runs: Optional[List[dict]] = None,
+        hardware_unknown_failures: Optional[List[dict]] = None,
+        unattributed_history_count: int = 0,
     ):
         """Generate PDF using ReportLab."""
         
+        incomplete_runs = incomplete_runs or []
+        hardware_unknown_failures = hardware_unknown_failures or []
         page_size = A4 if self.config.page_size == "A4" else letter
         doc = SimpleDocTemplate(str(output_path), pagesize=page_size)
         styles = getSampleStyleSheet()
@@ -747,7 +921,7 @@ class ReportGenerator:
         
         # Summary stats
         total = sum(b.status != "superseded" and not b.unattributed for b in benchmarks)
-        unattributed_count = sum(b.unattributed for b in benchmarks)
+        unattributed_count = unattributed_history_count or sum(b.unattributed for b in benchmarks)
         qualified, diagnostics, avg_speedup, best_speedup, successful = _report_summary(benchmarks)
         
         summary_data = [
@@ -770,7 +944,13 @@ class ReportGenerator:
         
         story.append(summary_table)
         story.append(Paragraph(
-            f"*Across all attributed cohorts. {unattributed_count} unattributed history rows.",
+            f"*Across all attributed cohorts. {unattributed_count} unattributed history rows, "
+            "including retired comparisons.",
+            styles["Normal"],
+        ))
+        story.append(Paragraph(
+            f"Current incomplete runs: {len(incomplete_runs)}. Current hardware-unknown "
+            f"failures: {len(hardware_unknown_failures)}.",
             styles["Normal"],
         ))
         if cohorts := _qualified_cohort_summary(qualified):
@@ -813,6 +993,34 @@ class ReportGenerator:
         ]))
         
         story.append(bench_table)
+
+        if incomplete_runs:
+            story.append(Spacer(1, 20))
+            story.append(Paragraph("Incomplete Runs", heading_style))
+            for run in incomplete_runs:
+                source = run.get("run_id") or run.get("source_file") or "unknown source"
+                status = str(run.get("status") or "unknown").replace("_", " ")
+                timestamp = run.get("source_timestamp") or "unknown time"
+                scopes = ", ".join(_incomplete_run_scope_labels(run)) or "scope unavailable"
+                story.append(Paragraph(
+                    escape(f"{source} | {status} | {timestamp} | {scopes}"),
+                    styles["Normal"],
+                ))
+
+        if hardware_unknown_failures:
+            story.append(Spacer(1, 20))
+            story.append(Paragraph("Current Hardware-Unknown Failures", heading_style))
+            for failure in hardware_unknown_failures:
+                benchmark = failure.get("benchmark") or (
+                    f"{failure.get('chapter', '')}:{failure.get('name', '')}"
+                )
+                source = failure.get("run_id") or failure.get("source_file") or "unknown source"
+                status = str(failure.get("status") or "unknown").replace("_", " ")
+                error = failure.get("error") or "No error recorded"
+                story.append(Paragraph(
+                    escape(f"{benchmark} | {status} | {source} | {error}"),
+                    styles["Normal"],
+                ))
         
         if diagnostics:
             story.append(Spacer(1, 20))
