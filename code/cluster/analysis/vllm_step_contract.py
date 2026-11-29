@@ -41,6 +41,30 @@ def _json_boolean(value: Any, label: str) -> bool:
     return value
 
 
+def _csv_nonnegative_integer(value: Any, label: str) -> int:
+    if not isinstance(value, str) or not value.isascii() or not value.isdigit():
+        raise ValueError(f"{label} must be a complete nonnegative integer")
+    return int(value)
+
+
+def _load_complete_csv_rows(csv_path: Path, label: str) -> list[Dict[str, Any]]:
+    with csv_path.open("r", encoding="utf-8", newline="") as handle:
+        reader = csv.DictReader(handle)
+        fieldnames = reader.fieldnames or []
+        missing = sorted(
+            {"completed", "failed", "total_token_throughput"}.difference(fieldnames)
+        )
+        if missing:
+            raise ValueError(f"{label} csv is missing required columns: {', '.join(missing)}")
+        rows = list(reader)
+    if not rows:
+        raise ValueError(f"{label} csv has no rows")
+    for idx, row in enumerate(rows, start=1):
+        if None in row or any(value is None for value in row.values()):
+            raise ValueError(f"{label} row {idx} is not a complete csv row")
+    return rows
+
+
 def _load_json(path: Path) -> Dict[str, Any]:
     payload = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(payload, dict):
@@ -157,12 +181,16 @@ def summarize_upstream_failure(
 
 
 def validate_vllm_serve_csv(csv_path: Path) -> None:
-    rows = list(csv.DictReader(csv_path.open("r", encoding="utf-8", newline="")))
-    if not rows:
-        raise ValueError("vLLM serve sweep csv has no rows")
+    rows = _load_complete_csv_rows(csv_path, "vLLM serve sweep")
     for idx, row in enumerate(rows, start=1):
-        completed = int(float((row.get("completed") or 0.0)))
-        failed = int(float((row.get("failed") or 0.0)))
+        completed = _csv_nonnegative_integer(
+            row.get("completed"),
+            f"vLLM serve sweep row {idx} completed",
+        )
+        failed = _csv_nonnegative_integer(
+            row.get("failed"),
+            f"vLLM serve sweep row {idx} failed",
+        )
         total_tok = _finite_metric(
             row.get("total_token_throughput") or 0.0,
             f"vLLM serve sweep row {idx} total_token_throughput",
@@ -178,12 +206,16 @@ def validate_vllm_serve_csv(csv_path: Path) -> None:
 
 
 def validate_vllm_request_rate_csv(csv_path: Path) -> None:
-    rows = list(csv.DictReader(csv_path.open("r", encoding="utf-8", newline="")))
-    if not rows:
-        raise ValueError("request-rate sweep csv has no rows")
+    rows = _load_complete_csv_rows(csv_path, "request-rate sweep")
     for idx, row in enumerate(rows, start=1):
-        completed = int(float((row.get("completed") or 0.0)))
-        failed = int(float((row.get("failed") or 0.0)))
+        completed = _csv_nonnegative_integer(
+            row.get("completed"),
+            f"request-rate sweep row {idx} completed",
+        )
+        failed = _csv_nonnegative_integer(
+            row.get("failed"),
+            f"request-rate sweep row {idx} failed",
+        )
         total_tok = _finite_metric(
             row.get("total_token_throughput") or 0.0,
             f"request-rate sweep row {idx} total_token_throughput",

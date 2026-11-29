@@ -28,6 +28,19 @@ def _json_integer(value: object, label: str) -> int:
     return int(metric)
 
 
+def _json_nonnegative_integer(value: object, label: str) -> int:
+    integer = _json_integer(value, label)
+    if integer < 0:
+        raise SystemExit(f"{label} must be a nonnegative JSON integer")
+    return integer
+
+
+def _json_boolean(value: object, label: str) -> bool:
+    if not isinstance(value, bool):
+        raise SystemExit(f"{label} must be a JSON boolean")
+    return value
+
+
 def _atomic_write_json(path: Path, payload: object, directory_descriptor: int) -> None:
     mode = (path.stat().st_mode & 0o777) if path.exists() else 0o644
     with tempfile.NamedTemporaryFile(
@@ -62,26 +75,39 @@ def record_step(argv: list[str]) -> None:
         "log_path": log_path,
         "command": cmd,
     }
-    directory_descriptor = os.open(path.parent, os.O_RDONLY)
+    lock_path = path.with_name(f"{path.name}.lock")
     try:
-        fcntl.flock(directory_descriptor, fcntl.LOCK_EX)
-        if path.exists():
-            try:
-                payload = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError) as exc:
-                raise SystemExit(
-                    f"refusing to replace unreadable suite step ledger {path}: {exc}"
-                ) from None
-        else:
-            payload = []
-        if not isinstance(payload, list):
+        lock_descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o666)
+    except OSError as exc:
+        raise SystemExit(f"unable to open suite step ledger lock file {lock_path}: {exc}") from None
+    try:
+        try:
+            fcntl.lockf(lock_descriptor, fcntl.LOCK_EX)
+        except OSError as exc:
             raise SystemExit(
-                f"refusing to replace suite step ledger that is not a JSON list: {path}"
-            )
-        payload.append(row)
-        _atomic_write_json(path, payload, directory_descriptor)
+                f"unable to acquire required fcntl.lockf POSIX record lock {lock_path}: {exc}"
+            ) from None
+        directory_descriptor = os.open(path.parent, os.O_RDONLY)
+        try:
+            if path.exists():
+                try:
+                    payload = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError) as exc:
+                    raise SystemExit(
+                        f"refusing to replace unreadable suite step ledger {path}: {exc}"
+                    ) from None
+            else:
+                payload = []
+            if not isinstance(payload, list):
+                raise SystemExit(
+                    f"refusing to replace suite step ledger that is not a JSON list: {path}"
+                )
+            payload.append(row)
+            _atomic_write_json(path, payload, directory_descriptor)
+        finally:
+            os.close(directory_descriptor)
     finally:
-        os.close(directory_descriptor)
+        os.close(lock_descriptor)
 
 
 def step_completed(argv: list[str]) -> None:
@@ -136,7 +162,7 @@ def vllm_step_failure(argv: list[str]) -> None:
 def fio_repeat_stability(argv: list[str]) -> None:
     payload = json.loads(Path(argv[0]).read_text(encoding="utf-8"))
     summary = payload.get("summary") or {}
-    repeats = int(payload.get("repeats") or 0)
+    repeats = _json_nonnegative_integer(payload.get("repeats"), "fio stability repeats")
     if repeats <= 0:
         raise SystemExit("fio stability repeats is not positive")
     variations = {}
@@ -189,9 +215,17 @@ def hang_triage_readiness(argv: list[str]) -> None:
     if status != "ok":
         raise SystemExit(f"hang triage readiness status is not ok: {status}")
     tools = payload.get("tools") or {}
-    if not bool((tools.get("py_spy") or {}).get("available")):
+    py_spy_available = _json_boolean(
+        (tools.get("py_spy") or {}).get("available"),
+        "hang triage py-spy available",
+    )
+    strace_available = _json_boolean(
+        (tools.get("strace") or {}).get("available"),
+        "hang triage strace available",
+    )
+    if not py_spy_available:
         raise SystemExit("py-spy is not available")
-    if not bool((tools.get("strace") or {}).get("available")):
+    if not strace_available:
         raise SystemExit("strace is not available")
 
 
@@ -213,7 +247,11 @@ def nccl_env_sensitivity(argv: list[str]) -> None:
     status = payload.get("status")
     if status != "ok":
         raise SystemExit(f"nccl env sensitivity status is not ok: {status}")
-    if int(payload.get("failure_count", 0)) != 0:
+    failure_count = _json_nonnegative_integer(
+        payload.get("failure_count"),
+        "nccl env sensitivity failure_count",
+    )
+    if failure_count != 0:
         raise SystemExit(f"nccl env sensitivity failure_count is non-zero: {payload.get('failure_count')}")
     profiles = payload.get("profiles") or []
     if not profiles:
@@ -227,7 +265,12 @@ def single_node_alltoall(argv: list[str]) -> None:
     rows = payload.get("results") or []
     if not rows:
         raise SystemExit("NCCL all-to-all results are empty")
-    total_ranks = int(payload.get("total_ranks") or 0)
+    total_ranks = _json_nonnegative_integer(
+        payload.get("total_ranks"),
+        "NCCL all-to-all total_ranks",
+    )
+    if total_ranks == 0:
+        raise SystemExit("NCCL all-to-all total_ranks must be positive")
     peak_bandwidth_by_metric = {
         metric: max(
             _finite_metric((row or {}).get(f"{metric}_gbps") or 0.0, f"NCCL all-to-all {metric}")
@@ -261,7 +304,11 @@ def nvbandwidth(argv: list[str]) -> None:
     if status != "ok":
         raise SystemExit(f"nvbandwidth status is not ok: {status}")
     clock = payload.get("clock_lock") or {}
-    if not bool(clock.get("all_devices_locked")):
+    all_devices_locked = _json_boolean(
+        clock.get("all_devices_locked"),
+        "nvbandwidth clock_lock.all_devices_locked",
+    )
+    if not all_devices_locked:
         raise SystemExit("nvbandwidth clock_lock.all_devices_locked is false")
 
 
@@ -332,9 +379,17 @@ def vllm_multinode_serve(argv: list[str]) -> None:
     clock = payload.get("clock_lock") or {}
     leader = clock.get("leader") or {}
     worker = clock.get("worker") or {}
-    if not bool(leader.get("all_devices_locked")):
+    leader_locked = _json_boolean(
+        leader.get("all_devices_locked"),
+        "multinode vLLM leader all_devices_locked",
+    )
+    worker_locked = _json_boolean(
+        worker.get("all_devices_locked"),
+        "multinode vLLM worker all_devices_locked",
+    )
+    if not leader_locked:
         raise SystemExit("multinode vLLM leader clocks are not locked")
-    if not bool(worker.get("all_devices_locked")):
+    if not worker_locked:
         raise SystemExit("multinode vLLM worker clocks are not locked")
     metrics = payload.get("metrics") or {}
     throughput_value = metrics.get("total_token_throughput") or 0
@@ -359,9 +414,12 @@ def cluster_health_gdr(argv: list[str]) -> None:
     expect_dmabuf = bool(int(argv[2]))
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
     gdr = summary.get("gdr") or {}
-    if not bool(gdr.get("requested")):
+    requested = _json_boolean(gdr.get("requested"), "GDR requested")
+    effective_enabled = _json_boolean(gdr.get("effective_enabled"), "GDR effective_enabled")
+    use_dmabuf = _json_boolean(gdr.get("use_dmabuf"), "GDR use_dmabuf")
+    if not requested:
         raise SystemExit(f"GDR requested flag is false in {summary_path}")
-    if not bool(gdr.get("effective_enabled")):
+    if not effective_enabled:
         reason = gdr.get("disabled_reason")
         raise SystemExit(f"GDR effective_enabled is false in {summary_path}; reason={reason}")
     actual_mem_types = [str(x).strip() for x in (gdr.get("mem_types") or []) if str(x).strip()]
@@ -369,7 +427,7 @@ def cluster_health_gdr(argv: list[str]) -> None:
         raise SystemExit(
             f"GDR mem_types mismatch in {summary_path}: expected={expected_mem_types} actual={actual_mem_types}"
         )
-    if expect_dmabuf and not bool(gdr.get("use_dmabuf")):
+    if expect_dmabuf and not use_dmabuf:
         raise SystemExit(f"GDR use_dmabuf expected true but false in {summary_path}")
 
 
@@ -378,8 +436,11 @@ def canonical_coverage(argv: list[str]) -> None:
     min_cov = int(argv[1])
     min_adv = int(argv[2])
     payload = json.loads(coverage_path.read_text(encoding="utf-8"))
-    cov = int(payload.get("coverage_score_pct") or 0)
-    adv = int(payload.get("advanced_coverage_score_pct") or 0)
+    cov = _json_nonnegative_integer(payload.get("coverage_score_pct"), "coverage_score_pct")
+    adv = _json_nonnegative_integer(
+        payload.get("advanced_coverage_score_pct"),
+        "advanced_coverage_score_pct",
+    )
     missing = payload.get("missing_subsystems") or []
     if cov < min_cov:
         raise SystemExit(f"coverage_score_pct={cov} below required {min_cov}")
@@ -402,7 +463,8 @@ def canonical_coverage(argv: list[str]) -> None:
         "mlperf_alignment",
     )
     for key in required:
-        if not bool(advanced.get(key)):
+        enabled = _json_boolean(advanced.get(key), f"advanced_coverage[{key}]")
+        if not enabled:
             raise SystemExit(f"advanced_coverage[{key}] is false")
 
 
@@ -410,9 +472,17 @@ def mlperf_alignment(argv: list[str]) -> None:
     payload = json.loads(Path(argv[0]).read_text(encoding="utf-8"))
     if str(payload.get("overall_status") or "").lower() != "aligned":
         raise SystemExit(f"mlperf alignment overall_status is not aligned: {payload.get('overall_status')}")
-    if not bool(payload.get("inference_track_ready")):
+    inference_ready = _json_boolean(
+        payload.get("inference_track_ready"),
+        "mlperf alignment inference_track_ready",
+    )
+    training_ready = _json_boolean(
+        payload.get("training_track_ready"),
+        "mlperf alignment training_track_ready",
+    )
+    if not inference_ready:
         raise SystemExit("mlperf alignment inference_track_ready is false")
-    if not bool(payload.get("training_track_ready")):
+    if not training_ready:
         raise SystemExit("mlperf alignment training_track_ready is false")
 
 

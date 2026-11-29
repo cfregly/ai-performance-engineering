@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -208,6 +209,214 @@ def test_vllm_csv_numeric_string_throughput_remains_valid(tmp_path: Path) -> Non
     completed = _run_artifact_check("vllm_serve_csv", artifact)
 
     assert completed.returncode == 0, completed.stderr
+
+
+@pytest.mark.parametrize(
+    ("check", "header", "valid_row"),
+    [
+        (
+            "vllm_serve_csv",
+            "model,tp,isl,osl,concurrency,num_prompts,request_throughput,output_throughput,"
+            "total_token_throughput,mean_ttft_ms,median_ttft_ms,p99_ttft_ms,mean_tpot_ms,"
+            "median_tpot_ms,p99_tpot_ms,gpu_util_mean_pct,gpu_util_p95_pct,mem_used_mean_mb,"
+            "mem_used_max_mb,gpu_power_mean_w,gpu_power_p95_w,completed,failed",
+            "openai-community/gpt2,1,64,32,1,10,12.0,34.0,46.0,10.0,9.0,12.0,1.0,1.0,"
+            "1.5,50.0,60.0,1024.0,1024.0,100.0,110.0,10,0",
+        ),
+        (
+            "vllm_request_rate_csv",
+            "model,tp,isl,osl,request_rate,max_concurrency,num_prompts,request_throughput,"
+            "output_throughput,total_token_throughput,mean_ttft_ms,median_ttft_ms,p99_ttft_ms,"
+            "mean_tpot_ms,median_tpot_ms,p99_tpot_ms,gpu_util_mean_pct,gpu_util_p95_pct,"
+            "mem_used_mean_mb,mem_used_max_mb,gpu_power_mean_w,gpu_power_p95_w,completed,failed",
+            "openai-community/gpt2,1,64,32,1.0,4,80,12.0,34.0,46.0,10.0,9.0,12.0,1.0,"
+            "1.0,1.5,50.0,60.0,1024.0,1024.0,100.0,110.0,10,0",
+        ),
+    ],
+    ids=["serve", "request-rate"],
+)
+@pytest.mark.parametrize(
+    ("case", "rewrite"),
+    [
+        ("truncated", lambda row: row.rsplit(",", 1)[0]),
+        ("fractional-completed", lambda row: row.rsplit(",", 2)[0] + ",1.5,0"),
+        ("fractional-failed", lambda row: row.rsplit(",", 1)[0] + ",0.5"),
+        ("negative-failed", lambda row: row.rsplit(",", 1)[0] + ",-1"),
+    ],
+    ids=["truncated", "fractional-completed", "fractional-failed", "negative-failed"],
+)
+def test_vllm_csv_counts_require_complete_nonnegative_integers(
+    tmp_path: Path,
+    check: str,
+    header: str,
+    valid_row: str,
+    case: str,
+    rewrite: Callable[[str], str],
+) -> None:
+    artifact = tmp_path / f"{check}-{case}.csv"
+    artifact.write_text(f"{header}\n{rewrite(valid_row)}\n", encoding="utf-8")
+
+    completed = _run_artifact_check(check, artifact)
+
+    assert completed.returncode == 1, completed.stderr
+    expected_error = (
+        "not a complete csv row" if case == "truncated" else "complete nonnegative integer"
+    )
+    assert expected_error in completed.stderr
+
+
+@pytest.mark.parametrize(
+    ("check", "payload", "extra"),
+    [
+        (
+            "hang_triage_readiness",
+            {
+                "status": "ok",
+                "tools": {
+                    "py_spy": {"available": "false"},
+                    "strace": {"available": True},
+                },
+            },
+            (),
+        ),
+        (
+            "nvbandwidth",
+            {"status": "ok", "clock_lock": {"all_devices_locked": "false"}},
+            (),
+        ),
+        (
+            "vllm_multinode_serve",
+            {
+                "status": "ok",
+                "return_codes": {"leader": 0, "worker": 0},
+                "clock_lock": {
+                    "leader": {"all_devices_locked": "false"},
+                    "worker": {"all_devices_locked": True},
+                },
+                "metrics": {"total_token_throughput": 12.0},
+            },
+            (),
+        ),
+        (
+            "cluster_health_gdr",
+            {
+                "gdr": {
+                    "requested": "false",
+                    "effective_enabled": True,
+                    "mem_types": ["host"],
+                    "use_dmabuf": True,
+                }
+            },
+            ("host", "1"),
+        ),
+        (
+            "canonical_coverage",
+            {
+                "coverage_score_pct": 100,
+                "advanced_coverage_score_pct": 100,
+                "missing_subsystems": [],
+                "advanced_coverage": {
+                    "vllm_request_rate_sweep": "false",
+                    "vllm_concurrency_repeat_stability": True,
+                    "vllm_request_rate_repeat_stability": True,
+                    "fio_repeat_stability": True,
+                    "allreduce_stability": True,
+                    "allreduce_latency_comp": True,
+                    "allgather_control_plane": True,
+                    "nccl_alltoall": True,
+                    "nccl_algo_comparison": True,
+                    "train_step_workload": True,
+                    "mlperf_alignment": True,
+                },
+            },
+            ("90", "90"),
+        ),
+        (
+            "mlperf_alignment",
+            {
+                "overall_status": "aligned",
+                "inference_track_ready": "false",
+                "training_track_ready": True,
+            },
+            (),
+        ),
+    ],
+)
+def test_cluster_json_flags_require_booleans(
+    tmp_path: Path,
+    check: str,
+    payload: dict[str, object],
+    extra: tuple[str, ...],
+) -> None:
+    artifact = tmp_path / f"{check}.json"
+    artifact.write_text(json.dumps(payload), encoding="utf-8")
+
+    completed = _run_artifact_check(check, artifact, *extra)
+
+    assert completed.returncode == 1, completed.stderr
+    assert "must be a JSON boolean" in completed.stderr
+
+
+@pytest.mark.parametrize(
+    ("check", "field", "extra"),
+    [
+        ("fio_repeat_stability", "repeats", ("10",)),
+        ("nccl_env_sensitivity", "failure_count", ()),
+        ("single_node_alltoall", "total_ranks", ()),
+        ("canonical_coverage", "coverage_score_pct", ("90", "90")),
+    ],
+)
+@pytest.mark.parametrize("value", ["3", 3.5], ids=["numeric-string", "fractional-number"])
+def test_cluster_json_counts_require_json_integers(
+    tmp_path: Path,
+    check: str,
+    field: str,
+    extra: tuple[str, ...],
+    value: str | float,
+) -> None:
+    required_coverage = {
+        "vllm_request_rate_sweep": True,
+        "vllm_concurrency_repeat_stability": True,
+        "vllm_request_rate_repeat_stability": True,
+        "fio_repeat_stability": True,
+        "allreduce_stability": True,
+        "allreduce_latency_comp": True,
+        "allgather_control_plane": True,
+        "nccl_alltoall": True,
+        "nccl_algo_comparison": True,
+        "train_step_workload": True,
+        "mlperf_alignment": True,
+    }
+    payloads = {
+        "fio_repeat_stability": {
+            "repeats": 3,
+            "summary": {"seq_read_bw_cv_pct": 1.0, "seq_write_bw_cv_pct": 1.0},
+        },
+        "nccl_env_sensitivity": {
+            "status": "ok",
+            "failure_count": 0,
+            "profiles": [{"profile": "baseline_auto", "status": "ok"}],
+        },
+        "single_node_alltoall": {
+            "total_ranks": 2,
+            "results": [{"busbw_gbps": 12.0, "algbw_gbps": 11.0}],
+        },
+        "canonical_coverage": {
+            "coverage_score_pct": 100,
+            "advanced_coverage_score_pct": 100,
+            "missing_subsystems": [],
+            "advanced_coverage": required_coverage,
+        },
+    }
+    payload = payloads[check]
+    payload[field] = value
+    artifact = tmp_path / f"{check}.json"
+    artifact.write_text(json.dumps(payload), encoding="utf-8")
+
+    completed = _run_artifact_check(check, artifact, *extra)
+
+    assert completed.returncode == 1, completed.stderr
+    assert "JSON" in completed.stderr
 
 
 def test_single_node_alltoall_validates_non_governing_metric(tmp_path: Path) -> None:
@@ -487,7 +696,65 @@ def test_record_step_preserves_corrupt_ledger(tmp_path: Path) -> None:
     assert completed.returncode == 1, completed.stderr
     assert "refusing to replace unreadable suite step ledger" in completed.stderr
     assert ledger.read_bytes() == original
+    assert ledger.with_name(f"{ledger.name}.lock").is_file()
     assert not list(tmp_path.glob(f".{ledger.name}.*.tmp"))
+
+
+def test_record_step_reuses_stable_sibling_lock(tmp_path: Path) -> None:
+    ledger = tmp_path / "suite_steps.json"
+    lock_path = ledger.with_name(f"{ledger.name}.lock")
+
+    first = _run_artifact_check(
+        "record_step",
+        ledger,
+        "first",
+        "start",
+        "end",
+        "0",
+        "log",
+        "cmd",
+    )
+    assert first.returncode == 0, first.stderr
+    first_lock_inode = lock_path.stat().st_ino
+
+    second = _run_artifact_check(
+        "record_step",
+        ledger,
+        "second",
+        "start",
+        "end",
+        "0",
+        "log",
+        "cmd",
+    )
+
+    assert second.returncode == 0, second.stderr
+    assert lock_path.stat().st_ino == first_lock_inode
+    assert [row["name"] for row in json.loads(ledger.read_text(encoding="utf-8"))] == [
+        "first",
+        "second",
+    ]
+
+
+def test_record_step_names_required_lock_when_filesystem_rejects_it(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    from cluster.scripts import cluster_eval_suite_artifacts
+
+    ledger = tmp_path / "suite_steps.json"
+
+    def unsupported_lock(*_args) -> None:
+        raise OSError("record locks are unsupported")
+
+    monkeypatch.setattr(cluster_eval_suite_artifacts.fcntl, "lockf", unsupported_lock)
+
+    with pytest.raises(SystemExit, match=r"fcntl\.lockf POSIX record lock"):
+        cluster_eval_suite_artifacts.record_step(
+            [str(ledger), "step", "start", "end", "0", "log", "cmd"]
+        )
+
+    assert not ledger.exists()
 
 
 def test_shell_marks_failed_status_when_step_ledger_is_corrupt(tmp_path: Path) -> None:
@@ -589,6 +856,7 @@ def test_record_step_serializes_concurrent_writers(tmp_path: Path) -> None:
         for row in payload
         if isinstance(row, dict) and str(row.get("name", "")).startswith("writer-")
     } == {f"writer-{index}" for index in range(writer_count)}
+    assert ledger.with_name(f"{ledger.name}.lock").is_file()
     assert not list(tmp_path.glob(f".{ledger.name}.*.tmp"))
 
 
