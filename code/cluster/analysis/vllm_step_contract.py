@@ -7,7 +7,14 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 
-def _finite_metric(value: Any, label: str) -> float:
+def _finite_metric(
+    value: Any,
+    label: str,
+    *,
+    allow_numeric_string: bool = True,
+) -> float:
+    if isinstance(value, bool) or (not allow_numeric_string and isinstance(value, str)):
+        raise ValueError(f"{label} must be a finite JSON number")
     try:
         metric = float(value)
     except (TypeError, ValueError, OverflowError):
@@ -15,6 +22,23 @@ def _finite_metric(value: Any, label: str) -> float:
     if not math.isfinite(metric):
         raise ValueError(f"{label} must be a finite number")
     return metric
+
+
+def _json_number(value: Any, label: str) -> float:
+    return _finite_metric(value, label, allow_numeric_string=False)
+
+
+def _positive_json_integer(value: Any, label: str) -> int:
+    number = _json_number(value, label)
+    if number <= 0 or not number.is_integer():
+        raise ValueError(f"{label} must be a positive integer")
+    return int(number)
+
+
+def _json_boolean(value: Any, label: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{label} must be a JSON boolean")
+    return value
 
 
 def _load_json(path: Path) -> Dict[str, Any]:
@@ -26,14 +50,16 @@ def _load_json(path: Path) -> Dict[str, Any]:
 
 def _load_latest_suite_step(suite_steps_path: Path, step_name: str) -> Optional[Dict[str, Any]]:
     if not suite_steps_path.exists():
-        return None
+        raise FileNotFoundError(f"suite step ledger is missing: {suite_steps_path}")
     payload = json.loads(suite_steps_path.read_text(encoding="utf-8"))
     if not isinstance(payload, list):
-        return None
+        raise ValueError(f"suite step ledger must contain a JSON list: {suite_steps_path}")
     latest: Optional[Dict[str, Any]] = None
-    for row in payload:
+    for index, row in enumerate(payload, start=1):
         if not isinstance(row, dict):
-            continue
+            raise ValueError(
+                f"suite step ledger row {index} must contain a JSON object: {suite_steps_path}"
+            )
         if str(row.get("name") or "").strip() != step_name:
             continue
         latest = row
@@ -175,13 +201,15 @@ def validate_vllm_request_rate_csv(csv_path: Path) -> None:
 def validate_vllm_stability_summary(stability_path: Path, *, threshold: Optional[float] = None, label: str) -> None:
     payload = _load_json(stability_path)
     summary = payload.get("summary") or {}
-    points = int(summary.get("points") or 0)
-    if points <= 0:
-        raise ValueError(f"{label} has no points")
+    _positive_json_integer(summary.get("points"), f"{label} points")
     value = summary.get("total_token_throughput_cv_pct_p95")
     if value is None:
         raise ValueError(f"{label} missing total_token_throughput_cv_pct_p95")
-    cv = _finite_metric(value, f"{label} CV")
+    cv = _finite_metric(
+        value,
+        f"{label} CV",
+        allow_numeric_string=False,
+    )
     if cv < 0:
         raise ValueError(f"{label} CV is negative")
     finite_threshold = None
@@ -196,22 +224,123 @@ def validate_vllm_slo_goodput_summary(slo_path: Path, *, request_rate: bool = Fa
     status = payload.get("status")
     if status != "ok":
         raise ValueError(f"SLO goodput status is not ok: {status}")
-    summary = payload.get("summary") or {}
-    if request_rate:
-        if int(summary.get("request_rate_points", 0)) <= 0:
-            raise ValueError("request-rate SLO goodput request_rate_points is not positive")
-        return
-    if int(summary.get("concurrency_points", 0)) <= 0:
-        raise ValueError("vLLM SLO goodput concurrency_points is not positive")
-    peak_total_tok_s = _finite_metric(
-        summary.get("peak_total_tok_s", 0.0),
-        "vLLM SLO goodput peak_total_tok_s",
+    summary = payload.get("summary")
+    if not isinstance(summary, dict):
+        raise ValueError("SLO goodput summary must contain a JSON object")
+
+    label = "request-rate SLO goodput" if request_rate else "vLLM SLO goodput"
+    count_key = "request_rate_points" if request_rate else "concurrency_points"
+    axis_key = "request_rate" if request_rate else "concurrency"
+    point_count = _positive_json_integer(summary.get(count_key), f"{label} {count_key}")
+
+    points = payload.get("points")
+    if not isinstance(points, list) or not points:
+        raise ValueError(f"{label} points must contain a non-empty JSON list")
+    if len(points) != point_count:
+        raise ValueError(
+            f"{label} {count_key}={point_count} does not match {len(points)} retained points"
+        )
+
+    thresholds = payload.get("slo_thresholds_ms")
+    if not isinstance(thresholds, dict):
+        raise ValueError(f"{label} slo_thresholds_ms must contain a JSON object")
+    ttft_threshold = _json_number(
+        thresholds.get("p99_ttft_ms"),
+        f"{label} p99_ttft_ms threshold",
     )
-    if peak_total_tok_s <= 0:
-        raise ValueError("vLLM SLO goodput peak_total_tok_s is not positive")
-    max_goodput_tok_s = _finite_metric(
-        summary.get("max_goodput_tok_s", 0.0),
-        "vLLM SLO goodput max_goodput_tok_s",
+    tpot_threshold = _json_number(
+        thresholds.get("p99_tpot_ms"),
+        f"{label} p99_tpot_ms threshold",
     )
-    if max_goodput_tok_s < 0:
-        raise ValueError("vLLM SLO goodput max_goodput_tok_s is negative")
+    if ttft_threshold < 0 or tpot_threshold < 0:
+        raise ValueError(f"{label} thresholds must be nonnegative")
+
+    axis_values = []
+    normalized_points = []
+    for index, point in enumerate(points, start=1):
+        if not isinstance(point, dict):
+            raise ValueError(f"{label} point {index} must contain a JSON object")
+        point_label = f"{label} point {index}"
+        axis_value = _json_number(point.get(axis_key), f"{point_label} {axis_key}")
+        if axis_value <= 0:
+            raise ValueError(f"{point_label} {axis_key} must be positive")
+        if not request_rate and not axis_value.is_integer():
+            raise ValueError(f"{point_label} concurrency must be an integer")
+
+        request_throughput = _json_number(
+            point.get("request_throughput"),
+            f"{point_label} request_throughput",
+        )
+        total_token_throughput = _json_number(
+            point.get("total_token_throughput"),
+            f"{point_label} total_token_throughput",
+        )
+        p99_ttft_ms = _json_number(
+            point.get("p99_ttft_ms"),
+            f"{point_label} p99_ttft_ms",
+        )
+        p99_tpot_ms = _json_number(
+            point.get("p99_tpot_ms"),
+            f"{point_label} p99_tpot_ms",
+        )
+        goodput_req_s = _json_number(
+            point.get("goodput_req_s"),
+            f"{point_label} goodput_req_s",
+        )
+        goodput_tok_s = _json_number(
+            point.get("goodput_tok_s"),
+            f"{point_label} goodput_tok_s",
+        )
+        slo_pass = _json_boolean(point.get("slo_pass"), f"{point_label} slo_pass")
+
+        if request_throughput < 0 or total_token_throughput <= 0:
+            raise ValueError(f"{point_label} throughput values are invalid")
+        if p99_ttft_ms < 0 or p99_tpot_ms < 0:
+            raise ValueError(f"{point_label} latency values are negative")
+        if goodput_req_s < 0 or goodput_tok_s < 0:
+            raise ValueError(f"{point_label} goodput values are negative")
+
+        expected_slo_pass = (ttft_threshold <= 0 or 0 < p99_ttft_ms <= ttft_threshold) and (
+            tpot_threshold <= 0 or 0 < p99_tpot_ms <= tpot_threshold
+        )
+        if slo_pass != expected_slo_pass:
+            raise ValueError(f"{point_label} slo_pass disagrees with its thresholds")
+        expected_goodput_req_s = request_throughput if slo_pass else 0.0
+        expected_goodput_tok_s = total_token_throughput if slo_pass else 0.0
+        if goodput_req_s != expected_goodput_req_s or goodput_tok_s != expected_goodput_tok_s:
+            raise ValueError(f"{point_label} goodput disagrees with slo_pass")
+
+        axis_values.append(axis_value)
+        normalized_points.append(
+            {
+                "request_throughput": request_throughput,
+                "total_token_throughput": total_token_throughput,
+                "goodput_req_s": goodput_req_s,
+                "goodput_tok_s": goodput_tok_s,
+                "slo_pass": slo_pass,
+            }
+        )
+
+    if axis_values != sorted(axis_values) or len(axis_values) != len(set(axis_values)):
+        raise ValueError(f"{label} points must have unique ascending {axis_key} values")
+
+    expected_summary = {
+        "peak_total_tok_s": max(point["total_token_throughput"] for point in normalized_points),
+        "peak_total_req_s": max(point["request_throughput"] for point in normalized_points),
+        "max_goodput_tok_s": max(point["goodput_tok_s"] for point in normalized_points),
+        "max_goodput_req_s": max(point["goodput_req_s"] for point in normalized_points),
+    }
+    for key, expected in expected_summary.items():
+        actual = _json_number(summary.get(key), f"{label} {key}")
+        if actual != expected:
+            raise ValueError(f"{label} {key}={actual} does not match retained points")
+
+    slo_results = [bool(point["slo_pass"]) for point in normalized_points]
+    expected_boolean_summary = {
+        "any_point_meets_slo": any(slo_results),
+        "all_points_meet_slo": all(slo_results),
+    }
+    for key, expected in expected_boolean_summary.items():
+        actual = _json_boolean(summary.get(key), f"{label} {key}")
+        if actual != expected:
+            raise ValueError(f"{label} {key} disagrees with retained points")

@@ -1305,7 +1305,8 @@ run_step() {
 
     end="$(date -Iseconds)"
     if ! record_suite_step "${SUITE_STEPS_JSON}" "${name}" "${start}" "${end}" "${rc}" "${log_path}" "${cmd_str}"; then
-      echo "WARNING: failed to append step metadata for ${name}" >&2
+      fail=1
+      echo "ERROR: failed to append step metadata for ${name}" >&2
     fi
     CURRENT_STEP_RECORDED=1
     CURRENT_STEP_NAME=""
@@ -1380,7 +1381,19 @@ label_for_index() {
 vllm_step_failure_message() {
   local step_name="$1"
   local startup_path="$2"
-  python3 "$SUITE_ARTIFACT_CHECKER" vllm_step_failure "$SUITE_STEPS_JSON" "$step_name" "$startup_path"
+  local message=""
+  local checker_status=0
+  if message="$(python3 "$SUITE_ARTIFACT_CHECKER" vllm_step_failure "$SUITE_STEPS_JSON" "$step_name" "$startup_path")"; then
+    printf "%s" "$message"
+    return 0
+  else
+    checker_status=$?
+  fi
+  if [[ "$checker_status" -eq 1 && "$message" == "NO_UPSTREAM_VLLM_FAILURE" ]]; then
+    return 1
+  fi
+  printf "unable to determine upstream vLLM step status for %s (checker exit %s)" "$step_name" "$checker_status"
+  return 0
 }
 
 validate_required_artifacts() {

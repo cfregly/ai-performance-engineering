@@ -14,6 +14,40 @@ from cluster.analysis.vllm_step_contract import (
 )
 
 
+def _goodput_payload(*, request_rate: bool = False) -> dict[str, object]:
+    count_key = "request_rate_points" if request_rate else "concurrency_points"
+    axis_key = "request_rate" if request_rate else "concurrency"
+    axis_value: float | int = 1.0 if request_rate else 1
+    return {
+        "status": "ok",
+        "slo_thresholds_ms": {
+            "p99_ttft_ms": 2000.0,
+            "p99_tpot_ms": 200.0,
+        },
+        "summary": {
+            count_key: 1,
+            "peak_total_tok_s": 46.0,
+            "peak_total_req_s": 12.0,
+            "max_goodput_tok_s": 46.0,
+            "max_goodput_req_s": 12.0,
+            "any_point_meets_slo": True,
+            "all_points_meet_slo": True,
+        },
+        "points": [
+            {
+                axis_key: axis_value,
+                "request_throughput": 12.0,
+                "total_token_throughput": 46.0,
+                "p99_ttft_ms": 12.0,
+                "p99_tpot_ms": 1.5,
+                "slo_pass": True,
+                "goodput_req_s": 12.0,
+                "goodput_tok_s": 46.0,
+            }
+        ],
+    }
+
+
 def test_summarize_upstream_failure_prefers_startup_status(tmp_path: Path) -> None:
     suite_steps = tmp_path / "suite_steps.json"
     suite_steps.write_text(
@@ -80,12 +114,12 @@ def test_validate_vllm_step_outputs_accept_successful_artifacts(tmp_path: Path) 
     )
     slo = tmp_path / "serve_slo.json"
     slo.write_text(
-        json.dumps({"status": "ok", "summary": {"concurrency_points": 1, "peak_total_tok_s": 46.0, "max_goodput_tok_s": 40.0}}),
+        json.dumps(_goodput_payload()),
         encoding="utf-8",
     )
     rate_slo = tmp_path / "rate_slo.json"
     rate_slo.write_text(
-        json.dumps({"status": "ok", "summary": {"request_rate_points": 1}}),
+        json.dumps(_goodput_payload(request_rate=True)),
         encoding="utf-8",
     )
 

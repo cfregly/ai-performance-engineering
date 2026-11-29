@@ -1,13 +1,16 @@
 """Read and validate the cluster evaluation suite artifacts."""
 
+import fcntl
 import json
 import math
+import os
 import sys
+import tempfile
 from pathlib import Path
 
 
 def _finite_metric(value: object, label: str, *, allow_numeric_string: bool = True) -> float:
-    if not allow_numeric_string and isinstance(value, str):
+    if isinstance(value, bool) or (not allow_numeric_string and isinstance(value, str)):
         raise SystemExit(f"{label} must be a finite JSON number")
     try:
         metric = float(value)
@@ -18,31 +21,67 @@ def _finite_metric(value: object, label: str, *, allow_numeric_string: bool = Tr
     return metric
 
 
+def _json_integer(value: object, label: str) -> int:
+    metric = _finite_metric(value, label, allow_numeric_string=False)
+    if not metric.is_integer():
+        raise SystemExit(f"{label} must be a JSON integer")
+    return int(metric)
+
+
+def _atomic_write_json(path: Path, payload: object, directory_descriptor: int) -> None:
+    mode = (path.stat().st_mode & 0o777) if path.exists() else 0o644
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        dir=path.parent,
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        delete=False,
+    ) as handle:
+        temporary = Path(handle.name)
+        try:
+            os.fchmod(handle.fileno(), mode)
+            json.dump(payload, handle, indent=2, allow_nan=False)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+            os.replace(temporary, path)
+            os.fsync(directory_descriptor)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
 def record_step(argv: list[str]) -> None:
-    path, name, start, end, rc, log_path, cmd = argv
+    path_raw, name, start, end, rc, log_path, cmd = argv
+    path = Path(path_raw)
+    row = {
+        "name": name,
+        "start_time": start,
+        "end_time": end,
+        "exit_code": int(rc),
+        "log_path": log_path,
+        "command": cmd,
+    }
+    directory_descriptor = os.open(path.parent, os.O_RDONLY)
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            payload = json.load(f)
-    except Exception:
-        payload = []
-
-    if not isinstance(payload, list):
-        payload = []
-
-    payload.append(
-        {
-            "name": name,
-            "start_time": start,
-            "end_time": end,
-            "exit_code": int(rc),
-            "log_path": log_path,
-            "command": cmd,
-        }
-    )
-
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2)
-        f.write("\n")
+        fcntl.flock(directory_descriptor, fcntl.LOCK_EX)
+        if path.exists():
+            try:
+                payload = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raise SystemExit(
+                    f"refusing to replace unreadable suite step ledger {path}: {exc}"
+                ) from None
+        else:
+            payload = []
+        if not isinstance(payload, list):
+            raise SystemExit(
+                f"refusing to replace suite step ledger that is not a JSON list: {path}"
+            )
+        payload.append(row)
+        _atomic_write_json(path, payload, directory_descriptor)
+    finally:
+        os.close(directory_descriptor)
 
 
 def step_completed(argv: list[str]) -> None:
@@ -77,10 +116,20 @@ def vllm_step_failure(argv: list[str]) -> None:
     step_name = argv[1]
     startup_raw = argv[2]
     startup_path = Path(startup_raw) if startup_raw else None
-    summary = summarize_upstream_failure(suite_steps_path, step_name, startup_path)
+    try:
+        summary = summarize_upstream_failure(suite_steps_path, step_name, startup_path)
+    except (OSError, TypeError, ValueError) as exc:
+        print(
+            f"unable to inspect upstream vLLM step {step_name}: {exc}",
+            file=sys.stderr,
+        )
+        raise SystemExit(2) from None
     if summary.get("has_failure"):
         print(summary.get("message") or step_name)
         raise SystemExit(0)
+    # The shell requires this sentinel before interpreting exit 1 as no failure.
+    # Generic Python failures also use exit 1 but do not emit the sentinel.
+    print("NO_UPSTREAM_VLLM_FAILURE")
     raise SystemExit(1)
 
 
@@ -276,7 +325,9 @@ def vllm_multinode_serve(argv: list[str]) -> None:
     if status != "ok":
         raise SystemExit(f"multinode vLLM status is not ok: {status}")
     rcs = payload.get("return_codes") or {}
-    if int(rcs.get("leader", 1)) != 0 or int(rcs.get("worker", 1)) != 0:
+    leader_rc = _json_integer(rcs.get("leader", 1), "multinode vLLM leader return code")
+    worker_rc = _json_integer(rcs.get("worker", 1), "multinode vLLM worker return code")
+    if leader_rc != 0 or worker_rc != 0:
         raise SystemExit(f"multinode vLLM return codes not clean: {rcs}")
     clock = payload.get("clock_lock") or {}
     leader = clock.get("leader") or {}
@@ -297,12 +348,9 @@ def vllm_multinode_serve(argv: list[str]) -> None:
 
 
 def vllm_multinode_goodput(argv: list[str]) -> None:
-    payload = json.loads(Path(argv[0]).read_text(encoding="utf-8"))
-    if payload.get("status") != "ok":
-        raise SystemExit(f"multinode vLLM SLO goodput status is not ok: {payload.get('status')}")
-    summary = payload.get("summary") or {}
-    if int(summary.get("concurrency_points", 0)) <= 0:
-        raise SystemExit("multinode vLLM SLO goodput concurrency_points is not positive")
+    from analysis.vllm_step_contract import validate_vllm_slo_goodput_summary
+
+    validate_vllm_slo_goodput_summary(Path(argv[0]))
 
 
 def cluster_health_gdr(argv: list[str]) -> None:

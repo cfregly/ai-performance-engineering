@@ -4,6 +4,7 @@ import json
 import math
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import uuid
@@ -30,6 +31,40 @@ def _run_artifact_check(
         text=True,
         env=env,
     )
+
+
+def _goodput_payload(*, request_rate: bool = False) -> dict[str, object]:
+    count_key = "request_rate_points" if request_rate else "concurrency_points"
+    axis_key = "request_rate" if request_rate else "concurrency"
+    axis_value: float | int = 1.0 if request_rate else 1
+    return {
+        "status": "ok",
+        "slo_thresholds_ms": {
+            "p99_ttft_ms": 2000.0,
+            "p99_tpot_ms": 200.0,
+        },
+        "summary": {
+            count_key: 1,
+            "peak_total_tok_s": 100.0,
+            "peak_total_req_s": 2.0,
+            "max_goodput_tok_s": 100.0,
+            "max_goodput_req_s": 2.0,
+            "any_point_meets_slo": True,
+            "all_points_meet_slo": True,
+        },
+        "points": [
+            {
+                axis_key: axis_value,
+                "request_throughput": 2.0,
+                "total_token_throughput": 100.0,
+                "p99_ttft_ms": 20.0,
+                "p99_tpot_ms": 4.0,
+                "slo_pass": True,
+                "goodput_req_s": 2.0,
+                "goodput_tok_s": 100.0,
+            }
+        ],
+    }
 
 
 @pytest.mark.parametrize(
@@ -120,14 +155,20 @@ def test_vllm_artifact_metrics_must_be_finite(
         )
         extra = ["10"]
     else:
-        summary = {
-            "concurrency_points": 1,
-            "peak_total_tok_s": 4.0,
-            "max_goodput_tok_s": 2.0,
-        }
-        summary[metric] = value
+        payload = _goodput_payload()
+        summary = payload["summary"]
+        assert isinstance(summary, dict)
+        if math.isfinite(value):
+            point = payload["points"][0]
+            assert isinstance(point, dict)
+            point["total_token_throughput"] = value
+            point["goodput_tok_s"] = value
+            summary["peak_total_tok_s"] = value
+            summary["max_goodput_tok_s"] = value
+        else:
+            summary[metric] = value
         artifact.write_text(
-            json.dumps({"status": "ok", "summary": summary}),
+            json.dumps(payload),
             encoding="utf-8",
         )
 
@@ -189,12 +230,12 @@ def test_single_node_alltoall_validates_non_governing_metric(tmp_path: Path) -> 
 
 @pytest.mark.parametrize(
     ("throughput", "expected_returncode"),
-    [(12.0, 0), ("12.0", 1)],
-    ids=["json-number", "json-string"],
+    [(12.0, 0), ("12.0", 1), (True, 1)],
+    ids=["json-number", "json-string", "json-boolean"],
 )
 def test_vllm_multinode_throughput_requires_json_number(
     tmp_path: Path,
-    throughput: float | str,
+    throughput: bool | float | str,
     expected_returncode: int,
 ) -> None:
     artifact = tmp_path / "artifact.json"
@@ -214,8 +255,341 @@ def test_vllm_multinode_throughput_requires_json_number(
     completed = _run_artifact_check("vllm_multinode_serve", artifact)
 
     assert completed.returncode == expected_returncode, completed.stderr
-    if isinstance(throughput, str):
+    if isinstance(throughput, str) or isinstance(throughput, bool):
         assert "must be a finite JSON number" in completed.stderr
+
+
+def test_vllm_stability_rejects_json_boolean_metric(tmp_path: Path) -> None:
+    artifact = tmp_path / "artifact.json"
+    artifact.write_text(
+        json.dumps(
+            {
+                "summary": {
+                    "points": 1,
+                    "total_token_throughput_cv_pct_p95": False,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    completed = _run_artifact_check("vllm_concurrency_stability", artifact, "10")
+
+    assert completed.returncode == 1, completed.stderr
+    assert "must be a finite JSON number" in completed.stderr
+
+
+@pytest.mark.parametrize("points", [True, "1"], ids=["boolean", "numeric-string"])
+def test_vllm_stability_point_count_requires_json_number(
+    tmp_path: Path,
+    points: bool | str,
+) -> None:
+    artifact = tmp_path / "artifact.json"
+    artifact.write_text(
+        json.dumps(
+            {
+                "summary": {
+                    "points": points,
+                    "total_token_throughput_cv_pct_p95": 3.0,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    completed = _run_artifact_check("vllm_concurrency_stability", artifact, "10")
+
+    assert completed.returncode == 1, completed.stderr
+    assert "must be a finite JSON number" in completed.stderr
+
+
+@pytest.mark.parametrize("return_code", [False, "0"], ids=["boolean", "numeric-string"])
+def test_vllm_multinode_return_codes_require_json_integers(
+    tmp_path: Path,
+    return_code: bool | str,
+) -> None:
+    artifact = tmp_path / "artifact.json"
+    lock_state = {"all_devices_locked": True}
+    artifact.write_text(
+        json.dumps(
+            {
+                "status": "ok",
+                "return_codes": {"leader": return_code, "worker": 0},
+                "clock_lock": {"leader": lock_state, "worker": lock_state},
+                "metrics": {"total_token_throughput": 12.0},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    completed = _run_artifact_check("vllm_multinode_serve", artifact)
+
+    assert completed.returncode == 1, completed.stderr
+    assert "must be a finite JSON number" in completed.stderr
+
+
+@pytest.mark.parametrize(
+    ("check", "request_rate"),
+    [
+        ("vllm_request_rate_goodput", True),
+        ("vllm_multinode_goodput", False),
+    ],
+)
+@pytest.mark.parametrize(
+    ("case", "expected_returncode", "expected_error"),
+    [
+        ("valid", 0, ""),
+        ("count-only", 1, "points must contain a non-empty JSON list"),
+        ("numeric-string", 1, "must be a finite JSON number"),
+        ("boolean-number", 1, "must be a finite JSON number"),
+        ("point-goodput-mismatch", 1, "goodput disagrees with slo_pass"),
+        ("summary-mismatch", 1, "does not match retained points"),
+        ("bad-status", 1, "status is not ok"),
+    ],
+)
+def test_goodput_checks_require_consistent_retained_points(
+    tmp_path: Path,
+    check: str,
+    request_rate: bool,
+    case: str,
+    expected_returncode: int,
+    expected_error: str,
+) -> None:
+    payload = _goodput_payload(request_rate=request_rate)
+    summary = payload["summary"]
+    points = payload["points"]
+    assert isinstance(summary, dict)
+    assert isinstance(points, list)
+    assert isinstance(points[0], dict)
+    if case == "count-only":
+        payload.pop("points")
+    elif case == "numeric-string":
+        summary["peak_total_tok_s"] = "100.0"
+    elif case == "boolean-number":
+        points[0]["total_token_throughput"] = True
+    elif case == "point-goodput-mismatch":
+        points[0]["goodput_tok_s"] = 99.0
+    elif case == "summary-mismatch":
+        summary["max_goodput_tok_s"] = 99.0
+    elif case == "bad-status":
+        payload["status"] = "failed"
+
+    artifact = tmp_path / f"{case}.json"
+    artifact.write_text(json.dumps(payload), encoding="utf-8")
+    completed = _run_artifact_check(check, artifact)
+
+    assert completed.returncode == expected_returncode, completed.stderr
+    if expected_error:
+        assert expected_error in completed.stderr
+
+
+def test_vllm_step_failure_distinguishes_no_failure_from_invalid_ledger(
+    tmp_path: Path,
+) -> None:
+    no_failure = tmp_path / "no-failure.json"
+    no_failure.write_text("[]\n", encoding="utf-8")
+    corrupt = tmp_path / "corrupt.json"
+    corrupt.write_text("{broken\n", encoding="utf-8")
+
+    clear = _run_artifact_check(
+        "vllm_step_failure",
+        no_failure,
+        "vllm_serve_sweep",
+        "",
+    )
+    indeterminate = _run_artifact_check(
+        "vllm_step_failure",
+        corrupt,
+        "vllm_serve_sweep",
+        "",
+    )
+
+    assert clear.returncode == 1, clear.stderr
+    assert clear.stdout.strip() == "NO_UPSTREAM_VLLM_FAILURE"
+    assert indeterminate.returncode == 2, indeterminate.stderr
+    assert "unable to inspect upstream vLLM step" in indeterminate.stderr
+
+
+def _shell_function_source(script: Path, name: str) -> str:
+    lines = script.read_text(encoding="utf-8").splitlines()
+    start = lines.index(f"{name}() {{")
+    for end in range(start + 1, len(lines)):
+        if lines[end] == "}":
+            return "\n".join(lines[start : end + 1]) + "\n"
+    raise AssertionError(f"shell function {name} has no closing brace")
+
+
+def test_shell_blocks_when_vllm_failure_state_is_indeterminate(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    suite_script = repo_root / "cluster/scripts/run_cluster_eval_suite.sh"
+    checker = repo_root / "cluster/scripts/cluster_eval_suite_artifacts.py"
+    driver = tmp_path / "driver.sh"
+    driver.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        + _shell_function_source(suite_script, "vllm_step_failure_message")
+        + 'SUITE_ARTIFACT_CHECKER="$1"\n'
+        + 'SUITE_STEPS_JSON="$2"\n'
+        + 'if message="$(vllm_step_failure_message "vllm_serve_sweep" "")"; then\n'
+        + '  printf "blocked:%s\\n" "$message"\n'
+        + "  exit 0\n"
+        + "fi\n"
+        + 'printf "clear\\n"\n'
+        + "exit 1\n",
+        encoding="utf-8",
+    )
+    clear_ledger = tmp_path / "clear.json"
+    clear_ledger.write_text("[]\n", encoding="utf-8")
+    corrupt_ledger = tmp_path / "corrupt.json"
+    corrupt_ledger.write_text("{broken\n", encoding="utf-8")
+    env = os.environ.copy()
+    env["PATH"] = os.pathsep.join([str(Path(sys.executable).parent), env["PATH"]])
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(repo_root / "cluster"), str(repo_root), env.get("PYTHONPATH", "")]
+    )
+
+    clear = subprocess.run(
+        ["bash", str(driver), str(checker), str(clear_ledger)],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    indeterminate = subprocess.run(
+        ["bash", str(driver), str(checker), str(corrupt_ledger)],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+
+    assert clear.returncode == 1, clear.stdout + clear.stderr
+    assert clear.stdout == "clear\n"
+    assert indeterminate.returncode == 0, indeterminate.stdout + indeterminate.stderr
+    assert "blocked:unable to determine upstream vLLM step status" in indeterminate.stdout
+    assert "unable to inspect upstream vLLM step" in indeterminate.stderr
+
+
+def test_record_step_preserves_corrupt_ledger(tmp_path: Path) -> None:
+    ledger = tmp_path / "suite_steps.json"
+    original = b"{broken\n"
+    ledger.write_bytes(original)
+
+    completed = _run_artifact_check(
+        "record_step",
+        ledger,
+        "new-step",
+        "start",
+        "end",
+        "0",
+        "log",
+        "cmd",
+    )
+
+    assert completed.returncode == 1, completed.stderr
+    assert "refusing to replace unreadable suite step ledger" in completed.stderr
+    assert ledger.read_bytes() == original
+    assert not list(tmp_path.glob(f".{ledger.name}.*.tmp"))
+
+
+def test_shell_marks_failed_status_when_step_ledger_is_corrupt(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    suite_script = repo_root / "cluster/scripts/run_cluster_eval_suite.sh"
+    checker = repo_root / "cluster/scripts/cluster_eval_suite_artifacts.py"
+    driver = tmp_path / "driver.sh"
+    driver.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        + _shell_function_source(suite_script, "record_suite_step")
+        + _shell_function_source(suite_script, "run_step")
+        + 'SUITE_ARTIFACT_CHECKER="$1"\n'
+        + 'SUITE_STEPS_JSON="$2"\n'
+        + 'SUITE_LOG_DIR="$3"\n'
+        + 'mkdir -p "$SUITE_LOG_DIR"\n'
+        + "RESUME_RUN=0\n"
+        + "AUTO_RESUME_PARTIAL_STEPS=0\n"
+        + "PARTIAL_RESUME_MAX_ATTEMPTS=1\n"
+        + "CURRENT_STEP_NAME=\"\"\n"
+        + "CURRENT_STEP_START=\"\"\n"
+        + "CURRENT_STEP_LOG_PATH=\"\"\n"
+        + "CURRENT_STEP_CMD=\"\"\n"
+        + "CURRENT_STEP_RECORDED=1\n"
+        + "fail=0\n"
+        + 'run_step "probe" true\n'
+        + 'printf "fail=%s\\n" "$fail"\n',
+        encoding="utf-8",
+    )
+    ledger = tmp_path / "suite_steps.json"
+    original = b"{broken\n"
+    ledger.write_bytes(original)
+    env = os.environ.copy()
+    env["PATH"] = os.pathsep.join([str(Path(sys.executable).parent), env["PATH"]])
+
+    completed = subprocess.run(
+        ["bash", str(driver), str(checker), str(ledger), str(tmp_path / "logs")],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert "fail=1" in completed.stdout
+    assert "ERROR: failed to append step metadata for probe" in completed.stderr
+    assert ledger.read_bytes() == original
+
+
+def test_record_step_serializes_concurrent_writers(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    checker = repo_root / "cluster/scripts/cluster_eval_suite_artifacts.py"
+    ledger = tmp_path / "suite_steps.json"
+    seed_count = 2000
+    writer_count = 8
+    ledger.write_text(
+        json.dumps([{"name": f"seed-{index}"} for index in range(seed_count)]),
+        encoding="utf-8",
+    )
+    wrapper = (
+        "import os, signal, sys\n"
+        "os.kill(os.getpid(), signal.SIGSTOP)\n"
+        "os.execv(sys.argv[1], sys.argv[1:])\n"
+    )
+    processes = [
+        subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                wrapper,
+                sys.executable,
+                str(checker),
+                "record_step",
+                str(ledger),
+                f"writer-{index}",
+                "start",
+                "end",
+                "0",
+                "log",
+                "cmd",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for index in range(writer_count)
+    ]
+    for process in processes:
+        _, status = os.waitpid(process.pid, os.WUNTRACED)
+        assert os.WIFSTOPPED(status)
+    for process in processes:
+        os.kill(process.pid, signal.SIGCONT)
+    results = [process.communicate() for process in processes]
+
+    assert all(process.returncode == 0 for process in processes), results
+    payload = json.loads(ledger.read_text(encoding="utf-8"))
+    assert len(payload) == seed_count + writer_count
+    assert {
+        row["name"]
+        for row in payload
+        if isinstance(row, dict) and str(row.get("name", "")).startswith("writer-")
+    } == {f"writer-{index}" for index in range(writer_count)}
+    assert not list(tmp_path.glob(f".{ledger.name}.*.tmp"))
 
 
 def test_usage_returns_under_default_bash_mode() -> None:
