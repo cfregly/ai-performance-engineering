@@ -71,6 +71,12 @@ def iter_benchmark_rows(
             if not isinstance(bench, dict) or not isinstance(bench.get("example"), str) or not bench["example"].strip():
                 invalid(f"Invalid benchmark at results[{index}].benchmarks[{row_index}] in {source}")
                 continue
+            if (
+                chapter.get("status") == "failed_preflight"
+                and bench.get("status") == "failed_error"
+                and "attempt_state" not in bench
+            ):
+                bench = {**bench, "attempt_state": "not_launched"}
             yield chapter["chapter"], bench
 
 
@@ -550,10 +556,15 @@ def _unattributed_attempt_scope(row: dict) -> tuple:
     models = None if inventory is None else tuple(sorted(
         _recorded_hardware_key(model) or "" for model in inventory["visible_cuda_models"]
     ))
-    return (*_intended_workload(row), models)
+    filters = _recorded_execution_filters(row.get("execution_filters"))
+    filter_scope = None if filters is None else (filters["only_cuda"], filters["only_python"])
+    return (*_intended_workload(row), models, filter_scope)
 
 
 def _inventory_allows_outcome(attempt: dict, attributed: dict) -> bool:
+    attempt_filters = attempt.get("execution_filters")
+    if attempt_filters is not None and attempt_filters != attributed.get("execution_filters"):
+        return False
     inventory = attempt.get("hardware_inventory")
     if inventory is None:
         return True
@@ -561,9 +572,6 @@ def _inventory_allows_outcome(attempt: dict, attributed: dict) -> bool:
     if attributed_inventory is not None and attributed_inventory != inventory:
         return False
     if attempt.get("attempt_state") == "not_launched" and attributed_inventory is None:
-        return False
-    attempt_filters = attempt.get("execution_filters")
-    if attempt_filters is not None and attempt_filters != attributed.get("execution_filters"):
         return False
     hardware_key = attributed["hardware_key"]
     models = inventory["visible_cuda_models"]

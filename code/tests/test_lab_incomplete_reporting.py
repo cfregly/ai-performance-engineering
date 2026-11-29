@@ -308,8 +308,10 @@ def test_unit_exception_before_launch_records_no_launch_state(
     assert "python_attempt" not in row
 
 
-def test_explicit_no_launch_failure_retires_after_sized_matching_success(
+@pytest.mark.parametrize("legacy_receipt", [False, True], ids=["explicit-state", "historic-preflight"])
+def test_known_no_launch_failure_retires_after_sized_matching_success(
     tmp_path: Path,
+    legacy_receipt: bool,
 ) -> None:
     isolated = bench_commands._isolated_benchmark_failure_result(
         chapter_id="labs/demo",
@@ -322,13 +324,20 @@ def test_explicit_no_launch_failure_retires_after_sized_matching_success(
         "hardware_inventory": B200_INVENTORY,
         "execution_filters": FULL_EXECUTION_FILTERS,
     }
+    benchmarks = isolated["benchmarks"]
+    if legacy_receipt:
+        benchmarks = [
+            {key: value for key, value in bench.items() if key != "attempt_state"}
+            for bench in benchmarks
+        ]
     _write_run(
         tmp_path / "artifacts" / "preflight" / "benchmark_test_results.json",
         run_id="preflight",
         timestamp="2026-11-28T10:00:00Z",
         chapter="labs_demo",
-        benchmarks=isolated["benchmarks"],
+        benchmarks=benchmarks,
         run_state=run_state,
+        chapter_state={"status": isolated["status"]},
     )
     success = _qualified_result("gemm")
     success["python_attempt"] = {"requested_device_count": 1}
@@ -390,6 +399,37 @@ def test_legacy_unsized_failure_keeps_unknown_workload_policy(
     (current,) = data["unattributed_failures"]
     assert current["run_id"] == "legacy"
     assert current["retirement_policy"] == "requires_recorded_workload"
+
+
+def test_known_execution_filters_still_apply_without_hardware_inventory(tmp_path: Path) -> None:
+    filtered = {"only_cuda": False, "only_python": True}
+    failure = {
+        "example": "gemm",
+        "status": "failed_error",
+        "attempt_state": "not_launched",
+        "error": "Preflight stopped before hardware inventory",
+    }
+    success = {**_qualified_result("gemm"), "python_attempt": {"requested_device_count": 1}}
+    for run_id, hour, row, filters in (
+        ("full-failure", 10, failure, FULL_EXECUTION_FILTERS),
+        ("filtered-failure", 11, failure, filtered),
+        ("filtered-success", 12, success, filtered),
+    ):
+        _write_run(
+            tmp_path / "artifacts" / run_id / "benchmark_test_results.json",
+            run_id=run_id,
+            timestamp=f"2026-11-28T{hour}:00:00Z",
+            chapter="labs_demo",
+            benchmarks=[row],
+            run_state={"validity_profile": "strict", "execution_filters": filters},
+        )
+
+    data = load_benchmark_data(bench_roots=[tmp_path])
+
+    (current,) = data["unattributed_failures"]
+    assert current["run_id"] == "full-failure"
+    by_run = {row["run_id"]: row for row in data["unattributed_attempt_history"]}
+    assert by_run["filtered-failure"]["superseded_by"]["run_id"] == "filtered-success"
 
 
 def test_no_launch_retirement_keeps_other_profile_and_inventory_current(
