@@ -43,8 +43,8 @@ class _ProcessTermination(SystemExit):
 
 
 @contextmanager
-def unwind_on_process_termination():
-    """Allow cleanup for termination signals that use the default action."""
+def unwind_on_process_termination(*, include_sigint: bool = False):
+    """Allow cleanup for termination signals and an optional default Ctrl-C."""
     if threading.current_thread() is not threading.main_thread():
         yield
         return
@@ -57,16 +57,20 @@ def unwind_on_process_termination():
         if not isinstance(sys.exc_info()[1], _ProcessTermination):
             raise _ProcessTermination(128 + signum)
 
-    installed = []
+    signals = (*PROCESS_TERMINATION_SIGNALS, signal.SIGINT) if include_sigint else PROCESS_TERMINATION_SIGNALS
+    installed = {}
     try:
-        for signum in PROCESS_TERMINATION_SIGNALS:
-            if signal.getsignal(signum) == signal.SIG_DFL:
-                installed.append(signum)
+        for signum in signals:
+            previous = signal.getsignal(signum)
+            if previous == signal.SIG_DFL or (
+                signum == signal.SIGINT and previous is signal.default_int_handler
+            ):
+                installed[signum] = previous
                 signal.signal(signum, terminate)
         yield
     finally:
-        for signum in reversed(installed):
-            signal.signal(signum, signal.SIG_DFL)
+        for signum, previous in reversed(installed.items()):
+            signal.signal(signum, previous)
 
 
 @contextmanager

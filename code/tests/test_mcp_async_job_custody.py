@@ -17,7 +17,8 @@ CODE_ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX process sessions")
-def test_stdio_server_waits_for_async_owner_cleanup_on_sigterm(tmp_path: Path) -> None:
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
+def test_stdio_server_waits_for_async_owner_cleanup(tmp_path: Path, signum: signal.Signals) -> None:
     marker = tmp_path / "owned-state-restored.txt"
     status_receipt = tmp_path / "job-status.json"
     fixture = tmp_path / "async_owner.py"
@@ -37,7 +38,7 @@ def test_stdio_server_waits_for_async_owner_cleanup_on_sigterm(tmp_path: Path) -
         encoding="utf-8",
     )
     owner = (
-        "import asyncio, json, os, sys\n"
+        "import json, os, sys\n"
         "from pathlib import Path\n"
         "from mcp import mcp_server\n"
         "command = [sys.executable, os.environ['AISP_MCP_CUSTODY_FIXTURE']]\n"
@@ -45,8 +46,9 @@ def test_stdio_server_waits_for_async_owner_cleanup_on_sigterm(tmp_path: Path) -
         "    'async-custody-test',\n"
         "    lambda: mcp_server._run_cooperative_cli(command, None),\n"
         ")\n"
+        "sys.argv = ['mcp_server', '--serve']\n"
         "try:\n"
-        "    asyncio.run(mcp_server.MCPServer().run_stdio())\n"
+        "    mcp_server.main()\n"
         "except BaseException:\n"
         "    records = mcp_server.JOB_STORE.list_jobs(tool='async-custody-test')\n"
         "    Path(os.environ['AISP_MCP_CUSTODY_STATUS']).write_text(json.dumps(records))\n"
@@ -76,6 +78,9 @@ def test_stdio_server_waits_for_async_owner_cleanup_on_sigterm(tmp_path: Path) -
                 start_new_session=True,
             )
             try:
+                assert process.stderr is not None and process.stdout is not None
+                startup = process.stderr.readline()
+                assert "AISP MCP Server" in startup
                 connection, _ = server.accept()
                 with connection:
                     payload = b""
@@ -83,16 +88,18 @@ def test_stdio_server_waits_for_async_owner_cleanup_on_sigterm(tmp_path: Path) -
                         payload += connection.recv(4096)
                 child_pid = int(json.loads(payload)["pid"])
 
-                os.kill(process.pid, signal.SIGTERM)
-                stdout, stderr = process.communicate()
+                process.send_signal(signum)
+                returncode = process.wait()
+                stdout = process.stdout.read()
+                stderr = startup + process.stderr.read()
 
-                assert process.returncode == 128 + signal.SIGTERM, (stdout, stderr)
+                assert returncode == 128 + signum, (stdout, stderr)
                 assert marker.read_text(encoding="utf-8") == "restored"
                 records = json.loads(status_receipt.read_text(encoding="utf-8"))
                 assert len(records) == 1
                 assert records[0]["status"] == "error"
                 assert records[0]["owner_process"]["cleanup_status"] == "completed"
-                assert records[0]["cancellation"]["signal"] == signal.SIGTERM.name
+                assert records[0]["cancellation"]["signal"] == signum.name
                 assert records[0]["cancellation"]["cleanup_status"] == "completed"
                 with pytest.raises(ProcessLookupError):
                     os.kill(child_pid, 0)

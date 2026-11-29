@@ -11879,8 +11879,12 @@ def main():
         return
 
     if args.serve:
+        from core.utils.cooperative_subprocess import unwind_on_process_termination
+
         server = MCPServer()
-        asyncio.run(server.run_stdio())
+        # A blocking stdin read needs to unwind before asyncio can clean up.
+        with unwind_on_process_termination(include_sigint=True):
+            asyncio.run(server.run_stdio())
         return
 
     # Default: show help
