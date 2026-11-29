@@ -39,6 +39,7 @@ from core.discovery import (
 from core.harness.progress import ProgressEvent, ProgressRecorder
 from core.harness.validity_checks import detect_execution_environment
 from core.harness.validity_profile import normalize_validity_profile
+from core.utils.cooperative_subprocess import defer_process_signals
 
 _STAGE_PROGRESS_POLL_SECONDS = 2.0
 _STATE_HEARTBEAT_SECONDS = 60.0
@@ -2790,7 +2791,10 @@ def build_benchmark_e2e_resume_command(
         ("watch_poll_interval_seconds", "--watch-poll-interval-seconds"),
     ]
     for field_name, flag in scalar_flags:
-        _append_cli_scalar_arg(cmd, flag, stored.get(field_name))
+        value = stored.get(field_name)
+        if field_name in {"suite_timeout", "full_sweep_suite_timeout"} and value is None:
+            value = 0
+        _append_cli_scalar_arg(cmd, flag, value)
 
     _append_cli_repeatable_arg(cmd, "--hosts", stored.get("hosts"))
     _append_cli_repeatable_arg(cmd, "--labels", stored.get("labels"))
@@ -4110,6 +4114,19 @@ def watch_benchmark_e2e_sweep_foreground(
     auto_resume_count = 0
     last_action: Optional[Dict[str, Any]] = None
 
+    def _persisted_operator_abort_signal() -> Optional[str]:
+        for filename in ("checkpoint.json", "summary.json"):
+            payload = _read_json_if_exists(run_dir / filename) or {}
+            if payload.get("run_state") != "aborted":
+                continue
+            crash = payload.get("crash")
+            if not isinstance(crash, dict):
+                continue
+            signal_name = str(crash.get("signal") or "").strip()
+            if signal_name in {"SIGINT", "SIGTERM", "SIGHUP"}:
+                return signal_name
+        return None
+
     while True:
         snapshot = inspect_benchmark_e2e_sweep_run(run_id=run_id, repo_root=root)
         inferred_state = str(snapshot.get("inferred_state") or "unknown")
@@ -4176,6 +4193,46 @@ def watch_benchmark_e2e_sweep_foreground(
             )
 
         if inferred_state in {"running_stale", "aborted_resume_available"}:
+            operator_signal = _persisted_operator_abort_signal()
+            if operator_signal:
+                watch_state = "operator_aborted"
+                last_action = {
+                    "timestamp": _utc_now(),
+                    "action": "auto_resume_stopped",
+                    "reason": f"E2E CLI received {operator_signal}",
+                    "signal": operator_signal,
+                }
+                _append_event(
+                    events_path,
+                    "auto_resume_stopped_by_signal",
+                    run_id=run_id,
+                    signal=operator_signal,
+                    auto_resume_count=auto_resume_count,
+                )
+                _write_watcher_status(
+                    watch_status_path,
+                    _watcher_status_payload(
+                        run_id=run_id,
+                        watcher_pid=os.getpid(),
+                        watch_state=watch_state,
+                        poll_interval_seconds=poll_interval_seconds,
+                        max_auto_resumes=max_auto_resumes,
+                        auto_resume_count=auto_resume_count,
+                        last_action=last_action,
+                        snapshot=snapshot,
+                    ),
+                )
+                return _public(
+                    {
+                        "success": False,
+                        "run_id": run_id,
+                        "watch_state": watch_state,
+                        "auto_resume_count": auto_resume_count,
+                        "watcher_status_path": str(watch_status_path),
+                        "signal": operator_signal,
+                        "error": f"Automatic recovery stopped after {operator_signal}",
+                    }
+                )
             if auto_resume_count >= max_auto_resumes:
                 watch_state = "exhausted"
                 last_action = {
@@ -4428,13 +4485,13 @@ def _record_owned_watcher_cancellation(
             os.kill(watcher_pid, signal.SIGTERM)
         except ProcessLookupError:
             pass
-    try:
-        waited_pid, wait_status = os.waitpid(watcher_pid, 0)
-        if waited_pid == watcher_pid:
-            returncode = os.waitstatus_to_exitcode(wait_status)
-    except ChildProcessError:
-        if _pid_is_live(watcher_pid):
-            cleanup_status = "not_reaped"
+        try:
+            waited_pid, wait_status = os.waitpid(watcher_pid, 0)
+            if waited_pid == watcher_pid:
+                returncode = os.waitstatus_to_exitcode(wait_status)
+        except ChildProcessError:
+            if _pid_is_live(watcher_pid):
+                cleanup_status = "not_reaped"
 
     status_path = e2e_watcher_status_path(run_dir)
     receipt = {
@@ -4486,13 +4543,13 @@ def _record_owned_watcher_terminal_cleanup(
             os.kill(watcher_pid, signal.SIGTERM)
         except ProcessLookupError:
             pass
-    try:
-        waited_pid, wait_status = os.waitpid(watcher_pid, 0)
-        if waited_pid == watcher_pid:
-            returncode = os.waitstatus_to_exitcode(wait_status)
-    except ChildProcessError:
-        if _pid_is_live(watcher_pid):
-            cleanup_status = "not_reaped"
+        try:
+            waited_pid, wait_status = os.waitpid(watcher_pid, 0)
+            if waited_pid == watcher_pid:
+                returncode = os.waitstatus_to_exitcode(wait_status)
+        except ChildProcessError:
+            if _pid_is_live(watcher_pid):
+                cleanup_status = "not_reaped"
 
     receipt = {
         "cleanup_status": cleanup_status,
@@ -4502,7 +4559,8 @@ def _record_owned_watcher_terminal_cleanup(
     status_path = e2e_watcher_status_path(run_dir)
     status = dict(_read_json_if_exists(status_path) or {})
     status["owner_process_group"] = True
-    status["watch_state"] = "completed"
+    if terminate_watcher:
+        status["watch_state"] = "completed"
     status["ownership_cleanup"] = receipt
     _write_watcher_status(status_path, status)
     _append_event(
@@ -6408,6 +6466,35 @@ def run_benchmark_e2e_sweep(
             signal.signal(signum, handler)
         previous_handlers.clear()
 
+    @contextlib.contextmanager
+    def _defer_completion_abort_signals():
+        """Finish terminal receipts, then deliver the first signal to its original handler."""
+        installed = dict(previous_handlers)
+        if not installed:
+            yield
+            return
+        received: List[Tuple[int, Any]] = []
+
+        def _record(signum: int, frame: Any) -> None:
+            received.append((signum, frame))
+
+        try:
+            for signum in installed:
+                signal.signal(signum, _record)
+            yield
+        finally:
+            for signum, handler in installed.items():
+                signal.signal(signum, handler)
+            previous_handlers.clear()
+            active_error = sys.exc_info()[1]
+            if received and (active_error is None or isinstance(active_error, Exception)):
+                signum, frame = received[0]
+                original_handler = installed[signum]
+                if callable(original_handler):
+                    original_handler(signum, frame)
+                elif original_handler != signal.SIG_IGN:
+                    signal.raise_signal(signum)
+
     try:
         if run_tier1:
             tier1_stage = _find_stage(stages, "tier1")
@@ -7034,47 +7121,63 @@ def run_benchmark_e2e_sweep(
         if final_git_commit != validated_git_commit:
             raise RuntimeError("Git commit changed during the E2E run")
 
-        run_state = "completed"
-        resume_available = False
-        _append_run_event(
-            "run_finished",
-            run_id=resolved_run_id,
-            overall_status=_roll_up_overall_status(
-                [str(stage.get("status") or "planned") for stage in stages if stage.get("enabled")]
-            ),
-            success=_roll_up_overall_status(
-                [str(stage.get("status") or "planned") for stage in stages if stage.get("enabled")]
+        with _defer_completion_abort_signals():
+            run_state = "completed"
+            resume_available = False
+            _append_run_event(
+                "run_finished",
+                run_id=resolved_run_id,
+                overall_status=_roll_up_overall_status(
+                    [
+                        str(stage.get("status") or "planned")
+                        for stage in stages
+                        if stage.get("enabled")
+                    ]
+                ),
+                success=_roll_up_overall_status(
+                    [
+                        str(stage.get("status") or "planned")
+                        for stage in stages
+                        if stage.get("enabled")
+                    ]
+                )
+                == "succeeded",
             )
-            == "succeeded",
-        )
-        run_finished_event_emitted = True
-        _restore_abort_signal_handlers()
-        _persist_state()
-        _record_owned_watcher_terminal_cleanup(
-            run_id=resolved_run_id,
-            run_dir=run_dir,
-            watcher_info=owned_watcher_info,
-        )
-        return attach_benchmark_e2e_status_hints(_persist_state(), resolved_run_id)
+            run_finished_event_emitted = True
+            _persist_state()
+            _record_owned_watcher_terminal_cleanup(
+                run_id=resolved_run_id,
+                run_dir=run_dir,
+                watcher_info=owned_watcher_info,
+            )
+            completed_result = attach_benchmark_e2e_status_hints(
+                _persist_state(), resolved_run_id
+            )
+        return completed_result
     except (_E2EAbort, KeyboardInterrupt) as exc:
+        if run_finished_event_emitted:
+            raise
         error = str(exc)
+        signal_name = str(abort_signal.get("signal") or "").strip()
+        if not signal_name and isinstance(exc, KeyboardInterrupt):
+            signal_name = "SIGINT"
         crash = {
             "type": type(exc).__name__,
             "message": str(exc),
-            "signal": abort_signal.get("signal"),
+            "signal": signal_name or None,
             "traceback": traceback.format_exc(),
         }
         run_state = "aborted"
         resume_available = True
-        _abort_current_stage(error)
-        signal_name = str(abort_signal.get("signal") or "").strip()
-        if signal_name:
-            _record_owned_watcher_cancellation(
-                run_id=resolved_run_id,
-                run_dir=run_dir,
-                watcher_info=owned_watcher_info,
-                signal_name=signal_name,
-            )
+        with defer_process_signals():
+            if signal_name:
+                _record_owned_watcher_cancellation(
+                    run_id=resolved_run_id,
+                    run_dir=run_dir,
+                    watcher_info=owned_watcher_info,
+                    signal_name=signal_name,
+                )
+            _abort_current_stage(error)
     except Exception as exc:
         error = str(exc)
         crash = {
@@ -7089,12 +7192,16 @@ def run_benchmark_e2e_sweep(
     finally:
         _restore_abort_signal_handlers()
 
-    if not run_finished_event_emitted:
-        _append_run_event(
-            "run_finished",
-            run_id=resolved_run_id,
-            overall_status="aborted",
-            success=False,
-            error=error,
+    with defer_process_signals():
+        if not run_finished_event_emitted:
+            _append_run_event(
+                "run_finished",
+                run_id=resolved_run_id,
+                overall_status="aborted",
+                success=False,
+                error=error,
+            )
+        terminal_result = attach_benchmark_e2e_status_hints(
+            _persist_state(), resolved_run_id
         )
-    return attach_benchmark_e2e_status_hints(_persist_state(), resolved_run_id)
+    return terminal_result

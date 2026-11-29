@@ -86,7 +86,7 @@ def test_e2e_worker_thread_can_finalize_an_empty_plan(tmp_path: Path, monkeypatc
     assert (e2e_sweep.e2e_run_dir("thread-local-control", tmp_path) / "summary.json").is_file()
 
 
-def test_owned_e2e_completion_restores_abort_handlers_before_watcher_cleanup(
+def test_owned_e2e_completion_defers_signals_during_watcher_cleanup(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -141,8 +141,148 @@ def test_owned_e2e_completion_restores_abort_handlers_before_watcher_cleanup(
     )
 
     assert result["run_state"] == "completed"
-    assert observed["sigterm_handler"] is previous_sigterm
+    assert observed["sigterm_handler"] is not previous_sigterm
     assert observed["persisted_run_state_during_cleanup"] == "completed"
+    assert signal.getsignal(signal.SIGTERM) is previous_sigterm
+
+
+@pytest.mark.parametrize(
+    "signum",
+    [signal.SIGINT, signal.SIGTERM, signal.SIGHUP],
+    ids=["sigint", "sigterm", "sighup"],
+)
+def test_e2e_late_signal_preserves_all_completed_receipts(
+    tmp_path: Path,
+    signum: signal.Signals,
+) -> None:
+    run_id = f"late-completion-{signum.name.lower()}"
+    script = """
+import json
+import os
+import signal
+import sys
+from pathlib import Path
+
+from core.benchmark import e2e_sweep
+
+repo_root = Path(sys.argv[1])
+run_id = sys.argv[2]
+signum = int(sys.argv[3])
+commit = "a" * 40
+e2e_sweep._repo_root = lambda: repo_root
+e2e_sweep.detect_expectation_key = lambda: "cpu"
+e2e_sweep.discover_benchmark_e2e_inventory = lambda _root=None: {
+    "counts": {"total": 0, "single_gpu": 0, "multi_gpu": 0},
+    "single_gpu": [],
+    "multi_gpu": [],
+    "targets": [],
+}
+e2e_sweep.get_git_info = lambda: {
+    "commit": commit,
+    "branch": "test",
+    "dirty": False,
+}
+e2e_sweep._validated_clean_git_commit = (
+    lambda **_kwargs: (commit, None)
+)
+real_write_json = e2e_sweep._write_json
+sent = False
+
+def write_json(path, payload):
+    global sent
+    real_write_json(path, payload)
+    if (
+        not sent
+        and Path(path).name == "checkpoint.json"
+        and payload.get("run_state") == "completed"
+    ):
+        sent = True
+        os.kill(os.getpid(), signum)
+
+e2e_sweep._write_json = write_json
+e2e_sweep.run_benchmark_e2e_sweep(
+    run_id=run_id,
+    run_tier1=False,
+    run_full_sweep=False,
+    run_cluster=False,
+    run_fabric=False,
+    auto_resume=False,
+)
+"""
+    repo_root = Path(__file__).resolve().parents[2]
+    env = dict(os.environ)
+    existing_pythonpath = str(env.get("PYTHONPATH") or "").strip()
+    env["PYTHONPATH"] = str(repo_root / "code") + (
+        os.pathsep + existing_pythonpath if existing_pythonpath else ""
+    )
+
+    completed = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path), run_id, str(int(signum))],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+
+    assert completed.returncode == -int(signum)
+    run_dir = e2e_sweep.e2e_run_dir(run_id, tmp_path)
+    summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+    checkpoint = json.loads((run_dir / "checkpoint.json").read_text(encoding="utf-8"))
+    manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert summary["run_state"] == "completed"
+    assert checkpoint["run_state"] == "completed"
+    assert manifest["run_state"] == "completed"
+    assert manifest["checkpoint"]["run_state"] == "completed"
+
+
+def test_nested_keyboard_interrupt_records_sigint_and_stops_owned_watcher(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_minimal_e2e_runtime(monkeypatch, tmp_path)
+    run_id = "nested-keyboard-interrupt"
+    watcher_pid = 23456
+    watcher_signals: list[tuple[int, signal.Signals]] = []
+    monkeypatch.setenv(
+        e2e_sweep._E2E_WATCHER_SUPERVISED_ENV,
+        e2e_sweep._E2E_WATCHER_OWNER_PROCESS_GROUP,
+    )
+    monkeypatch.setenv(e2e_sweep._E2E_WATCHER_OWNER_TOKEN_ENV, "nested-sigint-token")
+    monkeypatch.setattr(
+        e2e_sweep,
+        "watch_benchmark_e2e_sweep_run",
+        lambda **_kwargs: {
+            "success": True,
+            "watcher_pid": watcher_pid,
+            "owner_process_group": True,
+        },
+    )
+    monkeypatch.setattr(
+        e2e_sweep.os,
+        "kill",
+        lambda pid, signum: watcher_signals.append((pid, signal.Signals(signum))),
+    )
+    monkeypatch.setattr(e2e_sweep.os, "waitpid", lambda pid, _options: (pid, 0))
+
+    def _raise_nested_sigint(**_kwargs):
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        signal.raise_signal(signal.SIGINT)
+
+    monkeypatch.setattr(e2e_sweep, "_invoke_run_tier1_suite", _raise_nested_sigint)
+
+    result = e2e_sweep.run_benchmark_e2e_sweep(
+        run_id=run_id,
+        run_tier1=True,
+        run_full_sweep=False,
+        run_cluster=False,
+        run_fabric=False,
+        auto_resume=True,
+    )
+
+    assert result["run_state"] == "aborted"
+    assert result["crash"]["signal"] == "SIGINT"
+    assert watcher_signals == [(watcher_pid, signal.SIGTERM)]
+    assert result["watcher"]["watch_state"] == "owner_cancelled"
+    assert result["watcher"]["cancellation"]["signal"] == "SIGINT"
 
 
 @pytest.mark.parametrize("cleanup_kind", ["cancellation", "terminal"])
@@ -194,6 +334,51 @@ def test_owned_e2e_watcher_cleanup_signals_before_waiting(
             e2e_sweep.e2e_watcher_status_path(run_dir).read_text(encoding="utf-8")
         )
         assert status["watch_state"] == "completed"
+
+
+@pytest.mark.parametrize("watch_state", ["failed", "exhausted", "resume_blocked"])
+def test_owned_e2e_terminal_cleanup_preserves_watcher_terminal_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    watch_state: str,
+) -> None:
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    status_path = e2e_sweep.e2e_watcher_status_path(run_dir)
+    status_path.write_text(
+        json.dumps(
+            {
+                "run_id": "terminal-watcher-state",
+                "watcher_pid": 23456,
+                "owner_process_group": True,
+                "watch_state": watch_state,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        e2e_sweep.os,
+        "kill",
+        lambda *_args: pytest.fail("terminal watcher was signalled after it exited"),
+    )
+    monkeypatch.setattr(
+        e2e_sweep.os,
+        "waitpid",
+        lambda *_args: pytest.fail("non-child terminal watcher was passed to waitpid"),
+    )
+
+    receipt = e2e_sweep._record_owned_watcher_terminal_cleanup(
+        run_id="terminal-watcher-state",
+        run_dir=run_dir,
+        watcher_info={"watcher_pid": 23456, "owner_process_group": True},
+        terminate_watcher=False,
+    )
+
+    assert receipt is not None
+    assert receipt["cleanup_status"] == "completed"
+    persisted = json.loads(status_path.read_text(encoding="utf-8"))
+    assert persisted["watch_state"] == watch_state
+    assert persisted["ownership_cleanup"]["cleanup_status"] == "completed"
 
 
 def test_owned_e2e_cli_preserves_completed_watcher_cancellation(
@@ -906,6 +1091,155 @@ def test_public_async_e2e_shutdown_stops_default_auto_resume_watcher(
         os.kill(process_id, 0)
     with pytest.raises(ProcessLookupError):
         os.kill(watcher_pid, 0)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX process signals")
+def test_public_async_e2e_pid_only_term_stops_live_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state_path = tmp_path / "stage-attempt.txt"
+    retry_ready_path = tmp_path / "retry-ready.json"
+    unexpected_retry_path = tmp_path / "unexpected-second-retry.json"
+    site_dir = tmp_path / "site"
+    site_dir.mkdir()
+    sitecustomize_path = site_dir / "sitecustomize.py"
+    sitecustomize_path.write_text(
+        '''from __future__ import annotations
+import json
+import os
+from pathlib import Path
+import signal
+
+state_value = os.environ.get("AISP_TEST_E2E_RETRY_SIGNAL_STATE")
+if state_value:
+    from core.benchmark import e2e_sweep
+
+    state_path = Path(state_value)
+    ready_path = Path(os.environ["AISP_TEST_E2E_RETRY_SIGNAL_READY"])
+    unexpected_path = Path(os.environ["AISP_TEST_E2E_RETRY_SIGNAL_UNEXPECTED"])
+    commit = "a" * 40
+    e2e_sweep.get_git_info = lambda: {
+        "commit": commit,
+        "branch": "test",
+        "dirty": False,
+    }
+    e2e_sweep._validated_clean_git_commit = lambda **_kwargs: (commit, None)
+    e2e_sweep.detect_expectation_key = lambda: "cpu"
+    e2e_sweep.discover_benchmark_e2e_inventory = lambda _root=None: {
+        "counts": {"total": 0, "single_gpu": 0, "multi_gpu": 0},
+        "single_gpu": [],
+        "multi_gpu": [],
+        "targets": [],
+    }
+
+    def invoke_tier1(**_kwargs):
+        attempt = int(state_path.read_text(encoding="utf-8")) if state_path.exists() else 0
+        state_path.write_text(str(attempt + 1), encoding="utf-8")
+        if attempt == 0:
+            raise RuntimeError("recoverable initial stage failure")
+        if attempt == 1:
+            ready_path.write_text(
+                json.dumps({"retry_pid": os.getpid()}),
+                encoding="utf-8",
+            )
+            signal.pause()
+            raise RuntimeError("retry signal pause returned without an abort")
+        unexpected_path.write_text(
+            json.dumps({"retry_pid": os.getpid(), "attempt": attempt}),
+            encoding="utf-8",
+        )
+        raise RuntimeError("unexpected retry after operator signal")
+
+    e2e_sweep._invoke_run_tier1_suite = invoke_tier1
+''',
+        encoding="utf-8",
+    )
+    repo_root = Path(__file__).resolve().parents[2]
+    existing_pythonpath = str(os.environ.get("PYTHONPATH") or "").strip()
+    monkeypatch.setenv(
+        "PYTHONPATH",
+        os.pathsep.join(
+            value
+            for value in (str(site_dir), str(repo_root / "code"), existing_pythonpath)
+            if value
+        ),
+    )
+    monkeypatch.setenv("AISP_TEST_E2E_RETRY_SIGNAL_STATE", str(state_path))
+    monkeypatch.setenv("AISP_TEST_E2E_RETRY_SIGNAL_READY", str(retry_ready_path))
+    monkeypatch.setenv(
+        "AISP_TEST_E2E_RETRY_SIGNAL_UNEXPECTED",
+        str(unexpected_retry_path),
+    )
+
+    job_store = handlers.JobStore(max_workers=1)
+    monkeypatch.setattr(handlers.JobStore, "get", lambda: job_store)
+    run_id = f"async-retry-pid-term-{time.time_ns()}"
+    run_dir = e2e_sweep.e2e_run_dir(run_id)
+    ticket = mcp_server.tool_benchmark_e2e_sweep(
+        {
+            "async": True,
+            "run_id": run_id,
+            "run_tier1": True,
+            "run_full_sweep": False,
+            "run_cluster": False,
+            "run_fabric": False,
+            "profile": "none",
+            "suite_timeout": 0,
+            "full_sweep_suite_timeout": 0,
+            "auto_resume": True,
+            "max_auto_resumes": 2,
+            "watch_poll_interval_seconds": 1,
+        }
+    )
+
+    retry_pid = 0
+    watcher_pid = 0
+    try:
+        retry = _wait_for_path(retry_ready_path)
+        retry_pid = int(retry["retry_pid"])
+        watcher_status = e2e_sweep._read_json_if_exists(
+            e2e_sweep.e2e_watcher_status_path(run_dir)
+        ) or {}
+        watcher_pid = int(watcher_status["watcher_pid"])
+        assert watcher_status["watch_state"] == "resuming"
+        assert watcher_status["auto_resume_count"] == 1
+        assert retry_pid != watcher_pid
+
+        os.kill(retry_pid, signal.SIGTERM)
+        job_store.wait_for_completion()
+    finally:
+        running = job_store.get_status(ticket["job_id"])
+        if running is not None and running["status"] in {"queued", "running"}:
+            job_store.wait_for_owner_cleanup(
+                signal.SIGTERM,
+                reason="clean up retry signal ownership test",
+            )
+
+    record = job_store.get_status(ticket["job_id"])
+    terminal_watcher = json.loads(
+        e2e_sweep.e2e_watcher_status_path(run_dir).read_text(encoding="utf-8")
+    )
+    events = [
+        json.loads(line)
+        for line in (run_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+    assert record is not None
+    assert record["result"]["run_state"] == "aborted"
+    assert record["result"]["crash"]["signal"] == "SIGTERM"
+    assert record["result"]["watcher"]["watch_state"] == "operator_aborted"
+    assert terminal_watcher["watch_state"] == "operator_aborted"
+    assert terminal_watcher["last_action"]["signal"] == "SIGTERM"
+    assert terminal_watcher["auto_resume_count"] == 1
+    assert terminal_watcher["ownership_cleanup"]["cleanup_status"] == "completed"
+    assert sum(event.get("event") == "auto_resume_started" for event in events) == 1
+    assert any(event.get("event") == "auto_resume_stopped_by_signal" for event in events)
+    assert not unexpected_retry_path.exists()
+    for pid in (retry_pid, watcher_pid):
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
 
 
 def _resume_contract(tmp_path: Path, **overrides: object) -> dict[str, object]:
@@ -2272,6 +2606,23 @@ def test_build_benchmark_e2e_command_disables_omitted_api_deadlines() -> None:
             "suite_timeout": None,
             "full_sweep_suite_timeout": None,
         }
+    )
+
+    assert command[command.index("--suite-timeout") + 1] == "0"
+    assert command[command.index("--full-sweep-suite-timeout") + 1] == "0"
+
+
+def test_resume_command_disables_historical_null_deadlines(tmp_path: Path) -> None:
+    contract = _resume_contract(
+        tmp_path,
+        suite_timeout=None,
+        full_sweep_suite_timeout=None,
+    )
+
+    command = e2e_sweep.build_benchmark_e2e_resume_command(
+        "legacy-null-deadlines",
+        contract=contract,
+        repo_root=tmp_path,
     )
 
     assert command[command.index("--suite-timeout") + 1] == "0"
