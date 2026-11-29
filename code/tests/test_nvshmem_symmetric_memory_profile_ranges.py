@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 import torch
 
+from ch04.nvshmem_nccl_provenance import nccl_launch_provenance
 from ch04.nvshmem_profile_ranges import (
     COLLECTIVE_BASELINE_NVTX_RANGE,
     COLLECTIVE_OPTIMIZED_NVTX_RANGE,
@@ -492,6 +493,8 @@ def test_symmetric_memory_perf_callback_checks_actual_output_and_canonical_dtype
                 "verify_inputs": {"tensor": input_tensors[rank]},
                 "measured_outputs": torch.stack((sender_source, output)),
                 "measured_inner_repetitions": [benchmark._inner_iterations] * 2,
+                "nccl_environment": {},
+                **nccl_launch_provenance("inherit", {}),
                 "input_signature": signature.to_dict(),
                 "output_tolerance": [0.0, 0.0],
             },

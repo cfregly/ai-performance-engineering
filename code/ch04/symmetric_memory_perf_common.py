@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import os
 import shutil
 import tempfile
@@ -13,6 +14,7 @@ from typing import Any, cast
 
 import torch
 
+from ch04.nvshmem_nccl_provenance import nccl_launch_provenance
 from core.benchmark.verification import InputSignature, coerce_input_signature
 from core.optimization.symmetric_memory_patch import require_cuda_symmetric_memory_barrier
 
@@ -29,7 +31,50 @@ SYMMETRIC_MEMORY_PERF_RESULT_DIR_ENV = "AISP_SYMMETRIC_MEMORY_PERF_RESULT_DIR"
 SYMMETRIC_MEMORY_PERF_RESULT_TOKEN_ENV = "AISP_SYMMETRIC_MEMORY_PERF_RESULT_TOKEN"
 SYMMETRIC_MEMORY_PERF_VARIANT_ENV = "AISP_SYMMETRIC_MEMORY_PERF_VARIANT"
 SYMMETRIC_MEMORY_PERF_LAUNCH_WALL_NS_ENV = "AISP_TORCHRUN_RESULT_LAUNCH_WALL_NS"
-SYMMETRIC_MEMORY_PERF_RESULT_SCHEMA = "aisp.symmetric-memory-perf.child-result.v3"
+SYMMETRIC_MEMORY_PERF_RESULT_SCHEMA = "aisp.symmetric-memory-perf.child-result.v4"
+SYMMETRIC_MEMORY_PERF_NCCL_POLICY = "inherit"
+
+
+def observe_symmetric_memory_perf_nccl_provenance() -> dict[str, Any]:
+    """Record the worker's NCCL environment after initialization and timing."""
+    environment = dict(
+        sorted(
+            (name, value)
+            for name, value in os.environ.items()
+            if name.startswith("NCCL_")
+        )
+    )
+    return {
+        "nccl_environment": environment,
+        **nccl_launch_provenance(SYMMETRIC_MEMORY_PERF_NCCL_POLICY, environment),
+    }
+
+
+def _validate_symmetric_memory_perf_nccl_provenance(
+    payload: dict[str, Any],
+    *,
+    path: Path,
+) -> dict[str, Any]:
+    environment = payload.get("nccl_environment")
+    if not isinstance(environment, dict) or any(
+        not isinstance(name, str)
+        or not name.startswith("NCCL_")
+        or not isinstance(value, str)
+        for name, value in environment.items()
+    ):
+        raise RuntimeError(f"Child-result NCCL environment is missing or invalid at {path}")
+    canonical_environment = dict(sorted(environment.items()))
+    policy = payload.get("nccl_policy")
+    if policy != SYMMETRIC_MEMORY_PERF_NCCL_POLICY:
+        raise RuntimeError(f"Child-result NCCL policy mismatch at {path}")
+    observed_digest = payload.get("nccl_environment_sha256")
+    expected = nccl_launch_provenance(policy, canonical_environment)
+    if observed_digest != expected["nccl_environment_sha256"]:
+        raise RuntimeError(f"Child-result NCCL environment digest mismatch at {path}")
+    return {
+        "nccl_environment": canonical_environment,
+        **expected,
+    }
 
 
 def rank_source_seed(device: torch.device) -> int:
@@ -54,6 +99,9 @@ class SymmetricMemoryPerfChildResultMixin:
     _inner_iterations: int
     _symmetric_memory_perf_result_context: dict[str, Any] | None = None
     _symmetric_memory_perf_result_bundle: dict[str, Any] | None = None
+    _symmetric_memory_perf_nccl_provenance: dict[str, Any] | None = None
+    signature_equivalence_group: str | None = None
+    signature_equivalence_ignore_fields: tuple[str, ...] | None = None
 
     def _register_exchange_workload(self) -> None:
         self.register_workload_metadata(  # type: ignore[attr-defined]
@@ -88,6 +136,9 @@ class SymmetricMemoryPerfChildResultMixin:
             "retention": "pending-child-result",
         }
         self._symmetric_memory_perf_result_bundle = None
+        self._symmetric_memory_perf_nccl_provenance = None
+        self.signature_equivalence_group = None
+        self.signature_equivalence_ignore_fields = None
         for attribute in (
             "_subprocess_verify_output",
             "_subprocess_output_tolerance",
@@ -139,6 +190,7 @@ class SymmetricMemoryPerfChildResultMixin:
         context["retention"] = "retained-child-validation-failure"
         payloads: list[dict[str, Any]] = []
         seen_ranks: set[int] = set()
+        nccl_provenance_by_rank: dict[int, dict[str, Any]] = {}
         for path in paths:
             payload = torch.load(path, map_location="cpu", weights_only=True)
             if not isinstance(payload, dict):
@@ -170,6 +222,10 @@ class SymmetricMemoryPerfChildResultMixin:
             ):
                 raise RuntimeError(f"Invalid or duplicate child-result rank at {path}")
             seen_ranks.add(rank)
+            nccl_provenance_by_rank[rank] = _validate_symmetric_memory_perf_nccl_provenance(
+                payload,
+                path=path,
+            )
             created_wall_ns = int(payload.get("created_wall_ns", 0))
             if not launch_wall_ns <= created_wall_ns <= finish_wall_ns:
                 raise RuntimeError(f"Stale child-result payload at {path}")
@@ -194,6 +250,13 @@ class SymmetricMemoryPerfChildResultMixin:
 
         payloads.sort(key=lambda payload: int(payload["rank"]))
         rank0 = payloads[0]
+        nccl_provenance = nccl_provenance_by_rank[0]
+        for rank in range(1, expected_world_size):
+            if nccl_provenance_by_rank[rank] != nccl_provenance:
+                raise RuntimeError(
+                    "Child-result NCCL provenance differs across ranks at "
+                    f"rank {rank}"
+                )
         input_seed = rank0.get("input_seed")
         if type(input_seed) is not int or any(
             payload.get("input_seed") != input_seed for payload in payloads
@@ -261,12 +324,20 @@ class SymmetricMemoryPerfChildResultMixin:
             shapes={"tensor": tuple(sources.shape), "output": tuple(received.shape)},
             ranks=list(range(expected_world_size)),
         )
+        self._symmetric_memory_perf_nccl_provenance = copy.deepcopy(nccl_provenance)
+        self.signature_equivalence_group = (
+            "ch04.symmetric-memory-perf.nccl.v1/"
+            f"{nccl_provenance['nccl_policy']}/"
+            f"{nccl_provenance['nccl_environment_sha256']}"
+        )
+        self.signature_equivalence_ignore_fields = ()
         self._symmetric_memory_perf_result_bundle = {
             "ranks": sorted(seen_ranks),
             "input_seed": input_seed,
             "measured_iterations": expected_iterations,
             "inner_repetitions": context["inner_repetitions"],
             "symmetric_memory_backend": rank0["symmetric_memory_backend"],
+            "nccl_provenance": copy.deepcopy(nccl_provenance),
         }
         try:
             shutil.rmtree(result_dir)
@@ -304,6 +375,18 @@ class SymmetricMemoryPerfChildResultMixin:
             return self._subprocess_output_tolerance
         return super().get_output_tolerance()  # type: ignore[misc]
 
+    def get_story_metadata(self) -> dict[str, Any] | None:
+        getter = getattr(super(), "get_story_metadata", None)
+        existing = getter() if callable(getter) else None
+        if self._symmetric_memory_perf_nccl_provenance is None:
+            return existing
+        return {
+            **(existing or {}),
+            "symmetric_memory_perf_nccl": copy.deepcopy(
+                self._symmetric_memory_perf_nccl_provenance
+            ),
+        }
+
 
 def write_symmetric_memory_perf_child_result(
     benchmark: Any,
@@ -313,6 +396,7 @@ def write_symmetric_memory_perf_child_result(
     world_size: int,
     measured_outputs: list[torch.Tensor],
     measured_inner_repetitions: list[int],
+    nccl_provenance: dict[str, Any],
 ) -> None:
     result_dir_value = os.environ.get(SYMMETRIC_MEMORY_PERF_RESULT_DIR_ENV)
     token = os.environ.get(SYMMETRIC_MEMORY_PERF_RESULT_TOKEN_ENV)
@@ -349,6 +433,7 @@ def write_symmetric_memory_perf_child_result(
         "verify_inputs": verify_inputs,
         "measured_outputs": torch.stack(measured_outputs),
         "measured_inner_repetitions": measured_inner_repetitions,
+        **copy.deepcopy(nccl_provenance),
         "input_signature": benchmark.get_input_signature().to_dict(),
         "output_tolerance": list(benchmark.get_output_tolerance()),
     }

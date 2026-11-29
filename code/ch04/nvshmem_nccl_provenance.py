@@ -14,7 +14,7 @@ _DIGEST_KEY = "nccl_environment_sha256"
 
 
 def nccl_launch_provenance(policy: str, resolved: dict[str, str]) -> dict[str, str]:
-    """Hash the worker environment after overrides and before workload startup."""
+    """Hash a resolved worker NCCL environment for a receipt."""
     encoded = json.dumps(resolved, sort_keys=True, separators=(",", ":")).encode("ascii")
     return {_POLICY_KEY: policy, _DIGEST_KEY: hashlib.sha256(encoded).hexdigest()}
 

@@ -16,6 +16,7 @@ from ch04.distributed_helper import run_main_with_skip_status
 from ch04.symmetric_memory_perf_common import (
     SYMMETRIC_MEMORY_PERF_BASELINE_NVTX_RANGE,
     SYMMETRIC_MEMORY_PERF_OPTIMIZED_NVTX_RANGE,
+    observe_symmetric_memory_perf_nccl_provenance,
     write_symmetric_memory_perf_child_result,
 )
 from core.harness.torchrun_runtime_provenance import record_torchrun_measured_devices
@@ -101,6 +102,7 @@ def main() -> None:
             )
         rank = dist.get_rank()
         world_size = dist.get_world_size()
+        nccl_provenance = observe_symmetric_memory_perf_nccl_provenance()
         write_symmetric_memory_perf_child_result(
             benchmark,
             variant=args.variant,
@@ -108,6 +110,7 @@ def main() -> None:
             world_size=world_size,
             measured_outputs=measured_outputs,
             measured_inner_repetitions=measured_inner_repetitions,
+            nccl_provenance=nccl_provenance,
         )
         dist.barrier()
         if rank == 0:

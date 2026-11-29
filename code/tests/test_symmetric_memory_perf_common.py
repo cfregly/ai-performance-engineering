@@ -20,12 +20,17 @@ import torch.distributed as dist
 from ch04 import symmetric_memory_perf_worker as worker
 from ch04.baseline_symmetric_memory_perf_multigpu import BaselineSymmetricMemoryPerfBenchmark
 from ch04.optimized_symmetric_memory_perf_multigpu import OptimizedSymmetricMemoryPerfBenchmark
+from ch04.nvshmem_nccl_provenance import nccl_launch_provenance
 from ch04.symmetric_memory_perf_common import (
     SYMMETRIC_MEMORY_PERF_LAUNCH_WALL_NS_ENV,
     SYMMETRIC_MEMORY_PERF_RESULT_DIR_ENV,
     make_rank_distinct_input,
 )
-from core.benchmark.verified_comparison import require_matching_python_inputs
+from core.benchmark.verified_comparison import (
+    VerifiedComparisonError,
+    _compare_signatures,
+    require_matching_python_inputs,
+)
 from core.benchmark.verification import hash_verification_inputs
 from core.harness.benchmark_harness import BenchmarkConfig
 
@@ -36,6 +41,11 @@ INNER_REPETITIONS = 3
 INPUT_SEED = 714
 WARMUP = 5
 MEASURED = 3
+NCCL_ENVIRONMENT = {"NCCL_ALGO": "Ring", "NCCL_PROTO": "Simple"}
+NCCL_PROVENANCE = {
+    "nccl_environment": NCCL_ENVIRONMENT,
+    **nccl_launch_provenance("inherit", NCCL_ENVIRONMENT),
+}
 
 
 class _CpuEvent:
@@ -147,7 +157,14 @@ def _run_rank_fixture() -> None:
     worker.main()
 
 
-def _launch_cpu_workers(tmp_path: Path, variant: str, *, omit: int = 0, shorten: bool = False):
+def _launch_cpu_workers(
+    tmp_path: Path,
+    variant: str,
+    *,
+    omit: int = 0,
+    shorten: bool = False,
+    nccl_environment: dict[str, str] | None = None,
+):
     benchmark_type = (
         BaselineSymmetricMemoryPerfBenchmark if variant == "baseline"
         else OptimizedSymmetricMemoryPerfBenchmark
@@ -155,14 +172,22 @@ def _launch_cpu_workers(tmp_path: Path, variant: str, *, omit: int = 0, shorten:
     parent = benchmark_type(SIZE_MB)
     parent._inner_iterations = INNER_REPETITIONS
     parent._register_exchange_workload()
-    spec = parent.get_torchrun_spec(BenchmarkConfig(nproc_per_node=2, warmup=WARMUP, iterations=MEASURED))
+    spec = parent.get_torchrun_spec(
+        BenchmarkConfig(nproc_per_node=2, warmup=WARMUP, iterations=MEASURED)
+    )
     result_dir = Path(spec.env[SYMMETRIC_MEMORY_PERF_RESULT_DIR_ENV])
     for rank in range(2):
         (result_dir / f"inbox-{rank}").write_bytes(bytes(ELEMENTS * 4))
     launch_ns = time.time_ns()
+    inherited_environment = {
+        name: value
+        for name, value in os.environ.items()
+        if not name.startswith("NCCL_")
+    }
     environment = {
-        **os.environ,
+        **inherited_environment,
         **spec.env,
+        **(nccl_environment or NCCL_ENVIRONMENT),
         "CUDA_VISIBLE_DEVICES": "",
         "GLOO_SOCKET_IFNAME": "lo0" if sys.platform == "darwin" else "lo",
         SYMMETRIC_MEMORY_PERF_LAUNCH_WALL_NS_ENV: str(launch_ns),
@@ -205,6 +230,15 @@ def test_worker_receipts_bind_full_ring_outputs_to_rank_sources(tmp_path: Path) 
         backend = "CUDA" if variant == "optimized" else None
         assert all(payload["symmetric_memory_backend"] == backend for payload in payloads)
         assert all(
+            {
+                "nccl_environment": payload["nccl_environment"],
+                "nccl_policy": payload["nccl_policy"],
+                "nccl_environment_sha256": payload["nccl_environment_sha256"],
+            }
+            == NCCL_PROVENANCE
+            for payload in payloads
+        )
+        assert all(
             payload["measured_inner_repetitions"] == [INNER_REPETITIONS] * MEASURED
             for payload in payloads
         )
@@ -217,8 +251,46 @@ def test_worker_receipts_bind_full_ring_outputs_to_rank_sources(tmp_path: Path) 
                 trace = json.loads((result_dir / f"trace-{rank}.json").read_text())
                 sample = ["fence:0", "start", *(["put"] * INNER_REPETITIONS), "fence:1", "end"]
                 assert trace == sample * (WARMUP + MEASURED)
+        path = result_dir / "rank-1.pt"
+        missing_provenance = dict(payloads[1])
+        missing_provenance.pop("nccl_environment")
+        torch.save(missing_provenance, path)
+        with pytest.raises(RuntimeError, match="NCCL environment is missing or invalid"):
+            parent.consume_symmetric_memory_perf_child_results(**receipt)
+        assert "symmetric_memory_perf_nccl" not in (parent.get_story_metadata() or {})
+        assert parent.signature_equivalence_group is None
+
+        wrong_policy = {
+            **payloads[1],
+            **nccl_launch_provenance("tuned", NCCL_ENVIRONMENT),
+        }
+        torch.save(wrong_policy, path)
+        with pytest.raises(RuntimeError, match="NCCL policy mismatch"):
+            parent.consume_symmetric_memory_perf_child_results(**receipt)
+        assert "symmetric_memory_perf_nccl" not in (parent.get_story_metadata() or {})
+        assert parent.signature_equivalence_group is None
+
+        stale_digest = {**payloads[1], "nccl_environment_sha256": "0" * 64}
+        torch.save(stale_digest, path)
+        with pytest.raises(RuntimeError, match="NCCL environment digest mismatch"):
+            parent.consume_symmetric_memory_perf_child_results(**receipt)
+        assert "symmetric_memory_perf_nccl" not in (parent.get_story_metadata() or {})
+        assert parent.signature_equivalence_group is None
+
+        mismatched_environment = {**NCCL_ENVIRONMENT, "NCCL_PROTO": "LL"}
+        mismatched_provenance = {
+            **payloads[1],
+            "nccl_environment": mismatched_environment,
+            **nccl_launch_provenance("inherit", mismatched_environment),
+        }
+        torch.save(mismatched_provenance, path)
+        with pytest.raises(RuntimeError, match="NCCL provenance differs across ranks"):
+            parent.consume_symmetric_memory_perf_child_results(**receipt)
+        assert "symmetric_memory_perf_nccl" not in (parent.get_story_metadata() or {})
+        assert parent.signature_equivalence_group is None
+        torch.save(payloads[1], path)
+
         if variant == "optimized":
-            path = result_dir / "rank-1.pt"
             wrong_backend = {**payloads[1], "symmetric_memory_backend": "NVSHMEM"}
             torch.save(wrong_backend, path)
             with pytest.raises(RuntimeError, match="symmetric-memory backend mismatch"):
@@ -232,6 +304,10 @@ def test_worker_receipts_bind_full_ring_outputs_to_rank_sources(tmp_path: Path) 
         assert parent._symmetric_memory_perf_result_bundle == {
             "ranks": [0, 1], "input_seed": INPUT_SEED, "measured_iterations": MEASURED,
             "symmetric_memory_backend": backend, "inner_repetitions": INNER_REPETITIONS,
+            "nccl_provenance": NCCL_PROVENANCE,
+        }
+        assert parent.get_story_metadata() == {
+            "symmetric_memory_perf_nccl": NCCL_PROVENANCE,
         }
         inputs = parent.get_verify_inputs()
         assert inputs["tensor"].shape == (2, ELEMENTS)
@@ -239,6 +315,25 @@ def test_worker_receipts_bind_full_ring_outputs_to_rank_sources(tmp_path: Path) 
     baseline, optimized = parents
     assert require_matching_python_inputs(baseline, optimized)["input_values_match"]
     assert torch.equal(baseline.get_verify_output(), optimized.get_verify_output())
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="CPU worker lifecycle requires Gloo")
+def test_verified_comparison_rejects_different_observed_nccl_settings(tmp_path: Path) -> None:
+    baseline, _, baseline_receipt = _launch_cpu_workers(tmp_path, "baseline")
+    optimized_environment = {**NCCL_ENVIRONMENT, "NCCL_PROTO": "LL"}
+    optimized, _, optimized_receipt = _launch_cpu_workers(
+        tmp_path,
+        "optimized",
+        nccl_environment=optimized_environment,
+    )
+    baseline.consume_symmetric_memory_perf_child_results(**baseline_receipt)
+    optimized.consume_symmetric_memory_perf_child_results(**optimized_receipt)
+    baseline._verification_input_hashes = hash_verification_inputs(baseline.get_verify_inputs())
+    optimized._verification_input_hashes = hash_verification_inputs(optimized.get_verify_inputs())
+
+    assert require_matching_python_inputs(baseline, optimized)["input_values_match"]
+    with pytest.raises(VerifiedComparisonError, match="signature-equivalence declarations differ"):
+        _compare_signatures(baseline, optimized)
 
 
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="CPU worker lifecycle requires Gloo")
