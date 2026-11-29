@@ -39,6 +39,15 @@ devices. The JSON records the requested and resolved attention and FP8 paths.
 The native `weight-only` mode stores E4M3 weights and quantizes activations for
 each GEMM. The GEMM returns BF16 before conversion to the model dtype.
 
+For cross-precision energy measurements, run
+`python -m scripts.precision_power_sweep --device cuda:0`. The script measures
+only the selected workload GPU. Model creation, warmup, compilation, eager
+control timing, numerical validation, and cleanup remain outside the energy
+window. Compiled modes pair compiled tokens with compiled energy. `--skip-compile`
+pairs eager tokens with eager energy. When cumulative NVML energy is unsupported
+and the sampling fallback is too short, the result keeps throughput and withholds
+tokens per joule and cost.
+
 ## Profiler Evidence
 Use deep-dive runs when you want Nsight-backed evidence for backend selection and scheduling behavior:
 

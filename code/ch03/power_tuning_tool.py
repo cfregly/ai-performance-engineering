@@ -5,14 +5,13 @@ from __future__ import annotations
 
 import argparse
 import math
-import time
 from typing import Iterable
 
 import torch
 
 from core.harness.benchmark_harness import lock_gpu_clocks, ramp_gpu_clocks
 from core.utils.cooperative_subprocess import unwind_on_process_termination
-from core.utils.power_sampling import PowerSampler
+from core.utils.power_sampling import PowerSampler, measure_powered_work
 
 
 def _parse_dtype(name: str) -> torch.dtype:
@@ -51,13 +50,20 @@ def _run_gemm(
         _ = torch.matmul(a, b)
     torch.cuda.synchronize(device)
 
-    sampler.start()
-    start = time.perf_counter()
-    for _ in range(iterations):
-        output = torch.matmul(a, b)
-    torch.cuda.synchronize(device)
-    elapsed_s = time.perf_counter() - start
-    power = sampler.stop()
+    total_flops = 2.0 * a.shape[0] * b.shape[1] * a.shape[1] * iterations
+
+    def measured_gemm() -> torch.Tensor:
+        for _ in range(iterations):
+            output = torch.matmul(a, b)
+        torch.cuda.synchronize(device)
+        return output
+
+    output, elapsed_s, power = measure_powered_work(
+        sampler,
+        measured_gemm,
+        work_units=total_flops,
+        work_unit="flop",
+    )
     return elapsed_s, power, output
 
 
@@ -132,18 +138,36 @@ def main() -> None:
                 raise RuntimeError(f"Measured GEMM output changed at {limit:.1f} W")
             flops_per_iter = 2.0 * args.m * args.n * args.k
             total_flops = flops_per_iter * args.iterations
-            avg_power = float(power["avg_watts"])
-            if not math.isfinite(avg_power) or avg_power <= 0 or elapsed_s <= 0:
-                raise RuntimeError(f"Power measurement at {limit:.1f} W is missing or invalid")
             tflops = (total_flops / elapsed_s) / 1e12
-            perf_per_watt = (total_flops / elapsed_s) / avg_power
 
             print("-")
-            print(f"  Power limit: {limit:.1f} W")
+            print(f"  Requested power limit: {limit:.1f} W")
             print(f"    Time: {elapsed_s:.4f} s")
             print(f"    Throughput: {tflops:.2f} TFLOP/s")
-            print(f"    Power: avg {avg_power:.1f} W, max {float(power['max_watts']):.1f} W")
-            print(f"    Perf/Watt: {perf_per_watt / 1e12:.3f} TFLOP/J")
+            if not bool(power.get("measurement_valid")):
+                print(f"    Energy efficiency: unavailable ({power['measurement_reason']})")
+                continue
+
+            energy_joules = float(power["energy_joules"])
+            avg_power = float(power["avg_watts"])
+            if (
+                not math.isfinite(avg_power)
+                or avg_power <= 0
+                or not math.isfinite(energy_joules)
+                or energy_joules <= 0
+                or elapsed_s <= 0
+            ):
+                raise RuntimeError(f"Power measurement at {limit:.1f} W is missing or invalid")
+            perf_per_joule = total_flops / energy_joules
+            max_power = power.get("max_watts")
+            peak_text = (
+                f", sampled max {float(max_power):.1f} W"
+                if max_power is not None
+                else ", sampled max unavailable for this window"
+            )
+            print(f"    Energy: {energy_joules:.3f} J ({power['energy_source']})")
+            print(f"    Power: avg {avg_power:.1f} W{peak_text}")
+            print(f"    Perf/Watt: {perf_per_joule / 1e12:.3f} TFLOP/J")
 
 
 if __name__ == "__main__":

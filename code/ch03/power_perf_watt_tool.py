@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
-"""Estimate GEMM performance per watt using NVML power sampling."""
+"""Estimate GEMM performance per watt from an attributed NVML energy window."""
 
 from __future__ import annotations
 
 import argparse
 import math
-import time
 from contextlib import nullcontext
 
 import torch
 
 from core.utils.cooperative_subprocess import unwind_on_process_termination
-from core.utils.power_sampling import PowerSampler
+from core.utils.power_sampling import PowerSampler, measure_powered_work
 
 
 def _parse_dtype(name: str) -> torch.dtype:
@@ -53,23 +52,24 @@ def run(args: argparse.Namespace) -> None:
                 _ = torch.matmul(a, b)
             torch.cuda.synchronize(device)
 
-            sampler.start()
-            start = time.perf_counter()
-            for _ in range(args.iterations):
-                output = torch.matmul(a, b)
-            torch.cuda.synchronize(device)
-            elapsed_s = time.perf_counter() - start
-            power = sampler.stop()
+            total_flops = 2.0 * args.m * args.n * args.k * args.iterations
+
+            def measured_gemm() -> torch.Tensor:
+                for _ in range(args.iterations):
+                    output = torch.matmul(a, b)
+                torch.cuda.synchronize(device)
+                return output
+
+            output, elapsed_s, power = measure_powered_work(
+                sampler,
+                measured_gemm,
+                work_units=total_flops,
+                work_unit="flop",
+            )
 
     if not bool(torch.isfinite(output).all()):
         raise RuntimeError("Measured GEMM produced nonfinite output")
-    flops_per_iter = 2.0 * args.m * args.n * args.k
-    total_flops = flops_per_iter * args.iterations
-    avg_power = float(power["avg_watts"])
-    if not math.isfinite(avg_power) or avg_power <= 0 or elapsed_s <= 0:
-        raise RuntimeError("Power measurement is missing or invalid")
     tflops = (total_flops / elapsed_s) / 1e12
-    perf_per_watt = (total_flops / elapsed_s) / avg_power
 
     print("Perf-per-watt report")
     print(f"  Device: cuda:{args.device}")
@@ -77,12 +77,34 @@ def run(args: argparse.Namespace) -> None:
     print(f"  Iterations: {args.iterations} (warmup {args.warmup})")
     print(f"  Time: {elapsed_s:.4f} s")
     print(f"  Throughput: {tflops:.2f} TFLOP/s")
-    print(f"  Power: avg {avg_power:.1f} W, max {float(power['max_watts']):.1f} W")
-    print(f"  Perf/Watt: {perf_per_watt / 1e12:.3f} TFLOP/J")
+    if not bool(power.get("measurement_valid")):
+        print(f"  Energy efficiency: unavailable ({power['measurement_reason']})")
+        return
+
+    energy_joules = float(power["energy_joules"])
+    avg_power = float(power["avg_watts"])
+    if (
+        not math.isfinite(avg_power)
+        or avg_power <= 0
+        or not math.isfinite(energy_joules)
+        or energy_joules <= 0
+        or elapsed_s <= 0
+    ):
+        raise RuntimeError("Power measurement is missing or invalid")
+    perf_per_joule = total_flops / energy_joules
+    max_power = power.get("max_watts")
+    peak_text = (
+        f", sampled max {float(max_power):.1f} W"
+        if max_power is not None
+        else ", sampled max unavailable for this window"
+    )
+    print(f"  Energy: {energy_joules:.3f} J ({power['energy_source']})")
+    print(f"  Power: avg {avg_power:.1f} W{peak_text}")
+    print(f"  Perf/Watt: {perf_per_joule / 1e12:.3f} TFLOP/J")
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Estimate GEMM perf-per-watt via NVML sampling.")
+    parser = argparse.ArgumentParser(description="Estimate GEMM perf-per-watt via NVML energy.")
     parser.add_argument("--m", type=int, default=4096, help="GEMM M dimension.")
     parser.add_argument("--n", type=int, default=4096, help="GEMM N dimension.")
     parser.add_argument("--k", type=int, default=4096, help="GEMM K dimension.")
@@ -94,7 +116,7 @@ def main() -> None:
         "--sample-interval",
         type=float,
         default=0.1,
-        help="Power sampling interval in seconds.",
+        help="Power sample interval for peak diagnostics and the energy fallback.",
     )
     parser.add_argument(
         "--power-limit-watts",

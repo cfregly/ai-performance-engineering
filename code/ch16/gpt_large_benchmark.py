@@ -30,7 +30,7 @@ import time
 from dataclasses import dataclass, asdict
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Literal, Optional
 
 from core.benchmark.numerical_accuracy import ScaleInvariantAccuracyLimits, measure_scale_invariant_errors
 from core.benchmark.utils import scalar_tensor_to_float
@@ -40,6 +40,7 @@ import torch
 import torch.nn as nn
 
 from core.utils.compile_utils import enable_tf32, compile_model
+from core.utils.power_sampling import PowerSampler, measure_powered_work
 
 try:
     from torch.nn.attention.flex_attention import flex_attention, create_block_mask
@@ -436,8 +437,14 @@ def benchmark_model(
     iters: int,
     devices: List[torch.device],
     precision_ctx_factory: Optional[Callable[[], contextlib.AbstractContextManager]] = None,
+    power_sampler: Optional[PowerSampler] = None,
 ) -> tuple[Dict[str, float], torch.Tensor]:
-    """Return timing, peak memory and the final measured output."""
+    """Return timing, peak memory and the final measured output.
+
+    When a power sampler is supplied, its energy window encloses only the timed
+    forward passes and their device synchronization. Model setup, warmup and
+    compilation stay outside that window.
+    """
     for dev in devices:
         if dev.type == "cuda":
             torch.cuda.reset_peak_memory_stats(dev)
@@ -449,15 +456,36 @@ def benchmark_model(
         if dev.type == "cuda":
             torch.cuda.synchronize(dev)
 
-    start = time.perf_counter()
-    with ctx_factory():
-        for _ in range(iters - 1):
-            model(inputs)
-        output = model(inputs)
-    for dev in devices:
-        if dev.type == "cuda":
-            torch.cuda.synchronize(dev)
-    elapsed = time.perf_counter() - start
+    if power_sampler is None:
+        # Keep the ordinary benchmark path and its timing boundaries unchanged.
+        start = time.perf_counter()
+        with ctx_factory():
+            for _ in range(iters - 1):
+                model(inputs)
+            output = model(inputs)
+        for dev in devices:
+            if dev.type == "cuda":
+                torch.cuda.synchronize(dev)
+        elapsed = time.perf_counter() - start
+    else:
+
+        def measured_forwards() -> torch.Tensor:
+            with ctx_factory():
+                for _ in range(iters - 1):
+                    model(inputs)
+                measured_output = model(inputs)
+            for dev in devices:
+                if dev.type == "cuda":
+                    torch.cuda.synchronize(dev)
+            return measured_output
+
+        tokens_per_iter = inputs.shape[0] * inputs.shape[1]
+        output, elapsed, _ = measure_powered_work(
+            power_sampler,
+            measured_forwards,
+            work_units=float(tokens_per_iter * iters),
+            work_unit="token",
+        )
 
     avg_ms = (elapsed / iters) * 1e3
     tokens_per_iter = inputs.shape[0] * inputs.shape[1]
@@ -508,11 +536,19 @@ def run_workload(
     compile_mode: str,
     skip_compile: bool,
     fp8_mode: str,
+    power_sampler: Optional[PowerSampler] = None,
+    power_phase: Optional[Literal["eager", "compiled"]] = None,
 ) -> BenchmarkResult:
     if iters <= 0 or warmup < 0:
         raise ValueError("Iterations must be positive and warmup must be nonnegative")
     if not skip_compile and warmup == 0:
         raise ValueError("A compiled comparison requires an untimed warmup pass")
+    if power_sampler is not None and power_phase not in {"eager", "compiled"}:
+        raise ValueError("A power sampler requires power_phase='eager' or 'compiled'")
+    if power_sampler is None and power_phase is not None:
+        raise ValueError("power_phase requires a power sampler")
+    if skip_compile and power_phase == "compiled":
+        raise ValueError("Cannot measure compiled power when compilation is disabled")
 
     notes: List[str] = []
     x = torch.randint(
@@ -551,7 +587,15 @@ def run_workload(
             with torch.cuda.device(dev):
                 torch.cuda.empty_cache()
 
-    eager_result, eager_output = benchmark_model(model, x, warmup, iters, devices, precision_ctx_factory)
+    eager_result, eager_output = benchmark_model(
+        model,
+        x,
+        warmup,
+        iters,
+        devices,
+        precision_ctx_factory,
+        power_sampler=power_sampler if power_phase == "eager" else None,
+    )
     compiled_result: Optional[Dict[str, float]] = None
     compiled_output_error = None
 
@@ -571,6 +615,7 @@ def run_workload(
                 iters,
                 devices,
                 precision_ctx_factory,
+                power_sampler=power_sampler if power_phase == "compiled" else None,
             )
         except RuntimeError as exc:
             message = str(exc).lower()

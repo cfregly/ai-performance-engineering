@@ -3,8 +3,9 @@
 Automate cross-precision power efficiency sweeps for GPT workloads.
 
 This helper runs the chapter 16 large-model benchmark at multiple precision
-settings while sampling GPU power via NVML. The output summarizes throughput,
-average power, tokens per joule, and estimated cost per million tokens.
+settings. It brackets only the selected eager or compiled timed section with
+NVML cumulative-energy readings. The output summarizes throughput, attributed
+energy, tokens per joule, and estimated cost per million tokens.
 
 Example:
     python -m scripts.precision_power_sweep --sequence-length 4096 \
@@ -90,11 +91,9 @@ AVAILABLE_MODES: Dict[str, PrecisionRunConfig] = {
 }
 
 
-def parse_gpu_list(arg: Optional[str]) -> List[int]:
+def parse_gpu_list(arg: Optional[str], *, default_index: Optional[int] = None) -> List[int]:
     if not arg:
-        if torch.cuda.is_available():
-            return list(range(torch.cuda.device_count()))
-        return []
+        return [default_index] if default_index is not None else []
     values = []
     for item in arg.split(","):
         item = item.strip()
@@ -135,6 +134,20 @@ def calculate_cost_per_million_tokens(
         return 0.0
     joules_per_token = avg_power_watts / tokens_per_sec
     kwh_per_token = joules_per_token / 3_600_000.0
+    return kwh_per_token * 1_000_000 * electricity_cost * pue
+
+
+def calculate_measured_cost_per_million_tokens(
+    *,
+    energy_joules: float,
+    measured_tokens: float,
+    electricity_cost: float,
+    pue: float,
+) -> float:
+    """Calculate cost from energy and tokens captured in the same window."""
+    if energy_joules <= 0 or measured_tokens <= 0:
+        raise ValueError("Measured energy and token count must be positive")
+    kwh_per_token = (energy_joules / measured_tokens) / 3_600_000.0
     return kwh_per_token * 1_000_000 * electricity_cost * pue
 
 
@@ -189,9 +202,9 @@ def run_precision_mode(
         torch.cuda.manual_seed_all(0)
     torch.manual_seed(0)
 
-    sampler.start()
     benchmark_result = None
     error_message: Optional[str] = None
+    previous_power_metrics = sampler.last_metrics
     try:
         benchmark_result = run_workload(
             config,
@@ -203,11 +216,22 @@ def run_precision_mode(
             compile_mode=compile_mode,
             skip_compile=skip_compile,
             fp8_mode=mode.fp8_mode,
+            power_sampler=sampler if device.type == "cuda" else None,
+            power_phase=("eager" if skip_compile else "compiled")
+            if device.type == "cuda"
+            else None,
         )
     except RuntimeError as exc:
         error_message = str(exc)
-    finally:
-        power_metrics = sampler.stop()
+    power_metrics = sampler.last_metrics
+    if power_metrics is previous_power_metrics:
+        power_metrics = None
+
+    measurement_valid = bool(power_metrics and power_metrics.get("measurement_valid"))
+    avg_power = power_metrics.get("avg_watts") if measurement_valid else None
+    max_power = power_metrics.get("max_watts") if measurement_valid else None
+    duration_s = power_metrics.get("work_elapsed_s") if measurement_valid else None
+    energy_j = power_metrics.get("energy_joules") if measurement_valid else None
 
     if benchmark_result is None:
         return PrecisionRunResult(
@@ -216,10 +240,10 @@ def run_precision_mode(
             fp8_mode=mode.fp8_mode,
             throughput_tokens_per_s=None,
             latency_ms=None,
-            avg_power_watts=power_metrics.get("avg_watts") if power_metrics else None,
-            max_power_watts=power_metrics.get("max_watts") if power_metrics else None,
-            duration_s=power_metrics.get("duration_s") if power_metrics else None,
-            energy_joules=power_metrics.get("energy_joules") if power_metrics else None,
+            avg_power_watts=None,
+            max_power_watts=None,
+            duration_s=None,
+            energy_joules=None,
             tokens_per_joule=None,
             cost_per_million_tokens=None,
             notes=[],
@@ -233,22 +257,37 @@ def run_precision_mode(
     latency = benchmark_result.compiled_ms or benchmark_result.eager_ms
     notes = list(benchmark_result.notes)
 
-    avg_power = power_metrics.get("avg_watts") if power_metrics else None
-    duration_s = power_metrics.get("duration_s") if power_metrics else None
-    energy_j = power_metrics.get("energy_joules") if power_metrics else None
+    measured_tokens = power_metrics.get("work_units") if measurement_valid else None
+    measured_unit = power_metrics.get("work_unit") if measurement_valid else None
+    if measurement_valid and measured_unit != "token":
+        measurement_valid = False
+        notes.append(
+            f"Energy efficiency withheld because work unit was {measured_unit!r}, not 'token'."
+        )
+        avg_power = None
+        max_power = None
+        duration_s = None
+        energy_j = None
+        measured_tokens = None
+    elif power_metrics and not measurement_valid:
+        notes.append(
+            f"Energy efficiency withheld: {power_metrics.get('measurement_reason') or 'invalid measurement window'}"
+        )
 
     tokens_per_joule = (
-        throughput / avg_power if throughput and avg_power else None
+        float(measured_tokens) / float(energy_j)
+        if measured_tokens is not None and energy_j is not None
+        else None
     )
 
     cost_per_million = (
-        calculate_cost_per_million_tokens(
-            avg_power_watts=avg_power,
-            tokens_per_sec=throughput,
+        calculate_measured_cost_per_million_tokens(
+            energy_joules=float(energy_j),
+            measured_tokens=float(measured_tokens),
             electricity_cost=electricity_cost,
             pue=pue,
         )
-        if throughput and avg_power
+        if measured_tokens is not None and energy_j is not None
         else None
     )
 
@@ -259,7 +298,7 @@ def run_precision_mode(
         throughput_tokens_per_s=throughput,
         latency_ms=latency,
         avg_power_watts=avg_power,
-        max_power_watts=power_metrics.get("max_watts") if power_metrics else None,
+        max_power_watts=max_power,
         duration_s=duration_s,
         energy_joules=energy_j,
         tokens_per_joule=tokens_per_joule,
@@ -320,13 +359,13 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--gpus",
-        help="Comma-separated logical CUDA indices for power sampling (default: all visible GPUs).",
+        help="Logical CUDA index to measure. It must match the workload device.",
     )
     parser.add_argument(
         "--sample-interval",
         type=float,
         default=0.2,
-        help="NVML sampling interval in seconds (default: 0.2).",
+        help="NVML sample interval for peak diagnostics and energy fallback (default: 0.2).",
     )
     parser.add_argument(
         "--electricity-cost",
@@ -403,12 +442,22 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     device = resolve_requested_device(args.device)
-    gpu_indices = parse_gpu_list(args.gpus)
+    selected_gpu_index = (
+        (device.index if device.index is not None else torch.cuda.current_device())
+        if device.type == "cuda"
+        else None
+    )
+    gpu_indices = parse_gpu_list(args.gpus, default_index=selected_gpu_index)
     precision_modes = build_precision_list(args.modes or [])
 
     if device.type != "cuda" and gpu_indices:
         print("⚠ Power sampling requested but CUDA device not in use; ignoring GPU list.")
         gpu_indices = []
+    if device.type == "cuda" and gpu_indices != [selected_gpu_index]:
+        raise ValueError(
+            "--gpus must select only the CUDA device that runs the workload. "
+            f"Expected {selected_gpu_index}, received {gpu_indices}."
+        )
 
     sampler = PowerSampler(gpu_indices, args.sample_interval, index_kind="logical")
     results: List[PrecisionRunResult] = []
