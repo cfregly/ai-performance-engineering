@@ -9,7 +9,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -123,6 +123,7 @@ def run_cooperative_process(
     cancellation_signal: signal.Signals | None = signal.SIGINT,
     deadline_signal: signal.Signals = signal.SIGTERM,
     interrupt_signals: Sequence[signal.Signals] = (signal.SIGINT,),
+    state_callback: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Reap an owned child, giving its cleanup time to finish after cancellation."""
     if start_new_session and os.name != "posix":
@@ -137,6 +138,15 @@ def run_cooperative_process(
     pending_forward = {"pending": True}
     forwarded_signal: signal.Signals | None = None
     timeout_hit = False
+    state_callback_errors: list[str] = []
+
+    def notify_state(state: str, **details: Any) -> None:
+        if state_callback is None:
+            return
+        try:
+            state_callback(state, details)
+        except Exception as exc:
+            state_callback_errors.append(f"{state}: {type(exc).__name__}: {exc}")
 
     def forward_once(signum: signal.Signals) -> None:
         nonlocal forwarded_signal
@@ -189,6 +199,13 @@ def run_cooperative_process(
             start_new_session=start_new_session,
             preexec_fn=reset_child_termination_signals if inherited_ignore else None,
         )
+        notify_state(
+            "started",
+            process_id=process.pid,
+            process_group_id=process.pid if start_new_session else None,
+            start_new_session=start_new_session,
+            cancel=forward_once,
+        )
         while True:
             try:
                 forward_cancellation()
@@ -200,6 +217,12 @@ def run_cooperative_process(
             except subprocess.TimeoutExpired:
                 if not received_signals:
                     timeout_hit = True
+                    notify_state(
+                        "deadline_reached",
+                        timeout_seconds=timeout_seconds,
+                        signal=deadline_signal.name,
+                        reached_at=time.time(),
+                    )
                     forward_once(deadline_signal)
             except KeyboardInterrupt:
                 # Keep the explicit exception route for callers outside the main thread.
@@ -207,6 +230,13 @@ def run_cooperative_process(
     finally:
         for signum, previous in previous_handlers.items():
             signal.signal(signum, previous)
+        if process is not None:
+            notify_state(
+                "cleanup_completed",
+                process_id=process.pid,
+                returncode=process.poll(),
+                finished_at=time.time(),
+            )
 
     process_group_id = process.pid if start_new_session else os.getpgrp() if os.name == "posix" else None
     result = {
@@ -221,6 +251,8 @@ def run_cooperative_process(
             "start_new_session": start_new_session,
         },
     }
+    if state_callback_errors:
+        result["state_callback_errors"] = state_callback_errors
     if received_signals:
         received_signal = active_interrupt()
         requested_signal = forwarded_signal or cancellation_signal or received_signal

@@ -737,6 +737,26 @@ def _run_cooperative_cli(command: List[str], timeout: Optional[int]) -> Dict[str
     from core.utils.cooperative_subprocess import PROCESS_TERMINATION_SIGNALS, run_cooperative_process
 
     deadline = timeout if timeout and timeout > 0 else None
+
+    def publish_owner_state(state: str, details: Dict[str, Any]) -> None:
+        if state == "started":
+            owner = dict(details)
+            cancel = owner.pop("cancel")
+            JOB_STORE.register_current_owner(cancel, **owner)
+            return
+        if state == "deadline_reached":
+            JOB_STORE.update_current_owner(
+                deadline={
+                    **details,
+                    "reached": True,
+                    "cleanup_status": "waiting_for_owner_cleanup",
+                },
+                note="MCP deadline reached. Waiting for owned process cleanup.",
+            )
+            return
+        if state == "cleanup_completed":
+            JOB_STORE.complete_current_owner(**details)
+
     completed = run_cooperative_process(
         command,
         env=_subprocess_env(),
@@ -745,6 +765,7 @@ def _run_cooperative_cli(command: List[str], timeout: Optional[int]) -> Dict[str
         timeout_seconds=deadline,
         cancellation_signal=None,
         interrupt_signals=(signal.SIGINT, *PROCESS_TERMINATION_SIGNALS),
+        state_callback=publish_owner_state,
     )
     result = {
         "command": " ".join(command),
@@ -11430,6 +11451,17 @@ def tool_suggest_tools(params: Dict[str, Any]) -> Dict[str, Any]:
 # =============================================================================
 
 
+def _owner_cleanup_signal(active_error: BaseException | None) -> signal.Signals:
+    if isinstance(active_error, KeyboardInterrupt):
+        return signal.SIGINT
+    if isinstance(active_error, SystemExit) and isinstance(active_error.code, int):
+        try:
+            return signal.Signals(active_error.code - 128)
+        except ValueError:
+            pass
+    return signal.SIGTERM
+
+
 class MCPServer:
     """MCP Server for AI Systems Performance."""
 
@@ -11729,7 +11761,25 @@ class MCPServer:
             raise
 
     async def run_stdio(self):
-        """Run MCP server over stdio."""
+        """Run MCP server and wait for background owner cleanup before exit."""
+        from core.utils.cooperative_subprocess import (
+            defer_process_signals,
+            unwind_on_process_termination,
+        )
+
+        with unwind_on_process_termination():
+            try:
+                await self._run_stdio_loop()
+            finally:
+                active_error = sys.exc_info()[1]
+                with defer_process_signals():
+                    JOB_STORE.wait_for_owner_cleanup(
+                        _owner_cleanup_signal(active_error),
+                        reason="MCP stdio server stopped before the background job completed.",
+                    )
+
+    async def _run_stdio_loop(self):
+        """Read and answer MCP messages until the stdio transport closes."""
         import sys
 
         print(f"AISP MCP Server v{self.version} - {len(TOOLS)} tools available", file=sys.stderr)

@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import json
 import os
+import signal
+import socket
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 
 import pytest
 
+from core.jobs.job_store import JobStore
 from mcp import mcp_server
 
 
@@ -60,3 +65,61 @@ with unwind_on_process_termination():
     assert mcp_server._extract_bench_results_json(result) == results
     assert json.loads(results.read_text()) == {"interrupted": True}
     assert result["process_returncode"] == 143
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Cooperative cancellation uses POSIX signals")
+def test_async_job_publishes_deadline_while_owner_cleanup_is_pending(monkeypatch, tmp_path):
+    script = tmp_path / "deadline_owner.py"
+    script.write_text(
+        "import signal, socket, sys\n"
+        "connection = socket.socket(socket.AF_UNIX)\n"
+        "connection.connect(sys.argv[1])\n"
+        "def cleanup(signum, frame):\n"
+        "    connection.sendall(b'cleanup-pending\\n')\n"
+        "    connection.recv(1)\n"
+        "    raise SystemExit(23)\n"
+        "signal.signal(signal.SIGTERM, cleanup)\n"
+        "connection.sendall(b'ready\\n')\n"
+        "signal.pause()\n",
+        encoding="utf-8",
+    )
+    store = JobStore(max_workers=1, ttl_seconds=60, max_entries=10, cleanup_interval_seconds=0)
+    monkeypatch.setattr(mcp_server, "JOB_STORE", store)
+
+    with tempfile.TemporaryDirectory(prefix="aisp-mcp-deadline-", dir="/tmp") as socket_dir:
+        socket_path = str(Path(socket_dir) / "owner.sock")
+        with socket.socket(socket.AF_UNIX) as server:
+            server.bind(socket_path)
+            server.listen(1)
+            ticket = store.queue_job(
+                "deadline-owner",
+                lambda: mcp_server._run_cooperative_cli(
+                    [sys.executable, str(script), socket_path],
+                    1,
+                ),
+            )
+            connection, _ = server.accept()
+            with connection:
+                stream = connection.makefile("rb")
+                assert stream.readline() == b"ready\n"
+                assert stream.readline() == b"cleanup-pending\n"
+
+                pending = store.get_status(ticket["job_id"])
+                assert pending is not None
+                assert pending["status"] == "running"
+                assert pending["deadline"] == {
+                    "timeout_seconds": 1,
+                    "signal": signal.SIGTERM.name,
+                    "reached_at": pending["deadline"]["reached_at"],
+                    "reached": True,
+                    "cleanup_status": "waiting_for_owner_cleanup",
+                }
+                with store._lock:
+                    future = store._futures[ticket["job_id"]]
+                connection.sendall(b"x")
+                future.result()
+
+    completed = store.get_status(ticket["job_id"])
+    assert completed is not None
+    assert completed["status"] == "error"
+    assert completed["deadline"]["cleanup_status"] == "completed"

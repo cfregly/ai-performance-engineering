@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import os
+import signal
 import threading
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -53,6 +54,12 @@ class JobStore:
         )
         self._store: Dict[str, JobRecord] = {}
         self._lock = threading.Lock()
+        self._worker_context = threading.local()
+        self._futures: Dict[str, Future[Any]] = {}
+        self._active_owners: Dict[str, Callable[[signal.Signals], None]] = {}
+        self._shutdown_signal: Optional[signal.Signals] = None
+        self._shutdown_reason: Optional[str] = None
+        self._shutdown_started = threading.Event()
         self._ttl_seconds = int(ttl_seconds or os.environ.get("AISP_MCP_JOB_TTL_SECONDS", "3600") or "3600")
         self._max_entries = int(max_entries or os.environ.get("AISP_MCP_JOB_MAX_ENTRIES", "1000") or "1000")
         self._cleanup_interval_seconds = float(
@@ -134,25 +141,29 @@ class JobStore:
         if run_metadata:
             for key, value in run_metadata.items():
                 record[key] = str(value) if isinstance(value, Path) else value
-        with self._lock:
-            if len(self._store) >= self._max_entries:
-                raise RuntimeError(
-                    f"Job queue is full ({len(self._store)} >= {self._max_entries}). "
-                    "Poll existing jobs or increase AISP_MCP_JOB_MAX_ENTRIES."
-                )
-            if job_id in self._store:
-                raise RuntimeError(f"Job id already exists: {job_id}")
-            self._store[job_id] = record
 
         def _runner():
             started_at = time.time()
             with self._lock:
+                if self._shutdown_signal is not None:
+                    reason = self._shutdown_reason or "Job owner is shutting down."
+                    record.update(
+                        {
+                            "status": "error",
+                            "result": {"error": reason, "success": False},
+                            "finished_at": started_at,
+                            "duration_ms": int((started_at - submitted_at) * 1000),
+                            "note": "Job did not start because its owner was shutting down.",
+                        }
+                    )
+                    return
                 record.update(
                     {
                         "status": "running",
                         "started_at": started_at,
                     }
                 )
+                self._worker_context.job_id = job_id
             try:
                 result = runner()
                 result_is_error = (
@@ -161,12 +172,25 @@ class JobStore:
                 )
                 status = "error" if result_is_error else "completed"
                 error = None
-            except Exception as exc:  # pragma: no cover - defensive
+            except BaseException as exc:  # pragma: no cover - defensive
                 status = "error"
                 error = {"error": str(exc)}
                 result = None
             finished_at = time.time()
             with self._lock:
+                cancellation = record.get("cancellation")
+                if isinstance(cancellation, dict) and cancellation.get("source") == "owner_shutdown":
+                    status = "error"
+                    if isinstance(result, dict):
+                        result = dict(result)
+                        result.setdefault("error", self._shutdown_reason or "Job owner stopped.")
+                        result["success"] = False
+                    elif result is not None:
+                        result = {
+                            "error": self._shutdown_reason or "Job owner stopped.",
+                            "partial_result": result,
+                            "success": False,
+                        }
                 record.update(
                     {
                         "status": status,
@@ -175,8 +199,33 @@ class JobStore:
                         "duration_ms": int((finished_at - submitted_at) * 1000),
                     }
                 )
+                self._active_owners.pop(job_id, None)
+                self._worker_context.job_id = None
 
-        self._executor.submit(_runner)
+        with self._lock:
+            if self._shutdown_signal is not None:
+                raise RuntimeError(self._shutdown_reason or "Job owner is shutting down.")
+            if len(self._store) >= self._max_entries:
+                raise RuntimeError(
+                    f"Job queue is full ({len(self._store)} >= {self._max_entries}). "
+                    "Poll existing jobs or increase AISP_MCP_JOB_MAX_ENTRIES."
+                )
+            if job_id in self._store:
+                raise RuntimeError(f"Job id already exists: {job_id}")
+            self._store[job_id] = record
+            try:
+                future = self._executor.submit(_runner)
+            except Exception:
+                self._store.pop(job_id, None)
+                raise
+            self._futures[job_id] = future
+
+        def forget_future(completed: Future[Any]) -> None:
+            with self._lock:
+                if self._futures.get(job_id) is completed:
+                    self._futures.pop(job_id, None)
+
+        future.add_done_callback(forget_future)
         ticket = JobTicket(
             job_id=job_id,
             status="queued",
@@ -188,6 +237,135 @@ class JobStore:
             for key, value in run_metadata.items():
                 ticket[key] = str(value) if isinstance(value, Path) else value
         return ticket
+
+    def register_current_owner(
+        self,
+        cancel: Callable[[signal.Signals], None],
+        **metadata: Any,
+    ) -> None:
+        """Register the cooperative process owned by the current background job."""
+        job_id = getattr(self._worker_context, "job_id", None)
+        if not job_id:
+            return
+        with self._lock:
+            record = self._store.get(job_id)
+            if record is None:
+                return
+            self._active_owners[job_id] = cancel
+            record["owner_process"] = {
+                **metadata,
+                "cleanup_status": "running",
+            }
+            shutdown_signal = self._shutdown_signal
+            if shutdown_signal is not None:
+                record["cancellation"] = {
+                    "source": "owner_shutdown",
+                    "signal": shutdown_signal.name,
+                    "requested_at": time.time(),
+                    "cleanup_status": "waiting_for_owner_cleanup",
+                }
+                record["note"] = "Owner shutdown requested. Waiting for process cleanup."
+        if shutdown_signal is not None:
+            cancel(shutdown_signal)
+
+    def update_current_owner(self, **fields: Any) -> None:
+        """Publish owner state for the current background job."""
+        job_id = getattr(self._worker_context, "job_id", None)
+        if not job_id:
+            return
+        self.update_job(job_id, **fields)
+
+    def complete_current_owner(self, **metadata: Any) -> None:
+        """Record cleanup completion and forget the current owner's cancel handle."""
+        job_id = getattr(self._worker_context, "job_id", None)
+        if not job_id:
+            return
+        with self._lock:
+            self._active_owners.pop(job_id, None)
+            record = self._store.get(job_id)
+            if record is None:
+                return
+            owner = record.get("owner_process")
+            if isinstance(owner, dict):
+                owner.update(metadata)
+                owner["cleanup_status"] = "completed"
+            deadline = record.get("deadline")
+            if isinstance(deadline, dict) and deadline.get("reached") is True:
+                deadline["cleanup_status"] = "completed"
+            cancellation = record.get("cancellation")
+            if isinstance(cancellation, dict):
+                cancellation["cleanup_status"] = "completed"
+
+    def wait_for_owner_cleanup(
+        self,
+        signum: signal.Signals,
+        *,
+        reason: str,
+    ) -> None:
+        """Cancel owned processes cooperatively and wait for current jobs to settle."""
+        requested_at = time.time()
+        with self._lock:
+            self._shutdown_signal = signum
+            self._shutdown_reason = reason
+            self._shutdown_started.set()
+            futures = list(self._futures.items())
+            owners = list(self._active_owners.items())
+            for job_id, _cancel in owners:
+                record = self._store.get(job_id)
+                if record is not None:
+                    record["cancellation"] = {
+                        "source": "owner_shutdown",
+                        "signal": signum.name,
+                        "requested_at": requested_at,
+                        "cleanup_status": "waiting_for_owner_cleanup",
+                    }
+                    record["note"] = "Owner shutdown requested. Waiting for process cleanup."
+
+        running_futures = []
+        for job_id, future in futures:
+            if not future.cancel():
+                running_futures.append(future)
+                continue
+            finished_at = time.time()
+            with self._lock:
+                record = self._store.get(job_id)
+                if record is not None:
+                    record.update(
+                        {
+                            "status": "error",
+                            "result": {"error": reason, "success": False},
+                            "finished_at": finished_at,
+                            "duration_ms": int(
+                                (finished_at - float(record.get("submitted_at") or finished_at))
+                                * 1000
+                            ),
+                            "note": "Queued job was cancelled before it started.",
+                            "cancellation": {
+                                "source": "owner_shutdown",
+                                "signal": signum.name,
+                                "requested_at": requested_at,
+                                "cleanup_status": "not_started",
+                            },
+                        }
+                    )
+
+        for job_id, cancel in owners:
+            try:
+                cancel(signum)
+            except Exception as exc:
+                with self._lock:
+                    record = self._store.get(job_id)
+                    if record is not None:
+                        cancellation = record.get("cancellation")
+                        if isinstance(cancellation, dict):
+                            cancellation["cleanup_status"] = "request_failed"
+                            cancellation["error"] = f"{type(exc).__name__}: {exc}"
+
+        wait(running_futures)
+        with self._lock:
+            self._shutdown_signal = None
+            self._shutdown_reason = None
+            self._shutdown_started.clear()
 
     def update_job(self, job_id: str, **fields: Any) -> None:
         """Update an existing job record in-place."""
