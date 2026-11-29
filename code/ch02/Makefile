@@ -29,7 +29,7 @@ all: $(TARGETS)
 %_verify$(SUFFIX): %.cu $(CUDA_NVTX_DEPS)
 	$(NVCC) $(NVCC_FLAGS) -DVERIFY=1 -o $@ $< $(CUDA_NVTX_LDFLAGS)
 
-$(MULTIGPU_TRANSFER_TARGETS) $(MULTIGPU_TRANSFER_VERIFY_TARGETS): memory_transfer_device_receipt.cuh ../core/common/headers/cuda_capture.cuh
+$(MULTIGPU_TRANSFER_TARGETS) $(MULTIGPU_TRANSFER_VERIFY_TARGETS): memory_transfer_device_receipt.cuh ../core/common/headers/cuda_capture.cuh ../core/common/headers/cuda_device_identity.cuh
 
 compare: clean
 	@set -e; for arch in $(ARCH_LIST); do \

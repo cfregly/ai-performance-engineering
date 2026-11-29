@@ -46,6 +46,7 @@ constexpr int kN = 4096;
 constexpr int kK = 4096;
 constexpr int kIterations = 10;
 constexpr int kBatchCount = 1;
+static_assert(kBatchCount == 1, "Per-channel scales and matrix offsets require a single batch");
 constexpr size_t kWorkspaceBytes = 0ull;
 
 __global__ void apply_per_channel_scale(__half* __restrict__ output,

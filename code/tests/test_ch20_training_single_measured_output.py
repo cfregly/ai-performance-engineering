@@ -15,6 +15,7 @@ from ch20.optimized_training_single import (
     OptimizedTrainingSingleBenchmark,
     SimpleModel as OptimizedSimpleModel,
 )
+from ch20.training_single_verification import snapshot_seeded_parameters
 from core.benchmark.verification import hash_verification_inputs
 from core.benchmark.verified_comparison import VerifiedComparisonError, require_matching_python_inputs
 from core.benchmark.verify_runner import VerifyConfig, VerifyRunner
@@ -42,6 +43,7 @@ def _configured_cpu_benchmark(benchmark_type, model_type, seed: int):
     benchmark._payload_parameter_count = sum(
         parameter.numel() for parameter in benchmark.model.parameters()
     )
+    benchmark._seeded_parameters = snapshot_seeded_parameters(benchmark.model)
     return benchmark
 
 
@@ -225,7 +227,7 @@ def test_training_single_jitter_restarts_the_measured_trajectory(tmp_path: Path)
 
 
 @pytest.mark.parametrize("changed_input", [None, "model.fc1.weight", "adamw.fc1.weight.exp_avg"])
-def test_training_single_compares_warmed_start_with_equal_predictions(
+def test_training_single_restores_seeded_start_and_catches_witness_corruption(
     changed_input: str | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cpu_compile = torch.compile
@@ -245,12 +247,34 @@ def test_training_single_compares_warmed_start_with_equal_predictions(
             model = getattr(benchmark.model, "_orig_mod", benchmark.model)
             parameter = model.fc1.weight
             adamw = benchmark.optimizer.state[parameter]
+            parameter_pointer = parameter.data_ptr()
+            state_pointers = {
+                name: value.data_ptr()
+                for name, value in adamw.items()
+            }
+            benchmark.prepare_timed_iteration()
+            assert parameter.data_ptr() == parameter_pointer
+            assert {
+                name: value.data_ptr()
+                for name, value in adamw.items()
+            } == state_pointers
+            assert benchmark._measured_start is not None
+            torch.testing.assert_close(
+                parameter,
+                benchmark._seeded_parameters["fc1.weight"],
+                rtol=0.0,
+                atol=0.0,
+            )
+            for value in adamw.values():
+                assert torch.count_nonzero(value).item() == 0
             if benchmark is optimized:
                 with torch.no_grad():
                     if changed_input == "model.fc1.weight":
                         parameter[0, 0].add_(1)
+                        benchmark._measured_start[changed_input][0, 0].add_(1)
                     elif changed_input == "adamw.fc1.weight.exp_avg":
                         adamw["exp_avg"][0, 0].add_(1)
+                        benchmark._measured_start[changed_input][0, 0].add_(1)
             starting_weight = parameter.detach().clone()
             starting_moments = {name: value.clone() for name, value in adamw.items()}
             for _ in range(2):
@@ -262,8 +286,8 @@ def test_training_single_compares_warmed_start_with_equal_predictions(
             torch.testing.assert_close(inputs["model.fc1.weight"], starting_weight, rtol=0.0, atol=0.0)
             for name, value in starting_moments.items():
                 torch.testing.assert_close(inputs[f"adamw.fc1.weight.{name}"], value, rtol=0.0, atol=0.0)
-            assert inputs["adamw.fc1.weight.step"].item() == benchmark.train_steps
-            assert adamw["step"].item() == 3 * benchmark.train_steps
+            assert inputs["adamw.fc1.weight.step"].item() == 0
+            assert adamw["step"].item() == 2 * benchmark.train_steps
             benchmark._verification_input_hashes = hash_verification_inputs(inputs)
 
         baseline_output = baseline.get_verify_output()
@@ -277,6 +301,68 @@ def test_training_single_compares_warmed_start_with_equal_predictions(
                 require_matching_python_inputs(baseline, optimized)
             assert error.value.code == "input_values_mismatch"
             assert error.value.evidence["mismatched_inputs"] == [changed_input]
+    finally:
+        baseline.teardown()
+        optimized.teardown()
+
+
+def test_training_single_real_cpu_inductor_restores_equal_first_measured_state() -> None:
+    baseline = BaselineTrainingSingleBenchmark()
+    optimized = OptimizedTrainingSingleBenchmark()
+    try:
+        for benchmark in (baseline, optimized):
+            torch.manual_seed(42)
+            benchmark.device = torch.device("cpu")
+            benchmark.batch_size = 32
+            benchmark.hidden_dim = 64
+            benchmark.setup()
+            for _ in range(benchmark.get_config().warmup):
+                benchmark.benchmark_fn()
+            model = getattr(benchmark.model, "_orig_mod", benchmark.model)
+            assert {
+                benchmark.optimizer.state[parameter]["step"].item()
+                for parameter in model.parameters()
+            } == {60}
+            parameter_pointers = {
+                name: parameter.data_ptr()
+                for name, parameter in model.named_parameters()
+            }
+            state_pointers = {
+                (name, state_name): tensor.data_ptr()
+                for name, parameter in model.named_parameters()
+                for state_name, tensor in benchmark.optimizer.state[parameter].items()
+            }
+
+            benchmark.prepare_timed_iteration()
+
+            assert parameter_pointers == {
+                name: parameter.data_ptr()
+                for name, parameter in model.named_parameters()
+            }
+            assert state_pointers == {
+                (name, state_name): tensor.data_ptr()
+                for name, parameter in model.named_parameters()
+                for state_name, tensor in benchmark.optimizer.state[parameter].items()
+            }
+            benchmark.benchmark_fn()
+            benchmark.capture_verification_payload()
+            benchmark._verification_input_hashes = hash_verification_inputs(
+                benchmark.get_verify_inputs()
+            )
+
+        assert baseline._measured_start is not None
+        assert optimized._measured_start is not None
+        assert baseline._measured_start.keys() == optimized._measured_start.keys()
+        for name in baseline._measured_start:
+            torch.testing.assert_close(
+                baseline._measured_start[name],
+                optimized._measured_start[name],
+                rtol=0.0,
+                atol=0.0,
+            )
+            if name.startswith("adamw."):
+                assert torch.count_nonzero(baseline._measured_start[name]).item() == 0
+        assert require_matching_python_inputs(baseline, optimized)["input_values_match"] is True
     finally:
         baseline.teardown()
         optimized.teardown()

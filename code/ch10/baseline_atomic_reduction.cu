@@ -208,6 +208,7 @@ int main() {
 
     printf("Two-Pass Reduction (Baseline):\n");
     printf("  Time: %.3f ms\n", ms / iterations);
+    printf("AISP_ATOMIC_REDUCTION_BASELINE_TIME_MS: %.9f\n", ms / iterations);
     printf("AISP_TIMED_REPEATS: %d\n", iterations);
 
     // Verify

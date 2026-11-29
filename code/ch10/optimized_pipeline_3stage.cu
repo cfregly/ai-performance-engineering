@@ -146,6 +146,7 @@ int main() {
     
     printf("Results:\n");
     printf("  Time: %.3f ms\n", avg_ms);
+    printf("AISP_PIPELINE_3STAGE_OPTIMIZED_TIME_MS: %.9f\n", avg_ms);
     printf("AISP_TIMED_REPEATS: %d\n", iterations);
     printf("\nNote: Independent segments execute in parallel across streams.\n");
     printf("Better GPU utilization = faster execution.\n");

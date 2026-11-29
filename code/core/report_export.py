@@ -33,9 +33,9 @@ def _benchmark_table(title: str, rows: list[dict[str, Any]], *, historical: bool
         name = escape(str(row.get("name", "Unknown"))[:40])
         if historical:
             badge = "warning"
-            newer = newer_benchmark_result_label(row)
-            if newer:
-                name += f"<br><small>Newer result: {escape(newer)}</small>"
+        newer = newer_benchmark_result_label(row)
+        if newer:
+            name += f"<br><small>Newer result: {escape(newer)}</small>"
         parts.append(
             f"<tr><td>{name}</td><td>{baseline_label}</td>"
             f"<td>{optimized_label}</td><td><span class='badge badge-{badge}'>{speedup:.2f}x</span></td>"

@@ -181,6 +181,7 @@ int main() {
 
     printf("Single-Pass Atomic Reduction (Optimized):\n");
     printf("  Time: %.3f ms\n", ms / iterations);
+    printf("AISP_ATOMIC_REDUCTION_OPTIMIZED_TIME_MS: %.9f\n", ms / iterations);
     printf("AISP_TIMED_REPEATS: %d\n", iterations);
     printf("  Timing includes cudaMemset(d_output, 0, ...) before each iteration\n");
 

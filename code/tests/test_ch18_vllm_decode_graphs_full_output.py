@@ -42,8 +42,11 @@ def test_decode_compaction_models_track_counts_without_tensor_traffic() -> None:
 
     for _ in range(6):
         assert lazy.simulate_step(tokens_written=1) == 0
-    assert lazy.simulate_step(tokens_written=1) == 3
+    assert lazy.simulate_step(tokens_written=1) == 4
     assert all(block.used == 0 and block.age == 0 for block in lazy.blocks)
+    assert [block.capacity for block in eager.blocks] == [
+        block.capacity for block in lazy.blocks
+    ]
 
     assert _contains_tensor({"scratch": [torch.empty(1)]})
     assert not _contains_tensor(eager)
@@ -212,6 +215,9 @@ def test_decode_capture_publishes_the_driver_logits(
     active_seq_lens = torch.tensor([16, 16, 16], dtype=torch.int32)
 
     class _Driver:
+        def require_complete_output_slots(self) -> None:
+            return None
+
         def copy_active_logits(self, output: torch.Tensor) -> torch.Tensor:
             output.copy_(expected)
             return output

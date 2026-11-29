@@ -455,7 +455,10 @@ def test_build_receipt_records_supplied_file_hashes_without_gpu_claims(
     assert receipt["build_options"]["purpose"] == "cpu-rejection-test"
     assert receipt["compiler_versions"]["nvcc"]
     assert receipt["compiler_versions"]["mpicxx"]
-    for name in ("jacobi_contract.hpp", "jacobi_native.cu", "Makefile"):
+    for name in (
+        "jacobi_contract.hpp", "jacobi_native.cu", "Makefile",
+        "../../core/common/headers/cuda_device_identity.cuh",
+    ):
         assert receipt["source_sha256"][name] == hashlib.sha256((LAB_ROOT / name).read_bytes()).hexdigest()
 
 
@@ -476,7 +479,10 @@ def test_runner_rejects_binary_changed_after_receipt(cpu_provenance_input: Path)
     assert "differs from its build receipt" in payload["reason"]
 
 
-@pytest.mark.parametrize("source_name", ["jacobi_contract.hpp", "jacobi_native.cu", "Makefile"])
+@pytest.mark.parametrize(
+    "source_name",
+    ["jacobi_contract.hpp", "jacobi_native.cu", "Makefile", "../../core/common/headers/cuda_device_identity.cuh"],
+)
 def test_runner_rejects_stale_source_hash(
     cpu_provenance_input: Path, source_name: str
 ) -> None:

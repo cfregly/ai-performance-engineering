@@ -525,6 +525,10 @@ class RuntimeProvenance(BaseModel):
         None,
         description="Measured rank tensor device when the torchrun target recorded it",
     )
+    torchrun_clock_lock_device: Optional[TorchrunMeasuredDevice] = Field(
+        None,
+        description="Rank CUDA device observed while verified application clocks were active",
+    )
 
     schemaVersion: str = Field(
         SCHEMA_VERSION,

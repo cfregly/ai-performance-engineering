@@ -1,29 +1,13 @@
 #pragma once
 
-#include <cuda_runtime.h>
+#include "../core/common/headers/cuda_device_identity.cuh"
 
 #include <cstdio>
 
 namespace transfer_capture {
 
-struct DeviceIdentity {
-  int ordinal = -1;
-  cudaDeviceProp properties{};
-};
-
-inline cudaError_t observe(const void *buffer, int expected_device,
-                           DeviceIdentity &identity) {
-  cudaPointerAttributes attributes{};
-  const auto status = cudaPointerGetAttributes(&attributes, buffer);
-  if (status != cudaSuccess) {
-    return status;
-  }
-  if (attributes.type != cudaMemoryTypeDevice || attributes.device != expected_device) {
-    return cudaErrorInvalidDevice;
-  }
-  identity.ordinal = attributes.device;
-  return cudaGetDeviceProperties(&identity.properties, identity.ordinal);
-}
+using aisp_cuda_device::DeviceIdentity;
+using aisp_cuda_device::observe;
 
 inline void emit(const char *role, const DeviceIdentity &identity) {
   std::printf("AISP_TRANSFER_DEVICE_V1 role=%s ordinal=%d uuid=", role, identity.ordinal);

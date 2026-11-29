@@ -35,6 +35,7 @@ class OptimizedDSMEMReductionV3Benchmark(CudaBinaryBenchmark):
             # Full deep-dive instrumentation can slow the standalone CUDA binary
             # enough that the default subprocess budget becomes a false failure.
             timeout_seconds=600,
+            time_regex=r"(?m)^AISP_DSMEM_V3_TIME_MS: ([0-9]+\.[0-9]{9})$",
             workload_params={
                 "batch_size": 1,
                 "dtype": "float32",

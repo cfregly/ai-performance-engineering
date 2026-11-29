@@ -3885,6 +3885,8 @@ if TYPER_AVAILABLE:
             }
             if "newer_diagnostic" in bench:
                 result["newer_diagnostic"] = bench["newer_diagnostic"]
+            if "newer_unattributed_attempt" in bench:
+                result["newer_unattributed_attempt"] = bench["newer_unattributed_attempt"]
             return result
 
         result = {
@@ -3907,6 +3909,11 @@ if TYPER_AVAILABLE:
             "ingest_errors": data.get("ingest_errors", []),
             "recommendations": recommendations,
             "deep_dive_runs": [],
+            "newer_unattributed_attempts": [
+                format_result(bench)
+                for bench in benchmarks
+                if "newer_unattributed_attempt" in bench
+            ],
         }
 
         if auto_deep_dive and regressions:
@@ -4015,6 +4022,29 @@ if TYPER_AVAILABLE:
             if "newer_diagnostic" in row:
                 diagnostic = row["newer_diagnostic"]
                 typer.echo(f"     Newer run: {diagnostic['status']} ({diagnostic['source_file']})")
+            if "newer_unattributed_attempt" in row:
+                attempt = row["newer_unattributed_attempt"]
+                source = attempt.get("run_id") or attempt.get("source_file") or "unknown source"
+                typer.echo(f"     Newer unattributed attempt: {attempt['status']} ({source})")
+                requested_size = attempt.get("requested_world_size")
+                requested_label = "Requested world size"
+                if requested_size is None:
+                    requested_size = attempt.get("requested_local_world_size")
+                    requested_label = "Requested local world size"
+                if requested_size is not None:
+                    typer.echo(f"     {requested_label}: {requested_size}")
+                if attempt.get("error"):
+                    typer.echo(f"     Error: {attempt['error']}")
+                if attempt.get("hardware_attribution_error"):
+                    typer.echo(f"     Attribution error: {attempt['hardware_attribution_error']}")
+
+        if result["newer_unattributed_attempts"]:
+            typer.echo(
+                f"\n⚠️  NEWER UNATTRIBUTED ATTEMPTS "
+                f"({len(result['newer_unattributed_attempts'])} found):"
+            )
+            for row in result["newer_unattributed_attempts"]:
+                print_result(row)
 
         if result["regressions"]:
             typer.echo(f"\n⚠️  REGRESSIONS ({len(result['regressions'])} found):")

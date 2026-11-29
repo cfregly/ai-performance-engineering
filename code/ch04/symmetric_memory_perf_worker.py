@@ -84,7 +84,7 @@ def main() -> None:
                     benchmark.benchmark_fn()
                 benchmark.finalize_iteration_metrics()
                 measured_times_ms.append(float(benchmark._last_avg_ms))
-                measured_inner_repetitions.append(len(benchmark._inner_iteration_range))
+                measured_inner_repetitions.append(benchmark._last_completed_repetitions)
                 benchmark.capture_verification_payload()
                 source = benchmark.tensor if args.variant == "baseline" else benchmark.local_tensor
                 record_torchrun_measured_devices(source, benchmark._verify_output)

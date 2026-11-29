@@ -22181,6 +22181,9 @@ def test_ch13_regional_compile_moves_verification_materialization_out_of_hot_loo
 
     for name, output_assignment in targets.items():
         source = (REPO_ROOT / "ch13" / name).read_text(encoding="utf-8")
+        finalize_section = source.split("def finalize_iteration_metrics", maxsplit=1)[1].split(
+            "def benchmark_fn", maxsplit=1
+        )[0]
         benchmark_section = source.split("def benchmark_fn", maxsplit=1)[1].split(
             "def capture_verification_payload", maxsplit=1
         )[0]
@@ -22201,11 +22204,13 @@ def test_ch13_regional_compile_moves_verification_materialization_out_of_hot_loo
         assert "if self._verify_x is None:" not in benchmark_section
         assert "def prepare_timed_iteration" in source
         assert "def finalize_iteration_metrics" in source
-        assert "self._verify_outputs[seq_len] = self.output" in source
-        assert "self._measured_sequence_lengths.append(seq_len)" in source
+        assert "self._retain_measured_output(seq_len, self.output)" in finalize_section
+        assert "self._retain_measured_output(" not in benchmark_section
+        assert "self._measured_sequence_lengths.append(seq_len)" in finalize_section
         assert "output_buffer = self._verify_output_buffer.reshape(-1)" in capture_section
         assert "for seq_len in self.sequence_schedule:" in capture_section
-        assert "output_buffer[offset:next_offset].copy_(output.reshape(-1))" in capture_section
+        assert "destination = output_buffer[offset:next_offset]" in capture_section
+        assert "destination.copy_(output.reshape(-1))" in capture_section
         assert 'f"input_{seq_len}": self.inputs[seq_len]' in capture_section
         assert "output=verify_output" in capture_section
         assert "output=self._verify_output.float().clone()" not in capture_section

@@ -8,8 +8,11 @@ import os
 import time
 
 import torch
+
 from core.benchmark.utils import scalar_tensor_to_float
 from core.utils.compile_utils import enable_tf32
+from core.verification.kernel_correctness.manual_verifier import get_dtype_tolerances
+
 try:
     from torch._dynamo import config as dynamo_config
 except ImportError:  # pragma: no cover - older torch versions
@@ -157,6 +160,14 @@ def run_once(*, batch, heads, seqlen, head_dim, dtype, causal=True):
     max_error = scalar_tensor_to_float((output - out_ref).abs().max())
     if not math.isfinite(max_error):
         raise RuntimeError("FlexAttention verification produced a non-finite error")
+    rtol, atol = get_dtype_tolerances(dtype)
+    try:
+        torch.testing.assert_close(output, out_ref, rtol=rtol, atol=atol)
+    except AssertionError as exc:
+        raise RuntimeError(
+            "FlexAttention output exceeds the reference tolerance "
+            f"(max_abs_error={max_error:.6g}, rtol={rtol:.6g}, atol={atol:.6g})"
+        ) from exc
     return max_error
 
 
@@ -211,7 +222,12 @@ def _parse_args():
     )
     parser.add_argument("--batch", type=int, default=1)
     parser.add_argument("--heads", type=int, default=16)
-    parser.add_argument("--seqlen", type=int, default=8192)
+    parser.add_argument(
+        "--seqlen",
+        type=_positive_int,
+        default=None,
+        help="Sequence length (default: 512 on CPU, 8192 on CUDA)",
+    )
     parser.add_argument("--head-dim", type=int, default=128)
     parser.add_argument(
         "--repeat",
@@ -222,8 +238,8 @@ def _parse_args():
     parser.add_argument(
         "--dtype",
         choices=["fp16", "bf16", "fp32"],
-        default="bf16",
-        help="Tensor dtype for the benchmark",
+        default=None,
+        help="Tensor dtype (default: fp32 on CPU, bf16 on CUDA)",
     )
     parser.add_argument(
         "--device",
@@ -242,18 +258,30 @@ def _resolve_dtype(name: str):
     }[name]
 
 
+def _resolve_requested_dtype(device_name: str, dtype_name: str | None):
+    resolved_name = dtype_name or ("fp32" if device_name == "cpu" else "bf16")
+    if device_name == "cpu" and resolved_name != "fp32":
+        raise ValueError(
+            f"CPU FlexAttention supports only --dtype fp32, received --dtype {resolved_name}"
+        )
+    return _resolve_dtype(resolved_name)
+
+
+def _resolve_requested_seqlen(device_name: str, seqlen: int | None) -> int:
+    if seqlen is not None:
+        return seqlen
+    return 512 if device_name == "cpu" else 8192
+
+
 def main() -> None:
     args = _parse_args()
+    dtype = _resolve_requested_dtype(args.device, args.dtype)
+    seqlen = _resolve_requested_seqlen(args.device, args.seqlen)
     _ensure_environment(args.device)
-    dtype = _resolve_dtype(args.dtype)
-    if not _using_cuda():
-        if dtype is not torch.float32:
-            print("CPU mode uses float32.")
-            dtype = torch.float32
     max_err = run_once(
         batch=args.batch,
         heads=args.heads,
-        seqlen=args.seqlen,
+        seqlen=seqlen,
         head_dim=args.head_dim,
         dtype=dtype,
     )
@@ -261,7 +289,7 @@ def main() -> None:
     benchmark(
         batch=args.batch,
         heads=args.heads,
-        seqlen=args.seqlen,
+        seqlen=seqlen,
         head_dim=args.head_dim,
         dtype=dtype,
         repeat=args.repeat,

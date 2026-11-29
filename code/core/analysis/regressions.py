@@ -57,6 +57,18 @@ def _optimized_memory_mb(target: Dict[str, Any]) -> float:
     return baseline * (1.0 - savings / 100.0)
 
 
+def _failure_attribution(target: Dict[str, Any]) -> Dict[str, str]:
+    details: Dict[str, str] = {}
+    for field in ("error", "hardware_attribution_error"):
+        value = target.get(field)
+        if isinstance(value, str) and value.strip():
+            details[field] = value
+    scope = target.get("hardware_attribution_scope")
+    if scope in ("measured_baseline", "selected_baseline"):
+        details["hardware_attribution_scope"] = scope
+    return details
+
+
 def compare_suite_summaries(
     current: Dict[str, Any],
     baseline: Optional[Dict[str, Any]],
@@ -103,6 +115,7 @@ def compare_suite_summaries(
                     "current_cohort": current_cohort,
                     "baseline_status": previous_status,
                     "current_status": current_status,
+                    **_failure_attribution(current_target),
                 }
             )
             continue
@@ -115,6 +128,7 @@ def compare_suite_summaries(
                     "reason": "status",
                     "before": previous_status,
                     "after": current_status,
+                    **_failure_attribution(current_target),
                 }
             )
             continue
@@ -300,22 +314,48 @@ def render_regression_summary(
             lines.append(f"- {warning}")
         lines.append("")
 
+    def _markdown_cell(value: Any) -> str:
+        return str(value or "").replace("|", "\\|").replace("\n", " ")
+
     if comparison.get("incomparable_targets"):
+        incomparable = comparison["incomparable_targets"]
+        show_failure_details = any(_failure_attribution(row) for row in incomparable)
         lines.extend([
             "## Unmatched or Unavailable Cohorts",
             "",
-            "| Target | Baseline hardware and validity | Current hardware and validity | Baseline status | Current status |",
-            "| --- | --- | --- | --- | --- |",
+            (
+                "| Target | Baseline hardware and validity | Current hardware and validity | "
+                "Baseline status | Current status | Attribution scope | Failure | "
+                "Attribution error |"
+                if show_failure_details
+                else (
+                    "| Target | Baseline hardware and validity | Current hardware and validity | "
+                    "Baseline status | Current status |"
+                )
+            ),
+            (
+                "| --- | --- | --- | --- | --- | --- | --- | --- |"
+                if show_failure_details
+                else "| --- | --- | --- | --- | --- |"
+            ),
         ])
-        for row in comparison["incomparable_targets"]:
+        for row in incomparable:
             baseline_cohort = row["baseline_cohort"]
             current_cohort = row["current_cohort"]
             baseline_label = ", ".join(value or "unavailable" for value in baseline_cohort.values())
             current_label = ", ".join(value or "unavailable" for value in current_cohort.values())
-            lines.append(
+            rendered = (
                 f"| `{row['target']}` | {baseline_label} | {current_label} | "
                 f"{row.get('baseline_status', 'unknown')} | {row.get('current_status', 'unknown')} |"
             )
+            if show_failure_details:
+                rendered = (
+                    rendered
+                    + f" {_markdown_cell(row.get('hardware_attribution_scope'))} |"
+                    + f" {_markdown_cell(row.get('error'))} |"
+                    + f" {_markdown_cell(row.get('hardware_attribution_error'))} |"
+                )
+            lines.append(rendered)
         lines.append("")
 
     if comparison.get("advisory_history_run_ids"):
@@ -325,12 +365,22 @@ def render_regression_summary(
         lines.append("")
 
     def _render_rows(title: str, rows: List[Dict[str, Any]]) -> None:
+        show_failure_details = any(_failure_attribution(row) for row in rows)
         lines.extend(
             [
                 f"## {title}",
                 "",
-                "| Target | Reason | Before | After | Delta |",
-                "| --- | --- | ---: | ---: | ---: |",
+                (
+                    "| Target | Reason | Before | After | Delta | Attribution scope | Failure | "
+                    "Attribution error |"
+                    if show_failure_details
+                    else "| Target | Reason | Before | After | Delta |"
+                ),
+                (
+                    "| --- | --- | ---: | ---: | ---: | --- | --- | --- |"
+                    if show_failure_details
+                    else "| --- | --- | ---: | ---: | ---: |"
+                ),
             ]
         )
         for row in rows:
@@ -344,9 +394,17 @@ def render_regression_summary(
                 before = f"{before:.3f}"
             if isinstance(after, float):
                 after = f"{after:.3f}"
-            lines.append(
+            rendered = (
                 f"| `{row.get('target')}` | {row.get('reason')} | {before} | {after} | {delta_text} |"
             )
+            if show_failure_details:
+                rendered = (
+                    rendered
+                    + f" {_markdown_cell(row.get('hardware_attribution_scope'))} |"
+                    + f" {_markdown_cell(row.get('error'))} |"
+                    + f" {_markdown_cell(row.get('hardware_attribution_error'))} |"
+                )
+            lines.append(rendered)
         lines.append("")
 
     if comparison.get("regressions"):

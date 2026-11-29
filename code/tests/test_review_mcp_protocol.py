@@ -386,6 +386,8 @@ def test_mcp_exports_keep_superseded_measurements_in_history(
         "2026-03-02T00:00:00Z",
         {
             **_benchmark_row("test_case", 99.0, "failed_verification", comparison_verified=False),
+            "hardware_key": "b200",
+            "validity_profile": "strict",
             "hardware_attribution_scope": "measured_baseline",
         },
         **cohort,

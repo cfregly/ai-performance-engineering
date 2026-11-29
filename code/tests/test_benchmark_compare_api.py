@@ -78,14 +78,24 @@ def test_compare_runs_python_api(tmp_path):
     )
 
     assert result["overlap"]["common"] == 1
-    assert result["overlap"]["added"] == 1
-    assert result["overlap"]["removed"] == 1
+    assert result["overlap"]["added"] == 0
+    assert result["overlap"]["removed"] == 0
     assert result["improvements"][0]["name"] == "gemm"
     assert result["improvements"][0]["delta"] == 1.0
     assert result["improvements"][0]["baseline_optimized_time_ms"] == 50.0
     assert result["improvements"][0]["candidate_optimized_time_ms"] == 100.0 / 3.0
-    assert result["added_benchmarks"][0]["name"] == "transfer"
-    assert result["removed_benchmarks"][0]["name"] == "mem"
+    assert result["added_benchmarks"] == []
+    assert result["removed_benchmarks"] == []
+    (baseline_history,) = result["diagnostics"]["baseline"]
+    (candidate_history,) = result["diagnostics"]["candidate"]
+    assert (baseline_history["name"], baseline_history["status"]) == ("mem", "skipped")
+    assert (candidate_history["name"], candidate_history["status"]) == ("transfer", "failed")
+    assert baseline_history["evidence_scope"] == candidate_history["evidence_scope"] == (
+        "unattributed_history"
+    )
+    assert candidate_history["history_reason"] == (
+        "Failure has no target-specific hardware attribution evidence"
+    )
 
 
 def _write_measured_run(path: Path, run_id: str, rows: list[dict]) -> None:

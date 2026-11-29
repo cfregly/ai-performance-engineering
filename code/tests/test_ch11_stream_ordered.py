@@ -76,7 +76,7 @@ def test_stream_ordered_reduces_inner_iterations_only_during_profiling() -> None
 )
 @pytest.mark.parametrize("profile", (False, True))
 def test_stream_ordered_prepares_real_shape_before_timed_entry(
-    monkeypatch, module, benchmark_cls, stream_ordered, profile
+    monkeypatch, capsys, module, benchmark_cls, stream_ordered, profile
 ) -> None:
     benchmark = benchmark_cls()
     benchmark.device = torch.device("cuda:0")
@@ -88,6 +88,12 @@ def test_stream_ordered_prepares_real_shape_before_timed_entry(
     monkeypatch.setattr(module, "load_stream_ordered_module", lambda: fake_module)
 
     benchmark.setup()
+    setup_log = capsys.readouterr().out
+    if profile:
+        assert "profile covers 8 allocation cycles" in setup_log
+        assert "Benchmark timing uses 500" in setup_log
+    else:
+        assert "profile covers" not in setup_log
     workspace = benchmark._workspace
     assert workspace.stream_ordered is stream_ordered
     assert workspace.input.shape == (benchmark.num_streams, benchmark.elements)

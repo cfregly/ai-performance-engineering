@@ -508,7 +508,7 @@ def test_torch_profiler_uses_merged_config_for_child_contract(
     merged = BenchmarkConfig(
         validity_profile="portable",
         lock_gpu_clocks=False,
-        profiling_timeout_seconds=37,
+        profiling_timeout_seconds=37.75,
         target_label=target_label,
         target_extra_args={target_label: target_argv},
         profile_env_overrides={"AISP_TEST_PROFILE_CONTROL": "merged"},
@@ -568,7 +568,7 @@ def test_torch_profiler_uses_merged_config_for_child_contract(
     assert observed["launch_config"] is merged
     subprocess_call = observed["subprocess"]
     assert isinstance(subprocess_call, dict)
-    assert subprocess_call["timeout_seconds"] == 37.0
+    assert subprocess_call["timeout_seconds"] == 37.75
 
 
 def test_all_torch_profiler_callsites_pass_the_merged_variant_config() -> None:

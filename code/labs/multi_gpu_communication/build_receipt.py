@@ -10,6 +10,15 @@ import shlex
 import subprocess
 
 
+BUILD_SOURCE_FILES = (
+    "jacobi_contract.hpp",
+    "jacobi_native.cu",
+    "Makefile",
+    "../../core/common/headers/cuda_capture.cuh",
+    "../../core/common/headers/cuda_device_identity.cuh",
+)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
@@ -21,12 +30,6 @@ def main() -> int:
     parser.add_argument("--build-option", action="append", default=[], help="Effective Makefile option as name=value")
     args = parser.parse_args()
     directory = Path(__file__).resolve().parent
-    paths = (
-        "jacobi_contract.hpp",
-        "jacobi_native.cu",
-        "Makefile",
-        "../../core/common/headers/cuda_capture.cuh",
-    )
     build_options = {}
     for option in args.build_option:
         name, separator, value = option.partition("=")
@@ -48,7 +51,10 @@ def main() -> int:
     receipt = {
         "schema": "multi_gpu_communication.build.v1",
         "source_commit": commit,
-        "source_sha256": {name: hashlib.sha256((directory / name).read_bytes()).hexdigest() for name in paths},
+        "source_sha256": {
+            name: hashlib.sha256((directory / name).read_bytes()).hexdigest()
+            for name in BUILD_SOURCE_FILES
+        },
         "binary_sha256": hashlib.sha256(args.binary.read_bytes()).hexdigest(),
         "architecture": args.arch,
         "with_nccl": args.with_nccl == "1",

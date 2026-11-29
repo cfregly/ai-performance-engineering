@@ -7,6 +7,7 @@ import os
 import socket
 import subprocess
 import sys
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,6 +16,8 @@ import pytest
 import torch
 
 import core.harness.torchrun_runtime_provenance as runtime_transport
+from core.harness import benchmark_harness as harness_module
+from core.harness import torchrun_wrapper
 from core.harness.run_benchmarks import _record_baseline_device, _record_torchrun_hardware
 from core.benchmark.models import BenchmarkRun
 from core.benchmark.run_manifest import RuntimeProvenance, TorchrunMeasuredDevice, capture_runtime_provenance
@@ -302,6 +305,104 @@ def test_torchrun_hardware_uses_the_checksum_framed_rank_device_roster(
         assert error in hardware.error
 
 
+@pytest.mark.parametrize(
+    "alteration", (None, "absent", "wrong-lock-ordinal", "other-measured-gpu", "unwitnessed"),
+)
+def test_torchrun_clock_lock_must_cover_the_measured_gpu(alteration: str | None) -> None:
+    # Serialize representative full GPU receipts without executing CUDA work.
+    snapshot = capture_runtime_provenance()
+    locked = TorchrunMeasuredDevice(
+        device_type="cuda", ordinal=0, uuid="GPU-00000000-0000-0000-0000-000000000001", model="NVIDIA B200",
+    )
+    snapshot.torchrun_clock_lock_device = locked
+    snapshot.torchrun_measured_device = locked
+    if alteration == "absent":
+        snapshot.torchrun_clock_lock_device = None
+    elif alteration == "wrong-lock-ordinal":
+        snapshot.torchrun_clock_lock_device = locked.model_copy(update={"ordinal": 1})
+    elif alteration == "other-measured-gpu":
+        snapshot.torchrun_measured_device = locked.model_copy(
+            update={"uuid": "GPU-00000000-0000-0000-0000-000000000002"},
+        )
+    elif alteration == "unwitnessed":
+        snapshot.torchrun_measured_device = None
+    stdout = _record(snapshot)
+
+    if alteration is None:
+        parsed = parse_torchrun_runtime_provenance_stdout(
+            stdout, expected_local_ranks={0}, target="cpu", require_clock_lock=True,
+        )
+        assert parsed.primary_snapshot.torchrun_clock_lock_device == locked
+        assert parsed.measured_hardware().hardware_key == "b200"
+    else:
+        with pytest.raises(TorchrunRuntimeProvenanceError, match="clock lock"):
+            parse_torchrun_runtime_provenance_stdout(
+                stdout, expected_local_ranks={0}, target="cpu", require_clock_lock=True,
+            )
+
+
+def test_cuda_target_refuses_cpu_only_measurement_receipts() -> None:
+    # Supply complete synthetic CUDA runtime metadata with an actual CPU witness.
+    snapshot = capture_runtime_provenance().model_copy(update={
+        "cuda_available": True,
+        "driver_version": "580.126.09",
+        "cuda_version": "13.0",
+        "cudnn_version": "9.10.2",
+        "torchrun_measured_device": TorchrunMeasuredDevice(device_type="cpu"),
+    })
+    stdout = _record(snapshot)
+
+    parsed = parse_torchrun_runtime_provenance_stdout(stdout, expected_local_ranks={0}, target="cuda")
+
+    evidence = parsed.measured_hardware()
+    assert evidence.hardware_key is None
+    assert evidence.error == "CUDA torchrun target only recorded CPU tensors"
+
+
+def test_wrapper_observes_lock_identity_before_running_target(monkeypatch: pytest.MonkeyPatch) -> None:
+    locked = TorchrunMeasuredDevice(
+        device_type="cuda", ordinal=1, uuid="GPU-00000000-0000-0000-0000-000000000002", model="NVIDIA B200",
+    )
+    steps = []
+
+    @contextmanager
+    def lock_clocks(*, device, sm_clock_mhz, mem_clock_mhz):
+        assert device == 1
+        steps.append("lock")
+        yield
+        steps.append("restore")
+
+    def observe(device):
+        assert device == torch.device("cuda", 1)
+        steps.append("observe")
+        return locked
+
+    def emit(*, local_rank, measured_devices, clock_lock_device):
+        assert local_rank == 1
+        assert clock_lock_device == locked
+        steps.append("emit")
+
+    monkeypatch.setenv("LOCAL_RANK", "1")
+    monkeypatch.setenv("AISP_LOCK_GPU_CLOCKS", "1")
+    monkeypatch.setenv("AISP_RAMP_GPU_CLOCKS", "0")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
+    monkeypatch.setattr(torch.cuda, "initial_seed", lambda: 42)
+    monkeypatch.setattr(torchrun_wrapper, "_set_seeds", lambda seed: None)
+    monkeypatch.setattr(torchrun_wrapper, "_apply_backend_policy", lambda deterministic: None)
+    monkeypatch.setattr(torchrun_wrapper, "_run_profiled_target", lambda *args: steps.append("target"))
+    monkeypatch.setattr(torchrun_wrapper, "observe_torchrun_device", observe)
+    monkeypatch.setattr(torchrun_wrapper, "emit_torchrun_runtime_provenance", emit)
+    monkeypatch.setattr(harness_module, "lock_gpu_clocks", lock_clocks)
+
+    torchrun_wrapper.main([
+        "--aisp-target-module", "test_worker", "--aisp-expected-torch-seed", str(torch.initial_seed()),
+        "--aisp-expected-cuda-seed", "42", "--aisp-emit-runtime-provenance",
+    ])
+
+    assert steps == ["lock", "observe", "target", "restore", "emit"]
+
+
 @pytest.mark.parametrize("mig", [False, True], ids=["full-gpu", "mig-instance"])
 def test_torchrun_device_identity_resolves_the_measured_ordinal(monkeypatch, mig) -> None:
     # Exercise real UUID resolution against test data without initializing CUDA.
@@ -333,7 +434,7 @@ def test_torchrun_device_identity_resolves_the_measured_ordinal(monkeypatch, mig
     monkeypatch.setattr(runtime_transport.gpu_telemetry, "_ensure_nvml_initialized", lambda: None)
 
     selected_device = torch.device("cuda:1")
-    observed = runtime_transport._observe_measured_device(selected_device)
+    observed = runtime_transport.observe_torchrun_device(selected_device)
     assert requested_ordinals == [selected_device, 1]
     assert looked_up_uuids == ([f"GPU-{uuid}", f"MIG-{uuid}"] if mig else [f"GPU-{uuid}"])
     if mig:

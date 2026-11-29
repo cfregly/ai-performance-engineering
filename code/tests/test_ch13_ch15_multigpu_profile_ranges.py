@@ -251,14 +251,23 @@ def test_real_worker_range_encloses_only_the_post_warmup_timed_loop(
         for node in ast.walk(worker)
         if isinstance(node, ast.For) and ast.unparse(node.iter) == "range(max(warmup, 0))"
     ]
+    timed_loop_scope = worker if includes_barrier else profile_range
     timed_loops = [
         node
-        for node in ast.walk(profile_range)
+        for node in ast.walk(timed_loop_scope)
         if isinstance(node, ast.For) and ast.unparse(node.iter) == "range(max(iters, 1))"
     ]
     assert len(warmup_loops) == 1
     assert len(timed_loops) == 1
-    assert warmup_loops[0].end_lineno < profile_range.lineno < timed_loops[0].lineno
+    if includes_barrier:
+        sample_loop = timed_loops[0]
+        assert warmup_loops[0].end_lineno < sample_loop.lineno < profile_range.lineno
+        prepare = [node for node in sample_loop.body if node.end_lineno < profile_range.lineno]
+        validate = [node for node in sample_loop.body if node.lineno > profile_range.end_lineno]
+        assert any("buffer.fill_" in ast.unparse(node) for node in prepare)
+        assert any("_invalid_decode_slot" in ast.unparse(node) for node in validate)
+    else:
+        assert warmup_loops[0].end_lineno < profile_range.lineno < timed_loops[0].lineno
 
     range_calls = {
         _call_name(node)
@@ -268,11 +277,17 @@ def test_real_worker_range_encloses_only_the_post_warmup_timed_loop(
     assert "time.perf_counter" in range_calls
     assert "torch.cuda.synchronize" in range_calls
     assert ("_barrier" in range_calls) is includes_barrier
-    assert any(
-        isinstance(node, ast.Assign)
-        and any(isinstance(target, ast.Name) and target.id == "elapsed" for target in node.targets)
-        for node in profile_range.body
-    )
+    if includes_barrier:
+        assert "run_iteration" in range_calls
+        assert "elapsed += time.perf_counter() - start" in ast.unparse(profile_range)
+        assert "_invalid_decode_slot" not in range_calls
+        assert "dist.all_reduce" not in range_calls
+    else:
+        assert any(
+            isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "elapsed" for target in node.targets)
+            for node in profile_range.body
+        )
 
 
 ENTRYPOINT_CASES = (

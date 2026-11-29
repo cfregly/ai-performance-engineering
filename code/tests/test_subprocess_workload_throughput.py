@@ -68,6 +68,13 @@ class _SetupClearsDeclaredWorkloadBenchmark(_SetupResolvedWorkloadBenchmark):
         self._workload_registered = False
 
 
+class _TeardownChangesWorkloadBenchmark(_SetupResolvedWorkloadBenchmark):
+    def teardown(self) -> None:
+        # Mutate the live metadata to exercise a true snapshot before cleanup.
+        self._workload_metadata.requests_per_iteration = 32.0
+        self._workload_metadata.bytes_per_iteration = 320.0
+
+
 def _cpu_config(*, use_subprocess: bool) -> BenchmarkConfig:
     return BenchmarkConfig(
         device=torch.device("cpu"),
@@ -129,6 +136,18 @@ def test_subprocess_metadata_clear_does_not_revive_parent_workload() -> None:
     parent_workload = benchmark.get_workload_metadata()
     assert parent_workload is not None
     assert parent_workload.requests_per_iteration == 500.0
+
+
+@pytest.mark.parametrize("use_subprocess", (False, True))
+def test_throughput_uses_workload_before_teardown(use_subprocess: bool) -> None:
+    config = _cpu_config(use_subprocess=use_subprocess)
+    result = BenchmarkHarness(config=config).benchmark(_TeardownChangesWorkloadBenchmark())
+
+    assert not result.errors, result.errors
+    assert result.throughput is not None
+    mean_seconds = result.timing.mean_ms / 1_000.0
+    assert result.throughput.requests_per_s * mean_seconds == pytest.approx(8.0)
+    assert result.throughput.bytes_per_s * mean_seconds == pytest.approx(80.0)
 
 
 def _protocol_result_json(*, include_throughput: bool) -> str:

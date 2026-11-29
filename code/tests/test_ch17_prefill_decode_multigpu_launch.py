@@ -372,15 +372,18 @@ def test_prefill_reference_runs_real_model_outside_timing(
 
 def test_prefill_decode_profile_range_matches_rank0_timing_boundary() -> None:
     source = inspect.getsource(common._run_torchrun_worker)
-    range_start = source.index("with nvtx_range(profile_range, enable=True):")
-    timed_loop = source.index("for _ in range(iters):", range_start)
-    synchronize = source.index("torch.cuda.synchronize(device)", timed_loop)
+    timed_loop = source.index("for sample in range(iters):")
+    fill = source.index('kv.fill_(float("nan"))', timed_loop)
+    range_start = source.index("with nvtx_range(profile_range, enable=True):", fill)
+    workload = source.index("last_decode_outputs = run_iteration()", range_start)
+    synchronize = source.index("torch.cuda.synchronize(device)", workload)
     barrier = source.index("_barrier()", synchronize)
-    elapsed = source.index("elapsed = time.perf_counter() - start", barrier)
-    result_write = source.index("write_prefill_decode_child_result(", elapsed)
+    elapsed = source.index("elapsed += time.perf_counter() - start", barrier)
+    verify = source.index("            invalid_slot = ", elapsed)
+    result_write = source.index("write_prefill_decode_child_result(", verify)
     timing_line = source.index('print(f"rank0 time_per_iter_ms:', result_write)
 
-    assert range_start < timed_loop < synchronize < barrier < elapsed
-    assert elapsed < result_write < timing_line
+    assert timed_loop < fill < range_start < workload < synchronize < barrier < elapsed
+    assert elapsed < verify < result_write < timing_line
     assert "torch.manual_seed(" not in source
     assert "torch.cuda.manual_seed_all(" not in source

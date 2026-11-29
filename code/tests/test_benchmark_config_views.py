@@ -84,3 +84,13 @@ def test_read_only_benchmark_config_view_preserves_grouped_view_snapshot() -> No
 
     with pytest.raises(AttributeError):
         view.iterations = 3
+
+
+def test_config_view_preserves_fractional_scaled_timeouts() -> None:
+    reference = BenchmarkConfig(timeout_multiplier=1.0)
+    factor = 0.013
+    scaled = BenchmarkConfig(timeout_multiplier=factor)
+    for stage in ("setup", "measurement", "nsys", "ncu", "proton"):
+        assert scaled.get_effective_timeout(stage) == pytest.approx(
+            reference.get_effective_timeout(stage) * factor
+        )

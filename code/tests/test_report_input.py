@@ -738,7 +738,7 @@ def test_malformed_input_is_explicit_and_discovered_scan_retains_error(tmp_path:
         ({"status": "succeeded", "best_speedup": 99.0, "optimizations": []}, "unqualified"),
     ],
 )
-def test_discovery_keeps_superseded_measurements_out_of_current_results(
+def test_header_only_diagnostics_do_not_retire_an_attributed_measurement(
     tmp_path: Path, latest_result: dict, latest_status: str
 ) -> None:
     old = tmp_path / "artifacts/a/benchmark_test_results.json"
@@ -769,39 +769,34 @@ def test_discovery_keeps_superseded_measurements_out_of_current_results(
     data = load_benchmark_data(bench_roots=[tmp_path])
 
     assert data["summary"]["total_benchmarks"] == 3
-    assert data["summary"]["successful"] == 2
-    assert data["summary"]["failed"] == int(latest_status == "failed_verification")
-    assert data["summary"]["qualified"] == 2
-    assert data["summary"]["max_speedup"] == 2.0
-    assert data["summary"]["avg_speedup"] == 1.75
+    assert data["summary"]["successful"] == 3
+    assert data["summary"]["failed"] == 0
+    assert data["summary"]["qualified"] == 3
+    assert data["summary"]["max_speedup"] == 8.0
+    assert data["summary"]["avg_speedup"] == pytest.approx((8.0 + 2.0 + 1.5) / 3)
     assert len(data["diagnostics"]) == 3
     by_target = {row["name"]: row for row in data["benchmarks"]}
-    assert set(by_target) == {"fixed", "old_only"}
+    assert set(by_target) == {"broke", "fixed", "old_only"}
     assert by_target["old_only"]["run_id"] == "earlier"
     assert "newer_diagnostic" not in by_target["fixed"]
-    historical, = data["superseded_benchmarks"]
-    assert historical["name"] == "broke"
-    assert historical["run_id"] == "earlier"
-    assert historical["speedup"] == 8.0
-    assert historical["newer_diagnostic"]["run_id"] == "latest"
-    assert historical["newer_diagnostic"]["status"] == latest_status
+    assert data["superseded_benchmarks"] == []
+    assert by_target["broke"]["run_id"] == "earlier"
+    assert by_target["broke"]["speedup"] == 8.0
+    attempt = by_target["broke"]["newer_unattributed_attempt"]
+    assert attempt["run_id"] == "latest"
+    assert attempt["status"] == latest_result["status"]
+    assert "hardware_key" not in attempt
     leaderboard = PerformanceAnalyzer(lambda: data).get_categorized_leaderboards()
     assert [entry["name"] for entry in leaderboard["leaderboards"]["speed"]["entries"]] == [
-        "ch01:fixed", "ch01:old_only",
+        "ch01:broke", "ch01:fixed", "ch01:old_only",
     ]
 
-    for name, report_input in (
-        ("current", data),
-        ("legacy-export", {**data, "benchmarks": [*data["benchmarks"], historical], "superseded_benchmarks": []}),
-    ):
-        output = generate_report(report_input, tmp_path / f"{name}.html", format="html")
-        ranking, diagnostics = output.read_text(encoding="utf-8").split("Run Diagnostics")
-        assert "broke" not in ranking
-        assert "8.0x" not in ranking and "8.00x" not in ranking
-        assert "1.75x" in ranking
-        assert "old_only" in ranking
-        assert "<td>superseded</td><td>8.00x</td>" in diagnostics
-        assert f"Newer result {latest_status} from latest" in diagnostics
+    output = generate_report(data, tmp_path / "current.html", format="html")
+    ranking, diagnostics = output.read_text(encoding="utf-8").split("Run Diagnostics")
+    assert "broke" in ranking and "8.00x" in ranking
+    assert "old_only" in ranking
+    assert f"Newer unattributed attempt {latest_result['status']} from latest" in ranking
+    assert latest_status in diagnostics
 
 
 def test_modern_rows_require_status_and_variants(tmp_path: Path) -> None:
@@ -864,7 +859,10 @@ def test_legacy_normalized_export_preserves_pairs_as_diagnostics(tmp_path: Path)
 
 
 @pytest.mark.parametrize("has_success", [True, False])
-def test_cli_triage_counts_failed_results_without_admitting_them(tmp_path: Path, has_success: bool) -> None:
+def test_cli_triage_keeps_header_only_failure_in_unattributed_history(
+    tmp_path: Path,
+    has_success: bool,
+) -> None:
     from typer.testing import CliRunner
     from core.benchmark.bench_commands import app
 
@@ -881,9 +879,10 @@ def test_cli_triage_counts_failed_results_without_admitting_them(tmp_path: Path,
 
     assert result.exit_code == 0, result.output
     payload = json.loads(result.stdout)
-    assert payload["summary"]["failed"] == 1
+    assert payload["summary"]["failed"] == 0
     assert payload["summary"]["passed"] == int(has_success)
     assert payload["summary"]["avg_speedup"] == (2.0 if has_success else 0)
+    assert payload["summary"]["unattributed_history_count"] == 1
     assert [row["benchmark"] for row in payload["improvements"]] == (["ch01:qualified"] if has_success else [])
     assert payload["diagnostics"][0]["name"] == "failed"
 

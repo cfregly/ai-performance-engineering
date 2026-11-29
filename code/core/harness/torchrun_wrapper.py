@@ -34,6 +34,7 @@ from core.harness.backend_policy import BackendPolicyName, apply_backend_policy
 from core.harness.torchrun_runtime_provenance import (
     collect_torchrun_measured_devices,
     emit_torchrun_runtime_provenance,
+    observe_torchrun_device,
 )
 from core.utils.python_entrypoints import temporary_sys_path
 
@@ -195,6 +196,7 @@ def main(argv: list[str] | None = None) -> None:
     if torch.cuda.is_available():
         torch.cuda.set_device(local_rank)
 
+    clock_lock_device = None
     with collect_torchrun_measured_devices(enabled=args.aisp_emit_runtime_provenance) as measured_devices:
         if lock_requested and torch.cuda.is_available():
             from core.harness.benchmark_harness import lock_gpu_clocks, ramp_gpu_clocks
@@ -205,6 +207,8 @@ def main(argv: list[str] | None = None) -> None:
                 mem_clock_mhz=_parse_int_env("AISP_GPU_MEM_CLOCK_MHZ"),
             )
             with lock_ctx:
+                if args.aisp_emit_runtime_provenance:
+                    clock_lock_device = observe_torchrun_device(torch.device("cuda", local_rank))
                 if ramp_requested:
                     ramp_gpu_clocks(device=local_rank)
                 _run_profiled_target(script_path, module_name, remainder)
@@ -233,7 +237,11 @@ def main(argv: list[str] | None = None) -> None:
             )
 
     if args.aisp_emit_runtime_provenance:
-        emit_torchrun_runtime_provenance(local_rank=local_rank, measured_devices=measured_devices)
+        emit_torchrun_runtime_provenance(
+            local_rank=local_rank,
+            measured_devices=measured_devices,
+            clock_lock_device=clock_lock_device,
+        )
 
 
 if __name__ == "__main__":

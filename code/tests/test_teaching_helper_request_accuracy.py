@@ -78,6 +78,83 @@ def test_cpu_cli_preserves_explicit_sequence_length_and_repetitions(monkeypatch)
     assert benchmark_request["repeat"] == 7
 
 
+def test_generator_dtype_default_is_device_specific() -> None:
+    assert generator._resolve_requested_dtype("cpu", None) is torch.float32
+    assert generator._resolve_requested_dtype("cuda", None) is torch.bfloat16
+
+
+def test_generator_sequence_default_is_practical_on_cpu_without_clamping_requests() -> None:
+    assert generator._resolve_requested_seqlen("cpu", None) == 512
+    assert generator._resolve_requested_seqlen("cuda", None) == 8192
+    assert generator._resolve_requested_seqlen("cpu", 4097) == 4097
+
+
+def test_cpu_cli_uses_the_practical_default_reference_shape(monkeypatch) -> None:
+    monkeypatch.setattr(sys, "argv", ["ai_kernel_generator", "--device", "cpu"])
+    run_request = {}
+    benchmark_request = {}
+    monkeypatch.setattr(generator, "_ensure_environment", lambda _device_name: None)
+    monkeypatch.setattr(generator, "run_once", lambda **kwargs: run_request.update(kwargs) or 0.0)
+    monkeypatch.setattr(generator, "benchmark", lambda **kwargs: benchmark_request.update(kwargs))
+
+    generator.main()
+
+    assert run_request["seqlen"] == 512
+    assert benchmark_request["seqlen"] == 512
+    assert run_request["dtype"] is torch.float32
+
+
+@pytest.mark.parametrize("dtype_name", ["fp16", "bf16"])
+def test_cpu_cli_rejects_an_explicit_unsupported_dtype(monkeypatch, dtype_name) -> None:
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["ai_kernel_generator", "--device", "cpu", "--dtype", dtype_name],
+    )
+    environment_calls = []
+    monkeypatch.setattr(
+        generator,
+        "_ensure_environment",
+        lambda device_name: environment_calls.append(device_name),
+    )
+
+    with pytest.raises(
+        ValueError,
+        match=rf"CPU FlexAttention supports only --dtype fp32, received --dtype {dtype_name}",
+    ):
+        generator.main()
+
+    assert environment_calls == []
+
+
+def test_flex_attention_reference_error_above_tolerance_is_rejected(monkeypatch) -> None:
+    q = torch.zeros((1, 1, 2, 2), dtype=torch.float32)
+    monkeypatch.setattr(
+        generator,
+        "_attention_case",
+        lambda **_kwargs: (q, q.clone(), q.clone(), 1.0, None),
+    )
+    monkeypatch.setattr(generator, "_flex_attention_callable", lambda: object())
+    monkeypatch.setattr(
+        generator,
+        "_run_attention",
+        lambda *_args: torch.full_like(q, 0.25),
+    )
+    monkeypatch.setattr(generator, "_reference_attention", lambda *_args: torch.zeros_like(q))
+
+    with pytest.raises(
+        RuntimeError,
+        match=r"FlexAttention output exceeds the reference tolerance .*max_abs_error=0.25",
+    ):
+        generator.run_once(
+            batch=1,
+            heads=1,
+            seqlen=2,
+            head_dim=2,
+            dtype=torch.float32,
+        )
+
+
 @pytest.mark.parametrize("repeat", [0, -1])
 def test_benchmark_rejects_nonpositive_repetition_counts(repeat) -> None:
     with pytest.raises(ValueError, match="repeat must be at least 1"):

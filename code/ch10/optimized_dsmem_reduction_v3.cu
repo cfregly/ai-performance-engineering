@@ -175,10 +175,9 @@ int main() {
     printf("=============================================\n");
     printf("Device: %s (SM %d.%d)\n", prop.name, prop.major, prop.minor);
     
-    const bool has_clusters = prop.major >= 9;
-    if (!has_clusters) {
-        printf("SKIP: DSMEM requires SM 9.0+ (current: SM %d.%d)\n", prop.major, prop.minor);
-        return 0;  // Skip gracefully, no fallback
+    const int capability_status = require_cluster_launch_support(prop, 0, "DSMEM");
+    if (capability_status != 0) {
+        return capability_status;
     }
     
     // Problem size
@@ -259,6 +258,7 @@ int main() {
 
     printf("\nResults:\n");
     printf("  Time: %.3f ms\n", avg_ms);
+    printf("AISP_DSMEM_V3_TIME_MS: %.9f\n", avg_ms);
     printf("AISP_TIMED_REPEATS: %d\n", iterations);
 
     // Verify

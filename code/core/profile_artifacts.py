@@ -64,14 +64,26 @@ def hardware_attribution_label(row: Dict[str, Any]) -> str:
 def newer_benchmark_result_label(row: Dict[str, Any]) -> str:
     """Describe a more recent unqualified outcome beside a historical measurement."""
     newer = row.get("newer_diagnostic")
+    unattributed = False
+    if not isinstance(newer, dict) or not newer.get("status"):
+        newer = row.get("newer_unattributed_attempt")
+        unattributed = isinstance(newer, dict) and bool(newer.get("status"))
     if not isinstance(newer, dict) or not newer.get("status"):
         return ""
     details = [
         newer.get("run_id") or newer.get("source_file"), newer.get("source_timestamp"),
         hardware_attribution_label(newer),
     ]
+    if unattributed:
+        requested_size = newer.get("requested_world_size")
+        if requested_size is None:
+            requested_size = newer.get("requested_local_world_size")
+        if requested_size is not None:
+            details.append(f"requested size {requested_size}")
+        details.extend((newer.get("error"), newer.get("hardware_attribution_error")))
     source = ", ".join(str(value) for value in details if value)
-    return f"{newer['status']} ({source})" if source else str(newer["status"])
+    label = f"{newer['status']} unattributed attempt" if unattributed else str(newer["status"])
+    return f"{label} ({source})" if source else label
 
 
 def benchmark_export_rows(data: Dict[str, Any]) -> List[Tuple[str, Dict[str, Any]]]:

@@ -5696,13 +5696,15 @@ def tool_benchmark_export(params: Dict[str, Any]) -> BenchmarkExportResult:
                 writer = csv.writer(f)
                 writer.writerow(
                     [
-                        "benchmark", "speedup", "baseline_ms", "type", "newer_diagnostic", "evidence_scope",
-                        "hardware_key", "validity_profile",
+                        "benchmark", "speedup", "baseline_ms", "type", "newer_diagnostic",
+                        "newer_unattributed_attempt", "evidence_scope", "hardware_key",
+                        "validity_profile",
                     ]
                 )
                 for scope, b in benchmark_export_rows(data):
                     baseline = b.get("baseline_time_ms")
                     newer = b.get("newer_diagnostic")
+                    unattributed = b.get("newer_unattributed_attempt")
                     writer.writerow(
                         [
                             f"{b.get('chapter')}:{b.get('name')}",
@@ -5710,6 +5712,7 @@ def tool_benchmark_export(params: Dict[str, Any]) -> BenchmarkExportResult:
                             f"{baseline:.3f}" if baseline is not None else "",
                             b.get("type", "python"),
                             json.dumps(newer) if newer else "",
+                            json.dumps(unattributed) if unattributed else "",
                             scope,
                             b.get("hardware_key"),
                             b.get("validity_profile"),
@@ -6026,13 +6029,16 @@ def tool_benchmark_triage(params: Dict[str, Any]) -> Dict[str, Any]:
         priority = "No qualified regressions found."
 
     def format_comparison(row: dict) -> dict:
-        return {
+        result = {
             "benchmark": f"{row.get('chapter')}:{row.get('name')}",
             "speedup": row["speedup"],
             "baseline_ms": row.get("baseline_time_ms"),
             "hardware_key": row.get("hardware_key"),
             "validity_profile": row.get("validity_profile"),
         }
+        if "newer_unattributed_attempt" in row:
+            result["newer_unattributed_attempt"] = row["newer_unattributed_attempt"]
+        return result
 
     result = {
         "success": True,
@@ -6056,6 +6062,11 @@ def tool_benchmark_triage(params: Dict[str, Any]) -> Dict[str, Any]:
         "regressions": [format_comparison(row) for row in regressions],
         "improvements": [format_comparison(row) for row in improvements],
         "top_issues": [],
+        "newer_unattributed_attempts": [
+            format_comparison(row)
+            for row in benchmarks
+            if "newer_unattributed_attempt" in row
+        ],
         "recommended_tools": recommended_tools,
         "optimization_plan": optimization_plan,
         "next_steps_summary": (

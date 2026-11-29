@@ -1,13 +1,23 @@
-from pathlib import Path
 import shutil
 import subprocess
+from pathlib import Path
 
 import pytest
 
+from ch10.baseline_atomic_reduction import BaselineAtomicReductionBenchmark
 from ch10.baseline_dsmem_reduction import BaselineDSMEMReductionBenchmark
+from ch10.baseline_pipeline_3stage import BaselinePipeline3StageBenchmark
+from ch10.optimized_atomic_reduction import OptimizedAtomicReductionBenchmark
 from ch10.optimized_dsmem_reduction import OptimizedDSMEMReductionBenchmark
+from ch10.optimized_dsmem_reduction_cluster_atomic import (
+    OptimizedDSMEMClusterAtomicBenchmark,
+)
+from ch10.optimized_dsmem_reduction_v3 import OptimizedDSMEMReductionV3Benchmark
+from ch10.optimized_dsmem_reduction_warp_specialized import (
+    OptimizedDSMEMWarpSpecializedBenchmark,
+)
+from ch10.optimized_pipeline_3stage import OptimizedPipeline3StageBenchmark
 from core.benchmark.timing_parser import parse_kernel_time_ms
-
 
 CODE_ROOT = Path(__file__).resolve().parents[1]
 CH10_ROOT = CODE_ROOT / "ch10"
@@ -116,6 +126,41 @@ def test_cublaslt_fp16_never_falls_back_to_a_different_library_path() -> None:
             "AISP_DSMEM_OPTIMIZED_TIME_MS",
             0.021987654,
         ),
+        (
+            OptimizedDSMEMClusterAtomicBenchmark,
+            "AISP_DSMEM_CLUSTER_ATOMIC_TIME_MS",
+            0.019876543,
+        ),
+        (
+            OptimizedDSMEMReductionV3Benchmark,
+            "AISP_DSMEM_V3_TIME_MS",
+            0.018765432,
+        ),
+        (
+            OptimizedDSMEMWarpSpecializedBenchmark,
+            "AISP_DSMEM_WARP_SPECIALIZED_TIME_MS",
+            0.017654321,
+        ),
+        (
+            BaselineAtomicReductionBenchmark,
+            "AISP_ATOMIC_REDUCTION_BASELINE_TIME_MS",
+            0.016543210,
+        ),
+        (
+            OptimizedAtomicReductionBenchmark,
+            "AISP_ATOMIC_REDUCTION_OPTIMIZED_TIME_MS",
+            0.015432109,
+        ),
+        (
+            BaselinePipeline3StageBenchmark,
+            "AISP_PIPELINE_3STAGE_BASELINE_TIME_MS",
+            0.014321098,
+        ),
+        (
+            OptimizedPipeline3StageBenchmark,
+            "AISP_PIPELINE_3STAGE_OPTIMIZED_TIME_MS",
+            0.013210987,
+        ),
     ),
 )
 def test_dsmem_wrappers_parse_only_their_anchored_high_precision_marker(
@@ -140,6 +185,31 @@ def test_dsmem_wrappers_parse_only_their_anchored_high_precision_marker(
     (
         ("baseline_dsmem_reduction.cu", "AISP_DSMEM_BASELINE_TIME_MS"),
         ("optimized_dsmem_reduction.cu", "AISP_DSMEM_OPTIMIZED_TIME_MS"),
+        (
+            "optimized_dsmem_reduction_cluster_atomic.cu",
+            "AISP_DSMEM_CLUSTER_ATOMIC_TIME_MS",
+        ),
+        ("optimized_dsmem_reduction_v3.cu", "AISP_DSMEM_V3_TIME_MS"),
+        (
+            "optimized_dsmem_reduction_warp_specialized.cu",
+            "AISP_DSMEM_WARP_SPECIALIZED_TIME_MS",
+        ),
+        (
+            "baseline_atomic_reduction.cu",
+            "AISP_ATOMIC_REDUCTION_BASELINE_TIME_MS",
+        ),
+        (
+            "optimized_atomic_reduction.cu",
+            "AISP_ATOMIC_REDUCTION_OPTIMIZED_TIME_MS",
+        ),
+        (
+            "baseline_pipeline_3stage.cu",
+            "AISP_PIPELINE_3STAGE_BASELINE_TIME_MS",
+        ),
+        (
+            "optimized_pipeline_3stage.cu",
+            "AISP_PIPELINE_3STAGE_OPTIMIZED_TIME_MS",
+        ),
     ),
 )
 def test_dsmem_sources_emit_target_specific_timing_before_capture(
@@ -151,4 +221,8 @@ def test_dsmem_sources_emit_target_specific_timing_before_capture(
     capture_position = source.index("aisp_capture::write_host_tensor", marker_position)
 
     assert marker_position < capture_position
-    assert 'printf("  Time: %.3f ms' not in source
+    if marker in {
+        "AISP_DSMEM_BASELINE_TIME_MS",
+        "AISP_DSMEM_OPTIMIZED_TIME_MS",
+    }:
+        assert 'printf("  Time: %.3f ms' not in source

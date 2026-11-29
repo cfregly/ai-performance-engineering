@@ -437,6 +437,7 @@ def _run_torchrun_worker(
     recv_kv_chunks: dict[int, List[torch.Tensor]] = {}
     recv_seed_chunks: dict[int, List[torch.Tensor]] = {}
     decode_batch_buffers: dict[int, List[Tuple[torch.Tensor, torch.Tensor, int]]] = {}
+    receive_pairs: List[Tuple[torch.Tensor, torch.Tensor]] = []
     decode_outputs: List[torch.Tensor] = []
     prefill_send_handles: List[Optional[List[dist.Work]]] = []
     prefill_inflight_groups: List[Optional[Tuple[torch.Tensor, torch.Tensor]]] = []
@@ -478,6 +479,7 @@ def _run_torchrun_worker(
                         dtype=cfg.dtype,
                     )
                     decode_batch_buffers[src_rank].append((kv_group, seed_group, group_len))
+                    receive_pairs.append((kv_group, seed_group))
         elif use_batched:
             for src_rank in assigned_prefills:
                 recv_kv_batches[src_rank] = torch.empty(
@@ -490,6 +492,7 @@ def _run_torchrun_worker(
                     device=device,
                     dtype=cfg.dtype,
                 )
+                receive_pairs.append((recv_kv_batches[src_rank], recv_seed_batches[src_rank]))
         else:
             for src_rank in assigned_prefills:
                 recv_kv_chunks[src_rank] = [
@@ -508,6 +511,7 @@ def _run_torchrun_worker(
                     )
                     for _ in range(cfg.requests_per_rank)
                 ]
+                receive_pairs.extend(zip(recv_kv_chunks[src_rank], recv_seed_chunks[src_rank], strict=True))
             serial_kv_chunks = [torch.empty(0) for _ in range(len(decode_outputs))]
             serial_seed_chunks = [torch.empty(0) for _ in range(len(decode_outputs))]
     elif use_overlap:
@@ -673,6 +677,39 @@ def _run_torchrun_worker(
                 chunk_idx += 1
         return _run_decode(cfg, model, kv_chunks, seed_chunks, outputs)
 
+    expected_outputs = len(assigned_prefills) * cfg.requests_per_rank
+    unwritten_output = torch.empty(0)
+
+    def _invalid_decode_slot(
+        outputs: List[torch.Tensor], previous_outputs: tuple[torch.Tensor, ...]
+    ) -> Optional[str]:
+        if len(outputs) != expected_outputs:
+            return "decode output slot count"
+        if not expected_outputs:
+            return None
+        previous_storage = {
+            output.untyped_storage().data_ptr() for output in previous_outputs if output.numel()
+        }
+        output_addresses: set[int] = set()
+        for slot, output in enumerate(outputs, start=1):
+            if output.shape != (cfg.batch_size, cfg.hidden_size) or output.dtype != cfg.dtype or output.device != device:
+                return f"decode output slot {slot}"
+            if cfg.decode_tokens > 0 and output.untyped_storage().data_ptr() in previous_storage:
+                return f"decode output slot {slot} reused an earlier result"
+            if output.data_ptr() in output_addresses:
+                return f"decode output slot {slot} repeats another request"
+            output_addresses.add(output.data_ptr())
+        checks = []
+        for slot, (kv, seed) in enumerate(receive_pairs, start=1):
+            checks.append((f"KV receive slot {slot}", torch.isfinite(kv).all()))
+            checks.append((f"seed receive slot {slot}", torch.isfinite(seed).all()))
+        checks.extend(
+            (f"decode output slot {slot}", torch.isfinite(output).all())
+            for slot, output in enumerate(outputs, start=1)
+        )
+        validity = torch.stack([valid for _, valid in checks]).tolist()
+        return next((name for (name, _), valid in zip(checks, validity, strict=True) if not valid), None)
+
     _barrier()
     torch.cuda.synchronize(device)
 
@@ -682,15 +719,31 @@ def _run_torchrun_worker(
         torch.cuda.synchronize(device)
         _barrier()
 
-        start = time.perf_counter()
+        elapsed = 0.0
         last_decode_outputs: List[torch.Tensor] = []
         profile_range = f"compute_kernel:{label}"
-        with nvtx_range(profile_range, enable=True):
-            for _ in range(iters):
-                last_decode_outputs = run_iteration()
+        failed_sample = torch.empty((), device=device, dtype=torch.int32)
+        for sample in range(iters):
+            previous_outputs = tuple(decode_outputs)
+            decode_outputs[:] = [unwritten_output] * expected_outputs
+            for kv, seed in receive_pairs:
+                kv.fill_(float("nan"))
+                seed.fill_(float("nan"))
+            # Align ranks after preparation so no sender times a receiver's validation.
             torch.cuda.synchronize(device)
             _barrier()
-    elapsed = time.perf_counter() - start
+            with nvtx_range(profile_range, enable=True):
+                start = time.perf_counter()
+                last_decode_outputs = run_iteration()
+                torch.cuda.synchronize(device)
+                _barrier()
+                elapsed += time.perf_counter() - start
+            invalid_slot = None if is_prefill else _invalid_decode_slot(last_decode_outputs, previous_outputs)
+            failed_sample.fill_(invalid_slot is not None)
+            dist.all_reduce(failed_sample, op=dist.ReduceOp.MAX)
+            if failed_sample.item():
+                detail = f"invalid {invalid_slot}" if invalid_slot else "invalid slot on another rank"
+                raise RuntimeError(f"Timed decode sample {sample + 1}: {detail}")
 
     if os.environ.get(PREFILL_DECODE_LAUNCH_WALL_NS_ENV):
         contract = make_prefill_decode_result_contract(

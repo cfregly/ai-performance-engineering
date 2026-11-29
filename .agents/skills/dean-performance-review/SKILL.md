@@ -168,6 +168,9 @@ rows and the full work the fallback performed. Read the counts outside timing.
 
 For training, retain the parameters at the start of measurement and verify the
 measured updates, gradients or optimizer state that the workload promises.
+Check that warmup leaves both arms with identical measured inputs. If warmup
+changes their values, restore the shared start state in place outside timing and
+verify that the warmed allocation addresses stay the same.
 Measure relative error against the baseline and challenge the policy with
 doubled, halved and missing outputs.
 
@@ -191,7 +194,9 @@ verification version. Feed a receipt from the previous contract to the report
 reader, export, and expectation writer. Keep older measurements available for
 diagnosis. Exclude them from current rankings when a newer run rejects the same
 comparison on matched hardware and validity settings. Check that a skip on
-different or unknown hardware leaves existing results eligible.
+different or unknown hardware leaves existing results eligible. Show a newer
+unattributed attempt beside the older result with its own status and reason.
+Leave the attempt's hardware attribution unknown.
 
 In the normal launcher, test a known capability skip and a real worker failure
 after a skip warning. Keep failure status tied to the worker exit and its
@@ -201,12 +206,15 @@ writing the same buffer could hide lost work.
 For worker changes, check the selected factory path and merged run settings
 inside the actual child. Loading the same module name from two checkouts can
 expose stale module selection.
-When setup changes workload metadata, recover the work count from the worker's
-reported rates and mean time. Check explicit empty fields and older payloads
-through the normal parent transport.
+When setup or teardown changes workload metadata, recover the work count from
+the worker's reported rates and mean time. Check explicit empty fields and older
+payloads through the normal parent transport.
 Exercise native work that hangs during teardown. Verify the configured stage
 limit reaches the parent and the worker exits. Give profiling its configured
 budget and check that lengthy provenance work leaves that budget intact.
+For distributed cancellation, wait until real workers in separate sessions have
+reported their process IDs. Exercise the deadline or interrupt, then verify the
+owned workers exited and the diagnostics were retained.
 
 Report these fields:
 

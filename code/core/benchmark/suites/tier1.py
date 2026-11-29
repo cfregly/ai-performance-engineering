@@ -181,6 +181,19 @@ def verified_tier1_comparison(benchmark: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _tier1_failure_attribution(benchmark: Dict[str, Any]) -> Dict[str, str]:
+    """Retain a failed target's error and the basis for its hardware cohort."""
+    details: Dict[str, str] = {}
+    for field in ("error", "hardware_attribution_error"):
+        value = benchmark.get(field)
+        if isinstance(value, str) and value.strip():
+            details[field] = value
+    scope = benchmark.get("hardware_attribution_scope")
+    if scope in ("measured_baseline", "selected_baseline"):
+        details["hardware_attribution_scope"] = scope
+    return details
+
+
 def _portable_relative_path(path: Path) -> Optional[str]:
     if path.is_absolute() or ".." in path.parts:
         return None
@@ -684,6 +697,7 @@ def build_tier1_suite_summary(
                 "rationale": target.rationale,
                 "status": bench.get("status", "unknown"),
                 **tier1_cohort(bench, run_validity_profile=payload.get("validity_profile")),
+                **_tier1_failure_attribution(bench),
                 **verified_tier1_comparison(bench),
                 "baseline_time_ms": baseline_time_ms,
                 "optimization_goal": bench.get("optimization_goal"),

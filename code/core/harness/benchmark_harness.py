@@ -51,6 +51,7 @@ from typing import (
 )
 
 import numpy as np
+import psutil
 import torch
 
 from core.utils.compile_utils import enable_tf32
@@ -293,6 +294,40 @@ def _terminate_process_group(
             _emit_harness_warning(
                 f"Timed-out benchmark worker {getattr(process, 'pid', 'unknown')} could not be reaped"
             )
+
+
+def _terminate_torchrun(process: subprocess.Popen, *, grace_seconds: float) -> list[str]:
+    """Retain owned rank identities before the elastic agent can exit."""
+    cleanup_errors = []
+    try:
+        descendants = psutil.Process(process.pid).children(recursive=True)
+    except psutil.NoSuchProcess:
+        descendants = []
+    except psutil.AccessDenied:
+        descendants = []
+        cleanup_errors.append(f"Could not inspect torchrun descendants of launcher PID {process.pid}")
+
+    # The launcher forwards SIGTERM to the ranks, each in its own session.
+    # Preserve their identities so forced launcher exit cannot orphan a live rank.
+    _terminate_process_group(process, process.pid, grace_seconds=grace_seconds)
+    for child in descendants:
+        try:
+            child.kill()
+        except psutil.NoSuchProcess:
+            continue
+        except psutil.AccessDenied:
+            cleanup_errors.append(f"Could not kill torchrun descendant PID {child.pid}")
+
+    _, remaining = psutil.wait_procs(descendants, timeout=grace_seconds)
+    for child in remaining:
+        try:
+            if child.status() != psutil.STATUS_ZOMBIE:
+                cleanup_errors.append(f"Torchrun descendant PID {child.pid} is still running after cleanup")
+        except psutil.NoSuchProcess:
+            continue
+        except psutil.AccessDenied:
+            cleanup_errors.append(f"Could not verify exit of torchrun descendant PID {child.pid}")
+    return cleanup_errors
 
 
 def _benchmark_child_preexec() -> None:
@@ -1439,13 +1474,13 @@ class BenchmarkConfig:
     _execution_mode_overridden: bool = field(init=False, repr=False, default=False)
     
     # Per-stage timeouts (in seconds)
-    setup_timeout_seconds: Optional[int] = field(default_factory=lambda: _get_default_value("setup_timeout_seconds", 60))
-    warmup_timeout_seconds: Optional[int] = field(default_factory=lambda: _get_default_value("warmup_timeout_seconds", None))
+    setup_timeout_seconds: Optional[float] = field(default_factory=lambda: _get_default_value("setup_timeout_seconds", 60))
+    warmup_timeout_seconds: Optional[float] = field(default_factory=lambda: _get_default_value("warmup_timeout_seconds", None))
     measurement_timeout_seconds: float = field(default_factory=lambda: _get_default_value("measurement_timeout_seconds", 180))
     enable_gpu_memory_logging: bool = field(default_factory=lambda: _get_default_value("enable_gpu_memory_logging", False))
     gpu_memory_log_interval_seconds: float = field(default_factory=lambda: _get_default_value("gpu_memory_log_interval_seconds", 5.0))
     gpu_memory_log_path: Optional[str] = field(default_factory=lambda: _get_default_value("gpu_memory_log_path", None))
-    profiling_timeout_seconds: Optional[int] = field(default_factory=lambda: _get_default_value("profiling_timeout_seconds", None))
+    profiling_timeout_seconds: Optional[float] = field(default_factory=lambda: _get_default_value("profiling_timeout_seconds", None))
     ncu_metric_set: str = field(default_factory=lambda: _get_default_value("ncu_metric_set", "auto"))
     pm_sampling_interval: Optional[int] = field(default_factory=lambda: _get_default_value("pm_sampling_interval", None))
     ncu_replay_mode: str = field(default_factory=lambda: _get_default_value("ncu_replay_mode", "application"))
@@ -1628,7 +1663,7 @@ class BenchmarkConfig:
     """Warn instead of fail when unrelated CUDA compute processes are active on the benchmark GPU."""
 
     # Legacy timeout field (deprecated, use measurement_timeout_seconds)
-    timeout_seconds: int = field(default_factory=lambda: _get_default_value("timeout_seconds", 180))
+    timeout_seconds: float = field(default_factory=lambda: _get_default_value("timeout_seconds", 180))
 
     # Graph capture cheat detection thresholds
     graph_capture_cheat_ratio_threshold: float = field(default_factory=lambda: _get_default_value("graph_capture_cheat_ratio_threshold", 10.0))
@@ -1638,9 +1673,9 @@ class BenchmarkConfig:
     """Memory allocated during capture above this threshold is considered suspicious."""
     
     # Profiler-specific timeouts
-    nsys_timeout_seconds: int = field(default_factory=lambda: _get_default_value("nsys_timeout_seconds", 120))
-    ncu_timeout_seconds: int = field(default_factory=lambda: _get_default_value("ncu_timeout_seconds", 3600))
-    proton_timeout_seconds: int = field(default_factory=lambda: _get_default_value("proton_timeout_seconds", 120))
+    nsys_timeout_seconds: float = field(default_factory=lambda: _get_default_value("nsys_timeout_seconds", 120))
+    ncu_timeout_seconds: float = field(default_factory=lambda: _get_default_value("ncu_timeout_seconds", 3600))
+    proton_timeout_seconds: float = field(default_factory=lambda: _get_default_value("proton_timeout_seconds", 120))
     
     # Timeout multiplier
     timeout_multiplier: float = field(default_factory=lambda: _get_default_value("timeout_multiplier", 1.0))
@@ -1716,7 +1751,7 @@ class BenchmarkConfig:
                     setattr(
                         self,
                         field_name,
-                        int(current_value * self.timeout_multiplier),
+                        current_value * self.timeout_multiplier,
                     )
             
             _apply_timeout_multiplier("setup_timeout_seconds")
@@ -1957,13 +1992,13 @@ class BenchmarkTimingView:
     max_adaptive_iterations: int
     enable_cuda_graph: bool
     cuda_graph_warmup_iters: int
-    setup_timeout_seconds: Optional[int]
-    warmup_timeout_seconds: Optional[int]
+    setup_timeout_seconds: Optional[float]
+    warmup_timeout_seconds: Optional[float]
     measurement_timeout_seconds: float
-    profiling_timeout_seconds: Optional[int]
-    nsys_timeout_seconds: int
-    ncu_timeout_seconds: int
-    proton_timeout_seconds: int
+    profiling_timeout_seconds: Optional[float]
+    nsys_timeout_seconds: float
+    ncu_timeout_seconds: float
+    proton_timeout_seconds: float
     timeout_multiplier: float
 
     def timeout_for(self, stage: str) -> Optional[float]:
@@ -2088,13 +2123,13 @@ def _build_timing_view_from_mapping(values: Dict[str, Any]) -> BenchmarkTimingVi
         max_adaptive_iterations=int(values["max_adaptive_iterations"]),
         enable_cuda_graph=bool(values["enable_cuda_graph"]),
         cuda_graph_warmup_iters=int(values["cuda_graph_warmup_iters"]),
-        setup_timeout_seconds=cast(Optional[int], values.get("setup_timeout_seconds")),
-        warmup_timeout_seconds=cast(Optional[int], values.get("warmup_timeout_seconds")),
+        setup_timeout_seconds=cast(Optional[float], values.get("setup_timeout_seconds")),
+        warmup_timeout_seconds=cast(Optional[float], values.get("warmup_timeout_seconds")),
         measurement_timeout_seconds=float(values["measurement_timeout_seconds"]),
-        profiling_timeout_seconds=cast(Optional[int], values.get("profiling_timeout_seconds")),
-        nsys_timeout_seconds=int(values["nsys_timeout_seconds"]),
-        ncu_timeout_seconds=int(values["ncu_timeout_seconds"]),
-        proton_timeout_seconds=int(values["proton_timeout_seconds"]),
+        profiling_timeout_seconds=cast(Optional[float], values.get("profiling_timeout_seconds")),
+        nsys_timeout_seconds=float(values["nsys_timeout_seconds"]),
+        ncu_timeout_seconds=float(values["ncu_timeout_seconds"]),
+        proton_timeout_seconds=float(values["proton_timeout_seconds"]),
         timeout_multiplier=float(values["timeout_multiplier"]),
     )
 
@@ -3525,23 +3560,36 @@ class BenchmarkHarness:
                 preexec_fn=_benchmark_child_preexec,
                 env=env,
             )
-            child_pgid = process.pid  # _benchmark_child_preexec() starts a fresh session.
             try:
                 stdout, stderr = process.communicate(timeout=timeout_limit)
-            except subprocess.TimeoutExpired:
-                _terminate_process_group(process, child_pgid, grace_seconds=2.0)
+            except subprocess.TimeoutExpired as exc:
+                cleanup_errors = _terminate_torchrun(process, grace_seconds=2.0)
+                capture_name = f"torchrun_{spec.name or benchmark.__class__.__name__}"
+                for stream, captured in (("stdout", exc.stdout), ("stderr", exc.stderr)):
+                    if isinstance(captured, bytes):
+                        captured = captured.decode(process.encoding or "utf-8", errors="replace")
+                    _maybe_write_subprocess_stream(captured or "", capture_name, config, stream=stream)
                 elapsed = time.perf_counter() - start
                 return self._create_timeout_result(
                     stage="measurement",
                     duration=elapsed,
                     limit=timeout_limit,
-                    errors=["Torchrun launch exceeded timeout", *errors],
+                    errors=["Torchrun launch exceeded timeout", *cleanup_errors, *errors],
                     benchmark_name=spec.name or getattr(benchmark, "name", None) or benchmark.__class__.__name__,
                     config=config,
                 )
+            except KeyboardInterrupt:
+                for error in _terminate_torchrun(process, grace_seconds=2.0):
+                    _emit_harness_warning(error)
+                raise
+            finally:
+                for pipe in (process.stdout, process.stderr):
+                    if pipe is not None:
+                        pipe.close()
             elapsed = time.perf_counter() - start
             finish_monotonic_ns = time.monotonic_ns()
             finish_wall_ns = time.time_ns()
+            _cleanup_process_group(process.pid)
             _maybe_write_subprocess_stream(
                 stdout, f"torchrun_{spec.name or benchmark.__class__.__name__}", config, stream="stdout"
             )
@@ -3589,6 +3637,7 @@ class BenchmarkHarness:
                     stdout,
                     expected_local_ranks=range(int(nproc_per_node)),
                     target=self.device.type,
+                    require_clock_lock=self.device.type == "cuda" and env.get("AISP_LOCK_GPU_CLOCKS") == "1",
                 )
                 # Raw stdout was retained above; protocol records must not
                 # contaminate human logs, throughput parsing or callbacks.
@@ -5184,6 +5233,7 @@ class BenchmarkHarness:
         seed_metadata = copy.deepcopy(getattr(self, "_seed_info", None))
         locked_gpu_metrics: Optional[Dict[str, Optional[float | str]]] = None
         captured_custom_metrics: Optional[Dict[str, float]] = None
+        measured_workload: Optional[WorkloadMetadata] = None
         evaluation_provenance: Optional[EvaluationProvenance] = None
         worker_runtime_provenance: Optional[RuntimeProvenance] = None
         
@@ -5335,6 +5385,7 @@ class BenchmarkHarness:
         def run_benchmark_internal():
             """Internal benchmark execution function."""
             nonlocal times_ms, memory_peak_mb, memory_allocated_mb, profiling_outputs, errors, nsys_metrics, ncu_metrics, timeout_result_storage, inference_timing_data, locked_gpu_metrics, captured_custom_metrics, evaluation_provenance
+            nonlocal measured_workload
             nonlocal worker_runtime_provenance
             validity_profile = str(getattr(config, "validity_profile", "strict")).strip().lower()
             portable_mode = validity_profile == "portable"
@@ -5773,8 +5824,9 @@ class BenchmarkHarness:
                             benchmark.get_verify_output()
                         )
 
-                    # Capture benchmark-specific metrics before teardown mutates benchmark state.
+                    # Teardown can clear or update the measured workload's metadata.
                     captured_custom_metrics = self._resolve_custom_metrics(benchmark)
+                    measured_workload = copy.copy(self._resolve_workload_metadata(benchmark))
                     
                     if stage_watchdog['measurement']['status'] == 'running':
                         finish_stage('measurement')
@@ -6057,7 +6109,7 @@ class BenchmarkHarness:
         story_metadata = self._resolve_story_metadata(benchmark)
         if story_metadata:
             result.story_metadata = story_metadata
-        self._attach_throughput_metrics(result, benchmark)
+        result.throughput = self._compute_throughput_stats(result.timing, measured_workload)
 
         # Add inference timing if available
         if inference_timing_data and inference_timing_data.get("ttft_times_ms") and inference_timing_data.get("tpot_times_ms"):

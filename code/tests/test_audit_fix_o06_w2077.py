@@ -553,6 +553,7 @@ def test_w2_133_refresh_from_run_refuses_outlier_skewed_preview(tmp_path: Path) 
                                 "optimizations": [{
                                     "status": "succeeded",
                                     "time_ms": CORRUPTED_OPTIMIZED_MEAN_MS,
+                                    "hardware_key": "b200",
                                     **comparison_receipts(),
                                 }],
                                 "expectation": {"entry": corrupted},

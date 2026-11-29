@@ -104,6 +104,8 @@ def benchmark_export_root(tmp_path: Path) -> Path:
                 **(comparison_receipts() if outcome == "succeeded" else {}),
             }],
         }]
+        if outcome != "succeeded":
+            rows[0].update(hardware_key="b200", validity_profile="strict")
         if outcome == "succeeded":
             rows.append({
                 "example": "current_case",

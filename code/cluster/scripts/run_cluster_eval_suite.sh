@@ -895,14 +895,14 @@ if [[ "$GPU_STREAM_DTYPE" != "fp32" && "$GPU_STREAM_DTYPE" != "fp16" && "$GPU_ST
   echo "ERROR: --gpu-stream-dtype must be fp32, fp16, or bf16 (got: ${GPU_STREAM_DTYPE})" >&2
   exit 2
 fi
-if ! python3 - "$VLLM_SLO_P99_TTFT_MS" "$VLLM_SLO_P99_TPOT_MS" <<'PY'
+if ! python3 -c '
 import sys
 
 ttft = float(sys.argv[1])
 tpot = float(sys.argv[2])
 if ttft <= 0 or tpot <= 0:
     raise SystemExit(1)
-PY
+' "$VLLM_SLO_P99_TTFT_MS" "$VLLM_SLO_P99_TPOT_MS"
 then
   echo "ERROR: --vllm-slo-p99-ttft-ms and --vllm-slo-p99-tpot-ms must be positive numbers" >&2
   exit 2
@@ -942,12 +942,12 @@ if [[ "$RUN_VLLM_REQUEST_RATE_SWEEP" -eq 1 ]]; then
     exit 2
   fi
   for rate in $VLLM_REQUEST_RATE_RANGE; do
-    if ! python3 - "$rate" <<'PY'
+    if ! python3 -c '
 import sys
 val = float(sys.argv[1])
 if val <= 0:
     raise SystemExit(1)
-PY
+' "$rate"
     then
       echo "ERROR: --vllm-request-rate-range contains non-positive value '${rate}'" >&2
       exit 2
@@ -1045,48 +1045,48 @@ if ! [[ "$FIO_REPEATS" =~ ^[1-9][0-9]*$ ]]; then
   exit 2
 fi
 if [[ -n "$VLLM_MAX_CONC_CV_P95_PCT" ]]; then
-  if ! python3 - "$VLLM_MAX_CONC_CV_P95_PCT" <<'PY'
+  if ! python3 -c '
 import sys
 v = float(sys.argv[1])
 if v <= 0:
     raise SystemExit(1)
-PY
+' "$VLLM_MAX_CONC_CV_P95_PCT"
   then
     echo "ERROR: --vllm-max-conc-cv-p95-pct must be a positive number (got: ${VLLM_MAX_CONC_CV_P95_PCT})" >&2
     exit 2
   fi
 fi
 if [[ -n "$VLLM_MAX_RATE_CV_P95_PCT" ]]; then
-  if ! python3 - "$VLLM_MAX_RATE_CV_P95_PCT" <<'PY'
+  if ! python3 -c '
 import sys
 v = float(sys.argv[1])
 if v <= 0:
     raise SystemExit(1)
-PY
+' "$VLLM_MAX_RATE_CV_P95_PCT"
   then
     echo "ERROR: --vllm-max-rate-cv-p95-pct must be a positive number (got: ${VLLM_MAX_RATE_CV_P95_PCT})" >&2
     exit 2
   fi
 fi
 if [[ -n "$FIO_MAX_SEQ_BW_CV_PCT" ]]; then
-  if ! python3 - "$FIO_MAX_SEQ_BW_CV_PCT" <<'PY'
+  if ! python3 -c '
 import sys
 v = float(sys.argv[1])
 if v <= 0:
     raise SystemExit(1)
-PY
+' "$FIO_MAX_SEQ_BW_CV_PCT"
   then
     echo "ERROR: --fio-max-seq-bw-cv-pct must be a positive number (got: ${FIO_MAX_SEQ_BW_CV_PCT})" >&2
     exit 2
   fi
 fi
 if [[ -n "$GPU_HOURLY_COST_USD" ]]; then
-  if ! python3 - "$GPU_HOURLY_COST_USD" <<'PY'
+  if ! python3 -c '
 import sys
 v = float(sys.argv[1])
 if v <= 0:
     raise SystemExit(1)
-PY
+' "$GPU_HOURLY_COST_USD"
   then
     echo "ERROR: --gpu-hourly-cost-usd must be a positive number (got: ${GPU_HOURLY_COST_USD})" >&2
     exit 2
@@ -1173,12 +1173,12 @@ if [[ "$RUN_VLLM_REQUEST_RATE_SWEEP" -eq 1 ]]; then
     exit 2
   fi
   for rate in $VLLM_REQUEST_RATE_RANGE; do
-    if ! python3 - "$rate" <<'PY'
+    if ! python3 -c '
 import sys
 val = float(sys.argv[1])
 if val <= 0:
     raise SystemExit(1)
-PY
+' "$rate"
     then
       echo "ERROR: --vllm-request-rate-range contains non-positive value '${rate}'" >&2
       exit 2
@@ -1233,8 +1233,8 @@ if ! [[ "$NCCL_ALLTOALL_ITERS" =~ ^[1-9][0-9]*$ ]]; then
   exit 2
 fi
 
-IFS=',' read -r -a HOST_ARR <<<"$HOSTS"
-IFS=',' read -r -a LABEL_ARR <<<"$LABELS"
+IFS=',' read -r -a HOST_ARR < <(printf '%s\n' "$HOSTS")
+IFS=',' read -r -a LABEL_ARR < <(printf '%s\n' "$LABELS")
 if [[ -n "$LABELS" && "${#LABEL_ARR[@]}" -ne "${#HOST_ARR[@]}" ]]; then
   echo "ERROR: --labels count must match --hosts count" >&2
   exit 2
@@ -1390,96 +1390,13 @@ emit_multinode_readiness_artifact() {
   shift || true
   local out_path="${STRUCTURED_DIR}/${RUN_ID}_multinode_readiness.json"
   mkdir -p "${STRUCTURED_DIR}"
-  python3 - "$out_path" "$RUN_ID" "$HOSTS" "$LABELS" "$STRICT_MULTINODE_READINESS" "$MODERN_LLM_PROFILE" "$RUN_VLLM_REQUEST_RATE_SWEEP" "$RUN_VLLM_MULTINODE" "$RUN_TRAIN_STEP" "$TRAIN_STEP_MULTI_NODE" "$STRICT_CANONICAL_COMPLETENESS" "$FIO_FILE_SIZE" "${OOB_IF:-}" "${SOCKET_IFNAME:-}" "${NCCL_IB_HCA:-}" "$VLLM_PROFILE_CLASS" "$VLLM_PROFILE_SELECTION_REASON" "$MODEL" "${TP:-}" "$ISL" "$OSL" "$VLLM_CONCURRENCY_VALUES" "$VLLM_REPEATS" "$VLLM_REQUEST_RATE_VALUES" "$VLLM_REQUEST_RATE_REPEATS" "$VLLM_REQUEST_RATE_MAX_CONCURRENCY" "${VLLM_REQUEST_RATE_NUM_PROMPTS:-}" "$status" "$@" <<'PY'
-import datetime as dt
-import json
-import sys
-from pathlib import Path
-
-out_path = Path(sys.argv[1])
-run_id = sys.argv[2]
-hosts_raw = sys.argv[3]
-labels_raw = sys.argv[4]
-strict = bool(int(sys.argv[5]))
-modern = bool(int(sys.argv[6]))
-run_vllm_request_rate_sweep = bool(int(sys.argv[7]))
-run_vllm_multinode = bool(int(sys.argv[8]))
-run_train_step = bool(int(sys.argv[9]))
-train_step_multi_node = bool(int(sys.argv[10]))
-strict_canonical_completeness = bool(int(sys.argv[11]))
-fio_file_size = sys.argv[12]
-oob_if = sys.argv[13]
-socket_ifname = sys.argv[14]
-nccl_ib_hca = sys.argv[15]
-vllm_profile_class = sys.argv[16]
-vllm_profile_reason = sys.argv[17]
-vllm_model = sys.argv[18]
-vllm_tp = sys.argv[19]
-vllm_isl = sys.argv[20]
-vllm_osl = sys.argv[21]
-vllm_concurrency_range = sys.argv[22]
-vllm_repeats = sys.argv[23]
-vllm_request_rate_range = sys.argv[24]
-vllm_request_rate_repeats = sys.argv[25]
-vllm_request_rate_max_concurrency = sys.argv[26]
-vllm_request_rate_num_prompts = sys.argv[27]
-status = sys.argv[28]
-messages = [m for m in sys.argv[29:] if m]
-
-hosts = [h.strip() for h in hosts_raw.split(",") if h.strip()]
-labels = [l.strip() for l in labels_raw.split(",") if l.strip()]
-
-def _split(raw: str) -> list[str]:
-    return [part for part in raw.replace(",", " ").split() if part]
-
-payload = {
-    "run_id": run_id,
-    "generated_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
-    "status": status,
-    "ready": status == "ok",
-    "strict_multinode_readiness": strict,
-    "inputs": {
-        "hosts": hosts,
-        "labels": labels,
-        "host_count": len(hosts),
-        "label_count": len(labels),
-        "modern_llm_profile": modern,
-        "run_vllm_request_rate_sweep": run_vllm_request_rate_sweep,
-        "run_vllm_multinode": run_vllm_multinode,
-        "run_train_step": run_train_step,
-        "train_step_multi_node": train_step_multi_node,
-        "strict_canonical_completeness": strict_canonical_completeness,
-        "fio_file_size": fio_file_size,
-        "oob_if": oob_if or None,
-        "socket_ifname": socket_ifname or None,
-        "nccl_ib_hca": nccl_ib_hca or None,
-        "vllm_profile": {
-            "class": vllm_profile_class,
-            "selection_reason": vllm_profile_reason,
-            "model": vllm_model,
-            "tp": int(vllm_tp) if vllm_tp else None,
-            "isl": int(vllm_isl),
-            "osl": int(vllm_osl),
-            "concurrency_range": _split(vllm_concurrency_range),
-            "repeats": int(vllm_repeats),
-            "request_rate_enabled": run_vllm_request_rate_sweep,
-            "request_rate_range": _split(vllm_request_rate_range),
-            "request_rate_repeats": int(vllm_request_rate_repeats),
-            "request_rate_max_concurrency": int(vllm_request_rate_max_concurrency),
-            "request_rate_num_prompts": int(vllm_request_rate_num_prompts) if vllm_request_rate_num_prompts else None,
-        },
-    },
-    "messages": messages,
-    "checks": {
-        "labels_explicit": bool(labels_raw.strip()),
-        "interface_binding_explicit": bool((socket_ifname or "").strip()),
-        "modern_profile_has_multinode_vllm": (not modern) or run_vllm_multinode,
-        "train_step_has_multinode_enabled": (not run_train_step) or train_step_multi_node,
-        "vllm_multinode_host_shape_valid": (not run_vllm_multinode) or len(hosts) == 2,
-    },
-}
-out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-PY
+  python3 "${ROOT_DIR}/scripts/write_multinode_readiness.py" \
+    "$out_path" "$RUN_ID" "$HOSTS" "$LABELS" "$STRICT_MULTINODE_READINESS" "$MODERN_LLM_PROFILE" \
+    "$RUN_VLLM_REQUEST_RATE_SWEEP" "$RUN_VLLM_MULTINODE" "$RUN_TRAIN_STEP" "$TRAIN_STEP_MULTI_NODE" \
+    "$STRICT_CANONICAL_COMPLETENESS" "$FIO_FILE_SIZE" "${OOB_IF:-}" "${SOCKET_IFNAME:-}" "${NCCL_IB_HCA:-}" \
+    "$VLLM_PROFILE_CLASS" "$VLLM_PROFILE_SELECTION_REASON" "$MODEL" "${TP:-}" "$ISL" "$OSL" \
+    "$VLLM_CONCURRENCY_VALUES" "$VLLM_REPEATS" "$VLLM_REQUEST_RATE_VALUES" "$VLLM_REQUEST_RATE_REPEATS" \
+    "$VLLM_REQUEST_RATE_MAX_CONCURRENCY" "${VLLM_REQUEST_RATE_NUM_PROMPTS:-}" "$status" "$@"
 }
 
 MULTINODE_STRICT_VIOLATIONS=()

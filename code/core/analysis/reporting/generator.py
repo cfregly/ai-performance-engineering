@@ -281,8 +281,10 @@ class ReportGenerator:
                 raise ValueError(f"Invalid status or chapter for report row {item['name']}")
             if not isinstance(techniques, list) or any(not isinstance(technique, str) for technique in techniques):
                 raise ValueError(f"Expected techniques list for report row {item['name']}")
-            newer = item.get("newer_diagnostic")
-            if index >= len(rows) + len(diagnostics) or newer:
+            newer_diagnostic = item.get("newer_diagnostic")
+            newer_unattributed = item.get("newer_unattributed_attempt")
+            newer = newer_diagnostic or newer_unattributed
+            if index >= len(rows) + len(diagnostics) or newer_diagnostic:
                 status = "superseded"
             elif has_success_status(status) and (
                 index >= len(rows) or not is_qualified_benchmark(item)
@@ -303,7 +305,20 @@ class ReportGenerator:
             if isinstance(newer, dict) and newer.get("status"):
                 source = newer.get("run_id") or newer.get("source_file") or "unknown source"
                 timestamp = newer.get("source_timestamp") or "unknown time"
-                notes.append(f"Newer result {newer['status']} from {source} at {timestamp}.")
+                qualifier = "unattributed attempt" if newer is newer_unattributed else "result"
+                notes.append(f"Newer {qualifier} {newer['status']} from {source} at {timestamp}.")
+                if newer is newer_unattributed and newer.get("error"):
+                    notes.append(f"Newer attempt error: {newer['error']}.")
+                if newer is newer_unattributed and newer.get("hardware_attribution_error"):
+                    notes.append(f"Attribution error: {newer['hardware_attribution_error']}.")
+                if newer is newer_unattributed:
+                    requested_size = newer.get("requested_world_size")
+                    requested_label = "Requested world size"
+                    if requested_size is None:
+                        requested_size = newer.get("requested_local_world_size")
+                        requested_label = "Requested local world size"
+                    if requested_size is not None:
+                        notes.append(f"{requested_label}: {requested_size}.")
                 if label := hardware_attribution_label(newer):
                     notes.append(f"{label}.")
             benchmarks.append(BenchmarkData(

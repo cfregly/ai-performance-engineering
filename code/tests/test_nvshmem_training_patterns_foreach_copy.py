@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
+
+import pytest
 import torch
 
+from ch04 import nvshmem_training_patterns as patterns
 from ch04.nvshmem_training_patterns import NVSHMEMGradientSync
 
 
@@ -101,3 +105,41 @@ def test_foreach_full_production_bucket_preserves_replaced_gradients() -> None:
             rtol=0,
             atol=0,
         )
+
+
+def test_gradient_sync_receipt_retains_the_draws_consumed_by_training(monkeypatch: pytest.MonkeyPatch) -> None:
+    device = torch.device("cpu")
+    draws: list[torch.Tensor] = []
+
+    class _CPUTorch:
+        cuda = SimpleNamespace(synchronize=lambda _device: None)
+
+        def __getattr__(self, name: str):
+            return getattr(torch, name)
+
+        @staticmethod
+        def device(_type, _index) -> torch.device:
+            return device
+
+        @staticmethod
+        def randn(*args, **kwargs) -> torch.Tensor:
+            tensor = torch.randn(*args, **kwargs)
+            if len(draws) >= 10:
+                tensor = tensor + 100
+            draws.append(tensor)
+            return tensor
+
+    monkeypatch.setattr(patterns, "torch", _CPUTorch())
+    monkeypatch.setattr(patterns, "init_process_group", lambda: (0, 1, device))
+    monkeypatch.setattr(patterns.dist, "broadcast", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(patterns.dist, "all_reduce", lambda *_args, **_kwargs: None)
+
+    def gather_single_rank(destinations: list[torch.Tensor], value: torch.Tensor) -> None:
+        destinations[0].copy_(value)
+
+    monkeypatch.setattr(patterns.dist, "all_gather", gather_single_rank)
+    monkeypatch.setenv("AISP_GRAD_SYNC_NAIVE", "1")
+    result = patterns.demo_gradient_sync()
+    torch.testing.assert_close(result.verify_inputs["training_inputs"], torch.stack(draws[:result.iterations]))
+    assert len(draws) == result.iterations
+    torch.testing.assert_close(result.verify_output, result.reference_output)

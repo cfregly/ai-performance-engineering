@@ -18,6 +18,7 @@ import torch
 try:
     from ch18.baseline_vllm_decode_graphs import (  # noqa: E402
         DecodeMetrics,
+        KV_BLOCK_CAPACITIES,
         default_trace,
         export_prom_metrics,
         format_metrics,
@@ -97,12 +98,11 @@ class BucketWorkspace:
         self.initialized = True
 
     @property
-    def bytes(self) -> int:
-        if self.logits is None or self.tokens_kv is None:
+    def output_bytes(self) -> int:
+        """Bytes reserved for decode outputs. Input-bank storage is excluded."""
+        if self.logits is None:
             return 0
-        return self.logits.numel() * self.logits.element_size() + (
-            self.tokens_kv.numel() * self.tokens_kv.element_size()
-        )
+        return self.logits.numel() * self.logits.element_size()
 
 
 @dataclass
@@ -132,7 +132,7 @@ class KVBlock:
 class LazyKVLayout:
     """Track lazy compaction state without adding synthetic GPU work."""
 
-    def __init__(self, blocks: Iterable[int] = (96, 128, 160)) -> None:
+    def __init__(self, blocks: Iterable[int] = KV_BLOCK_CAPACITIES) -> None:
         self.blocks = [KVBlock(b) for b in blocks]
 
     def simulate_step(self, tokens_written: int) -> int:
@@ -241,7 +241,6 @@ class OptimizedDecodeDriver:
         metrics = DecodeMetrics()
         for batch_size, ws, output_slot, seq_lens_profile in self._trace_schedule:
             step_idx = metrics.steps
-            was_initialized = ws.initialized
             ws.ensure()
 
             if ws.tokens is None or ws.kv is None or ws.tokens_kv is None or ws.logits is None:
@@ -266,13 +265,36 @@ class OptimizedDecodeDriver:
                 metrics.unique_decode_shapes += 1
                 self.seen_shapes.add(shape_key)
 
-            # Count allocator growth only once per workspace instead of every step.
-            metrics.allocator_bytes += 0 if was_initialized else ws.bytes
+            # Match the baseline unit: decode-output bytes produced by one replay.
+            # The bucketed arm counts its physical padded output for each step.
+            metrics.allocator_bytes += output.numel() * output.element_size()
             metrics.compactions += self.kv_layout.simulate_step(tokens_written=batch_size)
             metrics.tokens += batch_size
             metrics.steps += 1
 
         return metrics
+
+    def poison_output_slots(self) -> None:
+        """Invalidate every retained output before a measured replay."""
+        for workspace in self.workspaces.values():
+            workspace.ensure()
+            if workspace.logits is None:
+                raise RuntimeError("workspace output slots were not initialized")
+            workspace.logits.fill_(float("nan"))
+        self._last_logits = [None] * len(self.trace)
+
+    def require_complete_output_slots(self) -> None:
+        """Require every active row from the latest replay to be finite."""
+        for step_idx, (logits, seq_lens) in enumerate(
+            zip(self._last_logits, self._verification_seq_lens, strict=True)
+        ):
+            if logits is None:
+                raise RuntimeError(f"decode step {step_idx} did not retain measured logits")
+            active_logits = logits[seq_lens.ne(0)]
+            if active_logits.numel() == 0 or not bool(torch.isfinite(active_logits).all().item()):
+                raise RuntimeError(
+                    f"decode step {step_idx} left unwritten or non-finite active logits"
+                )
 
     def copy_active_logits(self, output: torch.Tensor) -> torch.Tensor:
         return copy_active_decode_logits(
@@ -382,6 +404,17 @@ class OptimizedVLLMDecodeGraphsBenchmark(VerificationPayloadMixin, BaseBenchmark
             raise RuntimeError("FAIL FAST: optimized decode driver not initialized")
         self._last_metrics = self._driver.run()
 
+    def prepare_timed_iteration(self) -> None:
+        if self._driver is None:
+            raise RuntimeError("setup() must initialize the optimized decode driver")
+        self._last_metrics = None
+        self._driver.poison_output_slots()
+
+    def finalize_iteration_metrics(self) -> None:
+        if self._last_metrics is None or self._driver is None:
+            raise RuntimeError("the measured optimized decode replay did not complete")
+        self._driver.require_complete_output_slots()
+
     def capture_verification_payload(self) -> None:
         if self._last_metrics is None:
             raise RuntimeError("benchmark_fn() must run before capture_verification_payload()")
@@ -393,6 +426,7 @@ class OptimizedVLLMDecodeGraphsBenchmark(VerificationPayloadMixin, BaseBenchmark
             or self._active_seq_lens_tensor is None
         ):
             raise RuntimeError("setup() must initialize verification tensors")
+        self._driver.require_complete_output_slots()
         self._driver.copy_active_logits(self._output_tensor)
         self._driver.copy_active_seq_lens(self._active_seq_lens_tensor)
         self.output = self._output_tensor
@@ -423,7 +457,7 @@ class OptimizedVLLMDecodeGraphsBenchmark(VerificationPayloadMixin, BaseBenchmark
             "vllm_decode_graphs.tokens": float(self._last_metrics.tokens),
             "vllm_decode_graphs.unique_decode_shapes": float(self._last_metrics.unique_decode_shapes),
             "vllm_decode_graphs.modeled_allocator_mb": float(self._last_metrics.allocator_bytes) / (1024 * 1024),
-            "vllm_decode_graphs.compactions": float(self._last_metrics.compactions),
+            "vllm_decode_graphs.modeled_compactions": float(self._last_metrics.compactions),
         }
 
 

@@ -199,6 +199,26 @@ def _story_note(story_metadata: Dict[str, Any]) -> str:
     return " ".join(part for part in parts if part).strip()
 
 
+def _requested_attempt_size(bench: dict) -> dict:
+    attempt = bench.get("torchrun_attempt")
+    if not isinstance(attempt, dict):
+        return {}
+    local_world_size = attempt.get("requested_local_world_size")
+    nodes = attempt.get("requested_nodes")
+    details = {}
+    if type(local_world_size) is int and local_world_size > 0:
+        details["requested_local_world_size"] = local_world_size
+    if isinstance(nodes, (str, int)) and not isinstance(nodes, bool) and str(nodes).strip():
+        details["requested_nodes"] = nodes
+    if (
+        "requested_local_world_size" in details
+        and str(nodes).isdigit()
+        and int(nodes) > 0
+    ):
+        details["requested_world_size"] = local_world_size * int(nodes)
+    return details
+
+
 def _normalize_benchmark(
     chapter: str, bench: dict, *, source: Path, run_id: Optional[str], timestamp: str
 ) -> dict:
@@ -281,6 +301,7 @@ def _normalize_benchmark(
         "source_file": str(source),
         "source_timestamp": timestamp,
         "run_id": run_id,
+        **_requested_attempt_size(bench),
         **summary_evidence,
     }
     if "status" in bench:
@@ -304,13 +325,6 @@ def _normalize_benchmark(
             row["status"] = "unqualified"
         row["error"] = row["error"] or reason
 
-    versions = [record.get("comparison_verification_version") for record in (bench, *optimizations)]
-    if not row["comparison_verified"] and any(
-        type(version) is int and 0 < version < COMPARISON_VERIFICATION_VERSION for version in versions
-    ):
-        row["evidence_scope"] = "unattributed_history"
-        row["error"] = bench.get("error") or "Historical comparison lacks current hardware attribution evidence"
-
     if "optimizations" in bench:
         row["optimizations"] = []
         for opt in optimizations:
@@ -332,6 +346,40 @@ def _normalize_benchmark(
                 "story_note": _story_note(opt_story),
             })
     return row
+
+
+def _comparison_history_reason(
+    bench: dict,
+    optimizations: list[dict],
+    row: dict,
+    *,
+    target_hardware_supported: bool,
+) -> Optional[str]:
+    if row["comparison_verified"]:
+        return None
+    versions = [record.get("comparison_verification_version") for record in (bench, *optimizations)]
+    if any(
+        type(version) is int and version == COMPARISON_VERIFICATION_VERSION
+        for version in versions
+    ):
+        return None
+    earlier_versions = sorted({
+        version
+        for version in versions
+        if type(version) is int and 0 < version < COMPARISON_VERIFICATION_VERSION
+    })
+    if earlier_versions:
+        return (
+            "Historical comparison uses earlier verification contract version "
+            f"{earlier_versions[-1]}"
+        )
+    if any(version is not None for version in versions):
+        return "Historical comparison uses an unsupported verification contract version"
+    if has_success_status(bench.get("status")):
+        return "Historical comparison has no current verification contract version"
+    if not target_hardware_supported:
+        return "Failure has no target-specific hardware attribution evidence"
+    return None
 
 
 def _source_timestamp(data: dict, path: Path) -> tuple[float, str]:
@@ -410,12 +458,15 @@ def _recorded_baseline_manifests(data: dict, run_dir: Path, run_id: Optional[str
 
 def _reported_cohort(
     data: dict, bench: dict, manifests: list[dict], run_start_profile: Optional[str]
-) -> tuple[Optional[str], Optional[str], Optional[str]]:
+) -> tuple[Optional[str], Optional[str], Optional[str], bool]:
     records = (data, bench)
     hardware_keys = {
         key for record in records
         if (key := _recorded_hardware_key(record.get("hardware_key"))) is not None
     }
+    target_hardware_keys = set()
+    if (key := _recorded_hardware_key(bench.get("hardware_key"))) is not None:
+        target_hardware_keys.add(key)
     profiles = {
         profile for record in records
         if (profile := _recorded_validity_profile(record.get("validity_profile"))) is not None
@@ -441,6 +492,7 @@ def _reported_cohort(
             profiles.add(profile)
         if (key := _recorded_hardware_key(hardware.get("hardware_key"))) is not None:
             hardware_keys.add(key)
+            target_hardware_keys.add(key)
         model = None
         single_gpu = not (
             config.get("multi_gpu_required")
@@ -456,13 +508,16 @@ def _reported_cohort(
             model = _recorded_hardware_key(hardware.get("gpu_model"))
         if model is not None:
             model_keys.add(model)
+            target_hardware_keys.add(model)
 
     keys = model_keys if "cpu" in model_keys else hardware_keys or model_keys
     hardware_key = next(iter(keys)) if len(keys) == 1 else None
+    target_hardware_supported = hardware_key in target_hardware_keys
     if "hardware_key" in bench or isinstance(bench.get("baseline_device"), str):
         # A per-target hardware record can explicitly be unknown. The run
         # header or initial manifest can describe a different device.
         hardware_key = _recorded_hardware_key(bench.get("hardware_key"))
+        target_hardware_supported = hardware_key is not None
     attribution_error = bench.get("hardware_attribution_error")
     optimizations = bench.get("optimizations", [])
     transfer = has_transfer_device_receipts(bench, optimizations)
@@ -477,11 +532,14 @@ def _reported_cohort(
             observed, error, _ = verified_torchrun_hardware_cohort(bench, variants, require_optimizations=succeeded)
         if error or observed != hardware_key:
             hardware_key = None
+            target_hardware_supported = False
             attribution_error = (
                 attribution_error or error or "The benchmark hardware key disagrees with its measured devices"
             )
+        elif observed is not None:
+            target_hardware_supported = True
     validity_profile = next(iter(profiles)) if len(profiles) == 1 else None
-    return hardware_key, validity_profile, attribution_error
+    return hardware_key, validity_profile, attribution_error, target_hardware_supported
 
 
 def _cohort_key(row: dict) -> tuple[Optional[str], Optional[str]]:
@@ -519,6 +577,24 @@ def _summarize_outcomes(outcomes: list[dict], benchmarks: list[dict]) -> dict:
     }
 
 
+def _newer_unattributed_attempt(row: dict) -> dict:
+    fields = (
+        "run_id",
+        "source_file",
+        "source_timestamp",
+        "error",
+        "hardware_attribution_error",
+        "history_reason",
+        "requested_local_world_size",
+        "requested_nodes",
+        "requested_world_size",
+    )
+    return {
+        "status": row.get("reported_status", row.get("status", "unknown")),
+        **{field: row[field] for field in fields if row.get(field) is not None},
+    }
+
+
 def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[List[Path]] = None) -> dict:
     """Select current results by cohort and retain measurement history and diagnostics."""
     if data_file is not None:
@@ -535,6 +611,7 @@ def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[
 
     selected: Dict[tuple, tuple[float, dict]] = {}
     latest_rejected: Dict[tuple, tuple[float, dict]] = {}
+    latest_unattributed: Dict[tuple, tuple[float, dict]] = {}
     unattributed_outcomes = []
     diagnostics = []
     ingest_errors: List[dict] = []
@@ -562,9 +639,29 @@ def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[
                     ingest_errors.append({"source_file": str(path), "error": str(exc)})
                     continue
 
-                hardware_key, validity_profile, attribution_error = _reported_cohort(
-                    data, bench, manifests.get(f"{chapter}:{row['name']}", []), run_start_profile
+                (
+                    hardware_key,
+                    validity_profile,
+                    attribution_error,
+                    target_hardware_supported,
+                ) = _reported_cohort(
+                    data,
+                    bench,
+                    manifests.get(f"{chapter}:{row['name']}", []),
+                    run_start_profile,
                 )
+                history_reason = _comparison_history_reason(
+                    bench,
+                    bench.get("optimizations", []),
+                    row,
+                    target_hardware_supported=target_hardware_supported,
+                )
+                if history_reason is not None:
+                    row["evidence_scope"] = "unattributed_history"
+                    row["history_reason"] = history_reason
+                    if isinstance(bench.get("status"), str):
+                        row["reported_status"] = bench["status"].strip().lower()
+                    row["error"] = bench.get("error") or row.get("error") or history_reason
                 if row.get("evidence_scope") == "unattributed_history":
                     hardware_key = None
                 if hardware_key is not None:
@@ -580,12 +677,20 @@ def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[
                     if isinstance(attribution_error, str) and attribution_error:
                         row["hardware_attribution_error"] = attribution_error
                     if qualified:
+                        row["reported_status"] = row["status"]
                         row["status"] = "unattributed"
                         reason = "Verified measurement lacks a complete hardware and validity cohort"
                         details = [reason, row.get("error"), attribution_error]
                         row["error"] = ". ".join(detail for detail in details if isinstance(detail, str) and detail)
                     diagnostics.append(row)
                     unattributed_outcomes.append(row)
+                    if validity_profile is not None:
+                        target_key = (
+                            row["chapter"], row["name"], row["type"], validity_profile,
+                        )
+                        previous_attempt = latest_unattributed.get(target_key)
+                        if previous_attempt is None or timestamp[0] >= previous_attempt[0]:
+                            latest_unattributed[target_key] = (timestamp[0], row)
                     continue
                 key = (row["chapter"], row["name"], row["type"], hardware_key, validity_profile)
                 if qualified:
@@ -617,6 +722,19 @@ def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[
                 **qualified[1],
                 "newer_diagnostic": {name: rejected[name] for name in fields if name in rejected},
             })
+
+    for key, (qualified_timestamp, qualified) in selected.items():
+        target_key = (key[0], key[1], key[2], key[4])
+        attempt = latest_unattributed.get(target_key)
+        if (
+            attempt is not None
+            and attempt[0] > qualified_timestamp
+            and latest_outcomes.get(key) is qualified
+        ):
+            latest_outcomes[key] = {
+                **qualified,
+                "newer_unattributed_attempt": _newer_unattributed_attempt(attempt[1]),
+            }
 
     current_outcomes = list(latest_outcomes.values())
     benchmarks = sorted(

@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import json
+import shutil
 import subprocess
 import uuid
 from pathlib import Path
-import json
+
+import pytest
 
 
 def test_modern_profile_honors_explicit_skip_vllm_request_rate() -> None:
@@ -150,13 +153,17 @@ def test_localhost_fabric_eval_defaults_to_canary_vllm_profile() -> None:
     assert "localhost fabric evaluation" in profile["selection_reason"]
 
 
-def test_localhost_fabric_eval_honors_explicit_vllm_override() -> None:
+@pytest.mark.parametrize("shell", ["bash", "/bin/bash"], ids=["path-bash", "system-bash"])
+def test_localhost_fabric_eval_honors_explicit_vllm_override(shell: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    if shutil.which(shell) is None:
+        pytest.skip(f"{shell} is unavailable")
+    monkeypatch.delenv("BASH_COMPAT", raising=False)
     repo_root = Path(__file__).resolve().parents[1]
     script = repo_root / "cluster" / "scripts" / "run_cluster_eval_suite.sh"
     run_id = f"pytest_local_fabric_override_{uuid.uuid4().hex[:8]}"
     proc = subprocess.run(
         [
-            "bash",
+            shell,
             str(script),
             "--run-id",
             run_id,
@@ -192,8 +199,18 @@ def test_localhost_fabric_eval_honors_explicit_vllm_override() -> None:
     output = proc.stdout + proc.stderr
     assert proc.returncode == 0, output
 
-    readiness_path = repo_root / "cluster" / "runs" / run_id / "structured" / f"{run_id}_multinode_readiness.json"
+    run_dir = repo_root / "cluster" / "runs" / run_id
+    readiness_path = run_dir / "structured" / f"{run_id}_multinode_readiness.json"
     readiness = json.loads(readiness_path.read_text(encoding="utf-8"))
+    assert readiness["run_id"] == run_id
+    assert readiness["status"] == "not_applicable"
+    assert readiness["ready"] is False
+    assert readiness["messages"] == ["single-host scope: multi-node readiness checks are not applicable"]
+    manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["run_id"] == run_id
+    assert manifest["finalized"] is False
+    assert "multinode_readiness" in manifest["artifact_roles"]
+    assert not (run_dir / "structured" / f"{run_id}_suite_steps.json").exists()
     profile = readiness["inputs"]["vllm_profile"]
     assert profile["class"] == "explicit_override"
     assert profile["model"] == "openai/gpt-oss-20b"

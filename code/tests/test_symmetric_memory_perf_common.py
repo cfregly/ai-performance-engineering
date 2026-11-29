@@ -89,13 +89,24 @@ class _CpuInboxHandle:
         self.peer.copy_(source)
 
 
+class _ShortenedExchangeSchedule:
+    def __len__(self) -> int:
+        return INNER_REPETITIONS
+
+    def __iter__(self):
+        return iter(range(INNER_REPETITIONS - 1))
+
+
 def _initialize_cpu_rank(benchmark, trace: list[str]) -> torch.Tensor:
     dist.init_process_group("gloo")
     benchmark.rank, benchmark.world_size = dist.get_rank(), dist.get_world_size()
     benchmark.device = torch.device("cpu")
     benchmark._timing_pair = (_CpuEvent("start", trace), _CpuEvent("end", trace))
     benchmark._inner_iterations = INNER_REPETITIONS
-    benchmark._inner_iteration_range = range(INNER_REPETITIONS)
+    benchmark._inner_iteration_range = (
+        _ShortenedExchangeSchedule() if os.environ.get("AISP_SYMMEM_TEST_SHORTEN") == "1"
+        else range(INNER_REPETITIONS)
+    )
     benchmark._register_exchange_workload()
     # Different prior draws in the two independently launched arms must not
     # change the source derived from the selected harness seed.
@@ -136,7 +147,7 @@ def _run_rank_fixture() -> None:
     worker.main()
 
 
-def _launch_cpu_workers(tmp_path: Path, variant: str, *, omit: int = 0):
+def _launch_cpu_workers(tmp_path: Path, variant: str, *, omit: int = 0, shorten: bool = False):
     benchmark_type = (
         BaselineSymmetricMemoryPerfBenchmark if variant == "baseline"
         else OptimizedSymmetricMemoryPerfBenchmark
@@ -156,6 +167,7 @@ def _launch_cpu_workers(tmp_path: Path, variant: str, *, omit: int = 0):
         "GLOO_SOCKET_IFNAME": "lo0" if sys.platform == "darwin" else "lo",
         SYMMETRIC_MEMORY_PERF_LAUNCH_WALL_NS_ENV: str(launch_ns),
         "AISP_SYMMEM_TEST_OMIT_SAMPLE": str(WARMUP + omit if omit else 0),
+        "AISP_SYMMEM_TEST_SHORTEN": "1" if shorten else "0",
     }
     with socket.socket() as rendezvous:
         rendezvous.bind(("127.0.0.1", 0))
@@ -241,6 +253,19 @@ def test_late_missing_put_is_rejected_even_when_the_final_sample_succeeds(tmp_pa
     with pytest.raises(RuntimeError, match="sample 2 at rank 1.*sender rank 0"):
         parent.consume_symmetric_memory_perf_child_results(**receipt)
     assert result_dir.is_dir()
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="CPU worker lifecycle requires Gloo")
+@pytest.mark.parametrize("variant", ("baseline", "optimized"))
+def test_shortened_exchange_is_rejected_even_if_the_last_value_matches(tmp_path: Path, variant: str) -> None:
+    parent, result_dir, receipt = _launch_cpu_workers(tmp_path, variant, shorten=True)
+    rank0 = torch.load(result_dir / "rank-0.pt", weights_only=True)
+    rank1 = torch.load(result_dir / "rank-1.pt", weights_only=True)
+    expected = rank0["verify_inputs"]["tensor"].expand(MEASURED, -1)
+    assert torch.equal(rank1["measured_outputs"], expected)
+    assert rank1["measured_inner_repetitions"] == [INNER_REPETITIONS - 1] * MEASURED
+    with pytest.raises(RuntimeError, match="inner exchange count mismatch"):
+        parent.consume_symmetric_memory_perf_child_results(**receipt)
 
 
 @pytest.mark.parametrize(

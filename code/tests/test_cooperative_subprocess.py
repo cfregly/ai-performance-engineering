@@ -1,0 +1,123 @@
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+
+import pytest
+
+from core.utils import cooperative_subprocess
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Cooperative cancellation uses POSIX signals")
+@pytest.mark.parametrize("start_new_session", [False, True], ids=["caller-group", "owned-group"])
+@pytest.mark.parametrize("interrupt_phase", ["launch", "forward"])
+def test_interrupt_reaps_child_and_keeps_output(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    start_new_session: bool,
+    interrupt_phase: str,
+) -> None:
+    child_script = tmp_path / "child.py"
+    ready = tmp_path / "ready"
+    child_script.write_text(
+        """
+import os
+from pathlib import Path
+import signal
+import sys
+
+def cleanup(_signal, _frame):
+    if sys.argv[2] == "forward":
+        os.kill(os.getppid(), signal.SIGINT)
+    print("stdout from cleanup", flush=True)
+    print("stderr from cleanup", file=sys.stderr, flush=True)
+    raise SystemExit(7)
+
+signal.signal(signal.SIGTERM, cleanup)
+print("stdout before cancellation", flush=True)
+print("stderr before cancellation", file=sys.stderr, flush=True)
+Path(sys.argv[1]).touch()
+while True:
+    signal.pause()
+""",
+        encoding="utf-8",
+    )
+    original_popen = subprocess.Popen
+    original_killpg = os.killpg
+    children = []
+    forwards = []
+    original_sigint_handler = signal.getsignal(signal.SIGINT)
+
+    def forward(original, target, requested_signal):
+        forwards.append((target, requested_signal))
+        if interrupt_phase == "forward" and len(forwards) == 1:
+            signal.raise_signal(signal.SIGINT)
+        original(requested_signal)
+
+    def spawn(*args, **kwargs):
+        child = original_popen(*args, **kwargs)
+        children.append(child)
+        while not ready.exists() and child.poll() is None:
+            time.sleep(0.01)
+        assert ready.exists()
+        assert os.getpgid(child.pid) == (child.pid if start_new_session else os.getpgrp())
+
+        if interrupt_phase == "launch":
+            # Deliver before the owner can assign the spawned process.
+            signal.raise_signal(signal.SIGINT)
+        else:
+            communicate = child.communicate
+            calls = 0
+
+            def interruptible_communicate():
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    signal.raise_signal(signal.SIGINT)
+                return communicate()
+
+            child.communicate = interruptible_communicate
+
+        if not start_new_session:
+            send_signal = child.send_signal
+            child.send_signal = lambda signum: forward(send_signal, child.pid, signum)
+        return child
+
+    def kill_group(group, signum):
+        forward(lambda sig: original_killpg(group, sig), group, signum)
+
+    monkeypatch.setattr(cooperative_subprocess.subprocess, "Popen", spawn)
+    monkeypatch.setattr(cooperative_subprocess.os, "killpg", kill_group)
+
+    try:
+        try:
+            cooperative_subprocess.run_cooperative_process(
+                [sys.executable, str(child_script), str(ready), interrupt_phase],
+                start_new_session=start_new_session,
+                cancellation_signal=signal.SIGTERM,
+            )
+        except cooperative_subprocess.CooperativeProcessInterrupted as error:
+            result = error.result
+        except KeyboardInterrupt:
+            pytest.fail("A bare KeyboardInterrupt escaped while the child was owned")
+        else:
+            pytest.fail("The subprocess call discarded cancellation")
+        assert result["returncode"] == 7
+        assert result["stdout"] == "stdout before cancellation\nstdout from cleanup\n"
+        assert result["stderr"] == "stderr before cancellation\nstderr from cleanup\n"
+        assert result["execution"]["start_new_session"] is start_new_session
+        assert result["cancellation"]["status"] == "cleanup_completed"
+        assert result["cancellation"]["repeated_interrupts"] == (0 if interrupt_phase == "launch" else 2)
+        child = children[0]
+        assert forwards == [(child.pid, signal.SIGTERM)]
+        assert child.poll() == 7
+        assert signal.getsignal(signal.SIGINT) is original_sigint_handler
+    finally:
+        for child in children:
+            if child.poll() is None:
+                os.kill(child.pid, signal.SIGKILL)
+                child.wait()

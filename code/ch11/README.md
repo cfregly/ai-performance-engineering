@@ -80,7 +80,7 @@ covers matrix multiplication.
 | Path | Description |
 | --- | --- |
 | `baseline_streams.py`, `optimized_streams.py`, `streams_overlap_demo.cu`, `streams_ordered_demo.cu`, `streams_warp_specialized_demo.cu`, `stream_overlap_base.py` | Core stream overlap demos that contrast serialized launches with overlapped workloads. |
-| `baseline_stream_ordered.py`, `baseline_stream_ordered_kv_cache.py`, `optimized_stream_ordered.py`, `optimized_stream_ordered_kv_cache.py` | Stream-ordered allocation and KV-cache examples. The allocator pair validates all eight output buffers and prepares its workspace before timing. |
+| `baseline_stream_ordered.py`, `baseline_stream_ordered_kv_cache.py`, `optimized_stream_ordered.py`, `optimized_stream_ordered_kv_cache.py` | Stream-ordered allocation and KV-cache examples. The allocator pair validates all eight output buffers and prepares its workspace before timing. Profiler captures cover eight allocation cycles per sample. The default timing run covers 500. |
 | `baseline_tensor_cores_streams.py`, `optimized_tensor_cores_streams.py` | Tensor-core GEMM with overlapped data movement and computation. |
 | `baseline_gemm_streams.py`, `optimized_gemm_streams.py`, `baseline_distributed_streams.py`, `optimized_distributed_streams.py`, `baseline_adaptive_streams.py`, `optimized_adaptive_streams.py` | Local pinned-memory transfers and elementwise computation with serialized or concurrent stream scheduling. |
 | `baseline_warp_specialization_multistream.*`, `optimized_warp_specialized_multistream.*`, `warp_specialized_cluster_pipeline_multistream.cu` | Warp-specialized multistream kernels demonstrating DSMEM usage and per-stream specialization. |

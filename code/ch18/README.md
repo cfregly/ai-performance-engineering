@@ -43,6 +43,8 @@ The table records historical results from `artifacts/runs/20260303_163946__bench
 
 Result status: the earlier `vllm_decode_graphs` expectations are retired because this revision changes the real baseline work, input bank, and retained decode output. Remeasure the repaired pair before publishing another result.
 
+The graph pair's `modeled_allocator_mb` sums the MiB occupied by decode outputs for one replay, including padded rows. `modeled_compactions` counts the KV block-pool releases modeled by the example.
+
 The earlier `tensor_cores` result is retired pending matched FP32 and BF16 output calibration on B200.
 
 The `eos_early_exit` row is from `artifacts/runs/codex_ch18_eos_early_exit_light_20260630_214000/`. The chapter has a mix of "moderate but real" improvements and "big kernel-level" improvements. Treat those as different stories rather than averaging them together into one headline number. `flexdecoding` is the chapter-native work-reduction story: the baseline scores the full KV cache with a sliding-window mask, while the optimized path trims the decode step down to the active window before attention. Re-measure it on your hardware before treating the chapter numbers as a decision threshold.

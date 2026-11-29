@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shlex
 import subprocess
 from pathlib import Path
 
@@ -123,6 +124,8 @@ def test_generated_candidate_commands_bind_distinct_worktrees() -> None:
 
 
 def test_queue_records_failure_and_continues_independent_jobs(tmp_path: Path) -> None:
+    fixture_result = tmp_path / "fixture result.json"
+    _write_result(fixture_result)
     queue = {
         "jobs": [
             {
@@ -137,15 +140,15 @@ def test_queue_records_failure_and_continues_independent_jobs(tmp_path: Path) ->
             {
                 "id": "continues",
                 "stage": "control",
-                "target": "test:continues",
-                "command": "printf ok",
+                "target": "test:example",
+                "command": f'cp {shlex.quote(str(fixture_result))} "$AISP_EXPERIMENT_ARTIFACT_DIR/result.json"',
                 "repeat_count": 2,
                 "comparison_policy": "single_command",
-                "result_artifact": "",
+                "result_artifact": "result.json",
             },
         ]
     }
-    queue_root = tmp_path / "queue"
+    queue_root = tmp_path / "operator's queue"
     script = tmp_path / "run.sh"
     script.write_text(
         _render_job_plan_shell(
@@ -167,9 +170,13 @@ def test_queue_records_failure_and_continues_independent_jobs(tmp_path: Path) ->
     assert completed.returncode == 1
     assert (queue_root / "fails" / "FAILED").is_file()
     assert (queue_root / "fails" / "EXIT_CODE").read_text().strip() == "1"
-    assert (queue_root / "continues" / "DONE").is_file()
-    manifest = json.loads((queue_root / "continues" / "repeat_run_manifest.json").read_text())
+    continuing_job = queue_root / "continues"
+    assert (continuing_job / "DONE").is_file()
+    assert not (continuing_job / "FAILED").exists()
+    manifest_path = continuing_job / "repeat_run_manifest.json"
+    manifest = json.loads(manifest_path.read_text())
     assert manifest["executed_repeat_count"] == 2
+    assert validate_evidence_artifact(manifest_path, continuing_job).valid
 
 
 def test_repeat_manifest_validates_result_content_and_hash(tmp_path: Path) -> None:

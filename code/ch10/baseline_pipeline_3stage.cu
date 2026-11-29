@@ -134,6 +134,7 @@ int main() {
     
     printf("Results:\n");
     printf("  Time: %.3f ms\n", avg_ms);
+    printf("AISP_PIPELINE_3STAGE_BASELINE_TIME_MS: %.9f\n", avg_ms);
     printf("AISP_TIMED_REPEATS: %d\n", iterations);
     printf("\nNote: Kernels execute sequentially, no overlap.\n");
     printf("Compare with optimized_pipeline_3stage for stream parallelism.\n");

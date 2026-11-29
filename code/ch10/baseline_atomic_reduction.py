@@ -34,6 +34,9 @@ class BaselineAtomicReductionBenchmark(CudaBinaryBenchmark):
             iterations=3,
             warmup=5,
             timeout_seconds=120,
+            time_regex=(
+                r"(?m)^AISP_ATOMIC_REDUCTION_BASELINE_TIME_MS: ([0-9]+\.[0-9]{9})$"
+            ),
             workload_params={
                 "batch_size": 1,
                 "dtype": "float32",

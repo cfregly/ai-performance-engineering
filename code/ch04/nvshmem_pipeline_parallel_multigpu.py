@@ -264,6 +264,7 @@ class PipelineTransferBuffer:
     _pending_consumed_sends: list[dist.Work | None] = field(default_factory=list, init=False)
     _send_idx: int = field(default=0, init=False)
     _recv_idx: int = field(default=0, init=False)
+    _completed_receives: int = field(default=0, init=False)
 
     def __post_init__(self) -> None:
         self.transport = _validate_transport(self.transport)
@@ -397,6 +398,7 @@ class PipelineTransferBuffer:
                 group=self._consumed_group,
             )
         self._recv_idx = (slot + 1) % self.num_buffers
+        self._completed_receives += 1
         return activation
 
     def close(self) -> None:
@@ -689,7 +691,13 @@ class NVSHMEMPipelineEngine:
             record_torchrun_measured_devices(*(input_batches or ()))
         else:
             forward = self.forward_transfer
-            # A completed forward receive advances the cursor past its slot.
+            completed = forward._completed_receives
+            if completed == 0 or completed != self.num_microbatches:
+                raise RuntimeError(
+                    f"Pipeline rank {self.stage_id} completed {completed} of "
+                    f"{self.num_microbatches} forward receives"
+                )
+            # The cursor now points past the last measured receive destination.
             record_torchrun_measured_devices(forward.buffers[forward._recv_idx - 1])
 
 

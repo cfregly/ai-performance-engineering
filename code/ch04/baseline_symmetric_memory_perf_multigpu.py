@@ -69,6 +69,8 @@ class BaselineSymmetricMemoryPerfBenchmark(
         self.rank = 0
         self.world_size = 1
         self._last_avg_ms = 0.0
+        self._last_completed_repetitions = 0
+        self._submitted_repetitions = 0
         self._last_gbps = 0.0
         self._bytes_transferred = 0.0
         self._inner_iterations = 2000
@@ -105,6 +107,7 @@ class BaselineSymmetricMemoryPerfBenchmark(
             raise RuntimeError("Receive buffer not initialized")
         self._verify_output = None
         self._verification_payload = None
+        self._last_completed_repetitions = 0
         self.recv_tensor.fill_(float("nan"))
         dist.barrier()
         self._synchronize()
@@ -118,6 +121,7 @@ class BaselineSymmetricMemoryPerfBenchmark(
             raise RuntimeError("Timing events not initialized")
         start, end = self._timing_pair
 
+        submitted = 0
         start.record()
         next_rank = (self.rank + 1) % self.world_size
         prev_rank = (self.rank - 1) % self.world_size
@@ -128,8 +132,10 @@ class BaselineSymmetricMemoryPerfBenchmark(
             else:
                 dist.recv(self.recv_tensor, src=prev_rank)
                 dist.send(self.tensor, dst=next_rank)
+            submitted += 1
         end.record()
         self._pending_timing_pair = (start, end)
+        self._submitted_repetitions = submitted
         self._verify_output = self.recv_tensor
         return None
 
@@ -138,8 +144,9 @@ class BaselineSymmetricMemoryPerfBenchmark(
             return None
         elapsed_ms_value = elapsed_ms(self._pending_timing_pair)
         self._pending_timing_pair = None
+        self._last_completed_repetitions = self._submitted_repetitions
         bytes_per_iter = self.numel * 4 * 2
-        bytes_moved = bytes_per_iter * self._inner_iterations
+        bytes_moved = bytes_per_iter * self._last_completed_repetitions
         gbps = (bytes_moved / (elapsed_ms_value / 1000.0)) / 1e9 if elapsed_ms_value > 0 else 0.0
         self._last_avg_ms = elapsed_ms_value
         self._last_gbps = gbps

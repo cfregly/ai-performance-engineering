@@ -12,6 +12,7 @@ import tempfile
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from core.utils.cooperative_subprocess import CooperativeProcessInterrupted
 from labs.multi_gpu_communication.native_common import (
     LAB_DIR,
     SCHEMA,
@@ -90,6 +91,10 @@ def _run_standalone() -> int:
     previous_handler = signal.signal(signal.SIGTERM, interrupt_on_term)
     try:
         return main()
+    except CooperativeProcessInterrupted as error:
+        sys.stdout.write(error.result["stdout"])
+        sys.stderr.write(error.result["stderr"])
+        return 128 + signal.Signals[error.result["cancellation"]["received_signal"]]
     except KeyboardInterrupt:
         return 128 + cancellation_signal
     finally:

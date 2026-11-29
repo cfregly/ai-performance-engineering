@@ -630,9 +630,91 @@ def test_jacobi_source_keeps_named_dumps_and_uses_common_capture_records() -> No
 def test_jacobi_binds_rank_devices_before_timing_and_gathers_afterwards() -> None:
     source = (LAB_ROOT / "jacobi_native.cu").read_text(encoding="utf-8")
     assert source.index("nvshmemx_init_attr(") < source.index("        require_selected_device();\n        const std::size_t elements")
-    assert source.index("solver.measured_device_properties()") < source.index('NVTX_RANGE("compute_graph:jacobi_steady_state")')
+    assert source.index("solver.measured_device_identity()") < source.index('NVTX_RANGE("compute_graph:jacobi_steady_state")')
+    observer = source.split("measured_device_identity() const", 1)[1].split("    void setup()", 1)[0]
+    assert "slot < fields.size()" in observer
+    assert "aisp_cuda_device::observe(fields[slot], device, identity)" in observer
+    assert "std::memcmp(identity.properties.uuid.bytes, setup_device_uuid.bytes" in observer
+    assert "mapping{solver.domain.rows, measured_identity.ordinal" in source
     assert source.index("const double steady_ms") < source.index("MPI_Gather(measured_device.uuid.bytes")
     assert source.index("const double steady_ms") < source.index("MPI_Gather(measured_device.name")
+
+
+@pytest.mark.skipif(not CXX_COMMAND or shutil.which(CXX_COMMAND[0]) is None, reason="C++ compiler is required")
+def test_allocation_observer_binds_pointer_devices_across_remaps(tmp_path: Path) -> None:
+    (tmp_path / "cuda_runtime.h").write_text(
+        """
+#pragma once
+enum cudaError_t { cudaSuccess, cudaErrorInvalidDevice, cudaErrorInvalidValue };
+enum cudaMemoryType { cudaMemoryTypeHost, cudaMemoryTypeDevice };
+struct cudaPointerAttributes { cudaMemoryType type; int device; };
+struct cudaDeviceProp { struct { char bytes[16]; } uuid; char name[64]; };
+cudaError_t cudaPointerGetAttributes(cudaPointerAttributes* attributes, const void* buffer);
+cudaError_t cudaGetDeviceProperties(cudaDeviceProp* properties, int ordinal);
+""",
+        encoding="utf-8",
+    )
+    source = tmp_path / "observe.cpp"
+    binary = tmp_path / "observe"
+    source.write_text(
+        """
+#include "cuda_device_identity.cuh"
+#include "memory_transfer_device_receipt.cuh"
+#include <cassert>
+#include <cstring>
+
+float first{}, second{}, host{};
+int second_ordinal = 1;
+int physical_ids[2] = {3, 8};
+
+cudaError_t cudaPointerGetAttributes(cudaPointerAttributes* attributes, const void* buffer) {
+    if (buffer == &first || buffer == &second) {
+        *attributes = {cudaMemoryTypeDevice, buffer == &first ? 1 : second_ordinal};
+    } else if (buffer == &host) {
+        *attributes = {cudaMemoryTypeHost, 1};
+    } else {
+        return cudaErrorInvalidValue;
+    }
+    return cudaSuccess;
+}
+
+cudaError_t cudaGetDeviceProperties(cudaDeviceProp* properties, int ordinal) {
+    properties->uuid.bytes[15] = static_cast<char>(physical_ids[ordinal]);
+    std::strcpy(properties->name, "Fixture GPU");
+    return cudaSuccess;
+}
+
+int main() {
+    aisp_cuda_device::DeviceIdentity a;
+    transfer_capture::DeviceIdentity b;
+    assert(aisp_cuda_device::observe(&first, 1, a) == cudaSuccess);
+    assert(transfer_capture::observe(&second, 1, b) == cudaSuccess);
+    assert(a.ordinal == 1 && b.ordinal == 1);
+    assert(a.properties.uuid.bytes[15] == 8 && b.properties.uuid.bytes[15] == 8);
+    physical_ids[0] = 8;
+    physical_ids[1] = 3;
+    assert(aisp_cuda_device::observe(&first, 1, a) == cudaSuccess);
+    assert(transfer_capture::observe(&second, 1, b) == cudaSuccess);
+    assert(a.ordinal == 1 && b.ordinal == 1);
+    assert(a.properties.uuid.bytes[15] == 3 && b.properties.uuid.bytes[15] == 3);
+    second_ordinal = 0;
+    assert(aisp_cuda_device::observe(&second, 1, b) == cudaErrorInvalidDevice);
+    assert(aisp_cuda_device::observe(&host, 1, b) == cudaErrorInvalidDevice);
+    assert(aisp_cuda_device::observe(nullptr, 1, b) == cudaErrorInvalidValue);
+}
+""",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [
+            *CXX_COMMAND, "-std=c++17", "-Wall", "-Wextra", "-Werror",
+            "-I", str(tmp_path), "-I", str(CAPTURE_HEADER_DIR), "-I", str(CODE_ROOT / "ch02"),
+            str(source), "-o", str(binary),
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    subprocess.run([str(binary)], check=True)
 
 
 @pytest.mark.parametrize("fault", ["missing_model", "duplicate_uuid", "bad_group_size"])
@@ -657,9 +739,17 @@ def test_jacobi_rejects_incomplete_rank_device_records(fault: str) -> None:
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Standalone cancellation uses POSIX process groups")
-@pytest.mark.parametrize("cancel_signal", [signal.SIGINT, signal.SIGTERM])
+@pytest.mark.parametrize(
+    "cancel_signal,terminal_group,wrapper_kind",
+    [
+        (signal.SIGINT, False, None),
+        (signal.SIGTERM, False, None),
+        (signal.SIGINT, True, "exec"),
+        (signal.SIGTERM, False, "forward"),
+    ],
+)
 def test_standalone_jacobi_waits_for_mpi_ranks_to_be_reaped(
-    tmp_path: Path, cancel_signal: signal.Signals,
+    tmp_path: Path, cancel_signal: signal.Signals, terminal_group: bool, wrapper_kind: str | None,
 ) -> None:
     launcher = tmp_path / "local_mpi"
     launcher.write_text(
@@ -689,12 +779,19 @@ if sys.argv[1] == "--rank":
         signal.pause()
 
 ranks = []
+cleanup_started = False
 
 def terminate_job(signum, frame):
+    global cleanup_started
+    if cleanup_started:
+        return
+    cleanup_started = True
+    print("launcher forwarding cancellation", file=sys.stderr, flush=True)
     for rank in ranks:
-        rank.send_signal(signum)
+        rank.send_signal(signal.SIGTERM)
 
 signal.signal(signal.SIGTERM, terminate_job)
+signal.signal(signal.SIGINT, terminate_job)
 for rank in range(2):
     ranks.append(subprocess.Popen(
         [sys.executable, __file__, "--rank", str(rank)], process_group=0,
@@ -703,6 +800,7 @@ for rank in ranks:
     if rank.wait() != 0:
         raise SystemExit(1)
 (root / "launcher-cleaned").write_text(str(os.getpgrp()))
+print("launcher reaped its ranks", flush=True)
 """,
         encoding="utf-8",
     )
@@ -711,9 +809,32 @@ for rank in ranks:
     result_path = tmp_path / "result.json"
     command = [
         sys.executable, str(LAB_ROOT / "run_lab_multi_gpu_communication.py"),
-        "--backend", "mpi", "--launcher", str(launcher),
+        "--backend", "mpi",
         "--binary", str(launcher), "--json-out", str(result_path),
     ]
+    if wrapper_kind is not None:
+        wrapper = tmp_path / "mpi_wrapper"
+        if wrapper_kind == "exec":
+            wrapper.write_text('#!/bin/sh\nexec "$@"\n', encoding="utf-8")
+        else:
+            wrapper.write_text(
+                f"#!{sys.executable}\n"
+                """
+import signal
+import subprocess
+import sys
+
+child = subprocess.Popen(sys.argv[1:])
+signal.signal(signal.SIGINT, lambda sig, _frame: child.send_signal(sig))
+signal.signal(signal.SIGTERM, lambda sig, _frame: child.send_signal(sig))
+raise SystemExit(child.wait())
+""",
+                encoding="utf-8",
+            )
+        wrapper.chmod(0o755)
+        command.extend(["--launcher", str(wrapper), "--launcher-arg", str(launcher)])
+    else:
+        command.extend(["--launcher", str(launcher)])
     ready = [tmp_path / f"rank-{rank}.json" for rank in range(2)]
     ranks_reaped = False
     with (tmp_path / "standalone.log").open("w+", encoding="utf-8") as messages:
@@ -729,7 +850,10 @@ for rank in ranks:
             assert all(pid == pgid != cli.pid for pid, pgid, _ in ranks)
             assert {os.getpgid(parent) for _, _, parent in ranks} == {cli.pid}
 
-            cli.send_signal(cancel_signal)
+            if terminal_group:
+                os.killpg(cli.pid, cancel_signal)
+            else:
+                cli.send_signal(cancel_signal)
 
             assert cli.wait() == 128 + cancel_signal
             assert (tmp_path / "launcher-cleaned").read_text() == str(cli.pid)
@@ -739,6 +863,10 @@ for rank in ranks:
                 for rank in range(2)
             )
             assert not result_path.exists()
+            messages.seek(0)
+            output = messages.read()
+            assert "launcher forwarding cancellation" in output
+            assert "launcher reaped its ranks" in output
         finally:
             if not ranks_reaped:
                 for marker in ready:

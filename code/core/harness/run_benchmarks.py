@@ -4974,10 +4974,8 @@ def profile_python_benchmark_torch(
     lock_gpu_clocks_flag = validity_view.lock_gpu_clocks
     if validity_profile != "strict":
         lock_gpu_clocks_flag = False
-    profile_timeout_seconds = 900
     maybe_timeout = timing_view.timeout_for("torch")
-    if maybe_timeout:
-        profile_timeout_seconds = int(maybe_timeout)
+    profile_timeout_seconds = maybe_timeout or 900
     target_label = getattr(config, "target_label", None)
     target_override_argv = _resolve_target_override_argv(config)
 

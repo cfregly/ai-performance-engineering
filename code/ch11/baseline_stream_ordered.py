@@ -62,6 +62,12 @@ class BaselineStreamOrderedBenchmark(VerificationPayloadMixin, BaseBenchmark):
     def setup(self) -> None:
         self._active_inner_iterations_count = self._active_inner_iterations()
         self._register_active_workload()
+        if self._active_inner_iterations_count != self.inner_iterations:
+            print(
+                f"Stream-ordered allocator profile covers {self._active_inner_iterations_count} allocation cycles "
+                f"per sample. Benchmark timing uses {self.inner_iterations}.",
+                flush=True,
+            )
         module = load_stream_ordered_module()
         with torch.cuda.device(self.device):
             self._workspace = module.AllocationWorkspace(self.elements, stream_ordered=False)

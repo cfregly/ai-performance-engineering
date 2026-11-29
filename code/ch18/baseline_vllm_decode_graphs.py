@@ -39,6 +39,7 @@ from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig  # noq
 DECODE_KERNEL_AVAILABLE = False
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 build_decode_kernel = None
+KV_BLOCK_CAPACITIES = (64, 96, 128, 192)
 try:
     from ch18.decode_kernels import DEVICE as _DEV  # noqa: E402
     from ch18.decode_kernels import build_decode_kernel as _build  # noqa: E402
@@ -75,7 +76,7 @@ class KVBlock:
 class NaiveKVLayout:
     """Track eager compaction state without adding synthetic GPU work."""
 
-    def __init__(self, blocks: Sequence[int] = (64, 96, 128, 192)) -> None:
+    def __init__(self, blocks: Sequence[int] = KV_BLOCK_CAPACITIES) -> None:
         self.blocks: List[KVBlock] = [KVBlock(b) for b in blocks]
 
     def simulate_step(self, tokens_written: int) -> int:
@@ -93,6 +94,7 @@ class DecodeMetrics:
     steps: int = 0
     tokens: int = 0
     unique_decode_shapes: int = 0
+    # Decode-output bytes produced by one replay. Inputs and KV state are excluded.
     allocator_bytes: int = 0
     compactions: int = 0
 
@@ -113,7 +115,10 @@ class BaselineDecodeDriver:
     ) -> None:
         self.trace = list(trace) if trace is not None else default_trace()
         self.hidden = hidden
-        self.decode_kernel = build_decode_kernel(hidden=self.hidden, max_batch=max(self.trace or [1]))
+        self.decode_kernel = build_decode_kernel(
+            hidden=self.hidden,
+            max_batch=max(DECODE_BUCKETS),
+        )
         dtype = torch.float16 if getattr(self.decode_kernel, "backend", "") == "vllm" else torch.float32
         self._vllm_kernel = getattr(self.decode_kernel, "fn", None)
         if getattr(self.decode_kernel, "backend", None) != "vllm" or self._vllm_kernel is None:
@@ -185,7 +190,7 @@ def format_metrics(label: str, metrics: DecodeMetrics, backend: str = "torch") -
     return (
         f"[{label}] backend={backend}, steps={metrics.steps}, tokens={metrics.tokens}, "
         f"new_decode_shapes={metrics.unique_decode_shapes}, modeled_allocator_mb={mb:.1f}, "
-        f"compactions={metrics.compactions}"
+        f"modeled_compactions={metrics.compactions}"
     )
 
 
@@ -210,11 +215,11 @@ def export_prom_metrics(
     )
     modeled_allocator_bytes = Gauge(
         "vllm:decode_modeled_allocator_bytes",
-        "Modeled bytes attributed to decode outputs and workspaces in the demo driver.",
+        "Modeled decode-output bytes produced by one replay. Inputs and KV state are excluded.",
         ["variant", "backend"],
     )
     kv_compactions = Counter(
-        "vllm:decode_kv_compactions_total",
+        "vllm:decode_modeled_kv_compactions_total",
         "Number of modeled KV compaction operations in the demo driver.",
         ["variant", "backend"],
     )
@@ -370,7 +375,7 @@ class VLLMDecodeGraphsBenchmark(VerificationPayloadMixin, BaseBenchmark):
             "vllm_decode_graphs.tokens": float(self._last_metrics.tokens),
             "vllm_decode_graphs.unique_decode_shapes": float(self._last_metrics.unique_decode_shapes),
             "vllm_decode_graphs.modeled_allocator_mb": float(self._last_metrics.allocator_bytes) / (1024 * 1024),
-            "vllm_decode_graphs.compactions": float(self._last_metrics.compactions),
+            "vllm_decode_graphs.modeled_compactions": float(self._last_metrics.compactions),
         }
 
 

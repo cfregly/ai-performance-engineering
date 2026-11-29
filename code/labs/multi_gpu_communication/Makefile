@@ -6,6 +6,7 @@ include ../../core/common/cuda_arch.mk
 MPICXX ?= mpicxx
 sh_quote = '$(subst ','"'"',$(1))'
 NATIVE_CAPTURE_HEADER := ../../core/common/headers/cuda_capture.cuh
+NATIVE_DEVICE_IDENTITY_HEADER := ../../core/common/headers/cuda_device_identity.cuh
 # nvcc preprocesses CUDA before invoking its host compiler wrapper.
 # Automatic discovery supports Open MPI. Other wrappers need an explicit override.
 ifeq ($(origin MPI_COMPILE_FLAGS),undefined)
@@ -40,6 +41,6 @@ endif
 .PHONY: all jacobi_native
 all: jacobi_native
 
-jacobi_native: jacobi_native.cu jacobi_contract.hpp Makefile build_receipt.py $(CUDA_NVTX_DEPS) $(NATIVE_CAPTURE_HEADER)
+jacobi_native: jacobi_native.cu jacobi_contract.hpp Makefile build_receipt.py $(CUDA_NVTX_DEPS) $(NATIVE_CAPTURE_HEADER) $(NATIVE_DEVICE_IDENTITY_HEADER)
 	$(NVCC) $(NVCC_FLAGS) $(MPI_COMPILE_FLAGS) $(NCCL_FLAGS) $(NVSHMEM_FLAGS) -ccbin=$(MPICXX) jacobi_native.cu -o $@ $(NCCL_LIBS) $(NVSHMEM_LIBS) $(CUDA_NVTX_LDFLAGS)
 	$(PYTHON) build_receipt.py --binary $@ --arch $(ARCH) --with-nccl $(WITH_NCCL) --with-nvshmem $(WITH_NVSHMEM) --nvcc $(NVCC) --mpicxx $(MPICXX) --build-option $(call sh_quote,nvcc_flags=$(NVCC_FLAGS)) --build-option $(call sh_quote,mpi_compile_flags=$(MPI_COMPILE_FLAGS)) --build-option $(call sh_quote,nccl_flags=$(NCCL_FLAGS)) --build-option $(call sh_quote,nccl_libs=$(NCCL_LIBS)) --build-option $(call sh_quote,nvshmem_flags=$(NVSHMEM_FLAGS)) --build-option $(call sh_quote,nvshmem_libs=$(NVSHMEM_LIBS)) --build-option $(call sh_quote,nvtx_enabled=$(NVTX_ENABLED)) --build-option $(call sh_quote,nvtx_libs=$(CUDA_NVTX_LDFLAGS))

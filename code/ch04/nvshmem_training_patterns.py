@@ -336,11 +336,7 @@ def demo_gradient_sync(benchmark: bool = False) -> NVSHMEMWorkloadResult:
         rank=rank,
         base_seed=17,
     )
-    reference_input_generator = _make_rank_generator(
-        generator_device,
-        rank=rank,
-        base_seed=17,
-    )
+    measured_inputs: list[torch.Tensor] = []
     torch.cuda.synchronize(device)
     start_time = time.perf_counter()
     with selected_nvtx_range():
@@ -351,6 +347,7 @@ def demo_gradient_sync(benchmark: bool = False) -> NVSHMEMWorkloadResult:
                 device=device,
                 generator=input_generator,
             )
+            measured_inputs.append(inputs)
             outputs = model(inputs)
             loss = outputs.sum()
             loss.backward()
@@ -372,15 +369,6 @@ def demo_gradient_sync(benchmark: bool = False) -> NVSHMEMWorkloadResult:
         [parameter.detach().flatten() for parameter in model.parameters()]
     )
 
-    measured_inputs = [
-        torch.randn(
-            batch_size,
-            hidden_dim,
-            device=device,
-            generator=reference_input_generator,
-        )
-        for _ in range(num_steps)
-    ]
     local_input_sequence = torch.stack(measured_inputs)
     rank_input_sequences = [torch.empty_like(local_input_sequence) for _ in range(world_size)]
     dist.all_gather(rank_input_sequences, local_input_sequence)

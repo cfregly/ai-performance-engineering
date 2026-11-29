@@ -2436,7 +2436,7 @@ ENTRIES["ch11"] = chapter_entry(
     ],
     contents=[
         ("`baseline_streams.py`, `optimized_streams.py`, `streams_overlap_demo.cu`, `streams_ordered_demo.cu`, `streams_warp_specialized_demo.cu`, `stream_overlap_base.py`", "Core stream overlap demos that contrast serialized launches with overlapped workloads."),
-        ("`baseline_stream_ordered.py`, `baseline_stream_ordered_kv_cache.py`, `optimized_stream_ordered.py`, `optimized_stream_ordered_kv_cache.py`", "Stream-ordered allocation and KV-cache examples. The allocator pair validates all eight output buffers and prepares its workspace before timing."),
+        ("`baseline_stream_ordered.py`, `baseline_stream_ordered_kv_cache.py`, `optimized_stream_ordered.py`, `optimized_stream_ordered_kv_cache.py`", "Stream-ordered allocation and KV-cache examples. The allocator pair validates all eight output buffers and prepares its workspace before timing. Profiler captures cover eight allocation cycles per sample. The default timing run covers 500."),
         ("`baseline_tensor_cores_streams.py`, `optimized_tensor_cores_streams.py`", "Tensor-core GEMM with overlapped data movement and computation."),
         ("`baseline_gemm_streams.py`, `optimized_gemm_streams.py`, `baseline_distributed_streams.py`, `optimized_distributed_streams.py`, `baseline_adaptive_streams.py`, `optimized_adaptive_streams.py`", "Local pinned-memory transfers and elementwise computation with serialized or concurrent stream scheduling."),
         ("`baseline_warp_specialization_multistream.*`, `optimized_warp_specialized_multistream.*`, `warp_specialized_cluster_pipeline_multistream.cu`", "Warp-specialized multistream kernels demonstrating DSMEM usage and per-stream specialization."),
@@ -3026,7 +3026,7 @@ ENTRIES["ch15"] = chapter_entry(
         ('`compare.py`, `requirements.txt`, `expectations_{hardware_key}.json`, `Makefile`', 'Harness entry and dependencies for inference-focused validation.'),
     ],
     validation=[
-        '`python -m cli.aisp bench run --targets ch15:disaggregated_inference_multigpu --profile minimal --ncu-replay-mode kernel` shows reduced fabric stalls compared to the baseline while maintaining accuracy parity (kernel replay avoids NCU application-replay stalls on this workload).',
+        '`python -m cli.aisp bench run --targets ch15:disaggregated_inference_multigpu --profile minimal --ncu-replay-mode kernel` compares the arms after validating each sample. The sample time ends when the ranks complete the exchange. Kernel replay avoids NCU application-replay stalls on this workload.',
         '`python optimized_kv_cache_management.py --validate` confirms eviction + promotion policies keep decode latency within the budget.',
         '`python compare.py --examples continuous_batching` (single GPU) and `python compare.py --examples continuous_batching_multigpu` (multi-GPU) show optimized scheduling increases tokens/sec vs naive queue draining.',
         '`python -m cli.aisp bench run --targets ch15:greedy_sampler --profile minimal --single-gpu` verifies the direct-logit argmax path matches the full-probability baseline exactly.',
@@ -3375,6 +3375,7 @@ ENTRIES["ch17"] = chapter_entry(
         "`blackwell_profiling_guide.py` walks through Nsight Systems/Compute captures and interpreting roofline vs occupancy bottlenecks for routing-heavy workloads.",
         "`baseline_prefill_decode_disagg_overlap_multigpu.py` and `baseline_prefill_decode_disagg_batched_multigpu.py` run via torchrun and default to a 50/50 split when world size is even; override with `--prefill-ranks` (e.g., 2P1D). Use `torchrun --nproc_per_node` to choose the GPU count.",
         "The disaggregated prefill/decode baselines use per-request blocking handoff with per-request sync/barrier to model naive scheduling; optimized counterparts batch per group or send contiguous KV/seed slabs to overlap or boost throughput.",
+        "The multi-GPU pairs time complete sample windows and check the fresh output after each one. Earlier runs measured one window across all samples. Rerun both arms before comparing with those timings.",
     ],
 )
 
@@ -3444,6 +3445,8 @@ ENTRIES["ch18"] = chapter_entry(
                 | `rope_q_cache` | `106.429 ms` | `4.523 ms` | `23.53x` | cache-aware rope/Q-path reuse |
 
                 Result status: the earlier `vllm_decode_graphs` expectations are retired because this revision changes the real baseline work, input bank, and retained decode output. Remeasure the repaired pair before publishing another result.
+
+                The graph pair's `modeled_allocator_mb` sums the MiB occupied by decode outputs for one replay, including padded rows. `modeled_compactions` counts the KV block-pool releases modeled by the example.
 
                 The earlier `tensor_cores` result is retired pending matched FP32 and BF16 output calibration on B200.
 

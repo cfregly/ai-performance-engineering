@@ -82,18 +82,28 @@ python -m cli.aisp tools multi-gpu-communication -- --help
 Run these module commands from `code/`. The runner validates the build receipt
 and launches the selected native binary. Build it with the Makefile first.
 Direct native runs are component diagnostics. The receipt records the Git
-commit, compiler versions, build options, binary hash, and hashes of three
-files: `jacobi_native.cu`, `jacobi_contract.hpp`, and `Makefile`. The runner
-checks those four hashes and refuses to reuse an existing result path. It does
-not hash every transitive header or build include, such as `nvtx_utils.cuh` or
-`cuda_arch.mk`. Rebuild after changing those dependencies.
+commit, compiler versions, build options, and the binary hash. The runner checks
+the hashes of `jacobi_native.cu`, `jacobi_contract.hpp`, `Makefile`, and the
+shared CUDA capture and device identity headers. It refuses to reuse an
+existing result path. Rebuild after changing other build dependencies such as
+`nvtx_utils.cuh` or `cuda_arch.mk`.
 
 Use `mpirun`, `mpiexec`, or a compatible wrapper for `--launcher`. The runner
-passes `-np` and does not support `srun` directly. Pass a fresh `--json-out` path
+passes `-np` and does not support `srun` directly. On cancellation the standalone
+runner sends SIGTERM to its launcher and waits for it to reap its ranks. A terminal
+Ctrl-C can also deliver SIGINT directly to a launcher in the foreground group.
+Launcher wrappers must `exec` the MPI launcher or forward cancellation to it and
+wait for it to reap its ranks. Pass a fresh `--json-out` path
 to retain results after the runner exits. A native JSON status alone is not a
 runner acceptance result. Require a successful process exit and completed Python
 validation. A rejected run can leave its original native JSON with `status: passed`.
 The runner exits `3` for an unavailable capability and `1` for a failed run.
+
+To check rank device identity on a two-GPU host, compare the rank mappings from
+runs with `CUDA_VISIBLE_DEVICES=0,1` and `CUDA_VISIBLE_DEVICES=1,0`. With the same
+rank binding, logical ordinals stay in rank order and the physical UUIDs swap.
+The runner reports an identity only after both live stencil allocations on each
+rank resolve to its selected device.
 
 For CUDA-aware MPI, select `--backend mpi`. Automatic capability detection uses
 Open MPI's `MPIX_Query_cuda_support` when that extension is available. For an

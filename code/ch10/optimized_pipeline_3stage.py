@@ -23,6 +23,9 @@ class OptimizedPipeline3StageBenchmark(CudaBinaryBenchmark):
             iterations=10,
             warmup=5,  # Minimum warmup for CUDA binary
             timeout_seconds=120,
+            time_regex=(
+                r"(?m)^AISP_PIPELINE_3STAGE_OPTIMIZED_TIME_MS: ([0-9]+\.[0-9]{9})$"
+            ),
             workload_params={
                 "batch_size": 8,
                 "dtype": "float32",

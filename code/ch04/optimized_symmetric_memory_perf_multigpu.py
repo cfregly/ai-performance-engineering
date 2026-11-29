@@ -77,6 +77,8 @@ class OptimizedSymmetricMemoryPerfBenchmark(
         self.world_size = 1
         self.peer_rank = 0
         self._last_avg_ms = 0.0
+        self._last_completed_repetitions = 0
+        self._submitted_repetitions = 0
         self._last_gbps = 0.0
         self._bytes_transferred = 0.0
         self._inner_iterations = 2000
@@ -129,6 +131,7 @@ class OptimizedSymmetricMemoryPerfBenchmark(
             raise RuntimeError("Symmetric-memory inbox not initialized")
         self._verify_output = None
         self._verification_payload = None
+        self._last_completed_repetitions = 0
         self._inbox.fill_(float("nan"))
         self.handle.barrier(channel=0)
         self._synchronize()
@@ -146,12 +149,15 @@ class OptimizedSymmetricMemoryPerfBenchmark(
         if self._timing_pair is None:
             raise RuntimeError("Timing events not initialized")
         start, end = self._timing_pair
+        submitted = 0
         start.record()
         for _ in self._inner_iteration_range:
             self._peer_inbox.copy_(self.local_tensor, non_blocking=True)
+            submitted += 1
         self.handle.barrier(channel=1)
         end.record()
         self._pending_timing_pair = (start, end)
+        self._submitted_repetitions = submitted
         self._verify_output = self._inbox
         return None
 
@@ -160,8 +166,9 @@ class OptimizedSymmetricMemoryPerfBenchmark(
             return None
         elapsed_ms_value = elapsed_ms(self._pending_timing_pair)
         self._pending_timing_pair = None
+        self._last_completed_repetitions = self._submitted_repetitions
         bytes_per_iter = self.numel * 4 * 2
-        bytes_moved = bytes_per_iter * self._inner_iterations
+        bytes_moved = bytes_per_iter * self._last_completed_repetitions
         gbps = (bytes_moved / (elapsed_ms_value / 1000.0)) / 1e9 if elapsed_ms_value > 0 else 0.0
         self._last_avg_ms = elapsed_ms_value
         self._last_gbps = gbps

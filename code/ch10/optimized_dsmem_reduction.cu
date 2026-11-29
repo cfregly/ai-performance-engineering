@@ -277,10 +277,9 @@ int main(int argc, char** argv) {
     printf("================================\n");
     printf("Device: %s (SM %d.%d)\n", prop.name, prop.major, prop.minor);
     
-    const bool has_clusters = prop.major >= 9;
-    if (!has_clusters) {
-        printf("\nSKIPPED: DSMEM requires SM 9.0+ (current: SM %d.%d)\n", prop.major, prop.minor);
-        return 3;
+    const int capability_status = require_cluster_launch_support(prop, 0, "DSMEM");
+    if (capability_status != 0) {
+        return capability_status;
     }
     
     // Problem size

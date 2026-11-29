@@ -6804,6 +6804,10 @@ def _shell_quote(value: Any) -> str:
     return shlex.quote(str(value))
 
 
+def _shell_write_text(destination: str, text: str) -> str:
+    return f"printf '%s\\n' {_shell_quote(text)} > \"{destination}\""
+
+
 def _claim_packet_markdown_lines(claim_packet: dict[str, Any], target: str) -> list[str]:
     sections = [
         section
@@ -6852,11 +6856,66 @@ def _render_job_plan_shell(
     empty_message: str,
     completion_message: str,
     review_title: str,
+    timestamped_root: bool = False,
 ) -> str:
     """Render dependency-ordered jobs as an evidence-preserving shell runbook."""
 
     jobs = queue.get("jobs") or []
     validator_root = Path(__file__).resolve().parents[2]
+    root_assignment = _shell_quote(default_root)
+    if timestamped_root:
+        root_assignment += '/"$(date -u +%Y%m%d_%H%M%S)"'
+    validate_code = """\
+import sys
+from pathlib import Path
+
+from core.analysis.optimization_opportunities import validate_run_queue_job_directory
+
+errors = validate_run_queue_job_directory(Path(sys.argv[1]))
+if errors:
+    for error in errors:
+        print(f'Invalid completion evidence: {error}', file=sys.stderr)
+    raise SystemExit(1)
+"""
+    repeat_manifest_code = """\
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+job_dir = Path(sys.argv[1]).resolve()
+declared = int(sys.argv[2])
+policy = sys.argv[3]
+result_artifact = sys.argv[4]
+runs = []
+for sequence in range(1, declared + 1):
+    repeat_dir = job_dir / 'repeats' / f'{sequence:03d}'
+    order_path = repeat_dir / 'order.txt'
+    order = order_path.read_text(encoding='utf-8').split()
+    roles = {}
+    for role in order:
+        role_dir = repeat_dir / role
+        exit_code = int((role_dir / 'exit_code').read_text(encoding='utf-8').strip())
+        role_payload = {'exit_code': exit_code}
+        result_path = role_dir / result_artifact if result_artifact else None
+        if result_path is not None and result_path.is_file():
+            role_payload['result'] = {
+                'path': str(result_path.relative_to(job_dir)),
+                'sha256': hashlib.sha256(result_path.read_bytes()).hexdigest(),
+            }
+        roles[role] = role_payload
+    runs.append({'sequence': sequence, 'order': order, 'roles': roles})
+payload = {
+    'schema_version': 'aisp.queue-repeat-manifest/v1',
+    'declared_repeat_count': declared,
+    'executed_repeat_count': len(runs),
+    'comparison_policy': policy,
+    'runs': runs,
+}
+(job_dir / 'repeat_run_manifest.json').write_text(
+    json.dumps(payload, indent=2, sort_keys=True) + '\\n', encoding='utf-8'
+)
+"""
     lines = [
         "#!/usr/bin/env bash",
         "set -uo pipefail",
@@ -6873,7 +6932,9 @@ def _render_job_plan_shell(
         "fi",
         "export AISP_QUEUE_VALIDATOR_ROOT",
         'export AISP_CONTROL_CWD="${AISP_CONTROL_CWD:-$AISP_RUN_QUEUE_CWD}"',
-        f'export {root_env_var}="${{{root_env_var}:-{default_root}}}"',
+        f'if [[ -z "${{{root_env_var}:-}}" ]]; then',
+        f"  {root_env_var}={root_assignment}",
+        "fi",
         "queue_failures=0",
         f'mkdir -p "${root_env_var}"',
         f'{root_env_var}="$(cd "${root_env_var}" && pwd -P)"',
@@ -6882,21 +6943,8 @@ def _render_job_plan_shell(
         "",
         "validate_job_completion() {",
         '  local job_dir="$1"',
-        '  (cd "$AISP_RUN_QUEUE_CWD" && PYTHONPATH="$AISP_QUEUE_VALIDATOR_ROOT${PYTHONPATH:+:$PYTHONPATH}" python3 - "$job_dir" <<\'PY\'',
-        "import sys",
-        "from pathlib import Path",
-        "",
-        "from core.analysis.optimization_opportunities import (",
-        "    validate_run_queue_job_directory,",
-        ")",
-        "",
-        "errors = validate_run_queue_job_directory(Path(sys.argv[1]))",
-        "if errors:",
-        "    for error in errors:",
-        "        print(f'Invalid completion evidence: {error}', file=sys.stderr)",
-        "    raise SystemExit(1)",
-        "PY",
-        "  )",
+        '  (cd "$AISP_RUN_QUEUE_CWD" && PYTHONPATH="$AISP_QUEUE_VALIDATOR_ROOT${PYTHONPATH:+:$PYTHONPATH}" \\',
+        f'    python3 -c {_shell_quote(validate_code)} "$job_dir")',
         "}",
         "",
         "require_dependency() {",
@@ -6939,45 +6987,7 @@ def _render_job_plan_shell(
         "}",
         "",
         "write_repeat_manifest() {",
-        '  python3 - "$1" "$2" "$3" "$4" <<\'PY\'',
-        "import hashlib",
-        "import json",
-        "import sys",
-        "from pathlib import Path",
-        "",
-        "job_dir = Path(sys.argv[1]).resolve()",
-        "declared = int(sys.argv[2])",
-        "policy = sys.argv[3]",
-        "result_artifact = sys.argv[4]",
-        "runs = []",
-        "for sequence in range(1, declared + 1):",
-        "    repeat_dir = job_dir / 'repeats' / f'{sequence:03d}'",
-        "    order_path = repeat_dir / 'order.txt'",
-        "    order = order_path.read_text(encoding='utf-8').split()",
-        "    roles = {}",
-        "    for role in order:",
-        "        role_dir = repeat_dir / role",
-        "        exit_code = int((role_dir / 'exit_code').read_text(encoding='utf-8').strip())",
-        "        role_payload = {'exit_code': exit_code}",
-        "        result_path = role_dir / result_artifact if result_artifact else None",
-        "        if result_path is not None and result_path.is_file():",
-        "            role_payload['result'] = {",
-        "                'path': str(result_path.relative_to(job_dir)),",
-        "                'sha256': hashlib.sha256(result_path.read_bytes()).hexdigest(),",
-        "            }",
-        "        roles[role] = role_payload",
-        "    runs.append({'sequence': sequence, 'order': order, 'roles': roles})",
-        "payload = {",
-        "    'schema_version': 'aisp.queue-repeat-manifest/v1',",
-        "    'declared_repeat_count': declared,",
-        "    'executed_repeat_count': len(runs),",
-        "    'comparison_policy': policy,",
-        "    'runs': runs,",
-        "}",
-        "(job_dir / 'repeat_run_manifest.json').write_text(",
-        "    json.dumps(payload, indent=2, sort_keys=True) + '\\n', encoding='utf-8'",
-        ")",
-        "PY",
+        f'  python3 -c {_shell_quote(repeat_manifest_code)} "$1" "$2" "$3" "$4"',
         "}",
         "",
         "run_evidence_job() {",
@@ -7068,29 +7078,11 @@ def _render_job_plan_shell(
         for dependency in depends_on:
             lines.append(f"require_dependency {_shell_quote(dependency)} || job_ready=0")
 
-        lines.extend(
-            [
-                "cat > \"$job_dir/job.json\" <<'JSON'",
-                job_json,
-                "JSON",
-            ]
-        )
+        lines.append(_shell_write_text("$job_dir/job.json", job_json))
         if artifact_contract_json:
-            lines.extend(
-                [
-                    "cat > \"$job_dir/artifact_contract.json\" <<'JSON'",
-                    artifact_contract_json,
-                    "JSON",
-                ]
-            )
+            lines.append(_shell_write_text("$job_dir/artifact_contract.json", artifact_contract_json))
         if claim_packet_json:
-            lines.extend(
-                [
-                    "cat > \"$job_dir/claim_packet.json\" <<'JSON'",
-                    claim_packet_json,
-                    "JSON",
-                ]
-            )
+            lines.append(_shell_write_text("$job_dir/claim_packet.json", claim_packet_json))
 
         if command:
             repeat_count = int(job.get("repeat_count") or 0)
@@ -7206,74 +7198,71 @@ def _render_job_plan_shell(
                 "else",
             ]
         )
-        lines.extend(
-            [
-                "  cat > \"$job_dir/promotion_review.md\" <<'REVIEW'",
-                f"# {review_title}: {target}",
-                "",
-                f"Stage: `{stage}`",
-                f"Gate: `{job.get('promotion_gate') or job.get('evidence_gate')}`",
-                "",
-            ]
-        )
+        review_lines = [
+            f"# {review_title}: {target}",
+            "",
+            f"Stage: `{stage}`",
+            f"Gate: `{job.get('promotion_gate') or job.get('evidence_gate')}`",
+            "",
+        ]
         if claim_boundary:
-            lines.extend(["Claim boundary:", f"- {claim_boundary}", ""])
+            review_lines.extend(["Claim boundary:", f"- {claim_boundary}", ""])
         if falsification_checks:
-            lines.append("Falsification checks:")
-            lines.extend(f"- {item}" for item in falsification_checks)
-            lines.append("")
+            review_lines.append("Falsification checks:")
+            review_lines.extend(f"- {item}" for item in falsification_checks)
+            review_lines.append("")
         if risk_mitigation_steps:
-            lines.append("Risk mitigations:")
-            lines.extend(f"- {item}" for item in risk_mitigation_steps)
-            lines.append("")
+            review_lines.append("Risk mitigations:")
+            review_lines.extend(f"- {item}" for item in risk_mitigation_steps)
+            review_lines.append("")
         if ablation_controls:
-            lines.append("Ablation controls:")
+            review_lines.append("Ablation controls:")
             for control in ablation_controls:
-                lines.append(
+                review_lines.append(
                     f"- `{control.get('control_type')}` rejects the claim if {control.get('rejects_claim_if')}"
                 )
-            lines.append("")
+            review_lines.append("")
         if repeat_count or stability_metrics or reproducibility_gate:
-            lines.append("Reproducibility gate:")
+            review_lines.append("Reproducibility gate:")
             if repeat_count:
-                lines.append(f"- Repeat count: `{repeat_count}`")
+                review_lines.append(f"- Repeat count: `{repeat_count}`")
             if variance_threshold is not None:
-                lines.append(f"- Variance threshold: `{variance_threshold}%`")
+                review_lines.append(f"- Variance threshold: `{variance_threshold}%`")
             if stability_metrics:
-                lines.append(f"- Stability metrics: `{', '.join(stability_metrics)}`")
+                review_lines.append(f"- Stability metrics: `{', '.join(stability_metrics)}`")
             if reproducibility_gate:
-                lines.append(f"- {reproducibility_gate}")
-            lines.append("")
+                review_lines.append(f"- {reproducibility_gate}")
+            review_lines.append("")
         if instrumentation_preflight or required_profiler_tools:
-            lines.append("Instrumentation preflight:")
+            review_lines.append("Instrumentation preflight:")
             if required_profiler_tools:
-                lines.append(f"- Required profiler tools: `{', '.join(required_profiler_tools)}`")
+                review_lines.append(f"- Required profiler tools: `{', '.join(required_profiler_tools)}`")
             if launch_environment:
-                lines.append(f"- Launch environment: `{', '.join(launch_environment)}`")
+                review_lines.append(f"- Launch environment: `{', '.join(launch_environment)}`")
             for check in instrumentation_preflight:
-                lines.append(
+                review_lines.append(
                     f"- `{check.get('check')}`: `{check.get('command')}` ({'required' if check.get('required') else 'optional'})"
                 )
-            lines.append("")
+            review_lines.append("")
         if claim_packet:
             sections = claim_packet.get("required_sections") or []
             disallowed_claims = claim_packet.get("disallowed_claims") or []
-            lines.append("Claim packet:")
-            lines.append(f"- Packet: `{claim_packet.get('packet_id')}`")
-            lines.append(f"- Path: `{claim_packet.get('packet_path')}`")
-            lines.append(f"- Allowed scope: {claim_packet.get('allowed_claim_scope')}")
-            lines.append(f"- Required sections: `{len(sections)}`")
-            lines.append(f"- Disallowed claims: `{len(disallowed_claims)}`")
-            lines.append("")
+            review_lines.append("Claim packet:")
+            review_lines.append(f"- Packet: `{claim_packet.get('packet_id')}`")
+            review_lines.append(f"- Path: `{claim_packet.get('packet_path')}`")
+            review_lines.append(f"- Allowed scope: {claim_packet.get('allowed_claim_scope')}")
+            review_lines.append(f"- Required sections: `{len(sections)}`")
+            review_lines.append(f"- Disallowed claims: `{len(disallowed_claims)}`")
+            review_lines.append("")
         if artifact_contract:
             stage_contracts = artifact_contract.get("stage_contracts") or [artifact_contract]
-            lines.append("Artifact contract:")
+            review_lines.append("Artifact contract:")
             contract_id = artifact_contract.get("contract_id")
             if contract_id:
-                lines.append(f"- Contract: `{contract_id}`")
+                review_lines.append(f"- Contract: `{contract_id}`")
             package_manifest = artifact_contract.get("package_manifest")
             if package_manifest:
-                lines.append(f"- Package manifest: `{package_manifest}`")
+                review_lines.append(f"- Package manifest: `{package_manifest}`")
             for stage_contract in stage_contracts:
                 if not isinstance(stage_contract, dict):
                     continue
@@ -7283,30 +7272,25 @@ def _render_job_plan_shell(
                 files_preview = ", ".join(required_files[:6])
                 if len(required_files) > 6:
                     files_preview = f"{files_preview}, ..."
-                lines.append(
+                review_lines.append(
                     f"- `{stage_contract.get('stage')}` `{stage_contract.get('job_id')}` requires `{files_preview}`"
                 )
-            lines.append("")
-        lines.append("Required evidence:")
+            review_lines.append("")
+        review_lines.append("Required evidence:")
         if evidence:
-            lines.extend(f"- {item}" for item in evidence)
+            review_lines.extend(f"- {item}" for item in evidence)
         else:
-            lines.append("- Confirm all upstream job artifacts and guardrails before promotion.")
-        lines.extend(
+            review_lines.append("- Confirm all upstream job artifacts and guardrails before promotion.")
+        review_lines.extend(
             [
                 "",
                 "After review, create an `APPROVED` file in this directory only when the evidence is complete and the claim remains within the gate.",
-                "REVIEW",
             ]
         )
+        lines.append("  " + _shell_write_text("$job_dir/promotion_review.md", "\n".join(review_lines)))
         if claim_packet:
-            lines.extend(
-                [
-                    "  cat > \"$job_dir/claim_packet.md\" <<'CLAIM'",
-                    *_claim_packet_markdown_lines(claim_packet, target),
-                    "CLAIM",
-                ]
-            )
+            claim_text = "\n".join(_claim_packet_markdown_lines(claim_packet, target))
+            lines.append("  " + _shell_write_text("$job_dir/claim_packet.md", claim_text))
         lines.extend(
             [
                 '  date -u +"%Y-%m-%dT%H:%M:%SZ" > "$job_dir/MANUAL_REVIEW_REQUIRED"',
@@ -7335,7 +7319,8 @@ def render_run_queue_shell(result: dict[str, Any]) -> str:
     return _render_job_plan_shell(
         result.get("run_queue") or {},
         root_env_var="AISP_RUN_QUEUE_ROOT",
-        default_root="artifacts/opportunity_run_queue/$(date -u +%Y%m%d_%H%M%S)",
+        default_root="artifacts/opportunity_run_queue",
+        timestamped_root=True,
         root_label="Run queue root",
         empty_message="No run queue jobs found.",
         completion_message="Run queue script complete. Promotion reviews remain manual gates.",
@@ -7349,7 +7334,8 @@ def render_novelty_validation_shell(result: dict[str, Any]) -> str:
     return _render_job_plan_shell(
         result.get("novelty_validation_plan") or {},
         root_env_var="AISP_NOVELTY_QUEUE_ROOT",
-        default_root="artifacts/novelty_validation_queue/$(date -u +%Y%m%d_%H%M%S)",
+        default_root="artifacts/novelty_validation_queue",
+        timestamped_root=True,
         root_label="Novelty validation root",
         empty_message="No novelty validation jobs found.",
         completion_message="Novelty validation script complete. Manual reviews remain evidence gates.",
@@ -7422,9 +7408,7 @@ def render_novelty_next_wave_shell(result: dict[str, Any]) -> str:
         'mkdir -p "$AISP_NOVELTY_NEXT_WAVE_ROOT"',
         "next_wave_failures=0",
         'echo "Novelty next-wave root: $AISP_NOVELTY_NEXT_WAVE_ROOT"',
-        "cat > \"$AISP_NOVELTY_NEXT_WAVE_ROOT/novelty_next_wave_plan.json\" <<'JSON'",
-        plan_json,
-        "JSON",
+        _shell_write_text("$AISP_NOVELTY_NEXT_WAVE_ROOT/novelty_next_wave_plan.json", plan_json),
         "",
     ]
     if not waves:
@@ -7441,9 +7425,7 @@ def render_novelty_next_wave_shell(result: dict[str, Any]) -> str:
                 f"echo '==> Wave {wave_order}: {wave_name}'",
                 f'wave_dir="$AISP_NOVELTY_NEXT_WAVE_ROOT/{wave_dir_name}"',
                 'mkdir -p "$wave_dir"',
-                "cat > \"$wave_dir/wave.json\" <<'JSON'",
-                wave_json,
-                "JSON",
+                _shell_write_text("$wave_dir/wave.json", wave_json),
                 "",
             ]
         )
@@ -7461,12 +7443,8 @@ def render_novelty_next_wave_shell(result: dict[str, Any]) -> str:
                     f"echo '  -> {item_id}'",
                     f'item_dir="$wave_dir/{item_dir_name}"',
                     'mkdir -p "$item_dir"',
-                    "cat > \"$item_dir/item.json\" <<'JSON'",
-                    item_json,
-                    "JSON",
-                    "cat > \"$item_dir/action.md\" <<'ACTION'",
-                    *action_lines,
-                    "ACTION",
+                    _shell_write_text("$item_dir/item.json", item_json),
+                    _shell_write_text("$item_dir/action.md", "\n".join(action_lines)),
                     'if [[ -f "$item_dir/DONE" ]]; then',
                     '  echo "     skip: DONE already exists"',
                     "else",

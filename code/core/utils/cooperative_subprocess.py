@@ -6,6 +6,7 @@ import os
 import shlex
 import signal
 import subprocess
+import threading
 import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -27,62 +28,93 @@ def run_cooperative_process(
     cwd: str | Path | None = None,
     start_new_session: bool = True,
     cancellation_signal: signal.Signals = signal.SIGINT,
+    interrupt_signals: Sequence[signal.Signals] = (signal.SIGINT,),
 ) -> dict[str, Any]:
-    """Capture output without a deadline and forward one signal on cancellation."""
+    """Capture output and reap an owned child before propagating cancellation."""
     if os.name != "posix":
         raise RuntimeError("SKIPPED: cooperative subprocess execution requires POSIX process groups")
     if isinstance(command, (str, bytes)) or not command or any(not isinstance(value, str) for value in command):
         raise ValueError("command must be a nonempty argument vector of strings")
     argv = list(command)
     started = time.perf_counter()
-    process = subprocess.Popen(
-        argv,
-        cwd=cwd,
-        env=None if env is None else dict(env),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=start_new_session,
-    )
-    process_group_id = process.pid if start_new_session else os.getpgrp()
-    cancellation = None
-    try:
-        stdout, stderr = process.communicate()
-    except KeyboardInterrupt:
-        cancellation = {
-            "signal": cancellation_signal.name, "process_group_id": process_group_id,
-            "status": "waiting_for_cleanup", "repeated_interrupts": 0,
-        }
+    process: subprocess.Popen[str] | None = None
+    received_signals: list[int] = []
+    pending_forward = {"signal": cancellation_signal}
+    signal_forwarded = False
+
+    def forward_cancellation() -> None:
+        nonlocal signal_forwarded
+        if process is None or not received_signals:
+            return
+        # Claim the signal before dispatch. A repeat can arrive inside this handler.
+        signum = pending_forward.pop("signal", None)
+        if signum is None:
+            return
         try:
             if start_new_session:
-                os.killpg(process_group_id, cancellation_signal)
+                os.killpg(process.pid, signum)
             else:
                 # The group belongs to the caller. Only the launcher owns its job.
-                process.send_signal(cancellation_signal)
-            cancellation["signal_forwarded"] = True
+                process.send_signal(signum)
+            signal_forwarded = True
         except ProcessLookupError:
-            cancellation["signal_forwarded"] = False
+            pass
+
+    def receive_interrupt(signum: int, _frame: Any) -> None:
+        received_signals.append(signum)
+        forward_cancellation()
+
+    previous_handlers = {}
+    try:
+        if threading.current_thread() is threading.main_thread():
+            for signum in dict.fromkeys(interrupt_signals):
+                previous = signal.getsignal(signum)
+                if previous is not None and previous != signal.SIG_IGN:
+                    previous_handlers[signum] = previous
+                    # Defer exceptions until the launcher is available and reaped.
+                    signal.signal(signum, receive_interrupt)
+        process = subprocess.Popen(
+            argv,
+            cwd=cwd,
+            env=None if env is None else dict(env),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=start_new_session,
+        )
         while True:
             try:
+                forward_cancellation()
                 stdout, stderr = process.communicate()
                 break
             except KeyboardInterrupt:
-                # Another interrupt must not kill a child that is cleaning up.
-                cancellation["repeated_interrupts"] += 1
-        cancellation["status"] = "cleanup_completed"
+                # Keep the explicit exception route for callers outside the main thread.
+                receive_interrupt(signal.SIGINT, None)
+    finally:
+        for signum, previous in previous_handlers.items():
+            signal.signal(signum, previous)
+
+    process_group_id = process.pid if start_new_session else os.getpgrp()
     result = {
         "command": shlex.join(argv),
         "returncode": process.returncode,
         "stdout": stdout or "", "stderr": stderr or "",
         "duration_seconds": time.perf_counter() - started,
         "timeout_seconds": None, "timeout_hit": False,
-        "cancelled": cancellation is not None,
+        "cancelled": bool(received_signals),
         "execution": {
             "process_id": process.pid, "process_group_id": process_group_id,
             "start_new_session": start_new_session,
         },
     }
-    if cancellation is not None:
-        result["cancellation"] = cancellation
+    if received_signals:
+        result["cancellation"] = {
+            "signal": cancellation_signal.name,
+            "received_signal": signal.Signals(received_signals[0]).name,
+            "process_group_id": process_group_id,
+            "status": "cleanup_completed",
+            "repeated_interrupts": len(received_signals) - 1,
+            "signal_forwarded": signal_forwarded,
+        }
         raise CooperativeProcessInterrupted(result)
     return result

@@ -16,6 +16,7 @@ from typing import Any
 
 from core.benchmark.skip_reason import extract_native_skip_reason
 from core.utils.cooperative_subprocess import run_cooperative_process
+from labs.multi_gpu_communication.build_receipt import BUILD_SOURCE_FILES
 
 
 LAB_DIR = Path(__file__).resolve().parent
@@ -98,13 +99,7 @@ class NativeWorkload:
 
 
 def source_hashes() -> dict[str, str]:
-    names = (
-        "jacobi_contract.hpp",
-        "jacobi_native.cu",
-        "Makefile",
-        "native_common.py",
-        "../../core/common/headers/cuda_capture.cuh",
-    )
+    names = (*BUILD_SOURCE_FILES, "native_common.py")
     return {name: hashlib.sha256((LAB_DIR / name).read_bytes()).hexdigest() for name in names}
 
 
@@ -262,12 +257,7 @@ def invoke_native(
     sources = source_hashes()
     if build.get("schema") != "multi_gpu_communication.build.v1" or build.get("binary_sha256") != binary_hash:
         raise RuntimeError("Native binary differs from its build receipt. Rebuild before running")
-    for name in (
-        "jacobi_contract.hpp",
-        "jacobi_native.cu",
-        "Makefile",
-        "../../core/common/headers/cuda_capture.cuh",
-    ):
+    for name in BUILD_SOURCE_FILES:
         current_hash = sources[name]
         if build.get("source_sha256", {}).get(name) != current_hash:
             raise RuntimeError(f"Native source {name} changed after the binary was built. Rebuild before running")
@@ -296,6 +286,7 @@ def invoke_native(
         # MPI owns its ranks, which can have their own process groups.
         captured = run_cooperative_process(
             command, env=environment, start_new_session=False, cancellation_signal=signal.SIGTERM,
+            interrupt_signals=(signal.SIGINT, signal.SIGTERM),
         )
         completed = subprocess.CompletedProcess(
             command, captured["returncode"], captured["stdout"], captured["stderr"],

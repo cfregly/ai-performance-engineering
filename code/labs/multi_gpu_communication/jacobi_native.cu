@@ -1,6 +1,7 @@
 // Native Jacobi halo exchange with explicit CUDA stream dependencies.
 #include "jacobi_contract.hpp"
 #include "../../core/common/headers/cuda_capture.cuh"
+#include "../../core/common/headers/cuda_device_identity.cuh"
 #include "../../core/common/nvtx_utils.cuh"
 
 #include <cuda_runtime.h>
@@ -226,14 +227,19 @@ struct NativeJacobi {
         }
     }
 
-    cudaDeviceProp measured_device_properties() const {
+    aisp_cuda_device::DeviceIdentity measured_device_identity() const {
         require_selected_device();
-        cudaDeviceProp properties{};
-        CUDA_CHECK(cudaGetDeviceProperties(&properties, device));
-        if (std::memcmp(properties.uuid.bytes, setup_device_uuid.bytes, sizeof(setup_device_uuid.bytes)) != 0) {
-            throw std::runtime_error("Jacobi CUDA device identity changed after rank setup");
+        std::array<aisp_cuda_device::DeviceIdentity, 2> identities{};
+        for (std::size_t slot = 0; slot < fields.size(); ++slot) {
+            auto& identity = identities[slot];
+            cuda_check(aisp_cuda_device::observe(fields[slot], device, identity),
+                       "Observe device allocation of Jacobi stencil field");
+            if (std::memcmp(identity.properties.uuid.bytes, setup_device_uuid.bytes,
+                            sizeof(setup_device_uuid.bytes)) != 0) {
+                throw std::runtime_error("Jacobi stencil allocation UUID differs from the rank's setup device");
+            }
         }
-        return properties;
+        return identities.front();
     }
 
     void setup() {
@@ -615,7 +621,8 @@ int main(int argc, char** argv) {
                                       snapshot.size() * sizeof(float), cudaMemcpyDeviceToHost));
             }
         }
-        const auto measured_device = solver.measured_device_properties();
+        const auto measured_identity = solver.measured_device_identity();
+        const auto& measured_device = measured_identity.properties;
         MPI_CHECK(MPI_Barrier(MPI_COMM_WORLD));
         const double start = MPI_Wtime();
         { NVTX_RANGE("compute_graph:jacobi_steady_state"); solver.run(options.iterations, options.graph); }
@@ -670,7 +677,7 @@ int main(int argc, char** argv) {
                 write_field_artifacts("output", "final_mesh", shape, output, options.dump_output);
             }
         }
-        const std::array<int, 3> mapping{solver.domain.rows, solver.device, solver.node_local_ranks};
+        const std::array<int, 3> mapping{solver.domain.rows, measured_identity.ordinal, solver.node_local_ranks};
         std::vector<int> mappings(static_cast<std::size_t>(ranks) * mapping.size());
         constexpr int uuid_bytes = sizeof(measured_device.uuid.bytes);
         constexpr int model_bytes = sizeof(measured_device.name);

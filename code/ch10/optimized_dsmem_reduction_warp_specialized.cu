@@ -214,31 +214,9 @@ int main() {
     printf("============================================================\n");
     printf("Device: %s (SM %d.%d)\n", prop.name, prop.major, prop.minor);
     
-    if (prop.major < 9) {
-        fprintf(stderr,
-                "\nSKIPPED: DSMEM requires SM 9.0+ (current: SM %d.%d)\n",
-                prop.major,
-                prop.minor);
-        return 3;
-    }
-    
-    int cluster_supported = 0;
-    cudaError_t capability_error =
-        cudaDeviceGetAttribute(&cluster_supported, cudaDevAttrClusterLaunch, 0);
-    if (capability_error != cudaSuccess) {
-        fprintf(stderr,
-                "\nERROR: Cannot query thread block cluster capability on %s: %s\n",
-                prop.name,
-                cudaGetErrorString(capability_error));
-        return 1;
-    }
-    if (!cluster_supported) {
-        fprintf(stderr,
-                "\nSKIPPED: Thread block clusters unsupported on %s (SM %d.%d).\n",
-                prop.name,
-                prop.major,
-                prop.minor);
-        return 3;
+    const int capability_status = require_cluster_launch_support(prop, 0, "DSMEM");
+    if (capability_status != 0) {
+        return capability_status;
     }
     printf("Cluster launch: SUPPORTED\n");
     
@@ -320,6 +298,7 @@ int main() {
 
     printf("Warp-Specialized DSMEM Reduction:\n");
     printf("  Time: %.3f ms\n", avg_ms);
+    printf("AISP_DSMEM_WARP_SPECIALIZED_TIME_MS: %.9f\n", avg_ms);
     printf("AISP_TIMED_REPEATS: %d\n", iterations);
 
     // Verify

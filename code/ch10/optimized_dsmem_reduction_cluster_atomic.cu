@@ -202,19 +202,9 @@ int main() {
     printf("==================================================\n");
     printf("Device: %s (SM %d.%d)\n", prop.name, prop.major, prop.minor);
     
-    // FAIL FAST if DSMEM not supported
-    if (prop.major < 9) {
-        fprintf(stderr, "\nERROR: DSMEM requires SM 9.0+ (Hopper/Blackwell)\n");
-        fprintf(stderr, "Device has SM %d.%d - use optimized_atomic_reduction instead\n",
-                prop.major, prop.minor);
-        return 1;
-    }
-    
-    int cluster_supported = 0;
-    cudaDeviceGetAttribute(&cluster_supported, cudaDevAttrClusterLaunch, 0);
-    if (!cluster_supported) {
-        fprintf(stderr, "\nERROR: Device does not support cluster launch\n");
-        return 1;
+    const int capability_status = require_cluster_launch_support(prop, 0, "DSMEM");
+    if (capability_status != 0) {
+        return capability_status;
     }
     printf("Cluster launch: SUPPORTED\n");
     
@@ -296,6 +286,7 @@ int main() {
 
     printf("DSMEM Cluster Reduction:\n");
     printf("  Time: %.3f ms\n", ms / iterations);
+    printf("AISP_DSMEM_CLUSTER_ATOMIC_TIME_MS: %.9f\n", ms / iterations);
     printf("AISP_TIMED_REPEATS: %d\n", iterations);
 
     // Verify

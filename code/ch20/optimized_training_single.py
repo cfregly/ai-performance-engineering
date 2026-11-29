@@ -16,6 +16,9 @@ import torch.nn as nn
 
 from ch20.training_single_verification import (
     capture_training_state,
+    restore_seeded_parameters,
+    restore_warmed_training_start,
+    snapshot_seeded_parameters,
     snapshot_training_inputs,
     training_output_tolerances,
 )
@@ -61,12 +64,14 @@ class OptimizedTrainingSingleBenchmark(VerificationPayloadMixin, BaseBenchmark):
             tokens_per_iteration=float(self.batch_size * self.train_steps),
         )
         self._payload_parameter_count = 0
+        self._seeded_parameters: dict[str, torch.Tensor] | None = None
         self._verification_start: dict[str, torch.Tensor] | None = None
         self._measured_start: dict[str, torch.Tensor] | None = None
     
     def setup(self) -> None:
         self._verification_start = None
         self._measured_start = None
+        self._seeded_parameters = None
         base_model = SimpleModel(hidden_dim=self.hidden_dim).to(self.device).float().train()
         self.model = torch.compile(base_model, mode="reduce-overhead")
         self._payload_parameter_count = sum(p.numel() for p in self.model.parameters())
@@ -74,10 +79,9 @@ class OptimizedTrainingSingleBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.inputs = torch.randn(self.batch_size, self.hidden_dim, device=self.device, dtype=torch.float32)
         self.targets = torch.randn(self.batch_size, self.hidden_dim, device=self.device, dtype=torch.float32)
         self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=0.01)
+        self._seeded_parameters = snapshot_seeded_parameters(self.model)
         if verification_input_seed.get() is not None:
-            self._verification_start = {
-                name: value.detach().clone() for name, value in self.model.state_dict().items()
-            }
+            self._verification_start = self._seeded_parameters
         self.criterion = nn.MSELoss()
         self.output = None
         self.loss = None
@@ -88,6 +92,13 @@ class OptimizedTrainingSingleBenchmark(VerificationPayloadMixin, BaseBenchmark):
         if self._measured_start is None:
             if self.model is None or self.optimizer is None:
                 raise RuntimeError("setup() must initialize the model and AdamW before timing")
+            if self._seeded_parameters is None:
+                raise RuntimeError("setup() must retain the seeded model before timing")
+            restore_warmed_training_start(
+                self.model,
+                self.optimizer,
+                self._seeded_parameters,
+            )
             self._measured_start = snapshot_training_inputs(self.model, self.optimizer)
 
     def benchmark_fn(self) -> None:
@@ -127,7 +138,7 @@ class OptimizedTrainingSingleBenchmark(VerificationPayloadMixin, BaseBenchmark):
 
     def refresh_verification_inputs(self) -> None:
         if self.model is not None and self.optimizer is not None and self._verification_start is not None:
-            self.model.load_state_dict(self._verification_start)
+            restore_seeded_parameters(self.model, self._verification_start)
             self.optimizer.state.clear()
             self._measured_start = None
 
@@ -147,6 +158,7 @@ class OptimizedTrainingSingleBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.inputs = None
         self.targets = None
         self.optimizer = None
+        self._seeded_parameters = None
         self._verification_start = None
         self._measured_start = None
         self.criterion = None

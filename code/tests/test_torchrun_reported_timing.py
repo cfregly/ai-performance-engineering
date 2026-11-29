@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import json
 import socket
 from pathlib import Path
 
+import psutil
 import pytest
 import torch
 
@@ -189,6 +191,61 @@ def test_real_torchrun_preserves_fractional_measurement_timeout(tmp_path: Path) 
     assert result.timeout_stage == "measurement"
     assert result.timeout_limit_seconds == pytest.approx(0.25)
     assert "Torchrun launch exceeded timeout" in result.errors
+
+
+def test_real_torchrun_timeout_reaps_detached_rank_and_retains_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("AISP_CAPTURE_SUBPROCESS_STDOUT", raising=False)
+    monkeypatch.delenv("AISP_CAPTURE_SUBPROCESS_STDERR", raising=False)
+    script_path = tmp_path / "cpu_worker_ignores_sigterm.py"
+    script_path.write_text(
+        """import json
+import os
+import signal
+import sys
+import threading
+from pathlib import Path
+
+import psutil
+
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+print("rank reached stdout", flush=True)
+print("rank reached stderr", file=sys.stderr, flush=True)
+Path(sys.argv[1]).write_text(json.dumps({
+    "pid": os.getpid(),
+    "pgid": os.getpgrp(),
+    "parent": os.getppid(),
+    "created": psutil.Process().create_time(),
+}))
+threading.Event().wait()
+""",
+        encoding="utf-8",
+    )
+    harness, config = _cpu_harness(iterations=1)
+    # Exercise the configured timeout after PyTorch starts the actual rank.
+    config.measurement_timeout_seconds = 10.0
+    config.subprocess_stderr_dir = tmp_path / "worker_logs"
+    target = _CpuTorchrunTarget(script_path, timing_iterations_per_sample=1)
+
+    result = harness._benchmark_with_torchrun(target, config)
+
+    receipt = json.loads(script_path.with_suffix(".timing").read_text(encoding="utf-8"))
+    still_running = False
+    try:
+        rank = psutil.Process(receipt["pid"])
+        if rank.create_time() == receipt["created"] and rank.status() != psutil.STATUS_ZOMBIE:
+            still_running = True
+            rank.kill()
+    except psutil.NoSuchProcess:
+        pass
+    assert receipt["pid"] == receipt["pgid"] != receipt["parent"]
+    assert not still_running, "torchrun timeout left the detached rank running"
+    assert result.timeout_stage == "measurement"
+    assert result.errors == ["Torchrun launch exceeded timeout"]
+    for stream in ("stdout", "stderr"):
+        log = config.subprocess_stderr_dir / f"torchrun_{target.name}_subprocess.{stream}.log"
+        assert f"rank reached {stream}" in log.read_text(encoding="utf-8")
 
 
 def test_real_torchrun_rejects_missing_declared_worker_timing(tmp_path: Path) -> None:

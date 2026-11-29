@@ -66,6 +66,7 @@ class TorchrunRuntimeProvenanceParseResult:
     execution_process_ids: dict[int, int]
     rank_by_local_rank: dict[int, int]
     world_size: int
+    target: RuntimeParityTarget
 
     @property
     def primary_snapshot(self) -> RuntimeProvenance:
@@ -91,7 +92,10 @@ class TorchrunRuntimeProvenanceParseResult:
         elif len(devices) != self.world_size:
             evidence.error = "One or more torchrun ranks lack a measured device receipt"
         elif all(device.device_type == "cpu" for device in devices.values()):
-            evidence.hardware_key = "cpu"
+            if self.target == "cuda":
+                evidence.error = "CUDA torchrun target only recorded CPU tensors"
+            else:
+                evidence.hardware_key = "cpu"
         elif any(
             device.device_type != "cuda"
             or device.ordinal is None
@@ -118,7 +122,8 @@ def _is_full_gpu_uuid(value: str | None) -> bool:
     return bool(value and _GPU_UUID.fullmatch(value) and value != "GPU-00000000-0000-0000-0000-000000000000")
 
 
-def _observe_measured_device(device: torch.device) -> TorchrunMeasuredDevice | None:
+def observe_torchrun_device(device: torch.device) -> TorchrunMeasuredDevice | None:
+    """Resolve the explicit device ordinal to the same full GPU in CUDA and NVML."""
     if device.type == "cpu":
         return TorchrunMeasuredDevice(device_type="cpu")
     nvml = gpu_telemetry.pynvml
@@ -347,7 +352,10 @@ def format_torchrun_runtime_provenance_frames(
 
 
 def emit_torchrun_runtime_provenance(
-    *, local_rank: int, measured_devices: set[torch.device | None] | None = None,
+    *,
+    local_rank: int,
+    measured_devices: set[torch.device | None] | None = None,
+    clock_lock_device: TorchrunMeasuredDevice | None = None,
 ) -> RuntimeProvenance:
     """Capture and atomically emit this worker's complete runtime provenance."""
 
@@ -357,12 +365,13 @@ def emit_torchrun_runtime_provenance(
     local_world_size = _environment_int("LOCAL_WORLD_SIZE", default=1, minimum=1)
 
     snapshot = capture_runtime_provenance()
+    snapshot.torchrun_clock_lock_device = clock_lock_device
     if measured_devices and len(measured_devices) == 1:
         device = next(iter(measured_devices))
         if device is not None:
             # Resolve the ordinal in the same CUDA process after the target's
             # timed work, without relying on its current/default device.
-            snapshot.torchrun_measured_device = _observe_measured_device(device)
+            snapshot.torchrun_measured_device = observe_torchrun_device(device)
     actual_process_id = os.getpid()
     if snapshot.process_id != actual_process_id:
         raise TorchrunRuntimeProvenanceError(
@@ -504,6 +513,7 @@ def parse_torchrun_runtime_provenance_stdout(
     *,
     expected_local_ranks: Collection[int],
     target: RuntimeParityTarget,
+    require_clock_lock: bool = False,
 ) -> TorchrunRuntimeProvenanceParseResult:
     """Reassemble and validate opted-in worker receipts from captured stdout.
 
@@ -653,6 +663,20 @@ def parse_torchrun_runtime_provenance_stdout(
 
     snapshots = {local_rank: records[local_rank][1] for local_rank in sorted(records)}
     _require_rank_runtime_consistency(snapshots, target=target)
+    if require_clock_lock or any(snapshot.torchrun_clock_lock_device for snapshot in snapshots.values()):
+        for local_rank, snapshot in snapshots.items():
+            locked_device = snapshot.torchrun_clock_lock_device
+            if (
+                locked_device is None or locked_device.device_type != "cuda"
+                or locked_device.ordinal != local_rank or not _is_full_gpu_uuid(locked_device.uuid)
+            ):
+                raise TorchrunRuntimeProvenanceError(
+                    f"Torchrun rank {local_rank} has no valid device receipt for its clock lock"
+                )
+            if snapshot.torchrun_measured_device != locked_device:
+                raise TorchrunRuntimeProvenanceError(
+                    f"Torchrun rank {local_rank} measured device does not match its clock lock device"
+                )
     return TorchrunRuntimeProvenanceParseResult(
         raw_stdout=raw_stdout,
         clean_stdout="".join(clean_parts),
@@ -664,6 +688,7 @@ def parse_torchrun_runtime_provenance_stdout(
             local_rank: records[local_rank][0].rank for local_rank in sorted(records)
         },
         world_size=next(iter(declared_world_sizes)),
+        target=target,
     )
 
 
@@ -673,6 +698,7 @@ __all__ = [
     "TorchrunRuntimeProvenanceError",
     "TorchrunRuntimeProvenanceParseResult",
     "emit_torchrun_runtime_provenance",
+    "observe_torchrun_device",
     "format_torchrun_runtime_provenance_frames",
     "parse_torchrun_runtime_provenance_stdout",
 ]

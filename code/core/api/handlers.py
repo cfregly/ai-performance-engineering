@@ -309,9 +309,21 @@ def _load_run_file(path: Path) -> Dict[str, Any]:
             record["recorded_speedup"] = row["speedup"]
             record["source_file"] = row["source_file"]
             record["run_id"] = row["run_id"]
-            for field in ("hardware_attribution_scope", "hardware_attribution_error"):
+            for field in (
+                "hardware_attribution_scope",
+                "hardware_attribution_error",
+                "evidence_scope",
+                "history_reason",
+                "source_timestamp",
+                "requested_local_world_size",
+                "requested_nodes",
+                "requested_world_size",
+            ):
                 if field in row:
                     record[field] = row[field]
+        for field in ("newer_diagnostic", "newer_unattributed_attempt"):
+            if field in row:
+                record[field] = row[field]
         return record
 
     outcomes = [comparison_record(row) for row in data["current_outcomes"]]
