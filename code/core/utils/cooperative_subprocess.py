@@ -25,6 +25,11 @@ PROCESS_QUIT_SIGNALS = tuple(
 )
 
 
+def normalize_subprocess_returncode(returncode: int) -> int:
+    """Map a native signal result to its shell-compatible exit status."""
+    return 128 - returncode if returncode < 0 else returncode
+
+
 def reset_child_termination_signals(*, include_sigint: bool = False) -> None:
     """Restore default signal actions in an owned child before it executes."""
     for signum in PROCESS_TERMINATION_SIGNALS:
@@ -469,7 +474,7 @@ def run_interactive_cooperative_process(
     env: Mapping[str, str] | None = None,
     cwd: str | Path | None = None,
 ) -> int:
-    """Run an interactive CLI child and wait for cleanup before signal exit."""
+    """Wait for interactive child cleanup and report a shell-compatible exit status."""
 
     try:
         result = run_cooperative_process(
@@ -489,4 +494,4 @@ def run_interactive_cooperative_process(
     except CooperativeProcessInterrupted as exc:
         received = signal.Signals[exc.result["cancellation"]["received_signal"]]
         raise SystemExit(128 + received) from None
-    return int(result["returncode"])
+    return normalize_subprocess_returncode(int(result["returncode"]))

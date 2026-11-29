@@ -57,11 +57,6 @@ def run_clock_custody_entrypoint(main: Callable[[], int]) -> int:
         return 1
 
 
-def normalize_subprocess_returncode(returncode: int) -> int:
-    """Map a native signal result to its shell-compatible exit status."""
-    return 128 - returncode if returncode < 0 else returncode
-
-
 class ClockSignalOwner:
     """Keep clock cleanup and its terminal receipt under one signal owner."""
 

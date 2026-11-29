@@ -31,6 +31,7 @@ from core.utils.cooperative_subprocess import (
     PROCESS_QUIT_SIGNALS,
     PROCESS_TERMINATION_SIGNALS,
     CooperativeProcessInterrupted,
+    normalize_subprocess_returncode,
     run_cooperative_process,
 )
 from core.utils.exception_notes import exception_notes
@@ -40,7 +41,6 @@ from cluster.scripts.process_group_custody import (
     ClockSignalOwner,
     drain_owned_process_group,
     finalize_clock_custody_streams,
-    normalize_subprocess_returncode,
     run_clock_custody_entrypoint,
 )
 

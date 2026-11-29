@@ -28,6 +28,15 @@ def test_interactive_launcher_streams_output_and_preserves_exit_code(capfd) -> N
     assert captured.err == "interactive stderr\n"
 
 
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX child exit status")
+def test_interactive_launcher_reports_shell_exit_for_direct_child_signal() -> None:
+    returncode = cooperative_subprocess.run_interactive_cooperative_process(
+        [sys.executable, "-c", "import os, signal; os.kill(os.getpid(), signal.SIGKILL)"]
+    )
+
+    assert returncode == 128 + signal.SIGKILL
+
+
 @pytest.mark.skipif(os.name != "posix", reason="pass_fds requires POSIX descriptor inheritance")
 def test_owned_process_inherits_explicit_file_descriptors() -> None:
     read_fd, write_fd = os.pipe()
