@@ -427,3 +427,39 @@ def test_cuda_binary_subprocess_capture_propagates_owner_markers(tmp_path, monke
 
     assert result.returncode == 0
     assert result.stdout.splitlines() == ["owner-run-123", "4242"]
+
+
+def test_legacy_native_runner_uses_same_library_path_in_warmup_and_measurement(monkeypatch, tmp_path):
+    executable = tmp_path / "cuda_binary"
+    executable.write_text(
+        "#!/bin/sh\n"
+        'printf "%s\\n" "$LD_LIBRARY_PATH" >> "$0.env"\n'
+        "echo 'TIME_MS: 2.5'\n",
+        encoding="utf-8",
+    )
+    executable.chmod(0o755)
+    caller_libraries = str(tmp_path / "caller-cuda-libraries")
+    monkeypatch.setenv("LD_LIBRARY_PATH", caller_libraries)
+
+    result = run_benchmarks.benchmark_cuda_executable(executable, iterations=2, warmup=1)
+
+    assert result is not None and result.mean_ms == 2.5
+    assert executable.with_suffix(".env").read_text().splitlines() == [caller_libraries] * 3
+
+
+@pytest.mark.parametrize("opted_in", [False, True])
+def test_legacy_native_runner_does_not_reset_a_shared_gpu_without_opt_in(monkeypatch, tmp_path, opted_in):
+    executable = tmp_path / "cuda_binary"
+    executable.write_text(
+        f"#!{sys.executable}\nimport signal\nsignal.pause()\n", encoding="utf-8",
+    )
+    executable.chmod(0o755)
+    if opted_in:
+        monkeypatch.setenv("AISP_AUTO_RESET_GPU_ON_TIMEOUT", "1")
+    else:
+        monkeypatch.delenv("AISP_AUTO_RESET_GPU_ON_TIMEOUT", raising=False)
+    requested = []
+    monkeypatch.setattr(run_benchmarks, "reset_gpu_via_script", requested.append)
+
+    assert run_benchmarks.benchmark_cuda_executable(executable, iterations=1, warmup=1, timeout=0.5) is None
+    assert len(requested) == int(opted_in)

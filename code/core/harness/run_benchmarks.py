@@ -2299,19 +2299,8 @@ def benchmark_cuda_executable(executable: Path, iterations: int = 3, warmup: int
             # Process already terminated
             pass
     
-    # Keep the established CUDA library search paths for measured invocations.
     env = os.environ.copy()
-    cuda_lib_paths = [
-        "/usr/lib/aarch64-linux-gnu",
-        "/usr/local/cuda-13.0/lib64",
-        "/usr/local/cuda-13.0/targets/sbsa-linux/lib",
-    ]
-    existing_ld_path = env.get("LD_LIBRARY_PATH")
-    if existing_ld_path:
-        cuda_lib_paths.append(existing_ld_path)
-    env["LD_LIBRARY_PATH"] = ":".join(cuda_lib_paths)
-
-    for phase, count, phase_env in (("warmup", warmup, None), ("measurement", iterations, env)):
+    for phase, count in (("warmup", warmup), ("measurement", iterations)):
         for index in range(1, count + 1):
             start_time = time.perf_counter()
             try:
@@ -2319,14 +2308,14 @@ def benchmark_cuda_executable(executable: Path, iterations: int = 3, warmup: int
                     [str(executable)],
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
-                    env=phase_env,
-                    preexec_fn=os.setsid if hasattr(os, "setsid") else None,
+                    env=env,
+                    start_new_session=os.name == "posix",
                 )
                 stdout, stderr = process.communicate(timeout=timeout)
             except subprocess.TimeoutExpired:
                 safe_kill_process(process)
                 logger.warning(f"CUDA executable {executable.name} timed out during {phase} {index} (>{timeout}s)")
-                reset_gpu_via_script(f"{executable.name} {phase} timeout")
+                maybe_reset_gpu_for_error(f"{phase} {index} timeout (>{timeout}s)", executable.name)
                 return None
             except Exception as exc:
                 logger.warning(f"Failed to run CUDA executable {executable.name} during {phase} {index}: {exc}")
