@@ -688,6 +688,31 @@ above. Keep that transport distinction in any report. Use the
 profiles when deciding whether arrival, progress, or resource contention is the
 actual problem.
 
+## Compare with a matched NCCL policy
+
+The pipeline, training example, training patterns, collective broadcast, and
+symmetric ring workers apply the same policy in both arms. The default
+`tuned` policy supplies the repository's topology-dependent defaults. The
+`inherit` policy leaves the settings to the calling environment and runtime.
+Explicit `NCCL_*` values from the caller take precedence under both policies.
+
+Set the pipeline policy with the target arguments from `code/`.
+
+```bash
+python -m cli.aisp bench run --targets ch04:nvshmem_pipeline_parallel_multigpu \
+  --target-extra-arg 'ch04:nvshmem_pipeline_parallel_multigpu=--nccl-policy inherit'
+```
+
+The target flag takes precedence over `AISP_NVSHMEM_NCCL_POLICY`. Worker logs
+show the resolved environment. Rank receipts and benchmark results retain the
+policy and SHA-256 of the sorted NCCL settings. Both arms and all ranks must
+report the same identity for a comparison to qualify. NCCL selects its
+transport and protocol at runtime.
+
+Compare historical results within the same policy and environment. Older
+unlabelled receipts have unknown NCCL settings. Before selecting a baseline,
+test both policies on the same hardware and workload.
+
 This guide was checked against current primary API documentation and local
 source. The inline fragments explain API contracts. Runtime evidence applies
 to the linked lab implementations and selected tested cases. The

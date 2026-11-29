@@ -1634,6 +1634,7 @@ ENTRIES["ch04"] = chapter_entry(
         "`disaggregated_multigpu` teaches separate phase model/storage paths and collective handling. Both phases run on every rank in one WORLD group; it does not model dedicated prefill/decode GPU pools or remote KV placement.",
         "`symmetric_memory_*` helpers hold user-space allocators for pooling KV-cache lines across GPUs without NVSwitch penalties.",
         "Use `nccl_blackwell_config.py` to seed NCCL env vars (min NRings, IB mapping) before launching multi-node tests.",
+        "Use the [matched NCCL policy instructions](nvshmem_communication.md#compare-with-a-matched-nccl-policy) to reproduce the worker settings for both arms.",
     ],
 )
 

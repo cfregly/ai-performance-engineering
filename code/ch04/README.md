@@ -128,32 +128,6 @@ python -m cli.aisp bench run --targets ch04 --profile minimal
 - Benchmark validity profile defaults to strict. Virtualization is warning-only; use `--validity-profile portable` for broader compatibility on hardware-limited environments.
 - Expectation baselines live next to each chapter in `expectations_{hardware_key}.json`; refresh with `--update-expectations` after validating new hardware. In portable mode, add `--allow-portable-expectations-update` to write expectation files explicitly.
 
-### NCCL policy for NVSHMEM worker comparisons
-
-Both arms use the same NCCL policy for the pipeline, training-example,
-training-patterns, collective broadcast, and symmetric-ring targets. The default
-`tuned` policy fills in the repository's topology-dependent settings. The
-`inherit` policy leaves NCCL settings to the calling environment and runtime.
-Explicit `NCCL_*` values from the caller take precedence under both policies.
-
-Set the pipeline target’s policy with the normal target arguments from `code/`.
-
-```sh
-python -m cli.aisp bench run --targets ch04:nvshmem_pipeline_parallel_multigpu \
-  --target-extra-arg 'ch04:nvshmem_pipeline_parallel_multigpu=--nccl-policy inherit'
-```
-
-The flag takes precedence over `AISP_NVSHMEM_NCCL_POLICY`. Worker logs list the
-resolved environment and inherited settings. Successful rank receipts and
-benchmark results retain the policy and SHA-256 of the sorted NCCL environment.
-Both arms must report the same identity to qualify a comparison. This records the environment
-seen by the workers. NCCL selects the actual transport and protocol at runtime.
-
-When comparing historical results, keep different policy and environment
-identities separate. Older unlabelled results have unknown NCCL settings. Test
-the baseline under both policies on the same hardware and workload before
-choosing one for a performance claim.
-
 ## Validation Checklist
 - `python compare.py --examples dataparallel_multigpu` shows the optimized pair overlapping compute and communication with lower latency.
 - `python -m cli.aisp bench run --targets ch04:disaggregated_multigpu --profile none` launches two local worker ranks, reports CUDA-event iteration timing from rank 0, and verifies both ranks' complete prefill-plus-decode outputs.
@@ -165,3 +139,4 @@ choosing one for a performance claim.
 - `disaggregated_multigpu` teaches separate phase model/storage paths and collective handling. Both phases run on every rank in one WORLD group; it does not model dedicated prefill/decode GPU pools or remote KV placement.
 - `symmetric_memory_*` helpers hold user-space allocators for pooling KV-cache lines across GPUs without NVSwitch penalties.
 - Use `nccl_blackwell_config.py` to seed NCCL env vars (min NRings, IB mapping) before launching multi-node tests.
+- Use the [matched NCCL policy instructions](nvshmem_communication.md#compare-with-a-matched-nccl-policy) to reproduce the worker settings for both arms.
