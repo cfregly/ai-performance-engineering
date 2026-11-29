@@ -574,10 +574,11 @@ def test_sync_sigterm_finalizes_async_nsys_with_original_shutdown_signal(
         (signal.SIGINT, False),
         (signal.SIGTERM, False),
         (signal.SIGHUP, False),
+        (signal.SIGINT, True),
         (signal.SIGTERM, True),
         (signal.SIGHUP, True),
     ],
-    ids=["SIGINT", "SIGTERM", "SIGHUP", "SIGTERM-after-EOF", "SIGHUP-after-EOF"],
+    ids=["SIGINT", "SIGTERM", "SIGHUP", "SIGINT-after-EOF", "SIGTERM-after-EOF", "SIGHUP-after-EOF"],
 )
 def test_stdio_server_waits_for_async_owner_cleanup(
     tmp_path: Path,
