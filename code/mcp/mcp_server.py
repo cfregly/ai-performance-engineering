@@ -5506,7 +5506,7 @@ def tool_benchmark_targets(params: Dict[str, Any]) -> Dict[str, Any]:
                 "watch_poll_interval_seconds": {
                     "type": "integer",
                     "default": 15,
-                    "description": "Detached watcher poll interval in seconds",
+                    "description": "Watcher polling interval in seconds",
                 },
                 "resume": {
                     "type": "boolean",
@@ -10879,7 +10879,8 @@ def tool_triage(params: Dict[str, Any]) -> Dict[str, Any]:
     "• 'running' → Job in progress, poll again in 10-30s "
     "• 'completed' → Done! Result in 'result' field "
     "• 'error' → Failed, check 'error' field for details. "
-    "TOOLS SUPPORTING async=true: run_benchmarks, profile_nsys, profile_ncu, profile_torch, profile_hta. "
+    "Tools with async support include run_benchmarks, benchmark_e2e_sweep, profile_nsys, profile_ncu, "
+    "profile_torch, and profile_hta. "
     "WORKFLOW: tool(async=true) → poll job_status(job_id) → [completed] benchmark_triage or nsys_summary.",
     {
         "type": "object",

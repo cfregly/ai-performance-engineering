@@ -4788,6 +4788,7 @@ def test_run_benchmark_e2e_sweep_persists_aborted_state_on_unhandled_exception(
         run_full_sweep=False,
         run_cluster=False,
         run_fabric=False,
+        auto_resume=False,
     )
 
     run_dir = e2e_sweep.e2e_run_dir("e2e_abort", tmp_path)
@@ -4805,6 +4806,7 @@ def test_run_benchmark_e2e_sweep_persists_aborted_state_on_unhandled_exception(
     assert checkpoint_payload["run_state"] == "aborted"
     assert checkpoint_payload["resume_available"] is True
     assert manifest_payload["checkpoint"]["run_state"] == "aborted"
+    assert not e2e_sweep.e2e_watcher_status_path(run_dir).exists()
     tier1_stage = next(stage for stage in summary_payload["stages"] if stage["name"] == "tier1")
     assert tier1_stage["status"] == "aborted"
     assert tier1_stage["attempts"][-1]["status"] == "aborted"
