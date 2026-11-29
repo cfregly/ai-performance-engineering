@@ -14,6 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from core.benchmark import bench_commands
 from core.harness import benchmark_harness
 from core.utils.cooperative_subprocess import unwind_on_process_termination
 
@@ -118,6 +119,76 @@ def _application_clock_commands(control: _FakeGpuControlPlane) -> list[tuple[str
 
 def _persistence_commands(control: _FakeGpuControlPlane) -> list[tuple[str, ...]]:
     return [command for command in control.commands if "-pm" in command]
+
+
+@pytest.mark.parametrize("outcome", ["success", "interrupt", "restore_failed"])
+def test_benchmark_manifest_retains_clock_restore_readback(
+    tmp_path, monkeypatch, gpu_control_plane, outcome,
+) -> None:
+    chapter_dir = tmp_path / "bench" / "ch01"
+    chapter_dir.mkdir(parents=True)
+    for arm in ("baseline", "optimized"):
+        (chapter_dir / f"{arm}_control.py").write_text(
+            "def get_benchmark():\n    raise AssertionError('stand-in handles this launch')\n",
+            encoding="utf-8",
+        )
+    monkeypatch.setattr(bench_commands, "dump_environment_and_capabilities", lambda: None)
+    monkeypatch.setattr(bench_commands, "get_gpu_state", lambda **_kwargs: {})
+    monkeypatch.setattr(bench_commands, "_preflight_target_coverage_and_assets", lambda *_args, **_kwargs: [])
+    if outcome == "restore_failed":
+        def drop_restore(args):
+            if "--applications-clocks=3996,1965" in args:
+                return b""
+            return gpu_control_plane.nvidia_smi(args)
+
+        monkeypatch.setattr(benchmark_harness, "_nvidia_smi", drop_restore)
+
+    def run_chapter(**_kwargs):
+        with benchmark_harness.lock_gpu_clocks(0, 1500, 3996):
+            assert gpu_control_plane.application_clocks == (1500, 3996)
+            if outcome == "interrupt":
+                signal.raise_signal(signal.SIGINT)
+                pytest.fail("Clock owner continued after Ctrl-C")
+        return {"chapter": "ch01", "benchmarks": [], "summary": {}}
+
+    monkeypatch.setattr(bench_commands, "test_chapter", run_chapter)
+    artifacts = tmp_path / "artifacts"
+    options = {
+        "targets": ["ch01:control"],
+        "bench_root": chapter_dir.parent,
+        "artifacts_dir": str(artifacts),
+        "run_id": "clock-readback",
+        "output_format": "json",
+        "profile_type": "none",
+        "suite_timeout": 0,
+        "exit_on_failure": False,
+    }
+    if outcome == "interrupt":
+        with pytest.raises(KeyboardInterrupt):
+            bench_commands._execute_benchmarks(**options)
+    else:
+        result = bench_commands._execute_benchmarks(**options)
+        assert result["total_failed"] == int(outcome == "restore_failed")
+
+    manifest = json.loads((artifacts / "clock-readback" / "manifest.json").read_text())
+    assert manifest["manifests"] == []
+    (receipt,) = manifest["clock_restorations"]
+    assert receipt["chapter"] == "ch01"
+    assert receipt["requested_examples"] == ["control"]
+    assert receipt["cuda_ordinal"] == 0
+    assert receipt["restore_elapsed_seconds"] >= 0
+    expected = {
+        "application_sm_mhz": 1965,
+        "application_memory_mhz": 3996,
+        "persistence_enabled": False,
+    }
+    assert all(receipt["entry"][key] == value for key, value in expected.items())
+    if outcome == "restore_failed":
+        assert receipt["readback"]["application_sm_mhz"] == 1500
+        assert any("application-clock restore mismatch" in error for error in receipt["cleanup_errors"])
+    else:
+        assert receipt["cleanup_errors"] == []
+        assert all(receipt["readback"][key] == value for key, value in expected.items())
 
 
 def test_bare_cuda_mig_uuid_is_rejected_before_clock_commands(monkeypatch) -> None:

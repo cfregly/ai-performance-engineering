@@ -15,9 +15,9 @@ import warnings
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 try:
     import typer
@@ -700,6 +700,7 @@ BENCHMARK_IMPORT_ERROR: Optional[str] = None
 try:
     with suppress_known_cuda_capability_warnings(context="benchmark CLI torch import"):
         import torch  # noqa: F401
+        from core.harness.benchmark_harness import record_gpu_clock_restorations
         from core.utils.chapter_compare_template import discover_benchmarks
         from core.harness.run_benchmarks import (
             ChapterDeadlineCheckpoint,
@@ -811,11 +812,13 @@ def _benchmark_execution_scope(examples: Optional[List[str]]) -> Dict[str, Any]:
 def _run_test_chapter_with_failure_boundary(
     *,
     isolate_failures: bool,
+    record_clock_restore: Optional[Callable[[Dict[str, Any]], None]] = None,
     **kwargs: Any,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[Exception]]:
     """Invoke one chapter unit, returning ordinary failures only when requested."""
     try:
-        result = test_chapter(**kwargs)
+        with record_gpu_clock_restorations(record_clock_restore):
+            result = test_chapter(**kwargs)
         if not isinstance(result, dict):
             raise TypeError(
                 f"test_chapter() returned {type(result).__name__}; expected a result mapping"
@@ -1167,6 +1170,7 @@ def _execute_benchmarks(
     enable_profiling = (profile_type or "none").lower() != "none"
 
     all_results: List[Dict[str, Any]] = []
+    clock_restorations: List[Dict[str, Any]] = []
     execution_filters = {
         "only_cuda": bool(only_cuda),
         "only_python": bool(only_python),
@@ -1180,6 +1184,15 @@ def _execute_benchmarks(
     progress_recorder = None
     active_unit = None
     restore_suite_timeout = lambda: None
+
+    def _record_clock_restore(
+        chapter_id: str, examples: Optional[List[str]], receipt: Dict[str, Any],
+    ) -> None:
+        clock_restorations.append({
+            "chapter": normalize_target_label(chapter_id),
+            "requested_examples": examples,
+            **receipt,
+        })
 
     def _write_results(**receipt: Any) -> None:
         payload = {
@@ -1197,7 +1210,7 @@ def _execute_benchmarks(
 
     def _save_manifest() -> Optional[str]:
         manifests = [manifest for result in all_results for manifest in result.get("manifests", [])]
-        if not manifests:
+        if not manifests and not clock_restorations:
             return None
         with artifact_manager.manifest_path.open("w", encoding="utf-8") as stream:
             json.dump(
@@ -1206,6 +1219,7 @@ def _execute_benchmarks(
                     "git": run_git_info,
                     "timestamp": datetime.now(timezone.utc).isoformat(),
                     "manifests": manifests,
+                    **({"clock_restorations": clock_restorations} if clock_restorations else {}),
                 },
                 stream,
                 indent=2,
@@ -1620,6 +1634,7 @@ def _execute_benchmarks(
             active_unit = (unit_index, active_checkpoint)
             result, unit_exception = _run_test_chapter_with_failure_boundary(
                 isolate_failures=not exit_on_failure,
+                record_clock_restore=partial(_record_clock_restore, chapter_id, only_examples),
                 chapter_dir=chapter_dir,
                 enable_profiling=enable_profiling,
                 profile_type=profile_type if enable_profiling else "none",

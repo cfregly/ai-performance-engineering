@@ -31,7 +31,8 @@ import traceback
 import warnings
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
-from dataclasses import dataclass, field
+from contextvars import ContextVar, copy_context
+from dataclasses import asdict, dataclass, field
 from enum import Enum
 from pathlib import Path
 from types import MappingProxyType
@@ -649,6 +650,21 @@ class _GpuClockControlState:
     persistence_enabled: bool
 
 
+_CLOCK_RESTORE_RECORDER: ContextVar[Callable[[dict[str, Any]], None] | None] = ContextVar(
+    "clock_restore_recorder", default=None,
+)
+
+
+@contextmanager
+def record_gpu_clock_restorations(record: Callable[[dict[str, Any]], None] | None):
+    """Record completed clock cleanup in the current benchmark unit."""
+    token = _CLOCK_RESTORE_RECORDER.set(record)
+    try:
+        yield
+    finally:
+        _CLOCK_RESTORE_RECORDER.reset(token)
+
+
 def _sudo_noninteractive_ok() -> bool:
     """Return True if `sudo -n` is available for this process.
 
@@ -1027,6 +1043,7 @@ def _hold_gpu_clocks(
                     f"exit={int(observed.persistence_enabled)}"
                 )
 
+            restored: _GpuClockControlState | None = None
             try:
                 restored = _query_nvml_state()
                 if not _application_clocks_match(
@@ -1051,6 +1068,19 @@ def _hold_gpu_clocks(
                 cleanup_errors.append(f"could not verify restored GPU clock state: {exc}")
 
             cleanup_duration = time.monotonic() - cleanup_started
+            record_restore = _CLOCK_RESTORE_RECORDER.get()
+            if record_restore is not None:
+                record_restore({
+                    "cuda_ordinal": device,
+                    "gpu_selector": gpu_selector,
+                    "owner_pid": os.getpid(),
+                    "restore_elapsed_seconds": cleanup_duration,
+                    "clock_mutation_attempted": clock_mutation_attempted,
+                    "persistence_mutation_attempted": persistence_mutation_attempted,
+                    "entry": asdict(entry_state),
+                    "readback": asdict(restored) if restored is not None else None,
+                    "cleanup_errors": cleanup_errors,
+                })
             if cleanup_errors:
                 cleanup_error = RuntimeError(
                     f"GPU clock state cleanup failed after {cleanup_duration:.3f}s: "
@@ -6552,7 +6582,8 @@ class BenchmarkHarness:
         measurement_timeout = float(measurement_timeout)
         launched_monotonic = time.monotonic()
         self._ensure_thread_executor()
-        future = self._thread_executor.submit(run_benchmark_internal)
+        benchmark_context = copy_context()
+        future = self._thread_executor.submit(lambda: benchmark_context.run(run_benchmark_internal))
         future.add_done_callback(lambda _: phase_events.put(None))
         timeout_result: Optional[PydanticBenchmarkResult] = None
         deadline_tracker = _PhaseDeadlineTracker(
