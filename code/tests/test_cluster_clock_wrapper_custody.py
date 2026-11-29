@@ -191,8 +191,10 @@ from contextlib import contextmanager
 from importlib import import_module
 import json
 import os
+import runpy
 import socket
 import sys
+from types import ModuleType
 
 wrapper_name, error_phase, address, invocation = sys.argv[1:5]
 
@@ -215,18 +217,18 @@ def lock_with_error(*args, **kwargs):
     raise RuntimeError("clock restore failed")
 
 
-wrapper = import_module(wrapper_name)
-wrapper.lock_gpu_clocks = lock_with_error
-wrapper._resolve_physical_device_index = lambda _device: 0
-wrapper._app_clock_snapshot = lambda _device: {}
-if hasattr(wrapper, "torch"):
-    wrapper.torch.cuda.is_available = lambda: True
-    wrapper.torch.cuda.device_count = lambda: 1
-else:
-    wrapper.resolve_local_rank = lambda **_: 0
 sys.argv = [wrapper_name, *sys.argv[5:]]
 
 if invocation == "api":
+    wrapper = import_module(wrapper_name)
+    wrapper.lock_gpu_clocks = lock_with_error
+    wrapper._resolve_physical_device_index = lambda _device: 0
+    wrapper._app_clock_snapshot = lambda _device: {}
+    if hasattr(wrapper, "torch"):
+        wrapper.torch.cuda.is_available = lambda: True
+        wrapper.torch.cuda.device_count = lambda: 1
+    else:
+        wrapper.resolve_local_rank = lambda **_: 0
     try:
         wrapper.main()
     except RuntimeError as error:
@@ -234,8 +236,25 @@ if invocation == "api":
         raise SystemExit(0)
     raise AssertionError("direct wrapper API did not raise the clock error")
 
-entrypoint = getattr(wrapper, "_executable_main", wrapper.main)
-raise SystemExit(entrypoint())
+from core.harness import benchmark_harness
+import torch
+
+benchmark_harness.lock_gpu_clocks = lock_with_error
+benchmark_harness._resolve_physical_device_index = lambda _device: 0
+torch.cuda.is_available = lambda: True
+torch.cuda.device_count = lambda: 1
+
+pynvml = ModuleType("pynvml")
+pynvml.NVML_CLOCK_SM = 0
+pynvml.NVML_CLOCK_MEM = 1
+pynvml.nvmlInit = lambda: None
+pynvml.nvmlShutdown = lambda: None
+pynvml.nvmlDeviceGetHandleByIndex = lambda _device: 0
+pynvml.nvmlDeviceGetApplicationsClock = lambda _handle, _clock: 0
+pynvml.nvmlDeviceGetClockInfo = lambda _handle, _clock: 0
+sys.modules["pynvml"] = pynvml
+
+runpy.run_module(wrapper_name, run_name="__main__")
 """
 
 _FIXTURE_BEFORE_COMMAND_OWNER = r"""
