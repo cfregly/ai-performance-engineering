@@ -3112,6 +3112,7 @@ def _profile_clock_scope(
     *,
     distributed: bool = False,
 ) -> Iterator[None]:
+    """Check profiler worker devices and hold requested strict clock settings."""
     env.pop("AISP_BORROW_GPU_CLOCKS", None)
     env.pop(COORDINATOR_LOCKED_GPU_UUIDS_ENV, None)
     if config is None:
@@ -3119,14 +3120,11 @@ def _profile_clock_scope(
         yield
         return
     validity = config.validity
-    if validity.validity_profile != "strict":
-        env.pop("AISP_LOCK_GPU_CLOCKS", None)
-        yield
-        return
-
+    lock_requested = validity.validity_profile == "strict" and validity.lock_gpu_clocks
+    cuda_available = torch.cuda.is_available()
     configured_device = getattr(config, "device", None) or getattr(benchmark, "device", None)
-    device = torch.device(configured_device or ("cuda" if torch.cuda.is_available() else "cpu"))
-    if device.type != "cuda":
+    device = torch.device(configured_device or ("cuda" if cuda_available else "cpu"))
+    if device.type != "cuda" or not (cuda_available or lock_requested):
         env.pop("AISP_LOCK_GPU_CLOCKS", None)
         yield
         return
@@ -3140,13 +3138,13 @@ def _profile_clock_scope(
         ordinals: Sequence[int] = range(count)
     else:
         ordinals = BenchmarkHarness._python_worker_cuda_ordinals(benchmark, config, env, device)
-    if torch.cuda.is_available():
+    if cuda_available:
         admission_ordinals = (
             range(max(len(ordinals), config.minimum_visible_gpus or 0))
             if distributed else ordinals
         )
         BenchmarkHarness._validate_worker_cuda_processes(config, env, admission_ordinals)
-    if not validity.lock_gpu_clocks:
+    if not lock_requested:
         env.pop("AISP_LOCK_GPU_CLOCKS", None)
         yield
         return

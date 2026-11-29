@@ -968,7 +968,8 @@ def test_python_worker_rejects_foreign_compute_on_its_second_gpu(monkeypatch, ta
     assert requested_ordinals == [0, 1, 1]
 
 
-def test_strict_profiler_checks_the_reordered_worker_mask_with_clocks_disabled(monkeypatch) -> None:
+@pytest.mark.parametrize("validity_profile", ["strict", "portable"])
+def test_profiler_checks_the_reordered_worker_mask_with_clocks_disabled(monkeypatch, validity_profile) -> None:
     from core.harness.run_benchmarks import _profile_clock_scope
 
     requested_ordinals = []
@@ -987,7 +988,7 @@ def test_strict_profiler_checks_the_reordered_worker_mask_with_clocks_disabled(m
     monkeypatch.setattr(validity_checks, "_pid_is_live_process", lambda *_args, **_kwargs: True)
     env = {**os.environ, "CUDA_VISIBLE_DEVICES": "1,0"}
     config = BenchmarkConfig(
-        device=torch.device("cuda:0"), multi_gpu_required=True, validity_profile="strict",
+        device=torch.device("cuda:0"), multi_gpu_required=True, validity_profile=validity_profile,
         enforce_environment_validation=True, lock_gpu_clocks=False,
     )
 
