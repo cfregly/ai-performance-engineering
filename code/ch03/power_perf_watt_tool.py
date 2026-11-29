@@ -16,6 +16,8 @@ from core.utils.power_sampling import (
     energy_measurement_receipt_lines,
     load_energy_counter_calibration,
     measure_powered_work,
+    power_cap_comparison_reason,
+    power_cap_receipt_lines,
 )
 
 
@@ -28,69 +30,6 @@ def _parse_dtype(name: str) -> torch.dtype:
     if name not in mapping:
         raise ValueError(f"Unsupported dtype '{name}'. Choose from {sorted(mapping)}.")
     return mapping[name]
-
-
-def _print_cap_receipt(receipt: dict) -> None:
-    print(f"  Requested power limit: {float(receipt['requested_limit_watts']):.1f} W")
-    print(f"  Configured power limit: {float(receipt['configured_limit_watts']):.1f} W")
-    enforced = receipt.get("enforced_limit_watts")
-    if enforced is None:
-        reason = receipt.get("enforced_limit_reason") or "unavailable"
-        print(f"  Enforced power limit: unavailable ({reason})")
-    else:
-        print(f"  Enforced power limit: {float(enforced):.1f} W")
-    for boundary in ("start", "stop"):
-        for limit_kind in ("configured", "enforced"):
-            value_key = f"measurement_{boundary}_{limit_kind}_limit_watts"
-            reason_key = f"measurement_{boundary}_{limit_kind}_limit_reason"
-            label = f"Measured {boundary} {limit_kind} power limit"
-            value = receipt.get(value_key)
-            if value is None:
-                reason = receipt.get(reason_key) or "unavailable"
-                print(f"  {label}: unavailable ({reason})")
-            else:
-                print(f"  {label}: {float(value):.1f} W")
-
-
-def _cap_observation_reason(receipt: dict, power: dict) -> str | None:
-    configured = receipt.get("configured_limit_watts")
-    if configured is None or receipt.get("configured_matches_requested") is not True:
-        return "the configured NVML limit did not match the request"
-    enforced = receipt.get("enforced_limit_watts")
-    if enforced is None:
-        return "the enforced NVML limit was unavailable"
-    if float(enforced) != float(configured):
-        return (
-            f"the enforced NVML limit {float(enforced):.1f} W did not match "
-            f"the configured {float(configured):.1f} W"
-        )
-    requested = float(receipt["requested_limit_watts"])
-    for boundary in ("start", "stop"):
-        for limit_kind in ("configured", "enforced"):
-            value_key = f"measurement_{boundary}_{limit_kind}_limit_watts"
-            reason_key = f"measurement_{boundary}_{limit_kind}_limit_reason"
-            value = receipt.get(value_key)
-            if value is None:
-                reason = receipt.get(reason_key) or "unavailable"
-                return (
-                    f"measurement {boundary} {limit_kind} limit was unavailable: "
-                    f"{reason}"
-                )
-            if not math.isclose(
-                float(value),
-                requested,
-                rel_tol=0.0,
-                abs_tol=1e-9,
-            ):
-                return (
-                    f"measurement {boundary} {limit_kind} limit "
-                    f"{float(value):.1f} W did not match requested {requested:.1f} W"
-                )
-    if power.get("power_cap_observation_supported") is not True:
-        return "NVML clock event observation was unavailable or incomplete"
-    if power.get("software_power_cap_event_observed") is not True:
-        return "NVML did not report the software power-cap clock event"
-    return None
 
 
 def run(args: argparse.Namespace) -> int:
@@ -160,7 +99,8 @@ def run(args: argparse.Namespace) -> int:
     print(f"  Time: {elapsed_s:.4f} s")
     print(f"  Throughput: {tflops:.2f} TFLOP/s")
     if cap_receipt is not None:
-        _print_cap_receipt(cap_receipt)
+        for line in power_cap_receipt_lines(cap_receipt):
+            print(f"  {line}")
     for line in energy_measurement_receipt_lines(power):
         print(f"  {line}")
     if not bool(power.get("measurement_valid")):
@@ -181,7 +121,7 @@ def run(args: argparse.Namespace) -> int:
     print(f"  Energy: {energy_joules:.3f} J ({power['energy_source']})")
     print(f"  Attributed average power: {avg_power:.1f} W")
     if cap_receipt is not None:
-        cap_reason = _cap_observation_reason(cap_receipt, power)
+        cap_reason = power_cap_comparison_reason(cap_receipt, power)
         if cap_reason is not None:
             print(f"  Power-cap comparison: unavailable ({cap_reason})")
             return 0

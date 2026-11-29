@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import signal
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -76,6 +77,11 @@ class FakeNvml:
         self._assert_open()
         self.events.append(("get_limit", handle))
         return self.limits[handle]
+
+    def nvmlSystemGetDriverVersion(self):
+        self._assert_open()
+        self.events.append(("driver_version",))
+        return "CPU-only cap selection driver"
 
     def nvmlDeviceGetPowerManagementLimitConstraints(self, handle):
         self._assert_open()
@@ -201,6 +207,46 @@ def _set_cli(monkeypatch, tool, *extra):
     )
 
 
+def _write_cap_calibration(path: Path, power_limit_watts: float) -> None:
+    limit_state = {
+        "configured_power_limit_watts": {
+            "status": "observed",
+            "value": power_limit_watts,
+            "source": "nvmlDeviceGetPowerManagementLimit",
+        },
+        "enforced_power_limit_watts": {
+            "status": "observed",
+            "value": power_limit_watts,
+            "source": "nvmlDeviceGetEnforcedPowerLimit",
+        },
+    }
+    path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "device_uuid": GPU_UUIDS[1],
+                "counter_samples": [
+                    {"monotonic_s": 0.0, "energy_millijoules": 1_000},
+                    {"monotonic_s": 1e-9, "energy_millijoules": 2_000},
+                    {"monotonic_s": 2e-9, "energy_millijoules": 3_000},
+                    {"monotonic_s": 1.0, "energy_millijoules": 3_000},
+                ],
+                "maximum_boundary_time_fraction": 0.5,
+                "capture_metadata": {
+                    "nvml_driver_version": "CPU-only cap selection driver",
+                    "stop_reason": "operator_keyboard_interrupt",
+                    "capture_error": None,
+                },
+                "device_state_boundaries": {
+                    "opening": limit_state,
+                    "closing": limit_state,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
 def _assert_restored(nvml, *new_limits, one_nvml_reference=True):
     sets = [event for event in nvml.events if event[0] == "set_limit"]
     assert sets == [
@@ -266,6 +312,88 @@ def test_tuning_sweep_keeps_target_through_power_and_clock_restore(
     assert nvml.persistence == {0: False, 1: False}
     lookup_events = {event for event in nvml.events if event[0] in {"uuid", "index"}}
     assert lookup_events == ({("uuid", GPU_UUIDS[1])} if use_uuid else {("index", 1)})
+
+
+def test_multi_cap_sweep_matches_repeated_receipts_by_observed_limit(
+    fake_cuda,
+    monkeypatch,
+    tmp_path: Path,
+    capsys,
+) -> None:
+    calibration_300 = tmp_path / "cap-300.json"
+    calibration_350 = tmp_path / "cap-350.json"
+    _write_cap_calibration(calibration_300, 300.0)
+    _write_cap_calibration(calibration_350, 350.0)
+    _set_cli(
+        monkeypatch,
+        "power_tuning_tool",
+        "--power-limits",
+        "300,350",
+        "--sample-interval",
+        "0.000001",
+        "--iterations",
+        "100",
+        "--energy-counter-calibration",
+        str(calibration_350),
+        "--energy-counter-calibration",
+        str(calibration_300),
+    )
+
+    assert power_tuning_tool.main() == 0
+
+    output = capsys.readouterr().out
+    arms = output.split("\n-\n")[1:]
+    assert len(arms) == 2
+    assert str(calibration_300.resolve()) in arms[0]
+    assert str(calibration_350.resolve()) in arms[1]
+    assert output.count("Calibration capture stop reason: operator_keyboard_interrupt") == 2
+    assert output.count("Perf/Watt:") == 2
+    _assert_restored(fake_cuda, 300_000, 350_000, one_nvml_reference=False)
+
+
+def test_multi_cap_sweep_preserves_single_receipt_invocation(
+    fake_cuda,
+    monkeypatch,
+    tmp_path: Path,
+    capsys,
+) -> None:
+    calibration_300 = tmp_path / "cap-300.json"
+    _write_cap_calibration(calibration_300, 300.0)
+    _set_cli(
+        monkeypatch,
+        "power_tuning_tool",
+        "--power-limits",
+        "300,350",
+        "--sample-interval",
+        "0.000001",
+        "--iterations",
+        "100",
+        "--energy-counter-calibration",
+        str(calibration_300),
+    )
+
+    assert power_tuning_tool.main() == 0
+
+    output = capsys.readouterr().out
+    assert output.count(str(calibration_300.resolve())) == 2
+    assert output.count("Perf/Watt:") == 1
+    assert "does not match calibration 300.0 W" in output
+    _assert_restored(fake_cuda, 300_000, 350_000, one_nvml_reference=False)
+
+
+def test_multi_cap_receipts_require_one_exact_condition_match_per_arm(
+    tmp_path: Path,
+) -> None:
+    first_300 = tmp_path / "first-300.json"
+    second_300 = tmp_path / "second-300.json"
+    _write_cap_calibration(first_300, 300.0)
+    _write_cap_calibration(second_300, 300.0)
+
+    with pytest.raises(ValueError, match="350.0 W has no exact calibration receipt"):
+        power_tuning_tool._load_calibrations_for_limits(
+            [300.0, 350.0],
+            [first_300, second_300],
+        )
 
 
 @pytest.mark.parametrize("corrupt", [False, True])

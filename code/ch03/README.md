@@ -50,7 +50,7 @@ python -m ch03.compare
 python -m cli.aisp bench list-targets --chapter ch03
 python -m cli.aisp bench run --targets ch03 --profile minimal
 python -m ch03.power_perf_watt_tool --iterations <explicit-count> --warmup 10 --energy-counter-calibration <receipt.json>
-python -m ch03.power_tuning_tool --power-limits 300,350 --iterations <explicit-count> --warmup 10 --energy-counter-calibration <receipt.json>
+python -m ch03.power_tuning_tool --power-limits 300,350 --iterations <explicit-count> --warmup 10 --energy-counter-calibration <300-receipt.json> --energy-counter-calibration <350-receipt.json>
 ```
 
 The power tools finish input allocation and warmup before measurement. The selected
@@ -60,8 +60,16 @@ intervals and the accepted fraction of window time that may lie at the two count
 boundaries. The minimum window is
 `2 * max_interval_upper_bound / boundary_fraction`.
 Both the timed work and its enclosing counter window must meet that minimum.
+The opening configured and enforced limit reads happen before the opening counter
+read. The closing counter read happens before the closing limit reads. These
+observations therefore bracket the complete attributed counter window.
 The tools do not increase the iteration count or repeat a sweep. A shorter window keeps
 the requested workload's output and throughput, then withholds energy and perf-per-watt.
+For a multi-cap comparison, repeat `--energy-counter-calibration` once per cap. The
+tool matches receipts to arms by their stable observed configured and enforced limits,
+regardless of flag order. Multiple receipts require one exact match for every arm.
+A single receipt remains accepted for compatibility and is reused across the sweep,
+but only an arm whose measured conditions match that receipt can qualify its energy.
 NVIDIA documents total energy as cumulative millijoules since the driver loaded, but the
 [NVML energy query](https://docs.nvidia.com/deploy/nvml-api/latest/api/group__nvmlDeviceQueries.html)
 does not define its update cadence. The separate power query may return a one-second
@@ -77,7 +85,10 @@ comparability with another run. The command validates the output directory befor
 polling. It does not change GPU settings or impose an observation duration. It runs until
 Ctrl-C, SIGTERM or SIGHUP and preserves partial raw samples for those stops and after an
 NVML counter-read failure. A failed counter read is recorded separately from a cleanly
-exhausted input stream and returns a nonzero status after publication.
+exhausted input stream and returns a nonzero status after publication. The command
+prints the retained stop reason. A partial receipt from an operator or signal stop can
+qualify when its counter, span and observed-condition checks pass. A receipt with a
+capture or NVML read error remains available for diagnosis, but its energy is withheld.
 
 ```bash
 python -m ch03.capture_energy_counter_calibration \

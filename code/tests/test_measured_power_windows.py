@@ -351,6 +351,8 @@ def _write_conditioned_calibration(
     driver_version: str = "capture-driver",
     configured_limit_watts: float = 350.0,
     enforced_limit_watts: float = 350.0,
+    stop_reason: str = "operator_keyboard_interrupt",
+    capture_error: str | None = None,
 ) -> None:
     power_state = {
         "configured_power_limit_watts": {
@@ -376,7 +378,11 @@ def _write_conditioned_calibration(
                     {"monotonic_s": 1.0, "energy_millijoules": 3_000},
                 ],
                 "maximum_boundary_time_fraction": 0.5,
-                "capture_metadata": {"nvml_driver_version": driver_version},
+                "capture_metadata": {
+                    "nvml_driver_version": driver_version,
+                    "stop_reason": stop_reason,
+                    "capture_error": capture_error,
+                },
                 "device_state_boundaries": {
                     "opening": power_state,
                     "closing": power_state,
@@ -400,6 +406,53 @@ def test_calibration_loader_retains_exact_driver_and_limit_conditions(
     assert calibration.configured_power_limit_watts == 350.0
     assert calibration.enforced_power_limit_watts == 350.0
     assert calibration.condition_evidence_reason is None
+    assert calibration.capture_stop_reason == "operator_keyboard_interrupt"
+    assert calibration.capture_error is None
+
+
+@pytest.mark.parametrize(
+    ("stop_reason", "capture_error", "expected_status", "reason_fragment"),
+    [
+        ("operator_keyboard_interrupt", None, "captured", None),
+        ("signal:SIGTERM", None, "captured", None),
+        ("counter_stream_eof", None, "captured", None),
+        (
+            "nvml_read_error",
+            "synthetic NVML read failure",
+            "incomplete",
+            "synthetic NVML read failure",
+        ),
+        (
+            "capture_error",
+            "synthetic closing snapshot failure",
+            "incomplete",
+            "synthetic closing snapshot failure",
+        ),
+    ],
+)
+def test_calibration_loader_qualifies_expected_partial_stops_but_not_errors(
+    tmp_path: Path,
+    stop_reason: str,
+    capture_error: str | None,
+    expected_status: str,
+    reason_fragment: str | None,
+) -> None:
+    receipt = tmp_path / "conditioned-calibration.json"
+    _write_conditioned_calibration(
+        receipt,
+        stop_reason=stop_reason,
+        capture_error=capture_error,
+    )
+
+    calibration = power_sampling.load_energy_counter_calibration(receipt)
+
+    assert calibration.capture_stop_reason == stop_reason
+    assert calibration.capture_error == capture_error
+    assert calibration.condition_evidence_status == expected_status
+    if reason_fragment is None:
+        assert calibration.condition_evidence_reason is None
+    else:
+        assert reason_fragment in calibration.condition_evidence_reason
 
 
 @pytest.mark.parametrize(
@@ -462,9 +515,66 @@ def test_energy_qualification_compares_runtime_driver_and_limit_brackets(
     ]
     if expected_valid:
         assert metrics["energy_joules"] == 1.0
+        assert "Calibration capture stop reason: operator_keyboard_interrupt" in (
+            power_sampling.energy_measurement_receipt_lines(metrics)
+        )
     else:
         assert metrics["energy_joules"] is None
         assert reason_fragment in metrics["measurement_reason"]
+
+
+def test_power_limit_brackets_enclose_the_energy_counter_reads(monkeypatch) -> None:
+    nvml = FakeNvml(energy_millijoules={0: [1_000, 2_000]})
+
+    def read_configured_limit(handle: int) -> int:
+        nvml.events.append(("configured_limit", handle))
+        return 350_000
+
+    def read_enforced_limit(handle: int) -> int:
+        nvml.events.append(("enforced_limit", handle))
+        return 350_000
+
+    nvml.nvmlSystemGetDriverVersion = lambda: "capture-driver"
+    nvml.nvmlDeviceGetPowerManagementLimit = read_configured_limit
+    nvml.nvmlDeviceGetEnforcedPowerLimit = read_enforced_limit
+    monkeypatch.setattr(power_sampling, "pynvml", nvml)
+    calibration = power_sampling.EnergyCounterCalibration(
+        device_uuid=GPU_UUIDS[0],
+        observed_max_update_period_s=1e-9,
+        maximum_boundary_time_fraction=0.5,
+        calibration_observation_span_s=1.0,
+        source="order-recording CPU fake",
+        condition_evidence_status="captured",
+        driver_version="capture-driver",
+        configured_power_limit_watts=350.0,
+        enforced_power_limit_watts=350.0,
+    )
+
+    with power_sampling.PowerSampler(
+        [0],
+        interval=1.0,
+        energy_counter_calibration=calibration,
+    ) as sampler:
+        power_sampling.measure_powered_work(
+            sampler,
+            lambda: nvml.events.append(("work", 0)),
+            work_units=1.0,
+            work_unit="operation",
+        )
+
+    assert [
+        event
+        for event in nvml.events
+        if event[0] in {"configured_limit", "enforced_limit", "energy", "work"}
+    ] == [
+        ("configured_limit", 0),
+        ("enforced_limit", 0),
+        ("energy", 0),
+        ("work", 0),
+        ("energy", 0),
+        ("configured_limit", 0),
+        ("enforced_limit", 0),
+    ]
 
 
 def test_energy_calibration_rejects_a_span_shorter_than_its_derived_window(
@@ -867,8 +977,16 @@ def test_cap_comparison_accepts_an_observed_nvml_power_cap_event() -> None:
         "software_power_cap_event_observed": True,
     }
 
-    assert power_perf_watt_tool._cap_observation_reason(receipt, power) is None
-    assert power_tuning_tool._cap_observation_reason(receipt, power) is None
+    assert power_sampling.power_cap_comparison_reason(receipt, power) is None
+    assert power_sampling.power_cap_receipt_lines(receipt) == [
+        "Requested power limit: 300.0 W",
+        "Configured power limit: 300.0 W",
+        "Enforced power limit: 300.0 W",
+        "Measured start configured power limit: 300.0 W",
+        "Measured start enforced power limit: 300.0 W",
+        "Measured stop configured power limit: 300.0 W",
+        "Measured stop enforced power limit: 300.0 W",
+    ]
 
 
 @pytest.mark.parametrize(

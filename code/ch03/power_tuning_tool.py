@@ -6,17 +6,20 @@ from __future__ import annotations
 import argparse
 import math
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Sequence
 
 import torch
 
 from core.harness.benchmark_harness import lock_gpu_clocks, ramp_gpu_clocks
 from core.utils.cooperative_subprocess import unwind_on_process_termination
 from core.utils.power_sampling import (
+    EnergyCounterCalibration,
     PowerSampler,
     energy_measurement_receipt_lines,
     load_energy_counter_calibration,
     measure_powered_work,
+    power_cap_comparison_reason,
+    power_cap_receipt_lines,
 )
 
 
@@ -73,66 +76,62 @@ def _run_gemm(
     return elapsed_s, power, output
 
 
-def _print_cap_receipt(receipt: dict) -> None:
-    print(f"    Configured power limit: {float(receipt['configured_limit_watts']):.1f} W")
-    enforced = receipt.get("enforced_limit_watts")
-    if enforced is None:
-        reason = receipt.get("enforced_limit_reason") or "unavailable"
-        print(f"    Enforced power limit: unavailable ({reason})")
+def _load_calibrations_for_limits(
+    limits: Sequence[float],
+    calibration_paths: Sequence[Path] | Path | None,
+) -> list[EnergyCounterCalibration | None]:
+    """Map repeated receipt flags to the arm with matching observed limits."""
+
+    if calibration_paths is None:
+        return [None for _ in limits]
+    if isinstance(calibration_paths, Path):
+        paths = [calibration_paths]
     else:
-        print(f"    Enforced power limit: {float(enforced):.1f} W")
-    for boundary in ("start", "stop"):
-        for limit_kind in ("configured", "enforced"):
-            value_key = f"measurement_{boundary}_{limit_kind}_limit_watts"
-            reason_key = f"measurement_{boundary}_{limit_kind}_limit_reason"
-            label = f"Measured {boundary} {limit_kind} power limit"
-            value = receipt.get(value_key)
-            if value is None:
-                reason = receipt.get(reason_key) or "unavailable"
-                print(f"    {label}: unavailable ({reason})")
-            else:
-                print(f"    {label}: {float(value):.1f} W")
-
-
-def _cap_observation_reason(receipt: dict, power: dict) -> str | None:
-    configured = receipt.get("configured_limit_watts")
-    if configured is None or receipt.get("configured_matches_requested") is not True:
-        return "the configured NVML limit did not match the request"
-    enforced = receipt.get("enforced_limit_watts")
-    if enforced is None:
-        return "the enforced NVML limit was unavailable"
-    if float(enforced) != float(configured):
-        return (
-            f"the enforced NVML limit {float(enforced):.1f} W did not match "
-            f"the configured {float(configured):.1f} W"
+        paths = list(calibration_paths)
+    calibrations = [load_energy_counter_calibration(path) for path in paths]
+    if len(calibrations) == 1:
+        return [calibrations[0] for _ in limits]
+    if len(calibrations) != len(limits):
+        raise ValueError(
+            "Multiple --energy-counter-calibration flags require one receipt "
+            "for each requested power limit."
         )
-    requested = float(receipt["requested_limit_watts"])
-    for boundary in ("start", "stop"):
-        for limit_kind in ("configured", "enforced"):
-            value_key = f"measurement_{boundary}_{limit_kind}_limit_watts"
-            reason_key = f"measurement_{boundary}_{limit_kind}_limit_reason"
-            value = receipt.get(value_key)
-            if value is None:
-                reason = receipt.get(reason_key) or "unavailable"
-                return (
-                    f"measurement {boundary} {limit_kind} limit was unavailable: "
-                    f"{reason}"
+    for calibration in calibrations:
+        if calibration.condition_evidence_status != "captured":
+            raise ValueError(
+                f"Calibration receipt {calibration.source} does not contain complete "
+                "observed power-limit conditions."
+            )
+
+    remaining = list(calibrations)
+    selected: list[EnergyCounterCalibration | None] = []
+    for limit in limits:
+        match = next(
+            (
+                calibration
+                for calibration in remaining
+                if calibration.configured_power_limit_watts is not None
+                and calibration.enforced_power_limit_watts is not None
+                and math.isclose(
+                    calibration.configured_power_limit_watts,
+                    limit,
+                    rel_tol=0.0,
+                    abs_tol=1e-9,
                 )
-            if not math.isclose(
-                float(value),
-                requested,
-                rel_tol=0.0,
-                abs_tol=1e-9,
-            ):
-                return (
-                    f"measurement {boundary} {limit_kind} limit "
-                    f"{float(value):.1f} W did not match requested {requested:.1f} W"
+                and math.isclose(
+                    calibration.enforced_power_limit_watts,
+                    limit,
+                    rel_tol=0.0,
+                    abs_tol=1e-9,
                 )
-    if power.get("power_cap_observation_supported") is not True:
-        return "NVML clock event observation was unavailable or incomplete"
-    if power.get("software_power_cap_event_observed") is not True:
-        return "NVML did not report the software power-cap clock event"
-    return None
+            ),
+            None,
+        )
+        if match is None:
+            raise ValueError(f"Power limit {limit:.1f} W has no exact calibration receipt.")
+        remaining.remove(match)
+        selected.append(match)
+    return selected
 
 
 def main() -> int:
@@ -161,9 +160,11 @@ def main() -> int:
     parser.add_argument(
         "--energy-counter-calibration",
         type=Path,
+        action="append",
         help=(
             "JSON receipt with the selected UUID, raw observed counter samples and "
-            "accepted boundary-time fraction. Energy is withheld when omitted."
+            "accepted boundary-time fraction. Repeat once per cap for a multi-cap "
+            "comparison. Energy is withheld when omitted."
         ),
     )
     args = parser.parse_args()
@@ -184,10 +185,9 @@ def main() -> int:
     a = torch.randn(args.m, args.k, device=device, dtype=dtype)
     b = torch.randn(args.k, args.n, device=device, dtype=dtype)
     reference_output = None
-    calibration = (
-        load_energy_counter_calibration(args.energy_counter_calibration)
-        if args.energy_counter_calibration is not None
-        else None
+    calibrations = _load_calibrations_for_limits(
+        limits,
+        args.energy_counter_calibration,
     )
 
     print("Power tuning sweep")
@@ -201,13 +201,13 @@ def main() -> int:
             [args.device],
             interval=args.sample_interval,
             index_kind="logical",
-            energy_counter_calibration=calibration,
         ) as sampler,
         lock_gpu_clocks(device=args.device, sm_clock_mhz=args.sm_clock_mhz, mem_clock_mhz=args.mem_clock_mhz),
         sampler.control_power_limit(args.device) as set_power_limit,
     ):
         ramp_gpu_clocks(device=args.device)
-        for limit in limits:
+        for limit, calibration in zip(limits, calibrations, strict=True):
+            sampler.set_energy_counter_calibration(calibration)
             cap_receipt = set_power_limit(limit)
             elapsed_s, power, output = _run_gemm(
                 device=device,
@@ -228,8 +228,8 @@ def main() -> int:
             tflops = (total_flops / elapsed_s) / 1e12
 
             print("-")
-            print(f"  Requested power limit: {limit:.1f} W")
-            _print_cap_receipt(cap_receipt)
+            for line in power_cap_receipt_lines(cap_receipt):
+                print(f"  {line}")
             print(f"    Time: {elapsed_s:.4f} s")
             print(f"    Throughput: {tflops:.2f} TFLOP/s")
             for line in energy_measurement_receipt_lines(power):
@@ -251,7 +251,7 @@ def main() -> int:
             perf_per_joule = total_flops / energy_joules
             print(f"    Energy: {energy_joules:.3f} J ({power['energy_source']})")
             print(f"    Attributed average power: {avg_power:.1f} W")
-            cap_reason = _cap_observation_reason(cap_receipt, power)
+            cap_reason = power_cap_comparison_reason(cap_receipt, power)
             if cap_reason is not None:
                 print(f"    Power-cap comparison: unavailable ({cap_reason})")
                 continue

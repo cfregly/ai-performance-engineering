@@ -496,6 +496,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     )
                 return 2
             print(f"Wrote {len(samples)} raw reads to {output}.")
+            print(f"Capture stop reason: {stop_reason}")
+            if capture_error is not None:
+                print(f"Capture error: {capture_error}", file=sys.stderr)
             qualification_exit_code = 0
             try:
                 calibration = load_energy_counter_calibration(output)

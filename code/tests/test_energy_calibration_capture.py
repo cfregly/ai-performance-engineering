@@ -322,14 +322,22 @@ def test_capture_distinguishes_read_failure_from_clean_eof(
 
     assert completed.returncode == expected_exit, completed.stderr
     payload = json.loads(output.read_text(encoding="utf-8"))
+    calibration = load_energy_counter_calibration(output)
     assert len(payload["counter_samples"]) == 15
     assert payload["capture_metadata"]["stop_reason"] == expected_reason
+    assert f"Capture stop reason: {expected_reason}" in completed.stdout
+    assert calibration.capture_stop_reason == expected_reason
     if mode == "read_error":
         assert "synthetic NVML read failure" in payload["capture_metadata"][
             "capture_error"
         ]
+        assert "synthetic NVML read failure" in completed.stderr
+        assert calibration.condition_evidence_status == "incomplete"
+        assert "synthetic NVML read failure" in calibration.condition_evidence_reason
     else:
         assert payload["capture_metadata"]["capture_error"] is None
+        assert calibration.condition_evidence_status == "captured"
+        assert calibration.capture_error is None
 
 
 def test_second_signal_is_deferred_through_snapshot_and_publication(
@@ -447,6 +455,7 @@ def nvmlDeviceGetTotalEnergyConsumption(handle):
     assert completed.returncode == 0, completed.stderr
     assert f"Capturing {DEVICE_UUID}" in completed.stdout
     assert "Qualifying span:" in completed.stdout
+    assert "Capture stop reason: operator_keyboard_interrupt" in completed.stdout
     assert "Condition evidence: incomplete" in completed.stdout
     payload = json.loads(output.read_text(encoding="utf-8"))
     calibration = load_energy_counter_calibration(output)
