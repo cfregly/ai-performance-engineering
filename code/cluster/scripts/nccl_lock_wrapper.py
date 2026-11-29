@@ -5,6 +5,7 @@ import signal
 import socket
 import sys
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Dict, Any
 
@@ -34,7 +35,11 @@ from core.utils.cooperative_subprocess import (
 )
 from core.utils.exception_notes import exception_notes
 
-from cluster.scripts.process_group_custody import drain_owned_process_group
+from cluster.scripts.process_group_custody import (
+    CLOCK_CUSTODY_SIGNALS,
+    ClockSignalOwner,
+    drain_owned_process_group,
+)
 
 
 def _get_env_int(key: str, default: int) -> int:
@@ -79,83 +84,167 @@ def _app_clock_snapshot(device_index: int) -> Dict[str, Any]:
             pass
 
 
+def _termination_signal(error: SystemExit) -> signal.Signals | None:
+    """Return the termination signal encoded by a cleanup-safe exit."""
+    if not isinstance(error.code, int):
+        return None
+    try:
+        received = signal.Signals(error.code - 128)
+    except ValueError:
+        return None
+    return received if received in CLOCK_CUSTODY_SIGNALS else None
+
+
 def _run_rank(cmd: list[str], *, world_rank: int, local_rank: int, ramp_requested: bool) -> int:
     restore_started = None
     custody_error = False
-    try:
-        with lock_gpu_clocks(device=local_rank) as locked:
-            theoretical_tflops, theoretical_mem_gbps = locked
-            lock_meta = {
-                "locked": bool(theoretical_tflops) or bool(theoretical_mem_gbps),
-                "theoretical_tflops_fp16": theoretical_tflops,
-                "theoretical_mem_gbps": theoretical_mem_gbps,
-            }
-            physical_index = _resolve_physical_device_index(local_rank)
-            payload = {
-                "global_rank": world_rank,
-                "local_rank": local_rank,
-                "node": socket.gethostname(),
-                "physical_gpu": physical_index,
-                "lock": lock_meta,
-                "clocks": _app_clock_snapshot(physical_index),
-            }
-            print(f"APP_CLOCKS {json.dumps(payload, sort_keys=True)}", flush=True)
+    completed = None
+    command_started = False
+    lock_unavailable = False
+    group_receipt = {
+        "process_group_id": None,
+        "status": "not_started",
+        "survivors_after_direct_child": [],
+    }
 
-            logger = get_logger("nccl_lock_wrapper")
-            if not lock_meta["locked"]:
-                logger.error("Clock lock required but lock_gpu_clocks did not lock clocks; aborting.")
-                return 3
+    def _record_acquisition_signal(_signum: signal.Signals) -> None:
+        nonlocal restore_started
+        if restore_started is None:
+            restore_started = time.monotonic()
 
-            # Ramp the GPU before nccl-tests starts measuring.
-            if ramp_requested:
-                try:
-                    ramp_gpu_clocks(device=local_rank)
-                except Exception as exc:
-                    logger.warning("ramp_gpu_clocks failed (continuing): %s", exc)
+    def _record_owned_signal(receipt: Dict[str, Any], received: signal.Signals) -> None:
+        receipt["cancellation"] = {
+            "signal": received.name,
+            "received_signal": received.name,
+            "process_group_id": group_receipt.get("process_group_id"),
+            "status": "cleanup_completed" if command_started else "not_started",
+            "repeated_interrupts": 0,
+            "signal_forwarded": False,
+        }
+        receipt["outcome"] = (
+            "interrupted_after_command" if command_started else "interrupted_before_command"
+        )
+        receipt["returncode"] = 128 + received
 
+    with ClockSignalOwner(_record_acquisition_signal) as signal_owner:
+        def _record_process_state(state: str, details: Dict[str, Any]) -> None:
+            nonlocal command_started
+            signal_owner.record_child_state(state, details)
+            if state == "started":
+                command_started = True
+
+        try:
+            stack = ExitStack()
             try:
-                completed = run_cooperative_process(
-                    cmd, capture_output=False, cancellation_signal=None,
-                    signal_forward_map={signum: signal.SIGTERM for signum in PROCESS_QUIT_SIGNALS},
-                    interrupt_signals=(signal.SIGINT, *PROCESS_TERMINATION_SIGNALS, *PROCESS_QUIT_SIGNALS),
+                theoretical_tflops, theoretical_mem_gbps = stack.enter_context(
+                    lock_gpu_clocks(device=local_rank)
                 )
-            except CooperativeProcessInterrupted as interrupted:
-                completed = interrupted.result
-                group_receipt, _ = drain_owned_process_group(completed)
-                raise
-            else:
-                group_receipt, custody_error = drain_owned_process_group(completed)
-            finally:
-                restore_started = time.monotonic()
-    except CooperativeProcessInterrupted as interrupted:
-        completed = interrupted.result
-        cancellation = completed["cancellation"]
-        receipt = {
-            "cancellation": cancellation,
-            "cleanup_diagnostics": exception_notes(interrupted),
-            "outcome": "command_interrupted",
-            "returncode": 128 + signal.Signals[cancellation["received_signal"]],
-        }
-    else:
-        process_returncode = int(completed["returncode"])
-        receipt = {
-            "outcome": (
-                "process_group_custody_error" if custody_error else "command_completed"
-            ),
-            "returncode": (
-                process_returncode if process_returncode != 0 or not custody_error else 1
-            ),
-        }
+                lock_meta = {
+                    "locked": bool(theoretical_tflops) or bool(theoretical_mem_gbps),
+                    "theoretical_tflops_fp16": theoretical_tflops,
+                    "theoretical_mem_gbps": theoretical_mem_gbps,
+                }
+                physical_index = _resolve_physical_device_index(local_rank)
+                payload = {
+                    "global_rank": world_rank,
+                    "local_rank": local_rank,
+                    "node": socket.gethostname(),
+                    "physical_gpu": physical_index,
+                    "lock": lock_meta,
+                    "clocks": _app_clock_snapshot(physical_index),
+                }
+                print(f"APP_CLOCKS {json.dumps(payload, sort_keys=True)}", flush=True)
 
-    receipt.update(
-        global_rank=world_rank,
-        local_rank=local_rank,
-        process_returncode=completed["returncode"],
-        process_group_cleanup=group_receipt,
-    )
-    if restore_started is not None:
-        receipt["clock_restore_elapsed_seconds"] = time.monotonic() - restore_started
-    print(f"CLOCK_COMMAND_RESULT {json.dumps(receipt, sort_keys=True)}", flush=True)
+                logger = get_logger("nccl_lock_wrapper")
+                if not lock_meta["locked"]:
+                    logger.error(
+                        "Clock lock required but lock_gpu_clocks did not lock clocks; aborting."
+                    )
+                    lock_unavailable = True
+                else:
+                    signal_owner.acquisition_complete()
+                    # Ramp the GPU before nccl-tests starts measuring.
+                    if ramp_requested:
+                        try:
+                            ramp_gpu_clocks(device=local_rank)
+                        except Exception as exc:
+                            logger.warning("ramp_gpu_clocks failed (continuing): %s", exc)
+
+                    try:
+                        completed = run_cooperative_process(
+                            cmd,
+                            capture_output=False,
+                            cancellation_signal=None,
+                            signal_forward_map={
+                                signum: signal.SIGTERM for signum in PROCESS_QUIT_SIGNALS
+                            },
+                            interrupt_signals=(
+                                signal.SIGINT,
+                                *PROCESS_TERMINATION_SIGNALS,
+                                *PROCESS_QUIT_SIGNALS,
+                            ),
+                            state_callback=_record_process_state,
+                        )
+                    except CooperativeProcessInterrupted as interrupted:
+                        completed = interrupted.result
+                        group_receipt, _ = drain_owned_process_group(completed)
+                        raise
+                    else:
+                        group_receipt, custody_error = drain_owned_process_group(completed)
+            finally:
+                signal_owner.acquisition_complete()
+                if restore_started is None:
+                    restore_started = time.monotonic()
+                stack.__exit__(*sys.exc_info())
+        except CooperativeProcessInterrupted as interrupted:
+            completed = interrupted.result
+            cancellation = completed["cancellation"]
+            receipt = {
+                "cancellation": cancellation,
+                "cleanup_diagnostics": exception_notes(interrupted),
+                "outcome": (
+                    "interrupted_before_command"
+                    if interrupted.result.get("execution", {}).get("launch_skipped")
+                    else "command_interrupted"
+                ),
+                "returncode": 128 + signal.Signals[cancellation["received_signal"]],
+            }
+        except SystemExit as interrupted:
+            received = signal_owner.received or _termination_signal(interrupted)
+            if received is None:
+                raise
+            receipt = {}
+            _record_owned_signal(receipt, received)
+        else:
+            if lock_unavailable:
+                receipt = {
+                    "error": "clock_lock_required_but_unavailable",
+                    "outcome": "clock_lock_unavailable",
+                    "returncode": 3,
+                }
+            else:
+                process_returncode = int(completed["returncode"])
+                receipt = {
+                    "outcome": (
+                        "process_group_custody_error" if custody_error else "command_completed"
+                    ),
+                    "returncode": (
+                        process_returncode if process_returncode != 0 or not custody_error else 1
+                    ),
+                }
+
+        if signal_owner.received is not None and "cancellation" not in receipt:
+            _record_owned_signal(receipt, signal_owner.received)
+        receipt.update(
+            global_rank=world_rank,
+            local_rank=local_rank,
+            process_returncode=completed["returncode"] if completed is not None else None,
+            process_group_cleanup=group_receipt,
+        )
+        if restore_started is not None:
+            receipt["clock_restore_elapsed_seconds"] = time.monotonic() - restore_started
+        print(f"CLOCK_COMMAND_RESULT {json.dumps(receipt, sort_keys=True)}", flush=True)
+
     return int(receipt["returncode"])
 
 

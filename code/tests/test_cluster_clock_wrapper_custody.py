@@ -15,6 +15,14 @@ import tempfile
 import pytest
 
 
+_PERSISTENT_SIGNAL_CASES = (
+    signal.SIGINT,
+    signal.SIGTERM,
+    signal.SIGHUP,
+    signal.SIGQUIT,
+)
+
+
 _FIXTURE_OWNER = """
 from contextlib import contextmanager
 from importlib import import_module
@@ -47,6 +55,89 @@ if hasattr(wrapper, "torch"):
 else:
     wrapper.resolve_local_rank = lambda **_: 0
 sys.argv = [sys.argv[1], *sys.argv[2:]]
+raise SystemExit(wrapper.main())
+"""
+
+_FIXTURE_BEFORE_COMMAND_OWNER = r"""
+from contextlib import contextmanager
+from importlib import import_module
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import sys
+
+from core.utils.cooperative_subprocess import (
+    CooperativeProcessInterrupted,
+    unwind_on_process_termination,
+)
+
+wrapper_name, state_raw, marker_raw, address = sys.argv[1:5]
+state = Path(state_raw)
+marker = Path(marker_raw)
+
+
+@contextmanager
+def lock_clocks(*args, **kwargs):
+    with unwind_on_process_termination():
+        state.write_text("locked")
+        try:
+            yield 1.0, 1.0
+        finally:
+            state.write_text("restored")
+
+
+def before_command(*args, state_callback=None, **kwargs):
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.connect(address)
+        connection.sendall(f"{os.getpid()}\n".encode())
+    signal.pause()
+    cancelled = []
+    state_callback("starting", {"cancel": cancelled.append})
+    if cancelled:
+        received = signal.Signals(cancelled[0])
+        result = {
+            "returncode": None,
+            "execution": {
+                "process_id": None,
+                "process_group_id": None,
+                "start_new_session": True,
+                "launch_skipped": True,
+            },
+            "cancellation": {
+                "signal": received.name,
+                "received_signal": received.name,
+                "process_group_id": None,
+                "status": "not_started",
+                "repeated_interrupts": 0,
+                "signal_forwarded": False,
+            },
+        }
+        state_callback("cleanup_completed", {
+            "process_id": None,
+            "returncode": None,
+            "launch_skipped": True,
+        })
+        raise CooperativeProcessInterrupted(result)
+    marker.write_text("command owner started")
+    return {
+        "returncode": 0,
+        "execution": {"process_group_id": None},
+    }
+
+
+wrapper = import_module(wrapper_name)
+wrapper.lock_gpu_clocks = lock_clocks
+wrapper.run_cooperative_process = before_command
+wrapper._resolve_physical_device_index = lambda _device: 0
+wrapper._app_clock_snapshot = lambda _device: {}
+if hasattr(wrapper, "torch"):
+    wrapper.torch.cuda.is_available = lambda: True
+    wrapper.torch.cuda.device_count = lambda: 1
+else:
+    wrapper.resolve_local_rank = lambda **_: 0
+sys.argv = [wrapper_name, *sys.argv[5:]]
 raise SystemExit(wrapper.main())
 """
 
@@ -87,6 +178,35 @@ import sys
 state, receipt, address, owner_pid = sys.argv[1:]
 
 def finish(signum, frame):
+    Path(receipt).write_text(json.dumps({
+        "signum": signum, "clocks_when_child_exited": Path(state).read_text(),
+    }))
+    raise SystemExit(23)
+
+signal.signal(signal.SIGTERM, finish)
+with socket.socket(socket.AF_UNIX) as connection:
+    connection.connect(address)
+    connection.sendall(f"{os.getpid()}\n".encode())
+os.kill(int(owner_pid), signal.SIGUSR1)
+signal.pause()
+"""
+
+_FIXTURE_SLOW_ORPHAN_CHILD = r"""
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import sys
+import time
+
+state, receipt, address, cleanup_address, owner_pid = sys.argv[1:]
+
+def finish(signum, frame):
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.connect(cleanup_address)
+        connection.sendall(f"{os.getpid()}\n".encode())
+    time.sleep(0.4)
     Path(receipt).write_text(json.dumps({
         "signum": signum, "clocks_when_child_exited": Path(state).read_text(),
     }))
@@ -148,12 +268,80 @@ sys.argv = [sys.argv[1], *sys.argv[2:]]
 raise SystemExit(lock_and_run.main())
 """
 
+_FIXTURE_TWO_DEVICE_RESTORE = r"""
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import sys
+
+from cluster.scripts import lock_and_run
+from core.utils.cooperative_subprocess import defer_process_signals
+
+state = Path(os.environ["AISP_TEST_CLOCK_STATE"])
+address = os.environ["AISP_TEST_CLOCK_RESTORE_SOCKET"]
+
+
+def update_state(device, value, *, restored=False):
+    if state.exists():
+        payload = json.loads(state.read_text())
+    else:
+        payload = {
+            "devices": {"0": "original", "1": "original"},
+            "restore_order": [],
+        }
+    payload["devices"][str(device)] = value
+    if restored:
+        payload["restore_order"].append(device)
+    state.write_text(json.dumps(payload))
+
+
+@contextmanager
+def lock_clocks(*, device, **kwargs):
+    update_state(device, "locked")
+    try:
+        yield 1.0, 1.0
+    finally:
+        with defer_process_signals():
+            if device == 1:
+                with socket.socket(socket.AF_UNIX) as connection:
+                    connection.connect(address)
+                    connection.sendall(f"{os.getpid()}\n".encode())
+                signal.pause()
+            update_state(device, "original", restored=True)
+
+
+lock_and_run.lock_gpu_clocks = lock_clocks
+lock_and_run._resolve_physical_device_index = lambda device: device
+lock_and_run._app_clock_snapshot = lambda _device: {}
+lock_and_run.torch.cuda.is_available = lambda: True
+lock_and_run.torch.cuda.device_count = lambda: 2
+sys.argv = [sys.argv[1], *sys.argv[2:]]
+raise SystemExit(lock_and_run.main())
+"""
+
 
 def _clock_entrypoint_python(tmp_path: Path) -> Path:
     entrypoint = tmp_path / "fixture-python"
     entrypoint.write_text(f"#!{sys.executable}\n{_FIXTURE_ENTRYPOINT_PYTHON}")
     entrypoint.chmod(0o700)
     return entrypoint
+
+
+def _two_device_restore_python(tmp_path: Path) -> Path:
+    entrypoint = tmp_path / "two-device-fixture-python"
+    entrypoint.write_text(f"#!{sys.executable}\n{_FIXTURE_TWO_DEVICE_RESTORE}")
+    entrypoint.chmod(0o700)
+    return entrypoint
+
+
+def _clock_command_result(log: str) -> dict:
+    prefix = "CLOCK_COMMAND_RESULT "
+    result_lines = [line[len(prefix):] for line in log.splitlines() if line.startswith(prefix)]
+    assert len(result_lines) == 1
+    return json.loads(result_lines[0])
 
 
 def _clock_entrypoint_command(
@@ -342,6 +530,253 @@ def test_normal_direct_child_exit_reports_and_drains_its_live_workload(tmp_path:
                     os.kill(child_pid, signal.SIGKILL)
 
 
+@pytest.mark.skipif(os.name != "posix", reason="requires UNIX sockets and process groups")
+def test_clock_signal_owner_preserves_an_inherited_ignored_signal() -> None:
+    from cluster.scripts.process_group_custody import ClockSignalOwner
+
+    previous = signal.signal(signal.SIGQUIT, signal.SIG_IGN)
+    try:
+        with ClockSignalOwner(lambda _signum: None):
+            assert signal.getsignal(signal.SIGQUIT) == signal.SIG_IGN
+        assert signal.getsignal(signal.SIGQUIT) == signal.SIG_IGN
+    finally:
+        signal.signal(signal.SIGQUIT, previous)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires UNIX sockets and process groups")
+@pytest.mark.parametrize("wrapper", ["lock_and_run", "nccl_lock_wrapper"])
+@pytest.mark.parametrize("signum", _PERSISTENT_SIGNAL_CASES)
+def test_wrapper_records_signal_before_command_owner_starts(
+    tmp_path: Path,
+    wrapper: str,
+    signum: signal.Signals,
+) -> None:
+    state = tmp_path / "clocks"
+    child_marker = tmp_path / "command-owner-started"
+    metadata = tmp_path / "lock.json"
+    with (
+        tempfile.TemporaryDirectory(prefix="aisp-clock-before-command-", dir="/tmp") as scratch,
+        socket.socket(socket.AF_UNIX) as signal_ready,
+        (tmp_path / "wrapper.log").open("w+", encoding="utf-8") as log,
+    ):
+        address = str(Path(scratch) / "ready")
+        signal_ready.bind(address)
+        signal_ready.listen(1)
+        wrapper_options = ["--lock-meta-out", str(metadata)] if wrapper == "lock_and_run" else []
+        process = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                _FIXTURE_BEFORE_COMMAND_OWNER,
+                f"cluster.scripts.{wrapper}",
+                str(state),
+                str(child_marker),
+                address,
+                *wrapper_options,
+                "--",
+                sys.executable,
+                "-c",
+                "raise AssertionError('command must not start')",
+            ],
+            stdout=log,
+            stderr=log,
+            start_new_session=True,
+            env={
+                **os.environ,
+                "CUDA_VISIBLE_DEVICES": "",
+                "RAMP_GPU_CLOCKS": "0",
+            },
+        )
+        try:
+            connection, _ = signal_ready.accept()
+            with connection, connection.makefile("r") as ready:
+                assert int(ready.readline()) == process.pid
+
+            process.send_signal(signum)
+
+            assert process.wait() == 128 + signum
+            assert state.read_text() == "restored"
+            assert not child_marker.exists()
+            if wrapper == "lock_and_run":
+                receipt = json.loads(metadata.read_text())
+            else:
+                log.seek(0)
+                receipt = _clock_command_result(log.read())
+            assert receipt["outcome"] == "interrupted_before_command"
+            assert receipt["process_returncode"] is None
+            assert receipt["returncode"] == 128 + signum
+            assert receipt["cancellation"]["received_signal"] == signum.name
+            assert receipt["cancellation"]["status"] == "not_started"
+            if wrapper == "nccl_lock_wrapper":
+                assert receipt["process_group_cleanup"]["status"] == "not_recorded"
+            assert receipt["clock_restore_elapsed_seconds"] >= 0
+        finally:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires UNIX sockets and process groups")
+@pytest.mark.parametrize("wrapper", ["lock_and_run", "nccl_lock_wrapper"])
+@pytest.mark.parametrize("signum", _PERSISTENT_SIGNAL_CASES)
+def test_wrapper_finishes_group_drain_after_a_second_signal(
+    tmp_path: Path,
+    wrapper: str,
+    signum: signal.Signals,
+) -> None:
+    state = tmp_path / "clocks"
+    child_receipt = tmp_path / "child.json"
+    metadata = tmp_path / "lock.json"
+    child_pid = None
+    with (
+        tempfile.TemporaryDirectory(prefix="aisp-clock-", dir="/tmp") as scratch,
+        socket.socket(socket.AF_UNIX) as signal_ready,
+        socket.socket(socket.AF_UNIX) as cleanup_ready,
+        (tmp_path / "wrapper.log").open("w+", encoding="utf-8") as log,
+    ):
+        address = str(Path(scratch) / "ready")
+        cleanup_address = str(Path(scratch) / "cleanup-ready")
+        signal_ready.bind(address)
+        signal_ready.listen(1)
+        cleanup_ready.bind(cleanup_address)
+        cleanup_ready.listen(1)
+        wrapper_options = ["--lock-meta-out", str(metadata)] if wrapper == "lock_and_run" else []
+        workload = [
+            sys.executable,
+            "-c",
+            _FIXTURE_SLOW_ORPHAN_CHILD,
+            str(state),
+            str(child_receipt),
+            address,
+            cleanup_address,
+        ]
+        process = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                _FIXTURE_OWNER,
+                f"cluster.scripts.{wrapper}",
+                *wrapper_options,
+                "--",
+                "bash",
+                "-c",
+                "trap 'exit 0' USR1; \"$@\" \"$$\" & wait",
+                "bash",
+                *workload,
+            ],
+            stdout=log,
+            stderr=log,
+            start_new_session=True,
+            env={
+                **os.environ,
+                "CUDA_VISIBLE_DEVICES": "",
+                "RAMP_GPU_CLOCKS": "0",
+                "AISP_TEST_CLOCK_CUSTODY_DIRECTORY": str(tmp_path),
+            },
+        )
+        try:
+            connection, _ = signal_ready.accept()
+            with connection, connection.makefile("r") as ready:
+                child_pid = int(ready.readline())
+            connection, _ = cleanup_ready.accept()
+            with connection, connection.makefile("r") as ready:
+                assert int(ready.readline()) == child_pid
+
+            process.send_signal(signum)
+
+            assert process.wait() == 128 + signum
+            assert state.read_text() == "restored"
+            assert json.loads(child_receipt.read_text()) == {
+                "signum": signal.SIGTERM,
+                "clocks_when_child_exited": "locked",
+            }
+            with pytest.raises(ProcessLookupError):
+                os.kill(child_pid, 0)
+            if wrapper == "lock_and_run":
+                receipt = json.loads(metadata.read_text())
+            else:
+                log.seek(0)
+                receipt = _clock_command_result(log.read())
+            assert receipt["outcome"] == "interrupted_after_command"
+            assert receipt["process_returncode"] == 0
+            assert receipt["returncode"] == 128 + signum
+            assert receipt["cancellation"]["received_signal"] == signum.name
+            assert receipt["process_group_cleanup"]["status"] == "custody_error_drained"
+            assert receipt["clock_restore_elapsed_seconds"] >= 0
+        finally:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+            if child_pid is not None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(child_pid, signal.SIGKILL)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires UNIX sockets and process signals")
+@pytest.mark.parametrize("signum", _PERSISTENT_SIGNAL_CASES)
+def test_wrapper_restores_both_devices_after_signal_during_first_restore(
+    tmp_path: Path,
+    signum: signal.Signals,
+) -> None:
+    script = Path(__file__).resolve().parents[1] / "cluster" / "scripts" / "run_with_gpu_clocks.sh"
+    entrypoint = _two_device_restore_python(tmp_path)
+    metadata = tmp_path / "clock-lock.json"
+    state = tmp_path / "clock-state.json"
+    with (
+        tempfile.TemporaryDirectory(prefix="aisp-clock-restore-", dir="/tmp") as scratch,
+        socket.socket(socket.AF_UNIX) as restore_ready,
+        (tmp_path / "wrapper.log").open("w+", encoding="utf-8") as log,
+    ):
+        address = str(Path(scratch) / "restore-ready")
+        restore_ready.bind(address)
+        restore_ready.listen(1)
+        process = subprocess.Popen(
+            [
+                str(script),
+                "--devices",
+                "0,1",
+                "--lock-meta-out",
+                str(metadata),
+                "--",
+                sys.executable,
+                "-c",
+                "raise SystemExit(0)",
+            ],
+            stdout=log,
+            stderr=log,
+            start_new_session=True,
+            env={
+                **os.environ,
+                "CUDA_VISIBLE_DEVICES": "",
+                "VENV_PY": str(entrypoint),
+                "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+                "AISP_TEST_CLOCK_STATE": str(state),
+                "AISP_TEST_CLOCK_RESTORE_SOCKET": address,
+            },
+        )
+        try:
+            connection, _ = restore_ready.accept()
+            with connection, connection.makefile("r") as ready:
+                assert int(ready.readline()) == process.pid
+
+            process.send_signal(signum)
+
+            assert process.wait() == 128 + signum
+            restored = json.loads(state.read_text())
+            assert restored["devices"] == {"0": "original", "1": "original"}
+            assert restored["restore_order"] == [1, 0]
+            receipt = json.loads(metadata.read_text())
+            assert receipt["outcome"] == "interrupted_after_command"
+            assert receipt["process_returncode"] == 0
+            assert receipt["returncode"] == 128 + signum
+            assert receipt["cancellation"]["received_signal"] == signum.name
+            assert receipt["clock_restore_elapsed_seconds"] >= 0
+        finally:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+
+
 @pytest.mark.skipif(os.name != "posix", reason="requires UNIX sockets and process-group signals")
 @pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP])
 def test_shell_entrypoint_records_acquisition_interruption(
@@ -442,6 +877,51 @@ def test_shell_entrypoint_preserves_child_exit_and_restore_receipt(tmp_path: Pat
             if process.poll() is None:
                 os.killpg(process.pid, signal.SIGKILL)
                 process.wait()
+
+
+def test_nccl_lock_failure_emits_terminal_receipt(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    from cluster.scripts import nccl_lock_wrapper
+
+    restored = []
+    child_marker = tmp_path / "child-started"
+
+    @contextlib.contextmanager
+    def unavailable_lock(*args, **kwargs):
+        try:
+            yield 0.0, 0.0
+        finally:
+            restored.append(True)
+
+    monkeypatch.setattr(nccl_lock_wrapper, "lock_gpu_clocks", unavailable_lock)
+    monkeypatch.setattr(nccl_lock_wrapper, "_resolve_physical_device_index", lambda _device: 0)
+    monkeypatch.setattr(nccl_lock_wrapper, "_app_clock_snapshot", lambda _device: {})
+
+    returncode = nccl_lock_wrapper._run_rank(
+        [
+            sys.executable,
+            "-c",
+            "from pathlib import Path; Path(__import__('sys').argv[1]).touch()",
+            str(child_marker),
+        ],
+        world_rank=0,
+        local_rank=0,
+        ramp_requested=False,
+    )
+
+    assert returncode == 3
+    assert restored == [True]
+    assert not child_marker.exists()
+    receipt = _clock_command_result(capsys.readouterr().out)
+    assert receipt["outcome"] == "clock_lock_unavailable"
+    assert receipt["error"] == "clock_lock_required_but_unavailable"
+    assert receipt["process_returncode"] is None
+    assert receipt["returncode"] == 3
+    assert receipt["process_group_cleanup"]["status"] == "not_started"
+    assert receipt["clock_restore_elapsed_seconds"] >= 0
 
 
 @pytest.mark.parametrize(

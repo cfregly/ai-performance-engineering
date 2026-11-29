@@ -1,4 +1,4 @@
-"""Drain a wrapper-owned process group before releasing shared hardware state."""
+"""Own wrapper signals and process groups until hardware state is restored."""
 
 from __future__ import annotations
 
@@ -11,6 +11,57 @@ from core.harness.benchmark_harness import (
     _live_process_group_members,
     _process_group_has_live_members,
 )
+from core.utils.cooperative_subprocess import (
+    PROCESS_QUIT_SIGNALS,
+    PROCESS_TERMINATION_SIGNALS,
+)
+
+
+CLOCK_CUSTODY_SIGNALS = tuple(
+    dict.fromkeys((signal.SIGINT, *PROCESS_TERMINATION_SIGNALS, *PROCESS_QUIT_SIGNALS))
+)
+
+
+class ClockSignalOwner:
+    """Keep clock cleanup and its terminal receipt under one signal owner."""
+
+    def __init__(self, on_acquisition_signal) -> None:
+        self._on_acquisition_signal = on_acquisition_signal
+        self._acquiring = True
+        self._installed = {}
+        self.received: signal.Signals | None = None
+
+    def __enter__(self):
+        for signum in CLOCK_CUSTODY_SIGNALS:
+            previous = signal.getsignal(signum)
+            if previous == signal.SIG_IGN:
+                continue
+            self._installed[signum] = previous
+            signal.signal(signum, self._receive)
+        return self
+
+    def __exit__(self, _exc_type, _exc, _traceback) -> None:
+        for signum, previous in reversed(self._installed.items()):
+            signal.signal(signum, previous)
+
+    def _receive(self, signum, _frame) -> None:
+        received = signal.Signals(signum)
+        first_signal = self.received is None
+        if first_signal:
+            self.received = received
+        if self._acquiring and first_signal:
+            self._on_acquisition_signal(received)
+            raise SystemExit(128 + received)
+
+    def acquisition_complete(self) -> None:
+        self._acquiring = False
+
+    def record_child_state(self, state: str, details: dict[str, Any]) -> None:
+        if state != "starting" or self.received is None:
+            return
+        cancel = details.get("cancel")
+        if callable(cancel):
+            cancel(self.received)
 
 
 def _member_receipts(process_group_id: int) -> tuple[list[dict[str, Any]], bool]:
