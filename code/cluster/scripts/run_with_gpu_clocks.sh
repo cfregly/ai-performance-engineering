@@ -91,4 +91,4 @@ if [[ -n "$LOCK_META_OUT" ]]; then
   args+=(--lock-meta-out "$LOCK_META_OUT")
 fi
 
-"$VENV_PY" "${ROOT_DIR}/scripts/lock_and_run.py" "${args[@]}" -- "$@"
+exec "$VENV_PY" "${ROOT_DIR}/scripts/lock_and_run.py" "${args[@]}" -- "$@"

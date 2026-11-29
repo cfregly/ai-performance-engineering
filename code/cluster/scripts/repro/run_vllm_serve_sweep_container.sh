@@ -36,6 +36,8 @@ EOF
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=../lib_artifact_dirs.sh
 source "${ROOT_DIR}/scripts/lib_artifact_dirs.sh"
+# shellcheck source=../lib_owned_container_custody.sh
+source "${ROOT_DIR}/scripts/lib_owned_container_custody.sh"
 RUN_ID="$(date +%Y-%m-%d)"
 LABEL="$(hostname)"
 
@@ -96,6 +98,39 @@ fi
 docker_exec() {
   "${DOCKER_CMD[@]}" "$@"
 }
+
+CURRENT_CONTAINER_NAME=""
+CURRENT_CONTAINER_OWNER_TOKEN=""
+POLLER_PID=""
+TAIL_PID=""
+
+stop_current_container() {
+  if [[ -n "${TAIL_PID:-}" ]]; then
+    kill "$TAIL_PID" 2>/dev/null || true
+    wait "$TAIL_PID" 2>/dev/null || true
+    TAIL_PID=""
+  fi
+  if [[ -n "${POLLER_PID:-}" ]]; then
+    kill "$POLLER_PID" 2>/dev/null || true
+    wait "$POLLER_PID" 2>/dev/null || true
+    POLLER_PID=""
+  fi
+  stop_owned_container_and_wait "$CURRENT_CONTAINER_NAME" "$CURRENT_CONTAINER_OWNER_TOKEN"
+  CURRENT_CONTAINER_NAME=""
+  CURRENT_CONTAINER_OWNER_TOKEN=""
+}
+
+on_container_signal() {
+  local exit_code="$1"
+  trap - TERM HUP INT
+  set +e
+  stop_current_container
+  exit "$exit_code"
+}
+
+trap 'on_container_signal 143' TERM
+trap 'on_container_signal 129' HUP
+trap 'on_container_signal 130' INT
 
 ARCH="$(uname -m)"
 if [[ -z "$CONTAINER_IMAGE" ]]; then
@@ -442,10 +477,14 @@ for rep in $(seq 1 "$REPEATS"); do
       POLLER_PID=""
     fi
   }
+  owner_token="$(echo "vllm_sweep_${RUN_ID}_${LABEL}_r${rep}_$$" | tr -c '[:alnum:]_.' '_')"
+  safe_name="${owner_token}_$(date +%s)"
+  CURRENT_CONTAINER_NAME="$safe_name"
+  CURRENT_CONTAINER_OWNER_TOKEN="$owner_token"
   if [[ "$DETACH" -eq 1 ]]; then
-    safe_name="$(echo "vllm_sweep_${RUN_ID}_${LABEL}_r${rep}" | tr -c '[:alnum:]_.' '_' )_$(date +%s)"
     echo "Starting detached container (repeat ${rep}/${REPEATS}): ${safe_name}"
     docker_exec run -d --name "$safe_name" \
+      --label "ai.performance.wrapper-owner=${owner_token}" \
       "${DOCKER_ARGS[@]}" \
       -v "$REP_DIR":/results \
       "$CONTAINER_IMAGE" \
@@ -456,6 +495,8 @@ for rep in $(seq 1 "$REPEATS"); do
     kill "$TAIL_PID" 2>/dev/null || true
     wait "$TAIL_PID" 2>/dev/null || true
     docker_exec rm "$safe_name" >/dev/null 2>&1 || true
+    CURRENT_CONTAINER_NAME=""
+    CURRENT_CONTAINER_OWNER_TOKEN=""
     if [[ "$rc" -ne 0 ]]; then
       cleanup_progress_poller
       write_progress_json "failed" "$rep" "${REP_DIR}/sweep_summary.csv"
@@ -466,7 +507,8 @@ for rep in $(seq 1 "$REPEATS"); do
   else
     echo "=== Repeat ${rep}/${REPEATS}: vLLM concurrency sweep ==="
     set +e
-    docker_exec run --rm \
+    docker_exec run --rm --name "$safe_name" \
+      --label "ai.performance.wrapper-owner=${owner_token}" \
       "${DOCKER_ARGS[@]}" \
       -v "$REP_DIR":/results \
       "$CONTAINER_IMAGE" \
@@ -475,6 +517,8 @@ for rep in $(seq 1 "$REPEATS"); do
         "/results" "${CONC_ARR[@]}" 2>&1 | tee "$REP_LOG"
     rc=${PIPESTATUS[0]}
     set -e
+    CURRENT_CONTAINER_NAME=""
+    CURRENT_CONTAINER_OWNER_TOKEN=""
     if [[ "$rc" -ne 0 ]]; then
       cleanup_progress_poller
       write_progress_json "failed" "$rep" "${REP_DIR}/sweep_summary.csv"

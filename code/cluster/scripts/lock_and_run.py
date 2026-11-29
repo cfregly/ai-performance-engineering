@@ -15,7 +15,7 @@ import shlex
 import signal
 import sys
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -40,6 +40,8 @@ from core.utils.cooperative_subprocess import (
     run_cooperative_process,
 )
 from core.utils.exception_notes import exception_notes
+
+from .process_group_custody import drain_owned_process_group
 
 
 def _comma_ints(raw: str) -> List[int]:
@@ -87,6 +89,29 @@ def _print_lock_failure_help() -> None:
         "  3) Re-run the command.\n"
     )
     print(msg, file=sys.stderr)
+
+
+@contextmanager
+def _clock_acquisition_signal_receipt(on_signal):
+    """Record termination before acquisition cleanup starts."""
+    installed = {}
+
+    def stop(signum, _frame):
+        received = signal.Signals(signum)
+        on_signal(received)
+        raise SystemExit(128 + received)
+
+    try:
+        for signum in PROCESS_TERMINATION_SIGNALS:
+            previous = signal.getsignal(signum)
+            if previous != signal.SIG_DFL:
+                continue
+            installed[signum] = previous
+            signal.signal(signum, stop)
+        yield
+    finally:
+        for signum, previous in reversed(installed.items()):
+            signal.signal(signum, previous)
 
 
 def main() -> int:
@@ -147,31 +172,44 @@ def main() -> int:
         out_path.write_text(json.dumps(run_meta, indent=2, sort_keys=True))
 
     restore_started = None
+    acquisition_signal = None
+    custody_error = False
+
+    def _record_acquisition_signal(signum: signal.Signals) -> None:
+        nonlocal acquisition_signal, restore_started
+        if acquisition_signal is None:
+            acquisition_signal = signum
+            restore_started = time.monotonic()
+
     try:
         with ExitStack() as stack:
-            for device in devices:
-                theoretical_tflops, theoretical_mem_gbps = stack.enter_context(lock_gpu_clocks(device=device))
-                locked = bool(theoretical_tflops) or bool(theoretical_mem_gbps)
-                physical = _resolve_physical_device_index(device)
-                clocks = _app_clock_snapshot(physical)
-                payload = {
-                    "device": device,
-                    "physical_gpu": physical,
-                    "lock": {
-                        "locked": locked,
-                        "theoretical_tflops_fp16": theoretical_tflops,
-                        "theoretical_mem_gbps": theoretical_mem_gbps,
-                    },
-                    "clocks": clocks,
-                }
-                run_meta["locks"].append(payload)
-                print(f"APP_CLOCKS {json.dumps(payload, sort_keys=True)}", flush=True)
-                _write_meta()
-                if require_lock and not locked:
-                    run_meta["error"] = "clock_lock_required_but_unavailable"
+            with _clock_acquisition_signal_receipt(_record_acquisition_signal):
+                for device in devices:
+                    theoretical_tflops, theoretical_mem_gbps = stack.enter_context(lock_gpu_clocks(device=device))
+                    locked = bool(theoretical_tflops) or bool(theoretical_mem_gbps)
+                    physical = _resolve_physical_device_index(device)
+                    clocks = _app_clock_snapshot(physical)
+                    payload = {
+                        "device": device,
+                        "physical_gpu": physical,
+                        "lock": {
+                            "locked": locked,
+                            "theoretical_tflops_fp16": theoretical_tflops,
+                            "theoretical_mem_gbps": theoretical_mem_gbps,
+                        },
+                        "clocks": clocks,
+                    }
+                    run_meta["locks"].append(payload)
+                    print(f"APP_CLOCKS {json.dumps(payload, sort_keys=True)}", flush=True)
                     _write_meta()
-                    _print_lock_failure_help()
-                    return 3
+                    if require_lock and not locked:
+                        run_meta["error"] = "clock_lock_required_but_unavailable"
+                        run_meta["outcome"] = "clock_lock_unavailable"
+                        run_meta["process_returncode"] = None
+                        run_meta["returncode"] = 3
+                        restore_started = time.monotonic()
+                        _print_lock_failure_help()
+                        return 3
 
             run_meta["command_start_ts"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
             _write_meta()
@@ -185,10 +223,15 @@ def main() -> int:
                     interrupt_signals=(signal.SIGINT, *PROCESS_TERMINATION_SIGNALS, *PROCESS_QUIT_SIGNALS),
                 )
             except CooperativeProcessInterrupted as interrupted:
-                run_meta["process_returncode"] = interrupted.result["returncode"]
+                completed = interrupted.result
+                run_meta["process_returncode"] = completed["returncode"]
+                group_receipt, _ = drain_owned_process_group(completed)
+                run_meta["process_group_cleanup"] = group_receipt
                 raise
             else:
                 run_meta["process_returncode"] = completed["returncode"]
+                group_receipt, custody_error = drain_owned_process_group(completed)
+                run_meta["process_group_cleanup"] = group_receipt
             finally:
                 run_meta["command_end_ts"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
                 restore_started = time.monotonic()
@@ -196,16 +239,39 @@ def main() -> int:
         cancellation = interrupted.result["cancellation"]
         run_meta["cancellation"] = cancellation
         run_meta["cleanup_diagnostics"] = exception_notes(interrupted)
+        run_meta["outcome"] = "command_interrupted"
         run_meta["returncode"] = 128 + signal.Signals[cancellation["received_signal"]]
+    except SystemExit:
+        if acquisition_signal is None:
+            raise
+        run_meta["process_returncode"] = None
+        run_meta["cancellation"] = {
+            "signal": acquisition_signal.name,
+            "received_signal": acquisition_signal.name,
+            "process_group_id": None,
+            "status": "not_started",
+            "repeated_interrupts": 0,
+            "signal_forwarded": False,
+        }
+        run_meta["outcome"] = "interrupted_before_command"
+        run_meta["returncode"] = 128 + acquisition_signal
     except Exception as error:
         run_meta["error"] = str(error)
+        run_meta["outcome"] = "error"
         raise
     else:
-        run_meta["returncode"] = run_meta["process_returncode"]
+        run_meta["outcome"] = (
+            "process_group_custody_error" if custody_error else "command_completed"
+        )
+        process_returncode = int(run_meta["process_returncode"])
+        run_meta["returncode"] = (
+            process_returncode if process_returncode != 0 or not custody_error else 1
+        )
     finally:
         if restore_started is not None:
             run_meta["clock_restore_elapsed_seconds"] = time.monotonic() - restore_started
-            _write_meta()
+        run_meta["terminal_timestamp"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        _write_meta()
 
     return int(run_meta["returncode"])
 

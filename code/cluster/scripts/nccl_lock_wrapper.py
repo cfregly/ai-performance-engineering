@@ -34,6 +34,8 @@ from core.utils.cooperative_subprocess import (
 )
 from core.utils.exception_notes import exception_notes
 
+from cluster.scripts.process_group_custody import drain_owned_process_group
+
 
 def _get_env_int(key: str, default: int) -> int:
     val = os.environ.get(key)
@@ -79,6 +81,7 @@ def _app_clock_snapshot(device_index: int) -> Dict[str, Any]:
 
 def _run_rank(cmd: list[str], *, world_rank: int, local_rank: int, ramp_requested: bool) -> int:
     restore_started = None
+    custody_error = False
     try:
         with lock_gpu_clocks(device=local_rank) as locked:
             theoretical_tflops, theoretical_mem_gbps = locked
@@ -116,6 +119,12 @@ def _run_rank(cmd: list[str], *, world_rank: int, local_rank: int, ramp_requeste
                     signal_forward_map={signum: signal.SIGTERM for signum in PROCESS_QUIT_SIGNALS},
                     interrupt_signals=(signal.SIGINT, *PROCESS_TERMINATION_SIGNALS, *PROCESS_QUIT_SIGNALS),
                 )
+            except CooperativeProcessInterrupted as interrupted:
+                completed = interrupted.result
+                group_receipt, _ = drain_owned_process_group(completed)
+                raise
+            else:
+                group_receipt, custody_error = drain_owned_process_group(completed)
             finally:
                 restore_started = time.monotonic()
     except CooperativeProcessInterrupted as interrupted:
@@ -124,12 +133,26 @@ def _run_rank(cmd: list[str], *, world_rank: int, local_rank: int, ramp_requeste
         receipt = {
             "cancellation": cancellation,
             "cleanup_diagnostics": exception_notes(interrupted),
+            "outcome": "command_interrupted",
             "returncode": 128 + signal.Signals[cancellation["received_signal"]],
         }
     else:
-        receipt = {"returncode": completed["returncode"]}
+        process_returncode = int(completed["returncode"])
+        receipt = {
+            "outcome": (
+                "process_group_custody_error" if custody_error else "command_completed"
+            ),
+            "returncode": (
+                process_returncode if process_returncode != 0 or not custody_error else 1
+            ),
+        }
 
-    receipt.update(global_rank=world_rank, local_rank=local_rank, process_returncode=completed["returncode"])
+    receipt.update(
+        global_rank=world_rank,
+        local_rank=local_rank,
+        process_returncode=completed["returncode"],
+        process_group_cleanup=group_receipt,
+    )
     if restore_started is not None:
         receipt["clock_restore_elapsed_seconds"] = time.monotonic() - restore_started
     print(f"CLOCK_COMMAND_RESULT {json.dumps(receipt, sort_keys=True)}", flush=True)
