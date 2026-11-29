@@ -434,7 +434,7 @@ def test_single_node_alltoall_validates_non_governing_metric(tmp_path: Path) -> 
     completed = _run_artifact_check("single_node_alltoall", artifact)
 
     assert completed.returncode == 1, completed.stderr
-    assert "NCCL all-to-all algbw must be a finite number" in completed.stderr
+    assert "NCCL all-to-all algbw must be a finite JSON number" in completed.stderr
 
 
 @pytest.mark.parametrize(
@@ -534,7 +534,7 @@ def test_vllm_multinode_return_codes_require_json_integers(
     completed = _run_artifact_check("vllm_multinode_serve", artifact)
 
     assert completed.returncode == 1, completed.stderr
-    assert "must be a finite JSON number" in completed.stderr
+    assert "multinode vLLM leader return code must be a JSON integer" in completed.stderr
 
 
 @pytest.mark.parametrize(
@@ -675,6 +675,39 @@ def test_shell_blocks_when_vllm_failure_state_is_indeterminate(tmp_path: Path) -
     assert indeterminate.returncode == 0, indeterminate.stdout + indeterminate.stderr
     assert "blocked:unable to determine upstream vLLM step status" in indeterminate.stdout
     assert "unable to inspect upstream vLLM step" in indeterminate.stderr
+
+
+@pytest.mark.parametrize("exit_code", [False, 0.4, 0.0, "0", 0])
+def test_step_completion_requires_the_integer_zero(tmp_path: Path, exit_code) -> None:
+    ledger = tmp_path / "suite_steps.json"
+    ledger.write_text(json.dumps([{"name": "bench", "exit_code": exit_code}]), encoding="utf-8")
+
+    completed = _run_artifact_check("step_completed", ledger, "bench")
+
+    assert completed.returncode == (0 if type(exit_code) is int else 1)
+
+
+@pytest.mark.parametrize(
+    ("check", "payload", "arguments"),
+    [
+        (
+            "fio_repeat_stability",
+            {"repeats": 2, "summary": {"seq_read_bw_cv_pct": "1.0", "seq_write_bw_cv_pct": 0.1}},
+            ("2.0",),
+        ),
+        ("single_node_alltoall", {"total_ranks": 1, "results": [{"algbw_gbps": "6.0"}]}, ()),
+        ("two_node_alltoall", {"results": [{"busbw_gbps": "7.0"}]}, ()),
+        ("gpu_stream", {"status": "ok", "operations": [{"bandwidth_gbps": "5.0"}]}, ()),
+    ],
+)
+def test_json_publication_metrics_reject_numeric_strings(tmp_path: Path, check, payload, arguments) -> None:
+    artifact = tmp_path / "artifact.json"
+    artifact.write_text(json.dumps(payload), encoding="utf-8")
+
+    completed = _run_artifact_check(check, artifact, *arguments)
+
+    assert completed.returncode == 1
+    assert "must be a finite JSON number" in completed.stderr
 
 
 def test_record_step_preserves_corrupt_ledger(tmp_path: Path) -> None:

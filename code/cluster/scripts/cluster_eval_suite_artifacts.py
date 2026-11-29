@@ -9,7 +9,7 @@ import tempfile
 from pathlib import Path
 
 
-def _finite_metric(value: object, label: str, *, allow_numeric_string: bool = True) -> float:
+def _finite_metric(value: object, label: str, *, allow_numeric_string: bool = False) -> float:
     if isinstance(value, bool) or (not allow_numeric_string and isinstance(value, str)):
         raise SystemExit(f"{label} must be a finite JSON number")
     try:
@@ -22,10 +22,9 @@ def _finite_metric(value: object, label: str, *, allow_numeric_string: bool = Tr
 
 
 def _json_integer(value: object, label: str) -> int:
-    metric = _finite_metric(value, label, allow_numeric_string=False)
-    if not metric.is_integer():
+    if type(value) is not int:
         raise SystemExit(f"{label} must be a JSON integer")
-    return int(metric)
+    return value
 
 
 def _json_nonnegative_integer(value: object, label: str) -> int:
@@ -126,11 +125,8 @@ def step_completed(argv: list[str]) -> None:
             continue
         if row.get("name") != name:
             continue
-        try:
-            rc = int(row.get("exit_code"))
-        except Exception:
-            continue
-        if rc == 0:
+        rc = row.get("exit_code")
+        if type(rc) is int and rc == 0:
             raise SystemExit(0)
     raise SystemExit(1)
 
@@ -176,7 +172,7 @@ def fio_repeat_stability(argv: list[str]) -> None:
         variations[key] = variation
     max_cv_arg = (argv[1] or "").strip()
     if max_cv_arg:
-        max_cv = _finite_metric(max_cv_arg, "fio stability maximum CV")
+        max_cv = _finite_metric(max_cv_arg, "fio stability maximum CV", allow_numeric_string=True)
         for key, variation in variations.items():
             if variation > max_cv:
                 raise SystemExit(f"fio stability {key}={summary.get(key)} exceeds threshold {max_cv}")
@@ -273,7 +269,7 @@ def single_node_alltoall(argv: list[str]) -> None:
         raise SystemExit("NCCL all-to-all total_ranks must be positive")
     peak_bandwidth_by_metric = {
         metric: max(
-            _finite_metric((row or {}).get(f"{metric}_gbps") or 0.0, f"NCCL all-to-all {metric}")
+            _finite_metric((row or {}).get(f"{metric}_gbps", 0.0), f"NCCL all-to-all {metric}")
             for row in rows
         )
         for metric in ("busbw", "algbw")
@@ -291,7 +287,7 @@ def two_node_alltoall(argv: list[str]) -> None:
     if not rows:
         raise SystemExit("multi-node NCCL all-to-all results are empty")
     peak_bandwidth = max(
-        _finite_metric((row or {}).get("busbw_gbps") or 0.0, "multi-node NCCL all-to-all busbw")
+        _finite_metric((row or {}).get("busbw_gbps", 0.0), "multi-node NCCL all-to-all busbw")
         for row in rows
     )
     if peak_bandwidth <= 0:
