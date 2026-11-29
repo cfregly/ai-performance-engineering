@@ -652,7 +652,7 @@ def main() -> None:
                 if item.cost_per_million_tokens
                 else "-"
             )
-            note_text = _markdown_table_cell("; ".join(item.notes))
+            note_text = _markdown_table_cell("\n".join(item.notes))
             lines.append(
                 f"| {_markdown_table_cell(item.mode)} | {throughput} | {avg_power} | "
                 f"{tpj} | {cost} | "

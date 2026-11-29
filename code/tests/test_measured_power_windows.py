@@ -1281,7 +1281,7 @@ def test_precision_markdown_keeps_notes_in_its_seventh_column(
     assert len(rows) == 1
     row = rows[0]
     assert row.replace(r"\|", "").count("|") == 8
-    assert "Cross-precision accuracy was not evaluated; withheld \\| reason" in row
+    assert "Cross-precision accuracy was not evaluated<br>withheld \\| reason" in row
 
 
 def test_precision_default_selects_only_the_workload_gpu() -> None:
