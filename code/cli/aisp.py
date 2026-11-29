@@ -78,7 +78,6 @@ if __package__ in {None, ""}:
     )
 
 from core.plugins.loader import load_plugin_apps
-from core.utils.cooperative_subprocess import normalize_subprocess_returncode
 from core.utils.dotenv import load_repo_dotenv
 
 try:
@@ -1623,6 +1622,8 @@ if typer:
     ) -> None:
         """Run NCCL collective bandwidth test."""
         import shutil
+
+        from core.utils.cooperative_subprocess import normalize_subprocess_returncode
         
         typer.echo("\n🔄 NCCL Collective Bandwidth Test\n")
         

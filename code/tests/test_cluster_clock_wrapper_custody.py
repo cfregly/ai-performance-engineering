@@ -5,7 +5,6 @@ from __future__ import annotations
 import contextlib
 import json
 import os
-from pathlib import Path
 import selectors
 import signal
 import socket
@@ -13,9 +12,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+from pathlib import Path
 
 import pytest
-
 
 _PERSISTENT_SIGNAL_CASES = (
     signal.SIGINT,

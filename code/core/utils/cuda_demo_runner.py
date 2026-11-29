@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import argparse
 import subprocess
+from collections.abc import Iterable, Sequence
 from pathlib import Path
-from typing import Iterable, Optional, Sequence
 
 from core.benchmark.cuda_binary_benchmark import ARCH_SUFFIX, detect_supported_arch
 from core.utils.cooperative_subprocess import normalize_subprocess_returncode
@@ -23,7 +23,7 @@ def run_fixed_cuda_demo(chapter_dir: Path, binary_name: str, argv: Sequence[str]
 def run_cuda_demo(
     chapter_dir: Path,
     binary_name: str,
-    extra_args: Optional[Iterable[str]] = None,
+    extra_args: Iterable[str] | None = None,
 ) -> int:
     """Build and run a CUDA demo binary and return its shell exit status."""
     arch = detect_supported_arch()

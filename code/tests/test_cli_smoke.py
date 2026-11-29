@@ -1,14 +1,13 @@
-import subprocess
-import sys
 import json
 import os
 import shutil
 import signal
+import subprocess
+import sys
 from pathlib import Path
 from uuid import uuid4
 
 import pytest
-
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 

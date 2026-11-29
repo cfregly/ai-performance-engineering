@@ -19,6 +19,12 @@ from functools import lru_cache, partial
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from core.benchmark.e2e_option_help import (
+    RUN_E2E_AUTO_RESUME_HELP_TEXT,
+    RUN_E2E_MAX_AUTO_RESUMES_HELP_TEXT,
+    RUN_E2E_WATCH_POLL_INTERVAL_HELP_TEXT,
+)
+
 try:
     import typer
     from typer import Option
@@ -129,11 +135,6 @@ from core.benchmark.artifact_manager import (
     validate_run_id,
 )
 from core.benchmark.defaults import BenchmarkDefaults, get_defaults, set_defaults
-from core.benchmark.e2e_option_help import (
-    RUN_E2E_AUTO_RESUME_HELP_TEXT,
-    RUN_E2E_MAX_AUTO_RESUMES_HELP_TEXT,
-    RUN_E2E_WATCH_POLL_INTERVAL_HELP_TEXT,
-)
 from core.benchmark.expectations import UPDATE_EXPECTATIONS_HELP_TEXT
 from core.benchmark.target_overrides import normalize_target_label, parse_target_extra_args
 from core.benchmark.run_manifest import get_git_info, get_gpu_state

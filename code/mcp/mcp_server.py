@@ -129,6 +129,12 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple, TypedDict, NotRequired
 
+from core.benchmark.e2e_option_help import (
+    RUN_E2E_AUTO_RESUME_HELP_TEXT,
+    RUN_E2E_MAX_AUTO_RESUMES_HELP_TEXT,
+    RUN_E2E_WATCH_POLL_INTERVAL_HELP_TEXT,
+)
+
 try:
     import fcntl  # POSIX-only; optional for portability.
 except Exception:  # pragma: no cover - non-POSIX environments
@@ -168,11 +174,6 @@ CODE_ROOT = _discover_code_root()
 
 from core.analysis.tool_router import DEFAULT_SUGGEST_RULES, suggest_tools_auto
 from core.api.redaction import redact_sensitive_data
-from core.benchmark.e2e_option_help import (
-    RUN_E2E_AUTO_RESUME_HELP_TEXT,
-    RUN_E2E_MAX_AUTO_RESUMES_HELP_TEXT,
-    RUN_E2E_WATCH_POLL_INTERVAL_HELP_TEXT,
-)
 from core.benchmark.expectations import UPDATE_EXPECTATIONS_HELP_TEXT
 from core.harness.progress import ProgressEvent, ProgressRecorder
 from core.jobs import JobStore
