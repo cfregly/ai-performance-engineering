@@ -46,16 +46,18 @@ def _ready_or_exit(server, process):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")
-@pytest.mark.parametrize("surface", ["cli", "mcp"])
-def test_public_replay_launchers_wait_for_owned_cleanup_and_retain_output(tmp_path, surface):
+@pytest.mark.parametrize(("surface", "tool"), [("cli", "trace-replay"), ("mcp", "trace-replay"), ("cli", "power-tuning")])
+def test_public_launchers_wait_for_owned_cleanup_and_retain_output(tmp_path, surface, tool):
     marker = tmp_path / "cleanup-completed.txt"
     fixture = tmp_path / "cpu_replay_fixture.py"
     fixture.write_text(
-        "import json, os, signal, socket, sys\n"
+        "import json, os, signal, socket, sys, time\n"
         "from pathlib import Path\n"
         "connection = socket.socket(socket.AF_UNIX)\n"
         "connection.connect(os.environ['AISP_REPLAY_TEST_SOCKET'])\n"
         "def cleanup(signum, frame):\n"
+        "    if os.environ['AISP_REPLAY_TEST_TOOL'] == 'power-tuning':\n"
+        "        time.sleep(0.55)\n"
         "    Path(os.environ['AISP_REPLAY_TEST_MARKER']).write_text('cleanup completed')\n"
         "    print('CPU replay cleanup completed', flush=True)\n"
         "    print('CPU replay stderr cleanup completed', file=sys.stderr, flush=True)\n"
@@ -74,13 +76,14 @@ def test_public_replay_launchers_wait_for_owned_cleanup_and_retain_output(tmp_pa
         "from dataclasses import replace\n"
         "from pathlib import Path\n"
         "import core.tools.tools_commands as tools\n"
-        "tools.TOOLS['trace-replay'] = replace(tools.TOOLS['trace-replay'], "
+        "name = os.environ['AISP_REPLAY_TEST_TOOL']\n"
+        "tools.TOOLS[name] = replace(tools.TOOLS[name], "
         "script_path=Path(os.environ['AISP_REPLAY_TEST_FIXTURE']), module_name=None)\n",
         encoding="utf-8",
     )
     result_path = tmp_path / "mcp-result.json"
     if surface == "cli":
-        command = [sys.executable, "-m", "cli.aisp", "tools", "trace-replay", "--", "replay"]
+        command = [sys.executable, "-m", "cli.aisp", "tools", tool, "--", "replay"]
     else:
         worker = tmp_path / "mcp_worker.py"
         worker.write_text(
@@ -97,6 +100,7 @@ def test_public_replay_launchers_wait_for_owned_cleanup_and_retain_output(tmp_pa
     environment["PYTHONPATH"] = str(tmp_path) + os.pathsep + str(CODE_ROOT)
     environment["AISP_REPLAY_TEST_FIXTURE"] = str(fixture)
     environment["AISP_REPLAY_TEST_MARKER"] = str(marker)
+    environment["AISP_REPLAY_TEST_TOOL"] = tool
     child_pid = None
     with tempfile.TemporaryDirectory(prefix="aisp-launch-", dir="/tmp") as socket_directory:
         environment["AISP_REPLAY_TEST_SOCKET"] = str(Path(socket_directory) / "ready.sock")
@@ -111,8 +115,9 @@ def test_public_replay_launchers_wait_for_owned_cleanup_and_retain_output(tmp_pa
             try:
                 ready = _ready_or_exit(server, process)
                 child_pid = ready["pid"]
-                assert ready["pgid"] == child_pid
-                os.kill(process.pid, signal.SIGINT)
+                if surface == "mcp":
+                    assert ready["pgid"] == child_pid
+                os.killpg(process.pid, signal.SIGINT)
                 stdout, stderr = process.communicate()
                 assert marker.read_text() == "cleanup completed"
                 with pytest.raises(ProcessLookupError):
@@ -134,7 +139,7 @@ def test_public_replay_launchers_wait_for_owned_cleanup_and_retain_output(tmp_pa
             finally:
                 if child_pid is not None:
                     with contextlib.suppress(ProcessLookupError):
-                        os.killpg(child_pid, signal.SIGTERM)
+                        os.kill(child_pid, signal.SIGTERM)
                 if process.poll() is None:
                     os.killpg(process.pid, signal.SIGTERM)
                     process.communicate()

@@ -20,6 +20,13 @@ PROCESS_TERMINATION_SIGNALS = tuple(
 )
 
 
+def reset_child_termination_signals(*, include_sigint: bool = False) -> None:
+    """Restore default signal actions in an owned child before it executes."""
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    if include_sigint:
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+
+
 class CooperativeProcessInterrupted(KeyboardInterrupt):
     """Cancellation with the completed child's output and ownership receipt."""
 
@@ -35,10 +42,13 @@ def unwind_on_process_termination():
         yield
         return
 
+    owner_pid = os.getpid()
     terminating = False
 
     def terminate(signum, _frame):
         nonlocal terminating
+        if os.getpid() != owner_pid:
+            os._exit(128 + signum)
         if terminating:
             return
         terminating = True
@@ -97,28 +107,28 @@ def run_cooperative_process(
     env: Mapping[str, str] | None = None,
     cwd: str | Path | None = None,
     start_new_session: bool = True,
-    cancellation_signal: signal.Signals = signal.SIGINT,
+    capture_output: bool = True,
+    timeout_seconds: float | None = None,
+    cancellation_signal: signal.Signals | None = signal.SIGINT,
     interrupt_signals: Sequence[signal.Signals] = (signal.SIGINT,),
 ) -> dict[str, Any]:
-    """Capture output and reap an owned child before propagating cancellation."""
-    if os.name != "posix":
+    """Reap an owned child, giving its cleanup time to finish after cancellation."""
+    if start_new_session and os.name != "posix":
         raise RuntimeError("SKIPPED: cooperative subprocess execution requires POSIX process groups")
     if isinstance(command, (str, bytes)) or not command or any(not isinstance(value, str) for value in command):
         raise ValueError("command must be a nonempty argument vector of strings")
     argv = list(command)
     started = time.perf_counter()
+    deadline = started + timeout_seconds if timeout_seconds is not None else None
     process: subprocess.Popen[str] | None = None
     received_signals: list[int] = []
-    pending_forward = {"signal": cancellation_signal}
-    signal_forwarded = False
+    pending_forward = {"pending": True}
+    forwarded_signal: signal.Signals | None = None
+    timeout_hit = False
 
-    def forward_cancellation() -> None:
-        nonlocal signal_forwarded
-        if process is None or not received_signals:
-            return
-        # Claim the signal before dispatch. A repeat can arrive inside this handler.
-        signum = pending_forward.pop("signal", None)
-        if signum is None:
+    def forward_once(signum: signal.Signals) -> None:
+        nonlocal forwarded_signal
+        if process is None or not pending_forward.pop("pending", False):
             return
         try:
             if start_new_session:
@@ -126,9 +136,13 @@ def run_cooperative_process(
             else:
                 # The group belongs to the caller. Only the launcher owns its job.
                 process.send_signal(signum)
-            signal_forwarded = True
+            forwarded_signal = signum
         except ProcessLookupError:
             pass
+
+    def forward_cancellation() -> None:
+        if received_signals:
+            forward_once(cancellation_signal or signal.Signals(received_signals[0]))
 
     def receive_interrupt(signum: int, _frame: Any) -> None:
         received_signals.append(signum)
@@ -147,16 +161,23 @@ def run_cooperative_process(
             argv,
             cwd=cwd,
             env=None if env is None else dict(env),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stdout=subprocess.PIPE if capture_output else None,
+            stderr=subprocess.PIPE if capture_output else None,
             text=True,
             start_new_session=start_new_session,
         )
         while True:
             try:
                 forward_cancellation()
-                stdout, stderr = process.communicate()
+                if deadline is not None and not received_signals and not timeout_hit:
+                    stdout, stderr = process.communicate(timeout=max(0, deadline - time.perf_counter()))
+                else:
+                    stdout, stderr = process.communicate()
                 break
+            except subprocess.TimeoutExpired:
+                if not received_signals:
+                    timeout_hit = True
+                    forward_once(signal.SIGTERM)
             except KeyboardInterrupt:
                 # Keep the explicit exception route for callers outside the main thread.
                 receive_interrupt(signal.SIGINT, None)
@@ -164,13 +185,13 @@ def run_cooperative_process(
         for signum, previous in previous_handlers.items():
             signal.signal(signum, previous)
 
-    process_group_id = process.pid if start_new_session else os.getpgrp()
+    process_group_id = process.pid if start_new_session else os.getpgrp() if os.name == "posix" else None
     result = {
         "command": shlex.join(argv),
         "returncode": process.returncode,
         "stdout": stdout or "", "stderr": stderr or "",
         "duration_seconds": time.perf_counter() - started,
-        "timeout_seconds": None, "timeout_hit": False,
+        "timeout_seconds": timeout_seconds, "timeout_hit": timeout_hit,
         "cancelled": bool(received_signals),
         "execution": {
             "process_id": process.pid, "process_group_id": process_group_id,
@@ -178,13 +199,15 @@ def run_cooperative_process(
         },
     }
     if received_signals:
+        received_signal = signal.Signals(received_signals[0])
+        requested_signal = forwarded_signal or cancellation_signal or received_signal
         result["cancellation"] = {
-            "signal": cancellation_signal.name,
-            "received_signal": signal.Signals(received_signals[0]).name,
+            "signal": requested_signal.name,
+            "received_signal": received_signal.name,
             "process_group_id": process_group_id,
             "status": "cleanup_completed",
             "repeated_interrupts": len(received_signals) - 1,
-            "signal_forwarded": signal_forwarded,
+            "signal_forwarded": forwarded_signal is not None,
         }
         raise CooperativeProcessInterrupted(result)
     return result

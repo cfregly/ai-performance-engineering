@@ -121,3 +121,19 @@ while True:
             if child.poll() is None:
                 os.kill(child.pid, signal.SIGKILL)
                 child.wait()
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires POSIX fork and waitpid")
+def test_forked_copy_cannot_run_the_signal_owners_finally_block(tmp_path):
+    cleanup = tmp_path / "child-attempted-owner-cleanup"
+    with cooperative_subprocess.unwind_on_process_termination():
+        pid = os.fork()
+        if pid == 0:
+            try:
+                os.kill(os.getpid(), signal.SIGTERM)
+            finally:
+                cleanup.touch()
+                os._exit(99)
+        _, status = os.waitpid(pid, 0)
+    assert os.waitstatus_to_exitcode(status) == 128 + signal.SIGTERM
+    assert not cleanup.exists()

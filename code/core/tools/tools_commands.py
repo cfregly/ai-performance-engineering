@@ -8,6 +8,7 @@ separated from:
 
 from __future__ import annotations
 
+import signal
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -312,23 +313,33 @@ def _run_tool(tool: str, tool_args: Optional[List[str]]) -> int:
         argv=tool_args or [],
     )
     env = build_repo_python_env(REPO_ROOT)
-    if tool == "trace-replay":
-        from core.utils.cooperative_subprocess import (
-            CooperativeProcessInterrupted,
-            run_cooperative_process,
-        )
+    if tool not in {"trace-replay", "perf-per-watt", "power-tuning"}:
+        return subprocess.run(cmd, env=env).returncode
 
-        try:
-            captured = run_cooperative_process(cmd, env=env)
-        except CooperativeProcessInterrupted as exc:
-            sys.stdout.write(exc.result["stdout"])
-            sys.stderr.write(exc.result["stderr"])
-            raise
-        sys.stdout.write(captured["stdout"])
-        sys.stderr.write(captured["stderr"])
-        return int(captured["returncode"])
-    result = subprocess.run(cmd, env=env)
-    return int(result.returncode)
+    from core.utils.cooperative_subprocess import (
+        PROCESS_TERMINATION_SIGNALS,
+        CooperativeProcessInterrupted,
+        run_cooperative_process,
+    )
+
+    try:
+        result = run_cooperative_process(
+            cmd,
+            env=env,
+            capture_output=tool == "trace-replay",
+            cancellation_signal=None,
+            interrupt_signals=(signal.SIGINT, *PROCESS_TERMINATION_SIGNALS),
+        )
+    except CooperativeProcessInterrupted as exc:
+        sys.stdout.write(exc.result["stdout"])
+        sys.stderr.write(exc.result["stderr"])
+        received = signal.Signals[exc.result["cancellation"]["received_signal"]]
+        if received in PROCESS_TERMINATION_SIGNALS:
+            raise SystemExit(128 + received) from None
+        raise
+    sys.stdout.write(result["stdout"])
+    sys.stderr.write(result["stderr"])
+    return int(result["returncode"])
 
 
 if TYPER_AVAILABLE:

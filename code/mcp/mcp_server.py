@@ -112,6 +112,7 @@ WORKFLOW EXAMPLES:
 import asyncio
 import json
 import os
+import signal
 import shlex
 import sys
 import subprocess
@@ -724,41 +725,43 @@ def ensure_result(
 _BENCH_CLI_TIMEOUT = 900  # generous default; keeps CLI invocations from hanging forever
 
 
+def _run_cooperative_cli(command: List[str], timeout: Optional[int]) -> Dict[str, Any]:
+    from core.utils.cooperative_subprocess import PROCESS_TERMINATION_SIGNALS, run_cooperative_process
+
+    deadline = timeout if timeout and timeout > 0 else None
+    completed = run_cooperative_process(
+        command,
+        env=_subprocess_env(),
+        cwd=CODE_ROOT,
+        start_new_session=os.name == "posix",
+        timeout_seconds=deadline,
+        cancellation_signal=None,
+        interrupt_signals=(signal.SIGINT, *PROCESS_TERMINATION_SIGNALS),
+    )
+    result = {
+        "command": " ".join(command),
+        "returncode": completed["returncode"],
+        "stdout": completed["stdout"],
+        "stderr": completed["stderr"],
+        "timeout_seconds": deadline,
+        "timeout_hit": completed["timeout_hit"],
+        "duration_seconds": round(completed["duration_seconds"], 2),
+    }
+    if completed["timeout_hit"]:
+        result.update(
+            returncode=124,
+            process_returncode=completed["returncode"],
+            error=f"Timed out after {timeout}s",
+        )
+    return result
+
+
 def _run_cli(args: List[str], timeout: Optional[int] = _BENCH_CLI_TIMEOUT) -> Dict[str, Any]:
     """Invoke aisp CLI directly (without bench prefix) and return stdout/stderr/exit code."""
     cmd = [sys.executable, "-m", "cli.aisp", *args]
-    env = _subprocess_env()
-    started_at = time.time()
+    started_at = time.monotonic()
     try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=None if timeout is None or timeout <= 0 else timeout,
-            env=env,
-            cwd=str(CODE_ROOT),
-        )
-        result = {
-            "command": " ".join(cmd),
-            "returncode": proc.returncode,
-            "stdout": proc.stdout,
-            "stderr": proc.stderr,
-            "timeout_seconds": timeout if timeout and timeout > 0 else None,
-            "timeout_hit": False,
-            "duration_seconds": round(time.time() - started_at, 2),
-        }
-        return result
-    except subprocess.TimeoutExpired as te:
-        return {
-            "command": " ".join(cmd),
-            "returncode": -1,
-            "stdout": te.stdout.decode() if te.stdout else "",
-            "stderr": te.stderr.decode() if te.stderr else "",
-            "timeout_seconds": timeout,
-            "timeout_hit": True,
-            "duration_seconds": round(time.time() - started_at, 2),
-            "error": f"Timed out after {timeout}s",
-        }
+        return _run_cooperative_cli(cmd, timeout)
     except Exception as exc:
         return {
             "command": " ".join(cmd),
@@ -767,7 +770,7 @@ def _run_cli(args: List[str], timeout: Optional[int] = _BENCH_CLI_TIMEOUT) -> Di
             "stderr": str(exc),
             "timeout_seconds": timeout if timeout and timeout > 0 else None,
             "timeout_hit": False,
-            "duration_seconds": round(time.time() - started_at, 2),
+            "duration_seconds": round(time.monotonic() - started_at, 2),
             "error": str(exc),
         }
 
@@ -826,44 +829,15 @@ def _run_diagnostic_tools_cli(
 def _run_bench_cli(args: List[str], timeout: Optional[int] = _BENCH_CLI_TIMEOUT) -> Dict[str, Any]:
     """Invoke bench CLI and return stdout/stderr/exit code."""
     cmd = [sys.executable, "-m", "core.benchmark.bench_commands", *args]
-    env = _subprocess_env()
-    started_at = time.time()
-    try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=None if timeout is None or timeout <= 0 else timeout,
-            env=env,
-            cwd=str(CODE_ROOT),
-        )
-        result = {
-            "command": " ".join(cmd),
-            "returncode": proc.returncode,
-            "stdout": proc.stdout,
-            "stderr": proc.stderr,
-            "timeout_seconds": timeout if timeout and timeout > 0 else None,
-            "timeout_hit": False,
-            "duration_seconds": round(time.time() - started_at, 2),
-        }
-        if proc.returncode != 0 and not result.get("error"):
-            result["error"] = (
-                proc.stderr or proc.stdout or f"bench CLI failed with code {proc.returncode}"
-            )
-        return result
-    except subprocess.TimeoutExpired as exc:
-        return {
-            "command": " ".join(cmd),
-            "error": f"bench CLI timed out after {timeout}s",
-            "stdout": exc.stdout or "",
-            "stderr": exc.stderr or "",
-            "timeout_seconds": timeout,
-            "timeout_hit": True,
-            "duration_seconds": round(time.time() - started_at, 2),
-        }
+    result = _run_cooperative_cli(cmd, timeout)
+    if result["timeout_hit"]:
+        result["error"] = f"bench CLI timed out after {timeout}s"
+    elif result["returncode"] != 0:
+        result["error"] = result["stderr"] or result["stdout"] or f"bench CLI failed with code {result['returncode']}"
+    return result
 
 
-_BENCH_RESULTS_MARKER = "JSON results saved to:"
+_BENCH_RESULTS_MARKERS = ("JSON results saved to:", "Partial results saved to ")
 
 
 def _is_test_mode() -> bool:
@@ -878,12 +852,12 @@ def _extract_bench_results_json(result: Dict[str, Any]) -> Optional[Path]:
         text = result.get(stream_key) or ""
         if not isinstance(text, str):
             continue
-        if _BENCH_RESULTS_MARKER not in text:
+        marker_index, marker = max((text.rfind(marker), marker) for marker in _BENCH_RESULTS_MARKERS)
+        if marker_index < 0:
             continue
 
-        # Rich logging can wrap long paths across lines; capture the marker tail and
-        # stitch the following non-empty lines until we reconstruct the .json path.
-        tail = text.rsplit(_BENCH_RESULTS_MARKER, 1)[1]
+        # Rich logging can wrap long paths. Stitch the pieces of the JSON path.
+        tail = text[marker_index + len(marker):]
         fragments: List[str] = []
         candidate: Optional[str] = None
         for line in tail.splitlines():
@@ -2679,8 +2653,8 @@ def tool_clock_lock_check(params: Dict[str, Any]) -> Dict[str, Any]:
                 },
                 "timeout_seconds": {
                     "type": "integer",
-                    "description": "Max runtime before returning with partial output; set 0/null for no timeout",
-                    "default": 900,
+                    "description": "Time before requesting cancellation. Waits for cleanup and retains partial output. Set 0 or null for no MCP deadline.",
+                    "default": 0,
                 },
                 "timeout_multiplier": {
                     "type": "number",
