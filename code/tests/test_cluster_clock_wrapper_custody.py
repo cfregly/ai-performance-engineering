@@ -283,6 +283,37 @@ with socket.socket(socket.AF_UNIX) as connection:
 signal.pause()
 """
 
+_FIXTURE_CLOSED_STDERR_CHILD = r"""
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import sys
+import time
+
+state, receipt, ready_address, finished_address = sys.argv[1:]
+
+
+def finish(signum, frame):
+    time.sleep(0.4)
+    Path(receipt).write_text(json.dumps({
+        "signum": signum,
+        "clocks_when_child_exited": Path(state).read_text(),
+    }))
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.connect(finished_address)
+        connection.sendall(f"{os.getpid()}\n".encode())
+    raise SystemExit(23)
+
+
+signal.signal(signal.SIGTERM, finish)
+with socket.socket(socket.AF_UNIX) as connection:
+    connection.connect(ready_address)
+    connection.sendall(f"{os.getpid()}\n".encode())
+signal.pause()
+"""
+
 _FIXTURE_ORPHAN_CHILD = r"""
 import json
 import os
@@ -565,6 +596,98 @@ def test_clock_wrapper_reaps_the_command_before_restoring(
         finally:
             if process.poll() is None:
                 process.kill()
+                process.wait()
+            if child_pid is not None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(child_pid, signal.SIGKILL)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires UNIX sockets and process groups")
+def test_closed_stderr_cannot_interrupt_live_descendant_drain(tmp_path: Path) -> None:
+    state = tmp_path / "clocks"
+    child_receipt = tmp_path / "child.json"
+    metadata = tmp_path / "lock.json"
+    child_pid = None
+
+    with (
+        tempfile.TemporaryDirectory(prefix="aisp-clock-closed-stderr-", dir="/tmp") as scratch,
+        socket.socket(socket.AF_UNIX) as child_ready,
+        socket.socket(socket.AF_UNIX) as child_finished,
+        (tmp_path / "wrapper.log").open("w", encoding="utf-8") as log,
+    ):
+        ready_address = str(Path(scratch) / "ready")
+        finished_address = str(Path(scratch) / "finished")
+        child_ready.bind(ready_address)
+        child_ready.listen(1)
+        child_finished.bind(finished_address)
+        child_finished.listen(1)
+        process = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                _FIXTURE_OWNER,
+                "cluster.scripts.lock_and_run",
+                "--lock-meta-out",
+                str(metadata),
+                "--",
+                "bash",
+                "-c",
+                '"$@"; exit $?',
+                "bash",
+                sys.executable,
+                "-c",
+                _FIXTURE_CLOSED_STDERR_CHILD,
+                str(state),
+                str(child_receipt),
+                ready_address,
+                finished_address,
+            ],
+            stdout=log,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+            env={
+                **os.environ,
+                "AISP_TEST_CLOCK_CUSTODY_DIRECTORY": str(tmp_path),
+                "CUDA_VISIBLE_DEVICES": "",
+                "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+                "RAMP_GPU_CLOCKS": "0",
+            },
+        )
+        try:
+            connection, _ = child_ready.accept()
+            with connection, connection.makefile("r") as ready:
+                child_pid = int(ready.readline())
+
+            assert process.stderr is not None
+            process.stderr.close()
+            os.killpg(process.pid, signal.SIGTERM)
+
+            connection, _ = child_finished.accept()
+            with connection, connection.makefile("r") as finished:
+                assert int(finished.readline()) == child_pid
+
+            assert process.wait() == 128 + signal.SIGTERM
+            assert state.read_text() == "restored"
+            assert json.loads(child_receipt.read_text()) == {
+                "signum": signal.SIGTERM,
+                "clocks_when_child_exited": "locked",
+            }
+            with pytest.raises(ProcessLookupError):
+                os.kill(child_pid, 0)
+
+            receipt = json.loads(metadata.read_text())
+            assert receipt["outcome"] == "command_interrupted"
+            assert receipt["returncode"] == 128 + signal.SIGTERM
+            assert receipt["cancellation"]["received_signal"] == signal.SIGTERM.name
+            cleanup = receipt["process_group_cleanup"]
+            assert cleanup["status"] == "drained_after_forwarded_signal"
+            assert [row["pid"] for row in cleanup["survivors_after_direct_child"]] == [
+                child_pid
+            ]
+            assert receipt["clock_restore_elapsed_seconds"] >= 0
+        finally:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
                 process.wait()
             if child_pid is not None:
                 with contextlib.suppress(ProcessLookupError):
@@ -1161,9 +1284,8 @@ def test_wrapper_restore_error_keeps_error_outcome_after_recorded_signal(
     assert receipt["cancellation"]["received_signal"] == signal.SIGTERM.name
 
 
-def test_process_group_drain_logs_confirmed_survivors_before_wait(
+def test_process_group_drain_retains_confirmed_survivors(
     monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
 ) -> None:
     from cluster.scripts import process_group_custody
 
@@ -1174,17 +1296,10 @@ def test_process_group_drain_logs_confirmed_survivors_before_wait(
         lambda _process_group_id: ([survivor], True),
     )
 
-    def group_is_live(_process_group_id: int) -> bool:
-        diagnostic = capsys.readouterr().err
-        assert "PROCESS_GROUP_DRAIN " in diagnostic
-        assert '"process_group_id": 1234' in diagnostic
-        assert '"pid": 4321' in diagnostic
-        return False
-
     monkeypatch.setattr(
         process_group_custody,
         "_process_group_has_live_members",
-        group_is_live,
+        lambda _process_group_id: False,
     )
 
     receipt, custody_error = process_group_custody.drain_owned_process_group(

@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import json
 import os
 import signal
-import sys
 import time
 from typing import Any
 
@@ -107,24 +105,6 @@ def drain_owned_process_group(result: dict[str, Any]) -> tuple[dict[str, Any], b
         }, False
 
     interrupted = isinstance(result.get("cancellation"), dict)
-    print(
-        "PROCESS_GROUP_DRAIN "
-        + json.dumps(
-            {
-                "process_group_id": process_group_id,
-                "status": (
-                    "draining_after_forwarded_signal"
-                    if interrupted
-                    else "custody_error_draining"
-                ),
-                "group_scan_complete": scan_complete,
-                "survivors_after_direct_child": survivors,
-            },
-            sort_keys=True,
-        ),
-        file=sys.stderr,
-        flush=True,
-    )
     signal_sent = None
     if not interrupted:
         try:
