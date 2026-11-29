@@ -1262,8 +1262,11 @@ def test_public_async_e2e_without_auto_resume_starts_no_watcher_observer(
             running = job_store.get_status(ticket["job_id"])
             assert running is not None
             owner = running.get("owner_process")
-            if isinstance(owner, dict):
-                process_group_id = owner["process_group_id"]
+            # Starting registers cancellation before Popen can publish a process group.
+            process_group_id = (
+                owner.get("process_group_id") if isinstance(owner, dict) else None
+            )
+            if type(process_group_id) is int and process_group_id > 0:
                 observer_names = [
                     thread.name
                     for thread in threading.enumerate()
@@ -1275,8 +1278,8 @@ def test_public_async_e2e_without_auto_resume_starts_no_watcher_observer(
     finally:
         e2e_sweep.fcntl.flock(lock_handle.fileno(), e2e_sweep.fcntl.LOCK_UN)
         lock_handle.close()
+        job_store.wait_for_completion()
 
-    job_store.wait_for_completion()
     record = job_store.get_status(ticket["job_id"])
 
     assert observer_names == []
