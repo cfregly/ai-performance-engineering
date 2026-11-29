@@ -237,22 +237,35 @@ def test_energy_is_withheld_without_an_observed_cadence_receipt(monkeypatch) -> 
     assert "no energy counter calibration receipt" in metrics["measurement_reason"]
 
 
+@pytest.mark.parametrize(
+    ("with_query_intervals", "expected_upper_bound"),
+    [(False, 0.198), (True, 0.208)],
+    ids=["point-samples", "timed-nvml-queries"],
+)
 def test_energy_calibration_receipt_uses_conservative_transition_bracket(
     tmp_path: Path,
+    with_query_intervals: bool,
+    expected_upper_bound: float,
 ) -> None:
     receipt = tmp_path / "counter-calibration.json"
+    observed = [
+        {"monotonic_s": 0.0, "energy_millijoules": 1_000},
+        {"monotonic_s": 0.02, "energy_millijoules": 1_000},
+        {"monotonic_s": 0.095, "energy_millijoules": 2_000},
+        {"monotonic_s": 0.195, "energy_millijoules": 3_000},
+        {"monotonic_s": 0.293, "energy_millijoules": 4_000},
+    ]
+    if with_query_intervals:
+        for sample in observed:
+            timestamp = sample["monotonic_s"]
+            sample["query_started_monotonic_s"] = max(0, timestamp - 0.01)
+            sample["query_finished_monotonic_s"] = timestamp
     receipt.write_text(
         json.dumps(
             {
                 "schema_version": 1,
                 "device_uuid": GPU_UUIDS[0],
-                "counter_samples": [
-                    {"monotonic_s": 0.0, "energy_millijoules": 1_000},
-                    {"monotonic_s": 0.02, "energy_millijoules": 1_000},
-                    {"monotonic_s": 0.095, "energy_millijoules": 2_000},
-                    {"monotonic_s": 0.195, "energy_millijoules": 3_000},
-                    {"monotonic_s": 0.293, "energy_millijoules": 4_000},
-                ],
+                "counter_samples": observed,
                 "maximum_boundary_time_fraction": 0.1,
             }
         ),
@@ -262,9 +275,9 @@ def test_energy_calibration_receipt_uses_conservative_transition_bracket(
     calibration = power_sampling.load_energy_counter_calibration(receipt)
 
     assert calibration.device_uuid == GPU_UUIDS[0]
-    assert calibration.observed_max_update_period_s == pytest.approx(0.198)
+    assert calibration.observed_max_update_period_s == pytest.approx(expected_upper_bound)
     assert calibration.required_window_periods == pytest.approx(20.0)
-    assert calibration.minimum_window_s == pytest.approx(3.96)
+    assert calibration.minimum_window_s == pytest.approx(expected_upper_bound * 20)
     assert calibration.source == str(receipt.resolve())
     assert len(calibration.source_sha256) == 64
     assert calibration.calibration_sample_count == 5

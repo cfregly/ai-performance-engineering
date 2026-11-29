@@ -1458,7 +1458,9 @@ ENTRIES["ch03"] = chapter_entry(
                 after its preceding poll and remain unseen until the first changed poll. For each adjacent
                 transition pair, the loader therefore bounds the interval from the prior transition's
                 preceding poll through the next transition's first changed poll. It uses the largest such
-                upper bound and rejects decreasing counters, unordered timestamps and receipts with fewer
+                upper bound. If the receipt records `query_started_monotonic_s` and
+                `query_finished_monotonic_s`, the bound includes the time spent reading NVML.
+                The loader rejects decreasing counters, unordered timestamps and receipts with fewer
                 than two transitions. This bound applies only to the retained UUID, driver, workload,
                 device settings and polling conditions. It is not a universal device cadence. Choose
                 `maximum_boundary_time_fraction` from the comparison's accepted time-scope uncertainty.

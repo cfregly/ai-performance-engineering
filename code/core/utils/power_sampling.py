@@ -121,7 +121,7 @@ def load_energy_counter_calibration(path: Path | str) -> EnergyCounterCalibratio
         raise ValueError(
             "Energy counter calibration requires at least three raw counter_samples."
         )
-    parsed_samples: List[Tuple[float, int]] = []
+    parsed_samples: List[Tuple[float, int, float, float]] = []
     for index, raw_sample in enumerate(samples):
         if not isinstance(raw_sample, dict):
             raise ValueError(f"Energy counter sample {index} is not an object.")
@@ -137,7 +137,20 @@ def load_energy_counter_calibration(path: Path | str) -> EnergyCounterCalibratio
             raise ValueError(
                 f"Energy counter sample {index} has invalid energy_millijoules."
             )
-        parsed_samples.append((float(timestamp), energy))
+        start_field = "query_started_monotonic_s"
+        finish_field = "query_finished_monotonic_s"
+        if (start_field in raw_sample) != (finish_field in raw_sample):
+            raise ValueError(f"Energy counter sample {index} requires both query timestamps.")
+        query_start = raw_sample.get(start_field, timestamp)
+        query_finish = raw_sample.get(finish_field, timestamp)
+        if any(
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(float(value))
+            for value in (query_start, query_finish)
+        ) or not query_start <= timestamp <= query_finish:
+            raise ValueError(f"Energy counter sample {index} has an invalid query interval.")
+        parsed_samples.append((float(timestamp), energy, float(query_start), float(query_finish)))
     if any(
         right[0] <= left[0]
         for left, right in zip(parsed_samples, parsed_samples[1:], strict=False)
@@ -149,9 +162,10 @@ def load_energy_counter_calibration(path: Path | str) -> EnergyCounterCalibratio
     ):
         raise ValueError("Energy counter samples must not decrease.")
     transition_brackets = [
-        (left[0], right[0])
-        for left, right in zip(parsed_samples, parsed_samples[1:], strict=False)
-        if right[1] > left[1]
+        (preceding_query_start, changed_query_finish)
+        for (_, old_counter, preceding_query_start, _), (_, new_counter, _, changed_query_finish)
+        in zip(parsed_samples, parsed_samples[1:], strict=False)
+        if new_counter > old_counter
     ]
     if len(transition_brackets) < 2:
         raise ValueError(
