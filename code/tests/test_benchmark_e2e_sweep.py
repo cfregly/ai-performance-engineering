@@ -152,6 +152,15 @@ def test_completed_run_keeps_outcome_when_watcher_receipt_write_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _patch_minimal_e2e_runtime(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        e2e_sweep,
+        "_invoke_run_tier1_suite",
+        lambda **kwargs: _successful_tier1_invocation_result(
+            run_id=kwargs["run_id"],
+            repo_root=tmp_path,
+            suite_definitions=[],
+        ),
+    )
     run_id = "completion-watcher-receipt-error"
     watcher_pid = 23456
     monkeypatch.setenv(
@@ -190,7 +199,7 @@ def test_completed_run_keeps_outcome_when_watcher_receipt_write_fails(
 
     result = e2e_sweep.run_benchmark_e2e_sweep(
         run_id=run_id,
-        run_tier1=False,
+        run_tier1=True,
         run_full_sweep=False,
         run_cluster=False,
         run_fabric=False,
@@ -199,15 +208,28 @@ def test_completed_run_keeps_outcome_when_watcher_receipt_write_fails(
 
     assert result["run_state"] == "completed"
     assert result["overall_status"] == saved_outcome["overall_status"]
-    assert result["success"] is saved_outcome["success"]
-    assert "watcher status receipt failed" in result["error"]
-    persisted = json.loads(
-        (e2e_sweep.e2e_run_dir(run_id, tmp_path) / "summary.json").read_text(
-            encoding="utf-8"
-        )
-    )
-    assert persisted["run_state"] == "completed"
-    assert "watcher status receipt failed" in persisted["error"]
+    assert result["success"] is saved_outcome["success"] is True
+    assert result["error"] is None
+    receipt_error = result["watcher_cleanup_error"]
+    assert "watcher status receipt failed" in receipt_error
+    run_dir = e2e_sweep.e2e_run_dir(run_id, tmp_path)
+    for filename in ("summary.json", "checkpoint.json"):
+        persisted = json.loads((run_dir / filename).read_text(encoding="utf-8"))
+        assert persisted["run_state"] == "completed"
+        assert persisted["error"] is None
+        assert persisted["watcher_cleanup_error"] == receipt_error
+    assert receipt_error in (run_dir / "summary.md").read_text(encoding="utf-8")
+    inspected = e2e_sweep.inspect_benchmark_e2e_sweep_run(run_id=run_id, repo_root=tmp_path)
+    assert inspected["success"] is True
+    assert receipt_error in inspected["notes"]
+
+    jobs = handlers.JobStore(max_workers=1)
+    ticket = jobs.queue_job("benchmark_e2e_sweep", lambda: result)
+    jobs.wait_for_completion()
+    job = jobs.get_status(ticket["job_id"])
+    assert job is not None
+    assert job["status"] == "completed"
+    assert job["result"]["watcher_cleanup_error"] == receipt_error
 
 
 def test_initial_completed_state_write_failure_remains_visible(

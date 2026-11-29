@@ -102,12 +102,15 @@ The `benchmark_e2e_sweep` tool defaults `suite_timeout` and
 value in seconds for Tier 1 or for each full-sweep bucket. Per-benchmark
 and profiler timeouts still apply.
 
-An async E2E job owns its watcher and retries. Canceling a job with an
-active watcher records `owner_cancelled`. A signal sent to the retry
+An async E2E job owns its watcher and retries. When the stdio server
+shuts down on SIGINT, SIGTERM or SIGHUP, an active watcher records
+`owner_cancelled`. A watcher that already finished keeps its final state
+and gains a separate cancellation receipt. A signal sent to the retry
 alone records `operator_aborted` and stops automatic recovery.
-Cancellation during job cleanup preserves a watcher's recorded terminal state.
-If the job cannot write its cleanup receipt, `job_status` preserves the
-outcome and reports the write error in `owner_process.watcher_cleanup_error`.
+After a run completes, a failed watcher receipt write preserves the
+outcome. In `job_status`, the diagnostic appears in
+`result.watcher_cleanup_error` if the run's own write fails, or
+`owner_process.watcher_cleanup_error` if the owning job's write fails.
 
 ## `tools_*` (Non-benchmark Utilities)
 

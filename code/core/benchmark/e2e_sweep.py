@@ -2229,6 +2229,9 @@ def _render_summary_markdown(summary: Dict[str, Any]) -> str:
                 f"- Not rerun: `{ledger_summary.get('not_rerun_count', 0)}`",
             ]
         )
+    watcher_cleanup_error = summary.get("watcher_cleanup_error")
+    if watcher_cleanup_error:
+        lines.extend(["", "## Watcher cleanup", "", watcher_cleanup_error])
     return "\n".join(lines) + "\n"
 
 
@@ -3625,6 +3628,9 @@ def inspect_benchmark_e2e_sweep_run(
 
     inferred_state = "unknown"
     status_notes: List[str] = []
+    watcher_cleanup_error = checkpoint.get("watcher_cleanup_error", summary.get("watcher_cleanup_error"))
+    if isinstance(watcher_cleanup_error, str) and watcher_cleanup_error:
+        status_notes.append(watcher_cleanup_error)
     if str(run_state) == "completed":
         inferred_state = "completed"
     elif str(run_state) == "aborted" and resume_available:
@@ -6110,6 +6116,7 @@ def run_benchmark_e2e_sweep(
 
     run_state = "running"
     error: Optional[str] = None
+    watcher_cleanup_error: Optional[str] = None
     crash: Optional[Dict[str, Any]] = None
     resume_available = False
     run_finished_event_emitted = False
@@ -6187,6 +6194,9 @@ def run_benchmark_e2e_sweep(
             current_stage_run_id=current_stage_event_run_id,
             current_bucket=current_bucket,
         )
+        if watcher_cleanup_error is not None:
+            summary_payload["watcher_cleanup_error"] = watcher_cleanup_error
+            checkpoint_payload["watcher_cleanup_error"] = watcher_cleanup_error
         summary_payload = _sanitize_run_value(summary_payload)
         checkpoint_payload = _sanitize_run_value(checkpoint_payload)
         if not dry_run:
@@ -7172,7 +7182,7 @@ def run_benchmark_e2e_sweep(
                     watcher_info=owned_watcher_info,
                 )
             except OSError as exc:
-                error = f"Watcher cleanup receipt failed after completed run: {exc}"
+                watcher_cleanup_error = f"Could not record watcher cleanup after the run completed. {exc}"
             completed_result = attach_benchmark_e2e_status_hints(
                 _persist_state(), resolved_run_id
             )
