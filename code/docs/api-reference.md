@@ -343,6 +343,8 @@ In `benchmark_export`, CSV and Markdown label superseded measurements as histori
 
 **E2E status workflow:** prefer `aisp bench run-e2e-status` / `benchmark_e2e_status` for live progress. It joins top-level progress, child benchmark progress, recent events, watcher state, and process liveness. Raw `summary.json` / `checkpoint.json` can lag during long child stages; the run package now advertises this via `preferred_progress_source` and `actions`.
 
+The MCP reference describes how cancellation affects an async E2E job's watcher. [Async Jobs](mcp_tools.md#async-jobs)
+
 **Python API:**
 ```python
 engine.benchmark.run(targets=["ch07", "ch11"], profile="minimal")

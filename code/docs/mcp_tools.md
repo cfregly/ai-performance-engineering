@@ -102,6 +102,13 @@ The `benchmark_e2e_sweep` tool defaults `suite_timeout` and
 value in seconds for Tier 1 or for each full-sweep bucket. Per-benchmark
 and profiler timeouts still apply.
 
+An async E2E job owns its watcher and retries. Canceling a job with an
+active watcher records `owner_cancelled`. A signal sent to the retry
+alone records `operator_aborted` and stops automatic recovery.
+Cancellation during job cleanup preserves a watcher's recorded terminal state.
+If the job cannot write its cleanup receipt, `job_status` preserves the
+outcome and reports the write error in `owner_process.watcher_cleanup_error`.
+
 ## `tools_*` (Non-benchmark Utilities)
 
 These tools run registered utilities via `aisp tools <name>`.

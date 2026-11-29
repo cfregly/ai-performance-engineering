@@ -384,6 +384,7 @@ def test_nested_keyboard_interrupt_records_sigint_and_stops_owned_watcher(
     assert result["watcher"]["cancellation"]["signal"] == "SIGINT"
 
 
+@pytest.mark.parametrize("block_watcher_status", [False, True], ids=["writable", "blocked"])
 @pytest.mark.parametrize(
     "signum",
     [signal.SIGTERM, signal.SIGHUP],
@@ -393,9 +394,12 @@ def test_nested_cooperative_interrupt_preserves_received_signal(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     signum: signal.Signals,
+    block_watcher_status: bool,
 ) -> None:
     _patch_minimal_e2e_runtime(monkeypatch, tmp_path)
     run_id = f"nested-cooperative-{signum.name.lower()}"
+    run_dir = e2e_sweep.e2e_run_dir(run_id, tmp_path)
+    watcher_status_path = e2e_sweep.e2e_watcher_status_path(run_dir)
     watcher_pid = 23456
     monkeypatch.setenv(
         e2e_sweep._E2E_WATCHER_SUPERVISED_ENV,
@@ -415,6 +419,8 @@ def test_nested_cooperative_interrupt_preserves_received_signal(
     monkeypatch.setattr(e2e_sweep.os, "waitpid", lambda pid, _options: (pid, 0))
 
     def _raise_nested_signal(**_kwargs):
+        if block_watcher_status:
+            watcher_status_path.mkdir()
         raise CooperativeProcessInterrupted(
             {
                 "cancellation": {
@@ -438,8 +444,18 @@ def test_nested_cooperative_interrupt_preserves_received_signal(
 
     assert result["run_state"] == "aborted"
     assert result["crash"]["signal"] == signum.name
-    assert result["watcher"]["watch_state"] == "owner_cancelled"
-    assert result["watcher"]["cancellation"]["signal"] == signum.name
+    for filename in ("summary.json", "checkpoint.json"):
+        saved = json.loads((run_dir / filename).read_text(encoding="utf-8"))
+        assert saved["run_state"] == "aborted"
+        assert saved["crash"]["signal"] == signum.name
+        assert saved["error"] == result["error"]
+    if block_watcher_status:
+        assert "Watcher cancellation failed:" in result["error"]
+        assert watcher_status_path.name in result["error"]
+        assert watcher_status_path.is_dir()
+    else:
+        assert result["watcher"]["watch_state"] == "owner_cancelled"
+        assert result["watcher"]["cancellation"]["signal"] == signum.name
 
 
 @pytest.mark.parametrize("cleanup_kind", ["cancellation", "terminal"])
@@ -915,9 +931,25 @@ def _wait_for_pid_stop_running(pid: int) -> None:
         time.sleep(0.01)
 
 
+def _block_async_watcher_receipt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    blocked_path = e2e_sweep.e2e_watcher_status_path(tmp_path)
+    blocked_path.mkdir()
+    write_status = e2e_sweep._write_watcher_status
+
+    def _write_to_blocked_path(_path, payload):
+        write_status(blocked_path, payload)
+
+    monkeypatch.setattr(e2e_sweep, "_write_watcher_status", _write_to_blocked_path)
+
+
+@pytest.mark.parametrize("block_watcher_status", [False, True], ids=["writable", "blocked"])
 def test_async_e2e_recovery_keeps_owner_and_returns_authoritative_result(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    block_watcher_status: bool,
 ) -> None:
+    if block_watcher_status:
+        _block_async_watcher_receipt(tmp_path, monkeypatch)
     run_id = f"async-recovery-complete-{time.time_ns()}"
     command, gate_path, watcher_ready_path, _retry_ready_path = (
         _write_async_e2e_recovery_standin(tmp_path, run_id=run_id, mode="complete")
@@ -950,11 +982,16 @@ def test_async_e2e_recovery_keeps_owner_and_returns_authoritative_result(
     assert record["result"]["run_id"] == run_id
     assert record["result"]["run_state"] == "completed"
     assert record["result"]["recovered"] is True
-    assert record["result"]["watcher"]["ownership_cleanup"]["cleanup_status"] == "completed"
     assert record["owner_process"]["cleanup_status"] == "completed"
     assert record["owner_process"]["process_group_cleanup_status"] == "completed"
+    if block_watcher_status:
+        assert record["result"]["watcher"]["watch_state"] == "completed"
+        assert "watcher_status.json" in record["owner_process"]["watcher_cleanup_error"]
+    else:
+        assert record["result"]["watcher"]["ownership_cleanup"]["cleanup_status"] == "completed"
 
 
+@pytest.mark.parametrize("block_watcher_status", [False, True], ids=["writable", "blocked"])
 @pytest.mark.parametrize(
     "signum",
     [signal.SIGTERM, signal.SIGHUP],
@@ -962,8 +999,12 @@ def test_async_e2e_recovery_keeps_owner_and_returns_authoritative_result(
 )
 def test_async_e2e_shutdown_reaches_live_recovery_child(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     signum: signal.Signals,
+    block_watcher_status: bool,
 ) -> None:
+    if block_watcher_status:
+        _block_async_watcher_receipt(tmp_path, monkeypatch)
     run_id = f"async-recovery-cancel-{signum.name.lower()}-{time.time_ns()}"
     command, _gate_path, watcher_ready_path, retry_ready_path = (
         _write_async_e2e_recovery_standin(tmp_path, run_id=run_id, mode="cancel")
@@ -1002,13 +1043,18 @@ def test_async_e2e_shutdown_reaches_live_recovery_child(
     assert record["cancellation"]["cleanup_status"] == "completed"
     assert record["owner_process"]["cleanup_status"] == "completed"
     assert record["owner_process"]["process_group_cleanup_status"] == "completed"
-    assert terminal_watcher["watch_state"] == "owner_cancelled"
-    assert terminal_watcher["cancellation"]["signal"] == signum.name
-    assert terminal_watcher["cancellation"]["cleanup_status"] == "completed"
     assert handlers._benchmark_e2e_process_group_is_live(process_group_id) is False
     for pid in (watcher["watcher_pid"], retry["retry_pid"]):
         with pytest.raises(ProcessLookupError):
             os.kill(pid, 0)
+    if block_watcher_status:
+        assert terminal_watcher["watch_state"] == "resuming"
+        assert record["result"]["error"] == "Cancelled after the owned process completed cleanup"
+        assert "watcher_status.json" in record["owner_process"]["watcher_cleanup_error"]
+    else:
+        assert terminal_watcher["watch_state"] == "owner_cancelled"
+        assert terminal_watcher["cancellation"]["signal"] == signum.name
+        assert terminal_watcher["cancellation"]["cleanup_status"] == "completed"
 
 
 def test_public_async_e2e_owns_nonempty_cpu_sweep_with_suite_deadline(
@@ -4803,6 +4849,7 @@ def test_run_benchmark_e2e_sweep_persists_aborted_state_on_sighup(
         run_full_sweep=False,
         run_cluster=False,
         run_fabric=False,
+        auto_resume=False,
     )
 
     run_dir = e2e_sweep.e2e_run_dir("e2e_sighup_abort", tmp_path)
@@ -4816,6 +4863,7 @@ def test_run_benchmark_e2e_sweep_persists_aborted_state_on_sighup(
     assert result["crash"]["signal"] == "SIGHUP"
     assert summary_payload["run_state"] == "aborted"
     assert checkpoint_payload["run_state"] == "aborted"
+    assert not e2e_sweep.e2e_watcher_status_path(run_dir).exists()
     tier1_stage = next(stage for stage in summary_payload["stages"] if stage["name"] == "tier1")
     assert tier1_stage["status"] == "aborted"
     assert tier1_stage["attempts"][-1]["status"] == "aborted"

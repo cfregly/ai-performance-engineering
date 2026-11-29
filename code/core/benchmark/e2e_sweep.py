@@ -7198,12 +7198,16 @@ def run_benchmark_e2e_sweep(
         resume_available = True
         with defer_process_signals():
             if signal_name:
-                _record_owned_watcher_cancellation(
-                    run_id=resolved_run_id,
-                    run_dir=run_dir,
-                    watcher_info=owned_watcher_info,
-                    signal_name=signal_name,
-                )
+                try:
+                    _record_owned_watcher_cancellation(
+                        run_id=resolved_run_id,
+                        run_dir=run_dir,
+                        watcher_info=owned_watcher_info,
+                        signal_name=signal_name,
+                    )
+                except OSError as watcher_error:
+                    cleanup_error = f"Watcher cancellation failed: {watcher_error}"
+                    error = f"{error}\n{cleanup_error}" if error else cleanup_error
             _abort_current_stage(error)
     except Exception as exc:
         error = str(exc)

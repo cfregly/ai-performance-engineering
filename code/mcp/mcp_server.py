@@ -319,7 +319,11 @@ _OUTPUT_ENVELOPE_SUMMARY = (
 # Explicit overrides for tools that have notable runtime/side effects.
 _EXPECTATION_OVERRIDES: Dict[str, str] = {
     "run_benchmarks": "Runs the bench CLI; can take minutes and writes artifacts/logs under artifacts/runs/<run_id>/ by default. Run IDs are self-describing (timestamp + run kind + targets). Serialized via the MCP queue runner under artifacts/parallel_runs to prevent overlap. Also runs triage + HTML report generation unless auto_analyze/auto_report are disabled. Use artifacts_dir to control output location. For full baseline-vs-optimized profiling + diffs, use profile='deep_dive' or benchmark_deep_dive_compare.",
-    "benchmark_e2e_sweep": "Runs the tier1 release-confidence suite, optional discovered full sweep, cluster common-eval, and optional fabric eval in one orchestrated flow. Writes a top-level package under artifacts/e2e_runs/<run_id>/, auto-arms a detached watcher by default, and uses async job tickets when requested.",
+    "benchmark_e2e_sweep": (
+        "Runs the tier1 release-confidence suite, optional discovered full sweep, cluster common-eval, "
+        "and optional fabric eval. Writes the run package under artifacts/e2e_runs/<run_id>/ "
+        "and starts a recovery watcher by default. An async job returns a ticket and owns its watcher and retries."
+    ),
     "benchmark_e2e_status": "Reads the e2e run package and returns one normalized status snapshot: liveness, current child progress, recent events, watcher metadata, ledgers, and resume/watch commands.",
     "benchmark_e2e_watch": "Launches the detached e2e watcher that auto-resumes stale or aborted runs using the stored contract and writes watcher_status.json into the run package.",
     "benchmark_deep_dive_compare": "Runs bench with profile='deep_dive' (slow) and then compares baseline vs optimized profiles (nsys+ncu). Emits side-by-side JSON + narrative and writes a self-describing run directory under output_dir (default: artifacts/runs).",
@@ -5489,12 +5493,15 @@ def tool_benchmark_targets(params: Dict[str, Any]) -> Dict[str, Any]:
                 "auto_resume": {
                     "type": "boolean",
                     "default": True,
-                    "description": "Launch a detached watcher that auto-resumes stale or aborted e2e runs using the stored contract",
+                    "description": (
+                        "Resume eligible interrupted E2E runs using the stored contract. "
+                        "An async job owns its watcher and retries."
+                    ),
                 },
                 "max_auto_resumes": {
                     "type": "integer",
                     "default": 3,
-                    "description": "Maximum detached auto-resume attempts before the watcher gives up",
+                    "description": "Maximum automatic resume attempts",
                 },
                 "watch_poll_interval_seconds": {
                     "type": "integer",

@@ -178,13 +178,16 @@ def _run_owned_benchmark_e2e_cli(
                 and watcher_cancellation.get("cleanup_status") == "completed"
             )
         ):
-            _record_owned_watcher_cancellation(
-                run_id=expected_run_id,
-                run_dir=run_dir,
-                watcher_info=watcher,
-                signal_name=signal_name,
-                terminate_watcher=False,
-            )
+            try:
+                _record_owned_watcher_cancellation(
+                    run_id=expected_run_id,
+                    run_dir=run_dir,
+                    watcher_info=watcher,
+                    signal_name=signal_name,
+                    terminate_watcher=False,
+                )
+            except OSError as watcher_error:
+                job_store.update_current_owner_process(watcher_cleanup_error=str(watcher_error))
         raise
 
     result = _last_benchmark_e2e_result(
@@ -211,12 +214,15 @@ def _run_owned_benchmark_e2e_cli(
             and watcher_cleanup.get("cleanup_status") == "completed"
         )
     ):
-        _record_owned_watcher_terminal_cleanup(
-            run_id=expected_run_id,
-            run_dir=run_dir,
-            watcher_info=watcher,
-            terminate_watcher=False,
-        )
+        try:
+            _record_owned_watcher_terminal_cleanup(
+                run_id=expected_run_id,
+                run_dir=run_dir,
+                watcher_info=watcher,
+                terminate_watcher=False,
+            )
+        except OSError as watcher_error:
+            job_store.update_current_owner_process(watcher_cleanup_error=str(watcher_error))
 
     if watcher:
         persisted_result = _read_json_if_exists(run_dir / "summary.json") or {}

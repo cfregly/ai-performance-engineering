@@ -279,6 +279,10 @@ Trigger a recoverable E2E failure and wait for the watcher to start the retry.
 Check that the MCP job still owns cancellation after the first process exits.
 Cancel the live retry in one control and let it finish in another. Check
 that the group drains and the job returns the final run receipt.
+Block the watcher receipt write after cleanup. Verify the run result and the
+original signal survive in both the CLI and the owning job, with the write
+error visible. Turn off detached recovery in tests that only check the abort
+receipt.
 
 For a training pipeline, verify forward outputs and backward gradients from
 each measured schedule. Use an independent serial reference with the same loss
