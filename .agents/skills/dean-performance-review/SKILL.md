@@ -260,6 +260,8 @@ Record any surviving process that belongs to the launch, including through a
 nested launcher. Keep the actual launcher exit code with the custody failure.
 Close stderr while a descendant is still running. Verify the group drains
 before device state is restored and the final receipt identifies the survivor.
+Emit a warning during restore and compare the wrapper's process exit code
+with its receipt. Verify that healthy logging streams still show the warning.
 At the suite entry point, verify that a deadline preserves completed results
 and leaves later targets unstarted. Exercise forced worker exit and check the
 coordinator's restoration of application clocks and persistence by GPU UUID.

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import signal
+import sys
 import time
 from typing import Any
 
@@ -20,6 +21,26 @@ from core.utils.cooperative_subprocess import (
 CLOCK_CUSTODY_SIGNALS = tuple(
     dict.fromkeys((signal.SIGINT, *PROCESS_TERMINATION_SIGNALS, *PROCESS_QUIT_SIGNALS))
 )
+
+
+def finalize_clock_custody_streams() -> None:
+    """Prevent a failed final stream flush from replacing the wrapper result."""
+    for stream in (sys.stdout, sys.stderr):
+        if stream is None:
+            continue
+        try:
+            stream.flush()
+            continue
+        except (OSError, ValueError):
+            pass
+
+        try:
+            stream_fd = stream.fileno()
+            with open(os.devnull, "w", encoding="utf-8") as sink:
+                os.dup2(sink.fileno(), stream_fd)
+            stream.flush()
+        except (AttributeError, OSError, ValueError):
+            pass
 
 
 class ClockSignalOwner:

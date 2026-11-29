@@ -30,13 +30,18 @@ _RESTORE_FAILURE_NOTE = (
 _FIXTURE_OWNER = """
 from contextlib import contextmanager
 from importlib import import_module
+import logging
 import os
 from pathlib import Path
 import sys
+import warnings
 
 from core.utils.cooperative_subprocess import unwind_on_process_termination
 
 state = Path(os.environ["AISP_TEST_CLOCK_CUSTODY_DIRECTORY"]) / "clocks"
+
+if os.environ.get("AISP_TEST_CONFIGURE_LOGGING") == "1":
+    logging.basicConfig(level=logging.WARNING)
 
 
 @contextmanager
@@ -47,6 +52,13 @@ def lock_clocks(*args, **kwargs):
             yield 1.0, 1.0
         finally:
             state.write_text("restored")
+            diagnostic_mode = os.environ.get("AISP_TEST_CLOCK_RESTORE_DIAGNOSTIC")
+            if diagnostic_mode == "logging":
+                logging.getLogger("core.harness.benchmark_harness").warning(
+                    "GPU clock cleanup probe warning"
+                )
+            elif diagnostic_mode == "warning":
+                warnings.warn("NVML shutdown probe warning", RuntimeWarning)
 
 
 wrapper = import_module(sys.argv[1])
@@ -533,7 +545,9 @@ def test_clock_wrapper_reaps_the_command_before_restoring(
     state = tmp_path / "clocks"
     child_receipt = tmp_path / "child.json"
     metadata = tmp_path / "lock.json"
-    wrapper_options = ["--lock-meta-out", str(metadata)] if wrapper == "lock_and_run" else []
+    wrapper_options = (
+        ["--lock-meta-out", str(metadata)] if wrapper == "lock_and_run" else []
+    )
     child_pid = None
 
     with (
@@ -603,17 +617,33 @@ def test_clock_wrapper_reaps_the_command_before_restoring(
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires UNIX sockets and process groups")
-def test_closed_stderr_cannot_interrupt_live_descendant_drain(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("wrapper", "diagnostic_mode", "configured_handler"),
+    [
+        ("lock_and_run", "none", False),
+        ("lock_and_run", "logging", False),
+        ("lock_and_run", "logging", True),
+        ("nccl_lock_wrapper", "none", False),
+        ("nccl_lock_wrapper", "warning", False),
+    ],
+)
+def test_closed_stderr_cannot_interrupt_live_descendant_drain(
+    tmp_path: Path,
+    wrapper: str,
+    diagnostic_mode: str,
+    configured_handler: bool,
+) -> None:
     state = tmp_path / "clocks"
     child_receipt = tmp_path / "child.json"
     metadata = tmp_path / "lock.json"
+    wrapper_options = ["--lock-meta-out", str(metadata)] if wrapper == "lock_and_run" else []
     child_pid = None
 
     with (
         tempfile.TemporaryDirectory(prefix="aisp-clock-closed-stderr-", dir="/tmp") as scratch,
         socket.socket(socket.AF_UNIX) as child_ready,
         socket.socket(socket.AF_UNIX) as child_finished,
-        (tmp_path / "wrapper.log").open("w", encoding="utf-8") as log,
+        (tmp_path / "wrapper.log").open("w+", encoding="utf-8") as log,
     ):
         ready_address = str(Path(scratch) / "ready")
         finished_address = str(Path(scratch) / "finished")
@@ -626,9 +656,8 @@ def test_closed_stderr_cannot_interrupt_live_descendant_drain(tmp_path: Path) ->
                 sys.executable,
                 "-c",
                 _FIXTURE_OWNER,
-                "cluster.scripts.lock_and_run",
-                "--lock-meta-out",
-                str(metadata),
+                f"cluster.scripts.{wrapper}",
+                *wrapper_options,
                 "--",
                 "bash",
                 "-c",
@@ -648,6 +677,8 @@ def test_closed_stderr_cannot_interrupt_live_descendant_drain(tmp_path: Path) ->
             env={
                 **os.environ,
                 "AISP_TEST_CLOCK_CUSTODY_DIRECTORY": str(tmp_path),
+                "AISP_TEST_CLOCK_RESTORE_DIAGNOSTIC": diagnostic_mode,
+                "AISP_TEST_CONFIGURE_LOGGING": "1" if configured_handler else "0",
                 "CUDA_VISIBLE_DEVICES": "",
                 "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
                 "RAMP_GPU_CLOCKS": "0",
@@ -660,7 +691,10 @@ def test_closed_stderr_cannot_interrupt_live_descendant_drain(tmp_path: Path) ->
 
             assert process.stderr is not None
             process.stderr.close()
-            os.killpg(process.pid, signal.SIGTERM)
+            if wrapper == "lock_and_run":
+                os.killpg(process.pid, signal.SIGTERM)
+            else:
+                process.send_signal(signal.SIGTERM)
 
             connection, _ = child_finished.accept()
             with connection, connection.makefile("r") as finished:
@@ -675,7 +709,11 @@ def test_closed_stderr_cannot_interrupt_live_descendant_drain(tmp_path: Path) ->
             with pytest.raises(ProcessLookupError):
                 os.kill(child_pid, 0)
 
-            receipt = json.loads(metadata.read_text())
+            if wrapper == "lock_and_run":
+                receipt = json.loads(metadata.read_text())
+            else:
+                log.seek(0)
+                receipt = _clock_command_result(log.read())
             assert receipt["outcome"] == "command_interrupted"
             assert receipt["returncode"] == 128 + signal.SIGTERM
             assert receipt["cancellation"]["received_signal"] == signal.SIGTERM.name
@@ -692,6 +730,65 @@ def test_closed_stderr_cannot_interrupt_live_descendant_drain(tmp_path: Path) ->
             if child_pid is not None:
                 with contextlib.suppress(ProcessLookupError):
                     os.kill(child_pid, signal.SIGKILL)
+
+
+@pytest.mark.parametrize(
+    ("wrapper", "diagnostic_mode", "configured_handler", "expected_diagnostic"),
+    [
+        ("lock_and_run", "logging", False, "GPU clock cleanup probe warning"),
+        ("lock_and_run", "logging", True, "GPU clock cleanup probe warning"),
+        ("nccl_lock_wrapper", "warning", False, "NVML shutdown probe warning"),
+    ],
+)
+def test_clock_wrapper_keeps_healthy_restore_diagnostic(
+    tmp_path: Path,
+    wrapper: str,
+    diagnostic_mode: str,
+    configured_handler: bool,
+    expected_diagnostic: str,
+) -> None:
+    state = tmp_path / "clocks"
+    metadata = tmp_path / "lock.json"
+    wrapper_options = (
+        ["--lock-meta-out", str(metadata)] if wrapper == "lock_and_run" else []
+    )
+    with (tmp_path / "wrapper.log").open("w+", encoding="utf-8") as log:
+        process = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                _FIXTURE_OWNER,
+                f"cluster.scripts.{wrapper}",
+                *wrapper_options,
+                "--",
+                sys.executable,
+                "-c",
+                "raise SystemExit(0)",
+            ],
+            stdout=log,
+            stderr=log,
+            env={
+                **os.environ,
+                "AISP_TEST_CLOCK_CUSTODY_DIRECTORY": str(tmp_path),
+                "AISP_TEST_CLOCK_RESTORE_DIAGNOSTIC": diagnostic_mode,
+                "AISP_TEST_CONFIGURE_LOGGING": "1" if configured_handler else "0",
+                "CUDA_VISIBLE_DEVICES": "",
+                "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+                "RAMP_GPU_CLOCKS": "0",
+            },
+        )
+        assert process.returncode == 0
+        log.seek(0)
+        output = log.read()
+
+    assert output.count(expected_diagnostic) == 1
+    assert state.read_text() == "restored"
+    if wrapper == "lock_and_run":
+        receipt = json.loads(metadata.read_text())
+    else:
+        receipt = _clock_command_result(output)
+    assert receipt["outcome"] == "command_completed"
+    assert receipt["returncode"] == 0
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires UNIX sockets and process groups")

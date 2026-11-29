@@ -39,6 +39,7 @@ from cluster.scripts.process_group_custody import (
     CLOCK_CUSTODY_SIGNALS,
     ClockSignalOwner,
     drain_owned_process_group,
+    finalize_clock_custody_streams,
 )
 
 
@@ -262,6 +263,13 @@ def _run_rank(cmd: list[str], *, world_rank: int, local_rank: int, ramp_requeste
 
 
 def main() -> int:
+    try:
+        return _main()
+    finally:
+        finalize_clock_custody_streams()
+
+
+def _main() -> int:
     if "--" not in sys.argv:
         print("Usage: nccl_lock_wrapper.py -- <command...>", file=sys.stderr)
         return 2

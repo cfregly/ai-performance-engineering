@@ -45,6 +45,7 @@ from .process_group_custody import (
     CLOCK_CUSTODY_SIGNALS,
     ClockSignalOwner,
     drain_owned_process_group,
+    finalize_clock_custody_streams,
 )
 
 
@@ -107,6 +108,13 @@ def _termination_signal(error: SystemExit) -> signal.Signals | None:
 
 
 def main() -> int:
+    try:
+        return _run()
+    finally:
+        finalize_clock_custody_streams()
+
+
+def _run() -> int:
     parser = argparse.ArgumentParser(description="Lock GPU clocks and run a command (strict by default).")
     parser.add_argument("--run-id", default=os.environ.get("RUN_ID", ""), help="Run id for structured metadata")
     parser.add_argument("--label", default=os.environ.get("LABEL", ""), help="Label for structured metadata")
