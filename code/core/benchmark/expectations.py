@@ -482,9 +482,9 @@ class UpdateResult:
 # =============================================================================
 
 
-# Version 5 retires results from before deterministic measured-output freshness
-# and matched NVSHMEM pipeline warmup.
-COMPARISON_VERIFICATION_VERSION = 5
+# Version 6 requires the updated measured workload witnesses, including
+# the resolved NCCL configuration, per-schedule checks, and the routing inputs.
+COMPARISON_VERIFICATION_VERSION = 6
 _FULL_GPU_UUID = re.compile(r"GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 

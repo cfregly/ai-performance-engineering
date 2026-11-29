@@ -24,7 +24,7 @@ from core.benchmark.numerical_accuracy import (
 
 
 _SEED = 42
-_REQUIRED_FP8 = "Requires CUDA, Hopper or newer, and PyTorch E4M3 scaled matmul"
+_REQUIRED_FP8 = "Requires CUDA, Hopper or newer, and PyTorch row-wise E4M3 scaled matmul"
 _FP16_LIMITS = ScaleInvariantAccuracyLimits(relative_l2=0.01, normalized_max_abs=0.01)
 # A 12-layer dequantized CPU control measured 0.053 relative L2 and 0.062 normalized max error.
 _FP8_LIMITS = ScaleInvariantAccuracyLimits(relative_l2=0.075, normalized_max_abs=0.10)
@@ -48,13 +48,38 @@ class BenchmarkResult:
 
 def check_fp8_support() -> bool:
     """Check the prerequisites for the native FP8 linear path."""
-    return (
-        torch.version.cuda is not None
-        and torch.cuda.is_available()
-        and torch.cuda.get_device_capability()[0] >= 9
-        and hasattr(torch, "float8_e4m3fn")
-        and hasattr(torch, "_scaled_mm")
-    )
+    if (
+        torch.version.cuda is None
+        or not torch.cuda.is_available()
+        or not hasattr(torch, "float8_e4m3fn")
+        or not hasattr(torch, "_scaled_mm")
+    ):
+        return False
+    major, _ = torch.cuda.get_device_capability()
+    if major < 9:
+        return False
+    if major != 12:
+        return True
+
+    # SM 12.x support depends on the installed row-wise kernel. CUDA and the
+    # presence of _scaled_mm also allow builds with only tensor-wise support.
+    inputs = torch.ones((128, 128), dtype=torch.float16, device="cuda").to(torch.float8_e4m3fn)
+    scales = torch.ones((128, 1), dtype=torch.float32, device="cuda")
+    bias = torch.zeros(128, dtype=torch.bfloat16, device="cuda")
+    try:
+        torch._scaled_mm(
+            inputs, inputs.t(), scales, scales.t(), bias=bias,
+            out_dtype=torch.bfloat16, use_fast_accum=False,
+        )
+        torch.cuda.synchronize()
+    except RuntimeError as exc:
+        detail = str(exc)
+        if "Rowwise scaling is not currently supported on your device" in detail or (
+            "CUBLAS_STATUS_NOT_SUPPORTED" in detail and "cublasLtMatmulAlgoGetHeuristic" in detail
+        ):
+            return False
+        raise
+    return True
 
 
 class SimpleTransformerBlock(nn.Module):

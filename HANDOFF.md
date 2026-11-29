@@ -56,12 +56,12 @@ The Chapter 10 fix keeps the 2 KiB A tile in static shared memory and moves the 
 
 Tier 1 completed all six targets before the pause. Four succeeded. Two exposed defects:
 
-- `labs/block_scaling:block_scaling` failed because the CUTLASS 4.1 example called `cute.make_fragment`, which the pinned CUTLASS DSL 4.5.2 runtime replaced with `cute.make_rmem_tensor`. The baseline completed at 0.117482032 ms and all baseline profilers succeeded. The local compatibility fix and CPU regression tests are complete. B200 verification remains.
-- `labs/flashattention4:flashattention4_alibi` passed input and output verification, but measured 3.429079 ms for the baseline and 3.572818 ms for the optimized path. The 0.959769x result did not meet the 1.05x speed gate. Both variants produced Nsight Systems, Nsight Compute, and PyTorch profiles. The local fix now measures all correct compiled providers for Flex-only auto modes instead of accepting the first valid provider. B200 verification remains.
+- `labs/block_scaling:block_scaling` failed because the CUTLASS 4.1 example called `cute.make_fragment`, which the pinned CUTLASS DSL 4.5.2 runtime replaced with `cute.make_rmem_tensor`. The baseline completed at 0.117482032 ms and all baseline profilers succeeded. The local compatibility fix and CPU regression tests finished before the pause. The B200 check was pending.
+- `labs/flashattention4:flashattention4_alibi` passed input and output verification, but measured 3.429079 ms for the baseline and 3.572818 ms for the optimized path. The 0.959769x result did not meet the 1.05x speed gate. Both variants produced Nsight Systems, Nsight Compute, and PyTorch profiles. The local fix measured all correct compiled providers for Flex-only auto modes. The B200 check was pending.
 
 The other tier 1 targets succeeded: `labs/persistent_decode:persistent_decode`, `labs/kv_optimization:kv_standard`, `ch04:gradient_fusion`, and `labs/real_world_models:llama_3_1_8b`.
 
-The full sweep then stopped before its first target. Batch preflight treated missing optional Phi-3.5-MoE model and TensorRT-LLM engine files as a global failure. The local fix now preserves direct single-target asset checks, defers optional asset checks in mixed batches to the target's existing truthful `SKIPPED` path, and returns structured preflight failures when callers disable process exit.
+The full sweep then stopped before its first target. Batch preflight treated missing optional Phi-3.5-MoE model and TensorRT-LLM engine files as a global failure. The local fix preserved single-target asset checks, deferred optional assets to the target's `SKIPPED` path in mixed batches, and returned structured preflight failures when callers disabled process exit.
 
 The strict full sweep stopped before any of its 486 targets started. Its plan reserved a new run ID and required Tier 1 and the sweep to share one published commit.
 
@@ -76,7 +76,7 @@ A CPU-hidden full test run at public commit `50dd8b2a13c0e01b5840c18ebfae855e3a0
 
 The five failures exposed two deterministic MCP fixture defects and three order-dependent subprocess failures. A clean first-failure probe then identified the exact remaining order defect. A repository hygiene test left `LD_PRELOAD` pointing at a deleted fake NCCL library. The dynamic loader warning replaced the expected CUDA benchmark skip reason.
 
-Post-run fixes now use isolated MCP fixture data, prevent generic cluster promotion from changing tracked files, run the generic fabric tool in readiness-only mode, report truthful readiness-only progress, defer chapter 18 vLLM environment setup until benchmark setup, and restore `LD_PRELOAD` after the explicit system-policy test. The clean complete rerun is recorded below.
+Post-run fixes used isolated MCP fixture data, kept generic cluster promotion from changing tracked files, ran the generic fabric tool in readiness-only mode, reported readiness progress, deferred Chapter 18 vLLM environment setup to benchmark setup, and restored `LD_PRELOAD` after the system-policy test. The clean complete rerun is recorded below.
 
 The clean CPU-hidden rerun at source commit `9a1e5dbd21d16e5f7f90140109f18ce96b91a2ec` is complete:
 

@@ -79,6 +79,9 @@ def test_comparison_receipt_before_measured_input_enforcement_is_ineligible() ->
     real_receipts = comparison_receipts()
     assert has_verified_comparison(real_receipts)
     assert not has_verified_comparison({**real_receipts, "comparison_verification_version": 2})
+    assert not has_verified_comparison({
+        **real_receipts, "comparison_verification_version": COMPARISON_VERIFICATION_VERSION - 1,
+    })
     for field in ("input_verification", "verification"):
         assert not has_verified_comparison({key: value for key, value in real_receipts.items() if key != field})
 
