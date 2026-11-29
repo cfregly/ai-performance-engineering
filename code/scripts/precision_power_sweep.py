@@ -32,7 +32,11 @@ from ch16.gpt_large_benchmark import (
     transformer_engine_warning,
 )
 
-from core.utils.power_sampling import PowerSampler
+from core.utils.power_sampling import (
+    PowerSampler,
+    energy_measurement_receipt_lines,
+    load_energy_counter_calibration,
+)
 
 
 @dataclass
@@ -229,7 +233,7 @@ def run_precision_mode(
 
     measurement_valid = bool(power_metrics and power_metrics.get("measurement_valid"))
     avg_power = power_metrics.get("avg_watts") if measurement_valid else None
-    max_power = power_metrics.get("max_watts") if measurement_valid else None
+    max_power = power_metrics.get("sampled_max_watts") if measurement_valid else None
     duration_s = power_metrics.get("work_elapsed_s") if measurement_valid else None
     energy_j = power_metrics.get("energy_joules") if measurement_valid else None
 
@@ -368,6 +372,14 @@ def parse_args() -> argparse.Namespace:
         help="Interval for diagnostic NVML power samples (default: 0.2 s).",
     )
     parser.add_argument(
+        "--energy-counter-calibration",
+        type=Path,
+        help=(
+            "JSON receipt with the selected UUID, raw observed counter samples and "
+            "accepted boundary-time fraction. Energy is withheld when omitted."
+        ),
+    )
+    parser.add_argument(
         "--electricity-cost",
         type=float,
         default=0.16,
@@ -459,7 +471,17 @@ def main() -> None:
             f"Expected {selected_gpu_index}, received {gpu_indices}."
         )
 
-    sampler = PowerSampler(gpu_indices, args.sample_interval, index_kind="logical")
+    calibration = (
+        load_energy_counter_calibration(args.energy_counter_calibration)
+        if args.energy_counter_calibration is not None
+        else None
+    )
+    sampler = PowerSampler(
+        gpu_indices,
+        args.sample_interval,
+        index_kind="logical",
+        energy_counter_calibration=calibration,
+    )
     results: List[PrecisionRunResult] = []
 
     try:
@@ -514,16 +536,27 @@ def main() -> None:
                     f"  Throughput: {result.throughput_tokens_per_s:,.0f} tokens/s "
                     f"({result.latency_ms or 0:.2f} ms)"
                 )
+                raw_power = getattr(result, "raw_power", None)
+                if raw_power is not None:
+                    for line in energy_measurement_receipt_lines(raw_power):
+                        print(f"  {line}")
                 if result.avg_power_watts is not None:
+                    sampled_max_text = (
+                        f"{result.max_power_watts:.1f} W"
+                        if result.max_power_watts is not None
+                        else "unavailable"
+                    )
                     print(
-                        f"  Power: avg {result.avg_power_watts:.1f} W, "
-                        f"max {result.max_power_watts or 0:.1f} W"
+                        f"  Power: attributed avg {result.avg_power_watts:.1f} W, "
+                        f"sampled max {sampled_max_text}"
                     )
                 if result.tokens_per_joule is not None:
                     print(
                         f"  Efficiency: {result.tokens_per_joule:.3f} tokens/joule "
                         f"(cost ${result.cost_per_million_tokens or 0:.4f} / M tokens)"
                     )
+                for note in getattr(result, "notes", []):
+                    print(f"  Note: {note}")
             else:
                 print(f"  Run failed: {result.message}")
     finally:
@@ -544,6 +577,11 @@ def main() -> None:
             "gpu_indices": gpu_indices,
             "modes": [mode.name for mode in precision_modes],
             "power_sampling_interval": args.sample_interval,
+            "energy_counter_calibration": (
+                str(args.energy_counter_calibration.resolve())
+                if args.energy_counter_calibration is not None
+                else None
+            ),
             "electricity_cost": args.electricity_cost,
             "pue": args.pue,
             "model_layers": args.model_layers,

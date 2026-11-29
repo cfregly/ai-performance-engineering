@@ -49,15 +49,61 @@ Expected evidence:
 python -m ch03.compare
 python -m cli.aisp bench list-targets --chapter ch03
 python -m cli.aisp bench run --targets ch03 --profile minimal
-python -m ch03.power_perf_watt_tool --iterations 50 --warmup 10
-python -m ch03.power_tuning_tool --power-limits 300,350 --iterations 5 --warmup 1
+python -m ch03.power_perf_watt_tool --iterations <explicit-count> --warmup 10 --energy-counter-calibration <receipt.json>
+python -m ch03.power_tuning_tool --power-limits 300,350 --iterations <explicit-count> --warmup 10 --energy-counter-calibration <receipt.json>
 ```
 
 The power tools finish input allocation and warmup before measurement. The selected
-GPU's NVML cumulative energy covers the timed GEMMs. NVML power samples remain available
-for diagnostics. If the cumulative counter is unavailable or invalid, the tools keep
-throughput and withhold perf-per-watt. The sweep reports the requested power cap.
-Confirm that the workload reached the cap before attributing a timing change to it.
+GPU's NVML cumulative energy covers only the timed GEMMs. Energy attribution also requires
+an exact UUID-bound calibration receipt. The receipt records observed counter-transition
+intervals and the accepted fraction of window time that may lie at the two counter
+boundaries. The minimum window is `2 * max_transition_interval / boundary_fraction`.
+Both the timed work and its enclosing counter window must meet that minimum.
+The tools do not increase the iteration count or repeat a sweep. A shorter window keeps
+the requested workload's output and throughput, then withholds energy and perf-per-watt.
+NVIDIA documents total energy as cumulative millijoules since the driver loaded, but the
+[NVML energy query](https://docs.nvidia.com/deploy/nvml-api/latest/api/group__nvmlDeviceQueries.html)
+does not define its update cadence. The separate power query may return a one-second
+average on newer GPUs. Treat labeled sampled power as a diagnostic, not as counter cadence.
+
+Create the calibration receipt under representative steady load. Poll
+`nvmlDeviceGetTotalEnergyConsumption` for the selected UUID with monotonic timestamps.
+Retain every timestamp and millijoule reading in `counter_samples`. The loader derives the
+longest interval between observed counter changes and rejects decreasing counters, unordered
+timestamps and receipts with fewer than two transitions. Start with frequent reads, then
+confirm that the polling interval is shorter than the observed changes so each derived
+interval remains a conservative upper bound. Choose
+`maximum_boundary_time_fraction` from the comparison's accepted time-scope uncertainty.
+Do not infer this cadence from `--sample-interval` or from NVML power samples.
+
+```json
+{
+  "schema_version": 1,
+  "device_uuid": "GPU-<exact UUID>",
+  "counter_samples": [
+    {"monotonic_s": "<timestamp>", "energy_millijoules": "<counter>"}
+  ],
+  "maximum_boundary_time_fraction": "<accepted fraction between 0 and 1>"
+}
+```
+
+Replace every placeholder with the observed numeric value. The loader intentionally
+rejects the template so it cannot become an accidental calibration.
+
+The output records the UUID, start and end counters, elapsed counter window, calibrated
+update period, period coverage, calibration hash and labeled sampled maximum. A cap run
+also records requested, configured and enforced limits. A cap arm reports perf-per-watt
+only when the configured limit matches the request and NVML reports the
+[software power-cap clock event](https://docs.nvidia.com/deploy/nvml-api/latest/api/group__nvmlClocksEventReasons.html)
+during that arm. The sampled maximum remains a diagnostic because the power API
+can average across a one-second interval. NVML defines the enforced limit as the effective
+result of all limiters, which can differ from the configured management limit. Preserve the
+pre-run cap and clock state. After Ctrl-C, verify both values returned to that state before
+using any arm in a comparison. For a physical result, retain an explicitly requested
+unsampled control and apply the experiment's declared observer-overhead criterion. The tools
+do not add that control automatically. A cap sweep's calibration evidence must cover every
+configured and enforced state used in the sweep. Use the longest observed transition and do
+not interpolate an unobserved state.
 
 ## Learning Goals
 
@@ -94,7 +140,7 @@ python -m cli.aisp bench run --targets ch03 --profile minimal
 
 ## Validation Checklist
 - `python -m ch03.mig_mps_tool --device 0` reports the active MIG/MPS state before you change host-level scheduling policy.
-- `python -m ch03.power_tuning_tool --power-limits 300,350 --iterations 5 --warmup 1` uses the harness clock lock and reports perf-per-watt when the measured energy window is valid.
+- The Chapter 3 power tools report perf-per-watt only with an exact UUID calibration receipt, adequate counter-period coverage, configured and enforced cap read-back, and an observed software power-cap clock event.
 - `python -m ch03.compare` keeps the chapter baseline/optimized tuning pairs runnable through the shared harness.
 
 ## Notes

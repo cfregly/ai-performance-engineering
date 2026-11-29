@@ -163,8 +163,11 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def main() -> None:
+def main() -> int:
     args = parse_args()
+    if not torch.cuda.is_available():
+        print("SKIPPED: CUDA is required for UMA memory reporting.")
+        return 3
     snapshot = collect_snapshot(
         reclaim_fraction=args.reclaim_fraction,
         device_index=args.device_index,
@@ -178,7 +181,8 @@ def main() -> None:
     if args.snapshot:
         out_path = _write_snapshot(snapshot, args.snapshot_dir, args.snapshot_name)
         print(f"\nSnapshot written: {out_path}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

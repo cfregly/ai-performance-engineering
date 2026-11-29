@@ -5,13 +5,19 @@ from __future__ import annotations
 
 import argparse
 import math
+from pathlib import Path
 from typing import Iterable
 
 import torch
 
 from core.harness.benchmark_harness import lock_gpu_clocks, ramp_gpu_clocks
 from core.utils.cooperative_subprocess import unwind_on_process_termination
-from core.utils.power_sampling import PowerSampler, measure_powered_work
+from core.utils.power_sampling import (
+    PowerSampler,
+    energy_measurement_receipt_lines,
+    load_energy_counter_calibration,
+    measure_powered_work,
+)
 
 
 def _parse_dtype(name: str) -> torch.dtype:
@@ -67,7 +73,28 @@ def _run_gemm(
     return elapsed_s, power, output
 
 
-def main() -> None:
+def _print_cap_receipt(receipt: dict) -> None:
+    print(f"    Configured power limit: {float(receipt['configured_limit_watts']):.1f} W")
+    enforced = receipt.get("enforced_limit_watts")
+    if enforced is None:
+        reason = receipt.get("enforced_limit_reason") or "unavailable"
+        print(f"    Enforced power limit: unavailable ({reason})")
+    else:
+        print(f"    Enforced power limit: {float(enforced):.1f} W")
+
+
+def _cap_observation_reason(receipt: dict, power: dict) -> str | None:
+    enforced = receipt.get("enforced_limit_watts")
+    if enforced is None:
+        return "the enforced NVML limit was unavailable"
+    if power.get("power_cap_observation_supported") is not True:
+        return "NVML clock event observation was unavailable or incomplete"
+    if power.get("software_power_cap_event_observed") is not True:
+        return "NVML did not report the software power-cap clock event"
+    return None
+
+
+def main() -> int:
     parser = argparse.ArgumentParser(description="Sweep power caps and report perf-per-watt.")
     parser.add_argument("--m", type=int, default=4096, help="GEMM M dimension.")
     parser.add_argument("--n", type=int, default=4096, help="GEMM N dimension.")
@@ -90,10 +117,19 @@ def main() -> None:
     )
     parser.add_argument("--sm-clock-mhz", type=int, default=None, help="Optional SM clock lock.")
     parser.add_argument("--mem-clock-mhz", type=int, default=None, help="Optional memory clock lock.")
+    parser.add_argument(
+        "--energy-counter-calibration",
+        type=Path,
+        help=(
+            "JSON receipt with the selected UUID, raw observed counter samples and "
+            "accepted boundary-time fraction. Energy is withheld when omitted."
+        ),
+    )
     args = parser.parse_args()
 
     if not torch.cuda.is_available():
-        raise RuntimeError("CUDA required for power tuning sweeps.")
+        print("SKIPPED: CUDA required for power tuning sweeps.")
+        return 3
     if min(args.m, args.n, args.k, args.iterations) <= 0 or args.warmup < 0:
         raise ValueError("GEMM dimensions and iterations must be positive, and warmup must be nonnegative")
 
@@ -107,6 +143,11 @@ def main() -> None:
     a = torch.randn(args.m, args.k, device=device, dtype=dtype)
     b = torch.randn(args.k, args.n, device=device, dtype=dtype)
     reference_output = None
+    calibration = (
+        load_energy_counter_calibration(args.energy_counter_calibration)
+        if args.energy_counter_calibration is not None
+        else None
+    )
 
     print("Power tuning sweep")
     print(f"  Device: cuda:{args.device}")
@@ -115,13 +156,18 @@ def main() -> None:
 
     with (
         unwind_on_process_termination(),
-        PowerSampler([args.device], interval=args.sample_interval, index_kind="logical") as sampler,
+        PowerSampler(
+            [args.device],
+            interval=args.sample_interval,
+            index_kind="logical",
+            energy_counter_calibration=calibration,
+        ) as sampler,
         lock_gpu_clocks(device=args.device, sm_clock_mhz=args.sm_clock_mhz, mem_clock_mhz=args.mem_clock_mhz),
         sampler.control_power_limit(args.device) as set_power_limit,
     ):
         ramp_gpu_clocks(device=args.device)
         for limit in limits:
-            set_power_limit(limit)
+            cap_receipt = set_power_limit(limit)
             elapsed_s, power, output = _run_gemm(
                 device=device,
                 a=a,
@@ -142,8 +188,11 @@ def main() -> None:
 
             print("-")
             print(f"  Requested power limit: {limit:.1f} W")
+            _print_cap_receipt(cap_receipt)
             print(f"    Time: {elapsed_s:.4f} s")
             print(f"    Throughput: {tflops:.2f} TFLOP/s")
+            for line in energy_measurement_receipt_lines(power):
+                print(f"    {line}")
             if not bool(power.get("measurement_valid")):
                 print(f"    Energy efficiency: unavailable ({power['measurement_reason']})")
                 continue
@@ -159,16 +208,16 @@ def main() -> None:
             ):
                 raise RuntimeError(f"Power measurement at {limit:.1f} W is missing or invalid")
             perf_per_joule = total_flops / energy_joules
-            max_power = power.get("max_watts")
-            peak_text = (
-                f", sampled max {float(max_power):.1f} W"
-                if max_power is not None
-                else ", sampled max unavailable for this window"
-            )
             print(f"    Energy: {energy_joules:.3f} J ({power['energy_source']})")
-            print(f"    Power: avg {avg_power:.1f} W{peak_text}")
+            print(f"    Attributed average power: {avg_power:.1f} W")
+            cap_reason = _cap_observation_reason(cap_receipt, power)
+            if cap_reason is not None:
+                print(f"    Power-cap comparison: unavailable ({cap_reason})")
+                continue
+            print("    Power-cap observation: NVML reported the software power-cap clock event")
             print(f"    Perf/Watt: {perf_per_joule / 1e12:.3f} TFLOP/J")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

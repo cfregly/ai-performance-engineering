@@ -26,6 +26,7 @@ MIG_UUID = "MIG-00000000-0000-0000-0000-000000000030"
 class FakeNvml:
     NVML_CLOCK_SM = 0
     NVML_CLOCK_MEM = 1
+    nvmlClocksEventReasonSwPowerCap = 0x4
 
     class NVMLError_NotFound(Exception):
         pass
@@ -35,6 +36,9 @@ class FakeNvml:
         self.events = []
         self.limits = ORIGINAL_LIMITS.copy()
         self.fail_limit = None
+        self.ignore_limit = None
+        self.enforced_limits = {}
+        self.clock_event_reasons = 0x4
         self.clocks = ORIGINAL_CLOCKS.copy()
         self.persistence = {0: False, 1: False}
         self.has_mig_instance = False
@@ -76,10 +80,16 @@ class FakeNvml:
         self.events.append(("constraints", handle))
         return 200_000, 500_000
 
+    def nvmlDeviceGetEnforcedPowerLimit(self, handle):
+        self._assert_open()
+        self.events.append(("enforced_limit", handle))
+        return self.enforced_limits.get(handle, self.limits[handle])
+
     def nvmlDeviceSetPowerManagementLimit(self, handle, limit):
         self._assert_open()
         self.events.append(("set_limit", handle, limit))
-        self.limits[handle] = limit
+        if limit != self.ignore_limit:
+            self.limits[handle] = limit
         if limit == self.fail_limit:
             raise RuntimeError("cap setter failed after applying the cap")
 
@@ -87,6 +97,11 @@ class FakeNvml:
         self._assert_open()
         self.events.append(("sample", handle))
         return 150_000 + handle * 100_000
+
+    def nvmlDeviceGetCurrentClocksEventReasons(self, handle):
+        self._assert_open()
+        self.events.append(("clock_events", handle))
+        return self.clock_event_reasons
 
     def nvmlDeviceGetApplicationsClock(self, handle, clock):
         self._assert_open()
@@ -314,6 +329,50 @@ def test_numeric_remapped_partial_setter_fault_still_restores(fake_cuda, monkeyp
 
     _assert_restored(nvml, 300_000)
     assert ("sample", 1) not in nvml.events
+
+
+def test_power_limit_setter_returns_configured_and_enforced_receipt(fake_cuda):
+    with power_sampling.PowerSampler([0], interval=1.0, index_kind="logical") as sampler:
+        with sampler.control_power_limit(0) as set_power_limit:
+            receipt = set_power_limit(300.0)
+            sampler.start()
+            sampler._sample_once(observe_power_cap_event=True)
+            metrics = sampler.stop()
+
+    assert receipt == {
+        "device_uuid": GPU_UUIDS[1],
+        "requested_limit_watts": 300.0,
+        "configured_limit_watts": 300.0,
+        "enforced_limit_watts": 300.0,
+        "minimum_limit_watts": 200.0,
+        "maximum_limit_watts": 500.0,
+        "configured_matches_requested": True,
+    }
+    assert metrics["power_cap_observation_supported"] is True
+    assert metrics["software_power_cap_event_observed"] is True
+    assert metrics["per_device"][0]["clock_event_reason_samples"] == [0x4]
+    _assert_restored(fake_cuda, 300_000)
+
+
+def test_power_limit_receipt_preserves_a_distinct_enforced_limit(fake_cuda):
+    fake_cuda.enforced_limits[1] = 275_000
+    with power_sampling.PowerSampler([0], interval=1.0, index_kind="logical") as sampler:
+        with sampler.control_power_limit(0) as set_power_limit:
+            receipt = set_power_limit(300.0)
+
+    assert receipt["configured_limit_watts"] == 300.0
+    assert receipt["enforced_limit_watts"] == 275.0
+    _assert_restored(fake_cuda, 300_000)
+
+
+def test_power_limit_readback_rejects_an_unapplied_request(fake_cuda):
+    fake_cuda.ignore_limit = 300_000
+    with power_sampling.PowerSampler([0], interval=1.0, index_kind="logical") as sampler:
+        with pytest.raises(RuntimeError, match="power limit read-back failed"):
+            with sampler.control_power_limit(0) as set_power_limit:
+                set_power_limit(300.0)
+
+    _assert_restored(fake_cuda, 300_000)
 
 
 def test_perf_watt_without_cap_only_samples_selected_gpu(fake_cuda, monkeypatch):

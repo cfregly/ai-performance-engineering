@@ -259,13 +259,19 @@ TOOLS: Dict[str, ToolSpec] = {
         name="perf-per-watt",
         script_path=REPO_ROOT / "ch03" / "power_perf_watt_tool.py",
         module_name="ch03.power_perf_watt_tool",
-        description="Estimate GEMM perf-per-watt using NVML power sampling.",
+        description=(
+            "Estimate GEMM perf-per-watt from UUID-bound NVML cumulative energy "
+            "and an observed counter calibration receipt."
+        ),
     ),
     "power-tuning": ToolSpec(
         name="power-tuning",
         script_path=REPO_ROOT / "ch03" / "power_tuning_tool.py",
         module_name="ch03.power_tuning_tool",
-        description="Sweep GPU power caps and report perf-per-watt.",
+        description=(
+            "Sweep GPU power caps and report perf-per-watt only after configured and "
+            "enforced cap read-back, a power-cap clock event and a counter calibration receipt."
+        ),
     ),
     "mig-mps": ToolSpec(
         name="mig-mps",

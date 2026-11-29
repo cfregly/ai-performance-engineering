@@ -4,7 +4,10 @@
 
 from __future__ import annotations
 
+import json
+import sys
 from contextlib import contextmanager, nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -13,7 +16,9 @@ import torch.nn as nn
 
 from ch03 import power_perf_watt_tool, power_tuning_tool
 from ch16 import gpt_large_benchmark as gpt
+from core.tools import tools_commands
 from core.utils import power_sampling
+from labs.uma_memory import uma_memory_reporting
 from scripts import precision_power_sweep
 
 GPU_UUIDS = {
@@ -61,12 +66,22 @@ class FakeNvml:
 def test_cumulative_energy_is_attributed_to_the_selected_uuid(monkeypatch) -> None:
     nvml = FakeNvml(energy_millijoules={1: [1_000_000, 1_035_000]})
     monkeypatch.setattr(power_sampling, "pynvml", nvml)
+    calibration = power_sampling.EnergyCounterCalibration(
+        device_uuid=GPU_UUIDS[1],
+        observed_max_update_period_s=1e-9,
+        maximum_boundary_time_fraction=0.5,
+        source="deterministic CPU fake",
+    )
 
     def measured_work():
         nvml.events.append(("work", 1))
         return "done"
 
-    with power_sampling.PowerSampler([1], interval=10.0) as sampler:
+    with power_sampling.PowerSampler(
+        [1],
+        interval=10.0,
+        energy_counter_calibration=calibration,
+    ) as sampler:
         result, elapsed_s, metrics = power_sampling.measure_powered_work(
             sampler,
             measured_work,
@@ -86,6 +101,10 @@ def test_cumulative_energy_is_attributed_to_the_selected_uuid(monkeypatch) -> No
     assert device_metrics["gpu_index"] == 1
     assert device_metrics["device_uuid"] == GPU_UUIDS[1]
     assert device_metrics["energy_joules"] == pytest.approx(35.0)
+    assert device_metrics["energy_counter_start_millijoules"] == 1_000_000
+    assert device_metrics["energy_counter_end_millijoules"] == 1_035_000
+    assert metrics["sampled_max_watts"] == pytest.approx(110.0)
+    assert metrics["max_watts"] == pytest.approx(110.0)
     assert [event for event in nvml.events if event[0] in {"energy", "work"}] == [
         ("energy", 1),
         ("work", 1),
@@ -109,8 +128,145 @@ def test_short_window_withholds_unsupported_sampled_energy(monkeypatch) -> None:
     assert metrics["measurement_valid"] is False
     assert metrics["energy_joules"] is None
     assert metrics["avg_watts"] is None
-    assert metrics["max_watts"] is None
+    assert metrics["max_watts"] == pytest.approx(100.0)
+    assert metrics["sampled_max_watts"] == pytest.approx(100.0)
     assert "NVML cumulative energy is not supported" in metrics["measurement_reason"]
+
+
+def test_counter_step_in_sub_calibration_window_is_withheld(monkeypatch) -> None:
+    nvml = FakeNvml(energy_millijoules={0: [1_000, 2_000]})
+    monkeypatch.setattr(power_sampling, "pynvml", nvml)
+    calibration = power_sampling.EnergyCounterCalibration(
+        device_uuid=GPU_UUIDS[0],
+        observed_max_update_period_s=0.1,
+        maximum_boundary_time_fraction=0.5,
+        source="100 ms deterministic counter",
+    )
+
+    with power_sampling.PowerSampler(
+        [0],
+        interval=0.001,
+        energy_counter_calibration=calibration,
+    ) as sampler:
+        sampler.samples = [(0.0, [100.0], 100.0), (0.005, [100.0], 100.0)]
+        sampler._sample_monotonic_s = [0.0, 0.005]
+        sampler._energy_start = [
+            power_sampling._EnergyReading(GPU_UUIDS[0], 1_000, 0.0),
+        ]
+        sampler._energy_end = [
+            power_sampling._EnergyReading(GPU_UUIDS[0], 2_000, 0.005),
+        ]
+        metrics = sampler._build_metrics(
+            work_elapsed_s=0.005,
+            work_units=1.0,
+            work_unit="operation",
+            completed=True,
+            require_valid_energy=True,
+        )
+
+    assert metrics["measurement_valid"] is False
+    assert metrics["energy_joules"] is None
+    assert metrics["avg_watts"] is None
+    assert metrics["energy_window_duration_s"] == pytest.approx(0.005)
+    assert metrics["minimum_energy_window_s"] == pytest.approx(0.4)
+    assert metrics["energy_counter_periods_covered"] == pytest.approx(0.05)
+    assert "shorter than the calibrated minimum" in metrics["measurement_reason"]
+    device_metrics = metrics["per_device"][0]
+    assert device_metrics["energy_counter_start_millijoules"] == 1_000
+    assert device_metrics["energy_counter_end_millijoules"] == 2_000
+
+
+def test_energy_calibration_is_bound_to_the_selected_uuid(monkeypatch) -> None:
+    nvml = FakeNvml(energy_millijoules={0: [1_000, 2_000]})
+    monkeypatch.setattr(power_sampling, "pynvml", nvml)
+    calibration = power_sampling.EnergyCounterCalibration(
+        device_uuid=GPU_UUIDS[1],
+        observed_max_update_period_s=0.01,
+        maximum_boundary_time_fraction=0.5,
+        source="different GPU",
+    )
+
+    with power_sampling.PowerSampler(
+        [0],
+        interval=0.1,
+        energy_counter_calibration=calibration,
+    ) as sampler:
+        sampler.samples = [(0.0, [100.0], 100.0), (1.0, [100.0], 100.0)]
+        sampler._sample_monotonic_s = [0.0, 1.0]
+        sampler._energy_start = [
+            power_sampling._EnergyReading(GPU_UUIDS[0], 1_000, 0.0),
+        ]
+        sampler._energy_end = [
+            power_sampling._EnergyReading(GPU_UUIDS[0], 2_000, 1.0),
+        ]
+        metrics = sampler._build_metrics(
+            work_elapsed_s=1.0,
+            work_units=1.0,
+            work_unit="operation",
+            completed=True,
+            require_valid_energy=True,
+        )
+
+    assert metrics["measurement_valid"] is False
+    assert "does not match selected UUID" in metrics["measurement_reason"]
+
+
+def test_energy_is_withheld_without_an_observed_cadence_receipt(monkeypatch) -> None:
+    nvml = FakeNvml(energy_millijoules={0: [1_000, 2_000]})
+    monkeypatch.setattr(power_sampling, "pynvml", nvml)
+
+    with power_sampling.PowerSampler([0], interval=0.1) as sampler:
+        sampler.samples = [(0.0, [100.0], 100.0), (1.0, [100.0], 100.0)]
+        sampler._sample_monotonic_s = [0.0, 1.0]
+        sampler._energy_start = [
+            power_sampling._EnergyReading(GPU_UUIDS[0], 1_000, 0.0),
+        ]
+        sampler._energy_end = [
+            power_sampling._EnergyReading(GPU_UUIDS[0], 2_000, 1.0),
+        ]
+        metrics = sampler._build_metrics(
+            work_elapsed_s=1.0,
+            work_units=1.0,
+            work_unit="operation",
+            completed=True,
+            require_valid_energy=True,
+        )
+
+    assert metrics["measurement_valid"] is False
+    assert metrics["energy_joules"] is None
+    assert "no energy counter calibration receipt" in metrics["measurement_reason"]
+
+
+def test_energy_calibration_receipt_uses_longest_observed_transition(tmp_path: Path) -> None:
+    receipt = tmp_path / "counter-calibration.json"
+    receipt.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "device_uuid": GPU_UUIDS[0],
+                "counter_samples": [
+                    {"monotonic_s": 0.0, "energy_millijoules": 1_000},
+                    {"monotonic_s": 0.02, "energy_millijoules": 1_000},
+                    {"monotonic_s": 0.095, "energy_millijoules": 2_000},
+                    {"monotonic_s": 0.195, "energy_millijoules": 3_000},
+                    {"monotonic_s": 0.293, "energy_millijoules": 4_000},
+                ],
+                "maximum_boundary_time_fraction": 0.1,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    calibration = power_sampling.load_energy_counter_calibration(receipt)
+
+    assert calibration.device_uuid == GPU_UUIDS[0]
+    assert calibration.observed_max_update_period_s == pytest.approx(0.1)
+    assert calibration.required_window_periods == pytest.approx(20.0)
+    assert calibration.minimum_window_s == pytest.approx(2.0)
+    assert calibration.source == str(receipt.resolve())
+    assert len(calibration.source_sha256) == 64
+    assert calibration.calibration_sample_count == 5
+    assert calibration.observed_transition_count == 3
 
 
 def test_power_samples_remain_diagnostic_even_with_a_long_window(monkeypatch) -> None:
@@ -156,9 +312,20 @@ class RecordingSampler:
     def __exit__(self, exc_type, exc, traceback):
         return None
 
+    def close(self):
+        self.events.append(("close", {}))
+
     @contextmanager
     def control_power_limit(self, gpu_index):
-        yield lambda limit_watts: None
+        yield lambda limit_watts: {
+            "device_uuid": GPU_UUIDS[0],
+            "requested_limit_watts": float(limit_watts),
+            "configured_limit_watts": float(limit_watts),
+            "enforced_limit_watts": float(limit_watts),
+            "minimum_limit_watts": 200.0,
+            "maximum_limit_watts": 500.0,
+            "configured_matches_requested": True,
+        }
 
     def start(self, **kwargs):
         self.events.append(("start", kwargs))
@@ -232,6 +399,18 @@ def test_perf_watt_withholds_efficiency_for_an_invalid_energy_window(monkeypatch
             "measurement_reason": "cumulative energy unavailable",
             "energy_joules": None,
             "avg_watts": None,
+            "sampled_max_watts": 110.0,
+            "per_device": [
+                {
+                    "device_uuid": GPU_UUIDS[0],
+                    "energy_counter_start_millijoules": 1_000,
+                    "energy_counter_end_millijoules": 2_000,
+                    "energy_duration_s": 0.005,
+                    "energy_counter_update_period_s": 0.1,
+                    "energy_counter_periods_covered": 0.05,
+                    "required_energy_window_s": 0.4,
+                }
+            ],
         }
     )
     real_randn = torch.randn
@@ -258,13 +437,120 @@ def test_perf_watt_withholds_efficiency_for_an_invalid_energy_window(monkeypatch
             dtype="fp32",
             sample_interval=0.1,
             power_limit_watts=None,
+            energy_counter_calibration=None,
         )
     )
 
     output = capsys.readouterr().out
     assert "Throughput:" in output
+    assert f"Selected UUID: {GPU_UUIDS[0]}" in output
+    assert "Counter boundary: 1000 -> 2000 mJ" in output
+    assert "Sampled max power: 110.0 W" in output
     assert "Energy efficiency: unavailable" in output
     assert "Perf/Watt:" not in output
+
+
+def test_perf_watt_withholds_cap_comparison_until_the_cap_is_observed(
+    monkeypatch, capsys,
+) -> None:
+    sampler = RecordingSampler(
+        metrics={
+            "measurement_valid": True,
+            "measurement_reason": None,
+            "energy_joules": 2.0,
+            "avg_watts": 100.0,
+            "sampled_max_watts": 250.0,
+            "power_cap_observation_supported": True,
+            "software_power_cap_event_observed": False,
+            "energy_source": "nvml_total_energy",
+            "per_device": [
+                {
+                    "device_uuid": GPU_UUIDS[0],
+                    "energy_counter_start_millijoules": 1_000,
+                    "energy_counter_end_millijoules": 3_000,
+                    "energy_duration_s": 1.0,
+                    "energy_counter_update_period_s": 0.01,
+                    "energy_counter_periods_covered": 100.0,
+                    "required_energy_window_s": 0.2,
+                }
+            ],
+        }
+    )
+    real_randn = torch.randn
+    monkeypatch.setattr(power_perf_watt_tool, "PowerSampler", lambda *args, **kwargs: sampler)
+    monkeypatch.setattr(power_perf_watt_tool, "unwind_on_process_termination", nullcontext)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
+    monkeypatch.setattr(torch.cuda, "manual_seed_all", lambda seed: None)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device: None)
+    monkeypatch.setattr(
+        torch,
+        "randn",
+        lambda *shape, device, dtype: real_randn(*shape, dtype=dtype),
+    )
+
+    power_perf_watt_tool.run(
+        SimpleNamespace(
+            m=2,
+            n=2,
+            k=2,
+            iterations=1,
+            warmup=0,
+            device=0,
+            dtype="fp32",
+            sample_interval=0.1,
+            power_limit_watts=300.0,
+            energy_counter_calibration=None,
+        )
+    )
+
+    output = capsys.readouterr().out
+    assert "Configured power limit: 300.0 W" in output
+    assert "Enforced power limit: 300.0 W" in output
+    assert "Sampled max power: 250.0 W" in output
+    assert "Power-cap comparison: unavailable" in output
+    assert "did not report the software power-cap clock event" in output
+    assert "Perf/Watt:" not in output
+
+
+def test_cap_comparison_accepts_an_observed_nvml_power_cap_event() -> None:
+    receipt = {"enforced_limit_watts": 300.0}
+    power = {
+        "power_cap_observation_supported": True,
+        "software_power_cap_event_observed": True,
+    }
+
+    assert power_perf_watt_tool._cap_observation_reason(receipt, power) is None
+    assert power_tuning_tool._cap_observation_reason(receipt, power) is None
+
+
+@pytest.mark.parametrize(
+    ("tool", "argv"),
+    [
+        (power_tuning_tool, ["power_tuning_tool", "--power-limits", "300"]),
+        (power_perf_watt_tool, ["power_perf_watt_tool"]),
+        (uma_memory_reporting, ["uma_memory_reporting"]),
+    ],
+)
+def test_cuda_hidden_tools_return_a_structured_skip(
+    monkeypatch, capsys, tool, argv,
+) -> None:
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(sys, "argv", argv)
+
+    assert tool.main() == 3
+
+    output = capsys.readouterr()
+    assert "SKIPPED:" in output.out
+
+
+def test_power_tool_registry_describes_attributed_energy_receipts() -> None:
+    perf_description = tools_commands.TOOLS["perf-per-watt"].description
+    tuning_description = tools_commands.TOOLS["power-tuning"].description
+
+    assert "cumulative energy" in perf_description
+    assert "calibration receipt" in perf_description
+    assert "enforced cap" in tuning_description
 
 
 def test_gpt_power_hook_excludes_warmup_and_counts_timed_tokens() -> None:
@@ -430,6 +716,7 @@ def test_precision_efficiency_uses_measured_tokens_over_measured_energy(monkeypa
             "energy_source": "nvml_total_energy",
             "avg_watts": 10.0,
             "max_watts": None,
+            "sampled_max_watts": 12.0,
             "work_elapsed_s": 2.0,
             "work_units": 60.0,
             "work_unit": "token",
@@ -481,9 +768,91 @@ def test_precision_efficiency_uses_measured_tokens_over_measured_energy(monkeypa
     assert result.throughput_tokens_per_s == 1_000.0
     assert result.tokens_per_joule == 3.0
     assert result.energy_joules == 20.0
+    assert result.max_power_watts == 12.0
     assert result.cost_per_million_tokens == pytest.approx(
         (20.0 / 60.0) / 3_600_000.0 * 1_000_000 * 0.2
     )
+
+
+def test_precision_console_never_substitutes_zero_for_missing_sampled_max(
+    monkeypatch, capsys,
+) -> None:
+    args = SimpleNamespace(
+        sequence_length=8,
+        batch_size=1,
+        warmup=1,
+        iters=1,
+        compile_mode="default",
+        skip_compile=False,
+        modes=["fp16"],
+        device="cuda:0",
+        gpus=None,
+        sample_interval=0.2,
+        energy_counter_calibration=None,
+        electricity_cost=0.2,
+        pue=1.0,
+        attention_backend="sdpa",
+        attention_window=None,
+        max_seq_len=8,
+        model_layers=1,
+        model_d_model=8,
+        model_heads=2,
+        model_d_ff=16,
+        model_vocab_size=32,
+        output_json=None,
+        output_markdown=None,
+    )
+    sampler = RecordingSampler()
+    monkeypatch.setattr(precision_power_sweep, "parse_args", lambda: args)
+    monkeypatch.setattr(
+        precision_power_sweep,
+        "resolve_requested_device",
+        lambda requested: torch.device("cuda:0"),
+    )
+    monkeypatch.setattr(
+        precision_power_sweep,
+        "PowerSampler",
+        lambda *args, **kwargs: sampler,
+    )
+    monkeypatch.setattr(
+        precision_power_sweep,
+        "run_precision_mode",
+        lambda **kwargs: precision_power_sweep.PrecisionRunResult(
+            mode="fp16",
+            dtype="float16",
+            fp8_mode="none",
+            throughput_tokens_per_s=1_000.0,
+            latency_ms=1.0,
+            avg_power_watts=100.0,
+            max_power_watts=None,
+            duration_s=2.0,
+            energy_joules=200.0,
+            tokens_per_joule=10.0,
+            cost_per_million_tokens=0.01,
+            notes=[],
+            status="success",
+            raw_power={
+                "sampled_max_watts": None,
+                "per_device": [
+                    {
+                        "device_uuid": GPU_UUIDS[0],
+                        "energy_counter_start_millijoules": 1_000,
+                        "energy_counter_end_millijoules": 2_000,
+                        "energy_duration_s": 1.0,
+                        "energy_counter_update_period_s": 0.1,
+                    }
+                ],
+            },
+        ),
+    )
+
+    precision_power_sweep.main()
+
+    output = capsys.readouterr().out
+    assert f"Selected UUID: {GPU_UUIDS[0]}" in output
+    assert "Counter boundary: 1000 -> 2000 mJ" in output
+    assert "sampled max unavailable" in output
+    assert "max 0.0 W" not in output
 
 
 def test_precision_default_selects_only_the_workload_gpu() -> None:
