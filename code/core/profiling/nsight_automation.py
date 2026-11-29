@@ -9,6 +9,7 @@ Provides automated profiling workflows with:
 """
 
 import argparse
+import functools
 import os
 import re
 import subprocess
@@ -19,7 +20,11 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional, Any, Sequence
 
-from core.utils.cooperative_subprocess import defer_process_signals, unwind_on_process_termination
+from core.utils.cooperative_subprocess import (
+    defer_process_signals,
+    reset_child_termination_signals,
+    unwind_on_process_termination,
+)
 from core.utils.logger import get_logger
 from core.profiling.profiler_config import (
     MINIMAL_METRICS,
@@ -28,6 +33,11 @@ from core.profiling.profiler_config import (
 )
 
 logger = get_logger(__name__)
+
+_reset_nsys_child_signals = functools.partial(
+    reset_child_termination_signals,
+    include_sigint=True,
+)
 
 
 def _retain_cumulative_stream(current: str, captured: str | bytes | None) -> str:
@@ -496,6 +506,7 @@ class NsightAutomation:
                         ),
                         cwd=str(self.run_cwd),
                         start_new_session=True,
+                        preexec_fn=_reset_nsys_child_signals,
                     )
                 result_stdout, result_stderr = process.communicate(
                     timeout=timeout_seconds if timeout_seconds and timeout_seconds > 0 else None,

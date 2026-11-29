@@ -28,6 +28,7 @@ import tempfile
 import threading
 import time
 import traceback
+import uuid
 import warnings
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
@@ -77,7 +78,11 @@ from core.harness.device_identity_contract import (
 )
 from core.harness.suite_deadline import SuiteDeadlineExceeded
 from core.harness.verify_output_codec import deserialize_verify_tensor, snapshot_verify_output
-from core.utils.cooperative_subprocess import defer_process_signals, unwind_on_process_termination
+from core.utils.cooperative_subprocess import (
+    defer_process_signals,
+    reset_child_termination_signals,
+    unwind_on_process_termination,
+)
 from core.utils.power_sampling import resolve_full_cuda_nvml_device
 
 if TYPE_CHECKING:
@@ -191,6 +196,8 @@ _NCU_FIRST_CLASS_METRIC_PREFIXES = (
     "ncu_occupancy_pct",
 )
 
+_TORCHRUN_OWNER_ENV = "AISP_TORCHRUN_OWNER_ID"
+
 
 def _parse_subprocess_output_tolerances(
     result_dict: Dict[str, Any],
@@ -238,6 +245,37 @@ def _ncu_metrics_from_flat(ncu_metrics: Dict[str, Any]) -> NcuMetrics:
     )
 
 
+def _live_process_group_members(pgid: int) -> tuple[list[psutil.Process], bool]:
+    """Return non-zombie members and whether the group scan was complete."""
+    members: list[psutil.Process] = []
+    complete = True
+    for process in psutil.process_iter(["pid", "status"]):
+        try:
+            if os.getpgid(process.pid) != int(pgid):
+                continue
+            if process.info.get("status") in {psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD}:
+                continue
+            members.append(process)
+        except psutil.NoSuchProcess:
+            continue
+        except (PermissionError, ProcessLookupError, psutil.AccessDenied, OSError):
+            complete = False
+    return members, complete
+
+
+def _process_group_has_live_members(pgid: int) -> bool:
+    members, complete = _live_process_group_members(pgid)
+    if members:
+        return True
+    if complete:
+        return False
+    try:
+        os.killpg(int(pgid), 0)
+    except (ProcessLookupError, PermissionError, OSError):
+        return False
+    return True
+
+
 def _cleanup_process_group(pgid: Optional[int], *, grace_seconds: float = 2.0) -> None:
     """Terminate any descendants left behind by a subprocess benchmark worker.
 
@@ -254,20 +292,26 @@ def _cleanup_process_group(pgid: Optional[int], *, grace_seconds: float = 2.0) -
     except (ProcessLookupError, PermissionError, OSError):
         return
 
-    deadline = time.time() + max(float(grace_seconds), 0.0)
-    while time.time() < deadline:
-        try:
-            os.killpg(int(pgid), 0)
-        except (ProcessLookupError, PermissionError, OSError):
+    grace = max(float(grace_seconds), 0.0)
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline:
+        if not _process_group_has_live_members(int(pgid)):
             return
         time.sleep(0.05)
+
+    if not _process_group_has_live_members(int(pgid)):
+        return
 
     try:
         os.killpg(int(pgid), signal.SIGKILL)
     except (ProcessLookupError, PermissionError, OSError):
         return
-    import logging
-    logger = logging.getLogger(__name__)
+
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline:
+        if not _process_group_has_live_members(int(pgid)):
+            return
+        time.sleep(0.05)
 
 
 def _terminate_process_group(
@@ -356,8 +400,119 @@ def _terminate_snapshotted_descendants(
     return errors
 
 
-def _terminate_torchrun(process: subprocess.Popen, *, grace_seconds: float) -> list[str]:
+def _torchrun_owner_identity(process: subprocess.Popen) -> tuple[Optional[str], Optional[float]]:
+    """Read the launch marker and immutable start time before terminating torchrun."""
+    try:
+        launcher = psutil.Process(process.pid)
+        owner_marker = str(launcher.environ().get(_TORCHRUN_OWNER_ENV, "")).strip()
+        return (owner_marker or None), launcher.create_time()
+    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+        return None, None
+
+
+def _owner_marked_processes(
+    owner_marker: str,
+    *,
+    launch_started_at: float,
+    excluded_pids: set[int],
+) -> list[psutil.Process]:
+    """Find live processes from one launch without trusting a reused PID."""
+    owned: list[psutil.Process] = []
+    for process in psutil.process_iter(["pid", "create_time", "status"]):
+        try:
+            if process.pid in excluded_pids:
+                continue
+            created = process.info.get("create_time")
+            if created is None:
+                created = process.create_time()
+            if float(created) < float(launch_started_at):
+                continue
+            if process.info.get("status") in {psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD}:
+                continue
+            if process.environ().get(_TORCHRUN_OWNER_ENV) != owner_marker:
+                continue
+            if process.create_time() != created:
+                continue
+            owned.append(process)
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+            continue
+    return owned
+
+
+def _terminate_owner_marked_processes(
+    owner_marker: str,
+    *,
+    launch_started_at: float,
+    excluded_pids: set[int],
+    grace_seconds: float,
+    owner_label: str,
+) -> list[str]:
+    """Drain processes that inherited one launch's marker, including late ranks."""
+    errors: list[str] = []
+    grace = max(float(grace_seconds), 0.0)
+    signaled: set[tuple[int, float]] = set()
+
+    def signal_owned(sig: signal.Signals) -> list[psutil.Process]:
+        candidates = _owner_marked_processes(
+            owner_marker,
+            launch_started_at=launch_started_at,
+            excluded_pids=excluded_pids,
+        )
+        for candidate in candidates:
+            try:
+                identity = (candidate.pid, candidate.create_time())
+                if identity in signaled and sig == signal.SIGTERM:
+                    continue
+                candidate.send_signal(sig)
+                signaled.add(identity)
+            except psutil.NoSuchProcess:
+                continue
+            except psutil.AccessDenied:
+                detail = (
+                    f"Could not send {sig.name} to {owner_label} PID {candidate.pid}"
+                )
+                if detail not in errors:
+                    errors.append(detail)
+        return candidates
+
+    signal_owned(signal.SIGTERM)
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline:
+        if not signal_owned(signal.SIGTERM):
+            return errors
+        time.sleep(0.05)
+
+    signal_owned(signal.SIGKILL)
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline:
+        remaining = signal_owned(signal.SIGKILL)
+        if not remaining:
+            return errors
+        time.sleep(0.05)
+
+    for candidate in _owner_marked_processes(
+        owner_marker,
+        launch_started_at=launch_started_at,
+        excluded_pids=excluded_pids,
+    ):
+        errors.append(
+            f"{owner_label} PID {candidate.pid} is still running after owner-marker cleanup"
+        )
+    return errors
+
+
+def _terminate_torchrun(
+    process: subprocess.Popen,
+    *,
+    grace_seconds: float,
+    owner_marker: Optional[str] = None,
+    launch_started_at: Optional[float] = None,
+) -> list[str]:
     """Retain owned rank identities before the elastic agent can exit."""
+    if owner_marker is None or launch_started_at is None:
+        detected_marker, detected_started_at = _torchrun_owner_identity(process)
+        owner_marker = owner_marker or detected_marker
+        launch_started_at = launch_started_at or detected_started_at
     descendants, cleanup_errors = _snapshot_descendant_processes(
         process.pid,
         owner_label="torchrun",
@@ -373,6 +528,16 @@ def _terminate_torchrun(process: subprocess.Popen, *, grace_seconds: float) -> l
             owner_label="Torchrun",
         )
     )
+    if owner_marker is not None and launch_started_at is not None:
+        cleanup_errors.extend(
+            _terminate_owner_marked_processes(
+                owner_marker,
+                launch_started_at=launch_started_at,
+                excluded_pids={process.pid, os.getpid()},
+                grace_seconds=grace_seconds,
+                owner_label="Torchrun-owned rank",
+            )
+        )
     return cleanup_errors
 
 
@@ -407,10 +572,7 @@ def _benchmark_child_preexec() -> None:
     parent's timeout message.
     """
     os.setsid()
-    # POSIX preserves ignored signals across exec. The managed launcher must
-    # accept the coordinator's SIGTERM even when the caller ignores it.
-    if signal.getsignal(signal.SIGTERM) == signal.SIG_IGN:
-        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    reset_child_termination_signals()
     sigalrm = getattr(signal, "SIGALRM", None)
     if sigalrm is None:
         return
@@ -3732,6 +3894,7 @@ class BenchmarkHarness:
                 env[key] = os.environ[key]
         print(f"[harness] torchrun env passthrough: {getattr(config, 'env_passthrough', [])}", flush=True)
         env.update(spec.env)
+        env[_TORCHRUN_OWNER_ENV] = uuid.uuid4().hex
         if getattr(config, "single_gpu", False):
             env["CUDA_VISIBLE_DEVICES"] = self._select_single_gpu_visible()
         if getattr(config, "lock_gpu_clocks", False) and torch.cuda.is_available():
@@ -3812,7 +3975,12 @@ class BenchmarkHarness:
                     if process is None:
                         raise
                     with defer_process_signals():
-                        cleanup_errors = _terminate_torchrun(process, grace_seconds=2.0)
+                        cleanup_errors = _terminate_torchrun(
+                            process,
+                            grace_seconds=2.0,
+                            owner_marker=env[_TORCHRUN_OWNER_ENV],
+                            launch_started_at=launch_wall_ns / 1e9,
+                        )
                     if isinstance(exc, subprocess.TimeoutExpired):
                         return self._create_timeout_result(
                             stage="measurement",
@@ -5277,14 +5445,24 @@ class BenchmarkHarness:
                         )
             raise
         except Exception as e:
-            if process is not None and process.poll() is None:
-                errors.extend(
-                    _terminate_isolated_worker(
-                        process,
-                        child_pgid,
-                        grace_seconds=2.0,
-                    )
-                )
+            if process is not None:
+                with defer_process_signals():
+                    if process.poll() is None:
+                        errors.extend(
+                            _terminate_isolated_worker(
+                                process,
+                                child_pgid,
+                                grace_seconds=2.0,
+                            )
+                        )
+                    try:
+                        stdout, stderr = read_worker_output()
+                        _maybe_write_subprocess_stderr(stderr, benchmark_name, config)
+                    except (subprocess.SubprocessError, OSError, ValueError) as output_exc:
+                        _emit_harness_warning(
+                            f"Failed benchmark worker {process.pid} could not retain trailing output",
+                            exc=output_exc,
+                        )
             error_msg = f"Subprocess execution failed: {str(e)}"
             errors.append(error_msg)
             if LOGGER_AVAILABLE:

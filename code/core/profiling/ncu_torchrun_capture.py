@@ -60,7 +60,11 @@ from core.profiling.ncu_torchrun_single_rank import (
     validate_peer_dispatch_artifact,
 )
 from core.profiling.profiler_config import MINIMAL_METRICS
-from core.utils.cooperative_subprocess import defer_process_signals, unwind_on_process_termination
+from core.utils.cooperative_subprocess import (
+    defer_process_signals,
+    reset_child_termination_signals,
+    unwind_on_process_termination,
+)
 
 CAPTURE_RECEIPT_SCHEMA = "aisp.ncu-torchrun-capture.v1"
 APPLICATION_CAPTURE_RECEIPT_SCHEMA = "aisp.ncu-torchrun-application-capture.v1"
@@ -1126,6 +1130,7 @@ def _run_all_matching_report_import(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             start_new_session=True,
+            preexec_fn=reset_child_termination_signals,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return _ReportImportResult(
@@ -3029,6 +3034,7 @@ def _run_application_capture(
                     stdout=combined,
                     stderr=subprocess.STDOUT,
                     start_new_session=True,
+                    preexec_fn=reset_child_termination_signals,
                 )
                 receipt["process_id"] = process.pid
             _write_json(plan.receipt_path, receipt)
@@ -3505,6 +3511,7 @@ def _run_clock_owned_capture(
                     stdout=stdout,
                     stderr=stderr,
                     start_new_session=True,
+                    preexec_fn=reset_child_termination_signals,
                 )
                 receipt["process_id"] = process.pid
             _write_json(plan.receipt_path, receipt)

@@ -55,6 +55,7 @@ import subprocess
 import time
 import tempfile
 import signal
+import uuid
 from urllib.parse import quote
 from core.harness.hardware_capabilities import detect_capabilities
 from core.utils.chapter_compare_template import (
@@ -72,6 +73,7 @@ from core.harness.benchmark_harness import (
     _benchmark_config_receipt,
     _lookup_target_extra_args,
     _subprocess_clock_scope,
+    _TORCHRUN_OWNER_ENV,
     _terminate_torchrun,
     resolve_torchrun_nproc_per_node,
 )
@@ -85,7 +87,11 @@ from core.harness.validity_checks import detect_execution_environment, _collect_
 from core.harness.progress import ProgressEvent, ProgressRecorder
 from core.harness.torchrun_runtime_provenance import COORDINATOR_LOCKED_GPU_UUIDS_ENV
 from core.harness.triton_cache_utils import reset_triton_runtime_cache
-from core.utils.cooperative_subprocess import defer_process_signals, unwind_on_process_termination
+from core.utils.cooperative_subprocess import (
+    defer_process_signals,
+    reset_child_termination_signals,
+    unwind_on_process_termination,
+)
 from core.benchmark.defaults import BenchmarkDefaults, set_defaults, get_defaults
 from core.benchmark.informational_benchmarks import INFORMATIONAL_BENCHMARKS, is_informational_example
 from core.benchmark.run_manifest import TorchrunHardwareAttribution, get_gpu_state
@@ -3532,9 +3538,21 @@ def profile_cuda_executable(
         return None
 
 
-def _terminate_process_group(process: subprocess.Popen, reason: str, timeout_seconds: Optional[float] = None) -> None:
+def _terminate_process_group(
+    process: subprocess.Popen,
+    reason: str,
+    timeout_seconds: Optional[float] = None,
+    *,
+    owner_marker: Optional[str] = None,
+    launch_started_at: Optional[float] = None,
+) -> None:
     """Reap the profiler and its ranks, including ranks in their own sessions."""
-    cleanup_errors = _terminate_torchrun(process, grace_seconds=2.0)
+    cleanup_errors = _terminate_torchrun(
+        process,
+        grace_seconds=2.0,
+        owner_marker=owner_marker,
+        launch_started_at=launch_started_at,
+    )
     if LOGGER_AVAILABLE:
         if timeout_seconds is not None:
             logger.warning("  NCU profiling timed out after %.1fs (%s); killed process group", timeout_seconds, reason)
@@ -3655,11 +3673,15 @@ def _run_profile_subprocess(
     stderr_log = log_base.with_suffix(".stderr.log")
     process: Optional[subprocess.Popen[str]] = None
     process_group_id: Optional[int] = None
+    child_env = dict(env)
+    child_env[_TORCHRUN_OWNER_ENV] = uuid.uuid4().hex
+    launch_started_at = time.time()
     popen_kwargs = dict(
         cwd=str(cwd),
         text=True,
         start_new_session=True,
-        env=env,
+        preexec_fn=reset_child_termination_signals,
+        env=child_env,
     )
     stdout_text = ""
     stderr_text = ""
@@ -3681,7 +3703,13 @@ def _run_profile_subprocess(
     except subprocess.TimeoutExpired:
         timed_out = True
         with defer_process_signals():
-            _terminate_process_group(process, terminate_reason, timeout_seconds=timeout_seconds)
+            _terminate_process_group(
+                process,
+                terminate_reason,
+                timeout_seconds=timeout_seconds,
+                owner_marker=child_env[_TORCHRUN_OWNER_ENV],
+                launch_started_at=launch_started_at,
+            )
             try:
                 if capture_output:
                     stdout_text, stderr_text = process.communicate(timeout=2)
@@ -3694,12 +3722,22 @@ def _run_profile_subprocess(
             raise
         failure_warning = f"{wait_error_message}: {exc}"
         with defer_process_signals():
-            _terminate_process_group(process, terminate_reason)
+            _terminate_process_group(
+                process,
+                terminate_reason,
+                owner_marker=child_env[_TORCHRUN_OWNER_ENV],
+                launch_started_at=launch_started_at,
+            )
     except BaseException:
         interrupted = True
         if process is not None:
             with defer_process_signals():
-                _terminate_process_group(process, f"{terminate_reason}:cancelled")
+                _terminate_process_group(
+                    process,
+                    f"{terminate_reason}:cancelled",
+                    owner_marker=child_env[_TORCHRUN_OWNER_ENV],
+                    launch_started_at=launch_started_at,
+                )
                 try:
                     if capture_output:
                         stdout_text, stderr_text = process.communicate()
