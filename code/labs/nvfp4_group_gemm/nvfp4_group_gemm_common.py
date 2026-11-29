@@ -382,6 +382,8 @@ class NVFP4GroupGemmBenchmark(VerificationPayloadMixin, BaseBenchmark):
 
     def get_config(self) -> BenchmarkConfig:
         # Compilation happens in setup(); keep measured loop focused on steady-state execution.
+        # Portable runs retain this shared thread-mode request. Strict lab runs
+        # override it and use subprocess isolation.
         config = BenchmarkConfig(
             iterations=25,
             warmup=5,

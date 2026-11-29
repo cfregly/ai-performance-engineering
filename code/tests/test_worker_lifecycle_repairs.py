@@ -102,20 +102,24 @@ def test_strict_chapter_thread_opt_out_is_dispatched_to_subprocess(monkeypatch) 
     assert observed == [ExecutionMode.SUBPROCESS]
 
 
-def test_multidevice_python_worker_locks_every_visible_ordinal(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("declared_count", "expected"),
+    [(None, [0, 1, 2, 3]), (2, [0, 1])],
+    ids=["scales_to_visible_devices", "uses_declared_count"],
+)
+def test_multidevice_python_worker_clock_ordinals(declared_count, expected) -> None:
     harness = object.__new__(BenchmarkHarness)
-    benchmark = SimpleNamespace(multi_gpu_required=True, required_world_size=None)
-    config = BenchmarkConfig(multi_gpu_required=True)
-    monkeypatch.setattr(benchmark_harness.torch.cuda, "device_count", lambda: 2)
+    benchmark = SimpleNamespace(multi_gpu_required=True, required_world_size=declared_count)
+    config = BenchmarkConfig(multi_gpu_required=True, minimum_visible_gpus=2)
 
     ordinals = harness._python_worker_clock_ordinals(
         benchmark,
         config,
-        {"CUDA_VISIBLE_DEVICES": "GPU-a,GPU-b"},
+        {"CUDA_VISIBLE_DEVICES": "GPU-a,GPU-b,GPU-c,GPU-d"},
         torch.device("cuda", 0),
     )
 
-    assert ordinals == [0, 1]
+    assert ordinals == expected
 
 
 def test_clock_scope_records_ordered_coordinator_uuids(monkeypatch) -> None:

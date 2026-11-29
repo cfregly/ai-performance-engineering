@@ -69,8 +69,6 @@ class OptimizedNVSHMEMPipelineParallelMultiGPU(
             raise RuntimeError(
                 "SKIPPED: nvshmem_pipeline_parallel_multigpu requires NVSHMEM or SymmetricMemory support"
             )
-        # NCCL tuning helps the real symmetric-memory pipeline path on supported hosts.
-        _configure_blackwell_nccl()
 
     def benchmark_fn(self) -> None:
         raise RuntimeError(

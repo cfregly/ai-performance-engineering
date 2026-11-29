@@ -235,8 +235,9 @@ class MoEJourneyBenchmark(VerificationPayloadMixin, BaseBenchmark):
         return BenchmarkConfig(
             iterations=self.ITERATIONS,
             warmup=self.WARMUP,
-            # This lab can hit intermittent subprocess exit -11 on some hosts
-            # during process teardown; run in-process for stability.
+            # Portable runs retain thread mode because this lab historically hit
+            # intermittent subprocess exit -11 during teardown. Strict lab runs
+            # override this request and use subprocess isolation.
             use_subprocess=False,
         )
     

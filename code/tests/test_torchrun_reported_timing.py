@@ -186,13 +186,34 @@ def test_real_torchrun_preserves_fractional_measurement_timeout(tmp_path: Path) 
     harness, config = _cpu_harness(iterations=1)
     config.measurement_timeout_seconds = 0.25
 
-    result = harness._benchmark_with_torchrun(
-        _CpuTorchrunTarget(
-            script_path,
-            timing_iterations_per_sample=1,
-        ),
-        config,
-    )
+    prior_handler = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    try:
+        result = harness._benchmark_with_torchrun(
+            _CpuTorchrunTarget(
+                script_path,
+                timing_iterations_per_sample=1,
+            ),
+            config,
+        )
+        assert signal.getsignal(signal.SIGTERM) == signal.SIG_IGN
+    finally:
+        signal.signal(signal.SIGTERM, prior_handler)
+
+    # An elastic agent that inherited SIG_IGN could have launched the rank
+    # after the coordinator took its first cleanup snapshot.
+    surviving = []
+    for process in psutil.process_iter(["cmdline", "status"]):
+        argv = process.info["cmdline"] or []
+        if (
+            "core.harness.torchrun_wrapper" in argv and str(script_path) in argv
+            and process.info["status"] != psutil.STATUS_ZOMBIE
+        ):
+            try:
+                process.kill()
+            except psutil.NoSuchProcess:
+                continue
+            surviving.append(process.pid)
+    assert not surviving, f"Torchrun left benchmark ranks running after timeout: {surviving}"
 
     assert result.timeout_stage == "measurement"
     assert result.timeout_limit_seconds == pytest.approx(0.25)

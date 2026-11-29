@@ -42,8 +42,9 @@ class OptimizedCutlassGemmFp4Benchmark(CudaBinaryBenchmark):
 
     def get_config(self):
         config = super().get_config()
-        # Match baseline config and avoid subprocess isolation here; subprocess
-        # mode intermittently hits BrokenPipe for this binary in the harness.
+        # Match the baseline portable request. The harness historically hit
+        # intermittent BrokenPipe failures in subprocess mode. Strict chapter
+        # runs override this request and use subprocess isolation.
         config.use_subprocess = False
         config.execution_mode = ExecutionMode.THREAD
         # Match explicit CLI intent: keep NCU minimal and stable for this binary.

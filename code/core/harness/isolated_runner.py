@@ -183,11 +183,6 @@ def _reap_descendant_processes(grace_seconds: float = 5.0) -> None:
         _emit_runner_warning(error)
 
 
-def _raise_system_exit_for_termination(signum: int, _frame: Any) -> None:
-    """Turn SIGTERM into Python unwind so descendant cleanup always runs."""
-    raise SystemExit(128 + int(signum))
-
-
 def run_benchmark(input_data: Dict[str, Any]) -> Dict[str, Any]:
     """Run benchmark and return results in harness-expected format."""
     import importlib.util
@@ -612,8 +607,18 @@ def _make_success_response(
 def main() -> None:
     """Main entry point - read JSON from stdin, run benchmark, write JSON to stdout."""
     input_data: Optional[Dict[str, Any]] = None
+    worker_pid = os.getpid()
+
+    def terminate(signum: int, _frame: Any) -> None:
+        exit_code = 128 + signum
+        if os.getpid() != worker_pid:
+            # A forked child inherits this handler and the worker's progress
+            # pipe. Unwinding there would repeat the parent's benchmark teardown.
+            os._exit(exit_code)
+        raise SystemExit(exit_code)
+
     previous_sigterm = signal.getsignal(signal.SIGTERM)
-    signal.signal(signal.SIGTERM, _raise_system_exit_for_termination)
+    signal.signal(signal.SIGTERM, terminate)
     try:
         _apply_owner_markers_from_argv(sys.argv[1:])
         os.environ["AISP_ISOLATED_BENCHMARK_WORKER"] = "1"

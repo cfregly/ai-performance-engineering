@@ -60,6 +60,10 @@ def generate_html_report(
     current = [row for scope, row in rows if scope == "current"]
     historical = [row for scope, row in rows if scope == "historical"]
     summary = benchmarks.get("summary", {})
+    incomplete_run_count = len(benchmarks.get("incomplete_runs", []))
+    hardware_unknown_failure_count = summary.get("unattributed_failure_count")
+    if hardware_unknown_failure_count is None:
+        hardware_unknown_failure_count = len(benchmarks.get("unattributed_failures", []))
 
     html_parts = [
         "<!DOCTYPE html>",
@@ -81,6 +85,9 @@ def generate_html_report(
         "</div>",
         "<div class='grid'>",
         f"<div class='card'><div class='stat'>{len(current)}</div><div class='label'>Current Benchmarks</div></div>",
+        f"<div class='card'><div class='stat'>{incomplete_run_count}</div><div class='label'>Incomplete Runs</div></div>",
+        f"<div class='card'><div class='stat'>{hardware_unknown_failure_count}</div>"
+        "<div class='label'>Hardware-Unknown Failures</div></div>",
     ]
 
     if unattributed_count := summary.get("unattributed_history_count"):

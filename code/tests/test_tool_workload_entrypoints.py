@@ -22,7 +22,7 @@ CODE_ROOT = Path(__file__).resolve().parents[1]
         ),
         ("fp8-perchannel-bench", "CUDA required for ch13 FP8 per-channel tool"),
         ("kernel-verification", "CUDA required for ch20 kernel verification tool"),
-        ("kv-cache-math", "CUDA required for ch15 KV-cache math tool"),
+        ("kv-cache-math", "SKIPPED: CUDA required for ch15 KV-cache math tool"),
         ("nvfp4-trtllm", "CUDA required for ch18 NVFP4/TRT-LLM tool"),
         (
             "proofwright-verify",

@@ -115,8 +115,8 @@ class OptimizedStreamOrderedBenchmark(VerificationPayloadMixin, BaseBenchmark):
         return BenchmarkConfig(
             iterations=10,
             warmup=5,
-            ncu_replay_mode="application",
-            ncu_metric_set="minimal",
+            ncu_replay_mode=self.preferred_ncu_replay_mode,
+            ncu_metric_set=self.preferred_ncu_metric_set,
             nsys_nvtx_include=[canonicalize_nvtx_name("stream_ordered_optimized")],
         )
 

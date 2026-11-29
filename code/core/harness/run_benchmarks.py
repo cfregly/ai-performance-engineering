@@ -3120,8 +3120,12 @@ def _profile_clock_scope(
 ) -> Iterator[None]:
     env.pop("AISP_BORROW_GPU_CLOCKS", None)
     env.pop(COORDINATOR_LOCKED_GPU_UUIDS_ENV, None)
-    validity = config.validity if config is not None else None
-    if validity is None or validity.validity_profile != "strict" or not validity.lock_gpu_clocks:
+    if config is None:
+        env.pop("AISP_LOCK_GPU_CLOCKS", None)
+        yield
+        return
+    validity = config.validity
+    if validity.validity_profile != "strict" or not validity.lock_gpu_clocks:
         env.pop("AISP_LOCK_GPU_CLOCKS", None)
         yield
         return
@@ -3133,17 +3137,15 @@ def _profile_clock_scope(
         yield
         return
 
-    visible = env.get("CUDA_VISIBLE_DEVICES")
-    visible_count = torch.cuda.device_count() if visible is None else sum(
-        bool(token.strip()) for token in visible.split(",")
-    )
     if distributed:
+        visible = env.get("CUDA_VISIBLE_DEVICES")
+        visible_count = torch.cuda.device_count() if visible is None else sum(
+            bool(token.strip()) for token in visible.split(",")
+        )
         count = int(getattr(config, "nproc_per_node", None) or visible_count)
         ordinals: Sequence[int] = range(count)
-    elif getattr(config, "multi_gpu_required", False) or getattr(benchmark, "multi_gpu_required", False):
-        ordinals = range(visible_count)
     else:
-        ordinals = [device.index if device.index is not None else 0]
+        ordinals = BenchmarkHarness._python_worker_clock_ordinals(benchmark, config, env, device)
     if not ordinals:
         raise RuntimeError("No CUDA devices available for profiler clock locking")
     env["AISP_LOCK_GPU_CLOCKS"] = "1"

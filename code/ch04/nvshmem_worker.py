@@ -8,6 +8,7 @@ import importlib
 import json
 import os
 import sys
+from dataclasses import replace
 
 import torch.distributed as dist
 
@@ -17,6 +18,7 @@ from ch04.nvshmem_child_result import (
     NVSHMEMWorkloadResult,
     write_nvshmem_child_result,
 )
+from ch04.nvshmem_nccl_provenance import NCCL_POLICIES, nccl_launch_provenance
 from ch04.nvshmem_pipeline_result import (
     NVSHMEMPipelineWorkloadResult,
     write_nvshmem_pipeline_child_result,
@@ -31,10 +33,11 @@ _WORKLOAD_MODULES = {
 }
 
 
-def _configure_worker_environment(*, workload: str) -> None:
+def _configure_worker_environment(*, workload: str, policy: str | None = None) -> dict[str, str]:
     """Resolve the NCCL launch settings before importing the workload."""
-    policy = os.environ.get("AISP_NVSHMEM_NCCL_POLICY", "tuned")
-    if policy not in {"tuned", "inherit"}:
+    if policy is None:
+        policy = os.environ.get("AISP_NVSHMEM_NCCL_POLICY", "tuned")
+    if policy not in NCCL_POLICIES:
         raise ValueError("AISP_NVSHMEM_NCCL_POLICY must be 'tuned' or 'inherit'")
 
     overrides = {name: value for name, value in os.environ.items() if name.startswith("NCCL_")}
@@ -59,18 +62,24 @@ def _configure_worker_environment(*, workload: str) -> None:
         + json.dumps({"policy": policy, "operator_overrides": overrides}, sort_keys=True),
         flush=True,
     )
+    return nccl_launch_provenance(policy, resolved)
 
 
 def _parse_args() -> tuple[argparse.Namespace, list[str]]:
-    parser = argparse.ArgumentParser(description="Run one NVSHMEM benchmark variant.")
+    parser = argparse.ArgumentParser(description="Run one NVSHMEM benchmark variant.", allow_abbrev=False)
     parser.add_argument("--workload", choices=tuple(_WORKLOAD_MODULES), required=True)
     parser.add_argument("--variant", choices=("baseline", "optimized"), required=True)
+    parser.add_argument(
+        "--nccl-policy",
+        choices=NCCL_POLICIES,
+        help="NCCL worker policy. Defaults to AISP_NVSHMEM_NCCL_POLICY or tuned.",
+    )
     return parser.parse_known_args()
 
 
 def _run_workload() -> None:
     args, workload_args = _parse_args()
-    _configure_worker_environment(workload=args.workload)
+    nccl_provenance = _configure_worker_environment(workload=args.workload, policy=args.nccl_policy)
 
     module_name = _WORKLOAD_MODULES[args.workload]
     module = importlib.import_module(module_name)
@@ -92,6 +101,7 @@ def _run_workload() -> None:
                     "NVSHMEM pipeline result was returned for non-pipeline workload "
                     f"{args.workload!r}"
                 )
+            result = replace(result, configuration={**result.configuration, **nccl_provenance})
             write_nvshmem_pipeline_child_result(result, variant=args.variant)
         elif isinstance(result, NVSHMEMWorkloadResult):
             if result.workload != args.workload:
@@ -99,6 +109,7 @@ def _run_workload() -> None:
                     "NVSHMEM worker workload mismatch: "
                     f"{result.workload!r} != {args.workload!r}"
                 )
+            result = replace(result, configuration={**result.configuration, **nccl_provenance})
             write_nvshmem_child_result(result, variant=args.variant)
         else:
             raise TypeError(

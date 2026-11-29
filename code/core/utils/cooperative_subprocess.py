@@ -15,6 +15,11 @@ from pathlib import Path
 from typing import Any
 
 
+PROCESS_TERMINATION_SIGNALS = tuple(
+    getattr(signal, name) for name in ("SIGTERM", "SIGHUP") if hasattr(signal, name)
+)
+
+
 class CooperativeProcessInterrupted(KeyboardInterrupt):
     """Cancellation with the completed child's output and ownership receipt."""
 
@@ -25,24 +30,30 @@ class CooperativeProcessInterrupted(KeyboardInterrupt):
 
 @contextmanager
 def unwind_on_process_termination():
-    """Allow cleanup on SIGTERM when the caller uses the default signal action."""
-    if (
-        threading.current_thread() is not threading.main_thread()
-        or signal.getsignal(signal.SIGTERM) != signal.SIG_DFL
-    ):
+    """Allow cleanup for termination signals that use the default action."""
+    if threading.current_thread() is not threading.main_thread():
         yield
         return
 
+    terminating = False
+
     def terminate(signum, _frame):
-        # Another SIGTERM must not interrupt cleanup already in progress.
-        signal.signal(signum, signal.SIG_IGN)
+        nonlocal terminating
+        if terminating:
+            return
+        terminating = True
         raise SystemExit(128 + signum)
 
-    previous_handler = signal.signal(signal.SIGTERM, terminate)
+    installed = []
     try:
+        for signum in PROCESS_TERMINATION_SIGNALS:
+            if signal.getsignal(signum) == signal.SIG_DFL:
+                installed.append(signum)
+                signal.signal(signum, terminate)
         yield
     finally:
-        signal.signal(signal.SIGTERM, previous_handler)
+        for signum in reversed(installed):
+            signal.signal(signum, signal.SIG_DFL)
 
 
 @contextmanager

@@ -208,6 +208,9 @@ writing the same buffer could hide lost work.
 For worker changes, check the selected factory path and merged run settings
 inside the actual child. Loading the same module name from two checkouts can
 expose stale module selection.
+When strict mode overrides a factory's execution mode, trace inherited
+configuration and enumerate the affected registered variants. Verify the
+strict worker launches on the assigned device and retain any hardware skip.
 When setup or teardown changes workload metadata, recover the work count from
 the worker's reported rates and mean time. Check explicit empty fields and older
 payloads through the normal parent transport.
@@ -217,18 +220,25 @@ budget and check that lengthy provenance work leaves that budget intact.
 For distributed cancellation, wait until real workers in separate sessions have
 reported their process IDs. Exercise the deadline or interrupt, then verify the
 owned workers exited and the diagnostics were retained.
+Check startup cancellation when the caller ignores SIGTERM. A launcher can
+spawn a detached rank after the first cleanup snapshot. Check for surviving
+workers before starting a profiler queue or crediting a timeout test.
+On normal completion, test a forked child that inherits the progress pipe.
+The child must exit without running the worker's teardown or emitting
+another phase receipt.
 At the suite entry point, verify that a deadline preserves completed results
 and leaves later targets unstarted. Exercise forced worker exit and check the
 coordinator's restoration of application clocks and persistence by GPU UUID.
 Repeat through the profiler and end-to-end entry points. Include a real child
-in a separate session, normal profiler exit, a forced cancellation, and a
+in a separate session, normal profiler exit, a hangup, a forced cancellation, and a
 clock transition before checking restoration.
 
 For a training pipeline, verify forward outputs and backward gradients from
 each measured schedule. Use an independent serial reference with the same loss
 in both variants. Inject a missing or corrupted transfer where the expected
 value is nonzero. Validate the expected value before trusting the negative
-control.
+control. Record the NCCL settings resolved inside each worker and compare them
+across ranks and variants.
 
 For a compiler option, check the selected framework's argument handling and
 generated kernel. For a tool or demo, run the registered CLI with the required

@@ -62,6 +62,8 @@ class OptimizedNvfp4GemmBenchmark(CudaBinaryBenchmark):
 
     def get_config(self):
         config = super().get_config()
+        # Match the baseline thread-mode request for explicitly portable runs.
+        # Strict lab runs override it and use subprocess isolation.
         config.use_subprocess = False
         config.execution_mode = ExecutionMode.THREAD
         config.ncu_metric_set = "minimal"

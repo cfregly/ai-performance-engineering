@@ -200,6 +200,34 @@ def test_managed_child_rejects_unlocked_state_without_mutation(gpu_control_plane
     assert not control.persistence_enabled
 
 
+@pytest.mark.parametrize("matches", [True, False], ids=["owned", "different_device"])
+def test_borrowed_clock_state_requires_the_coordinators_gpu(
+    gpu_control_plane, monkeypatch, matches: bool,
+) -> None:
+    control = gpu_control_plane
+    control.persistence_enabled = True
+    observed_uuid = "GPU-00000000-0000-0000-0000-000000000001"
+    owner_uuid = observed_uuid if matches else "GPU-00000000-0000-0000-0000-000000000002"
+    monkeypatch.setenv("AISP_COORDINATOR_LOCKED_GPU_UUIDS", f'["{owner_uuid}"]')
+    monkeypatch.setattr(
+        benchmark_harness.torch.cuda, "get_device_properties",
+        lambda _device: SimpleNamespace(uuid=observed_uuid, multi_processor_count=132),
+    )
+    monkeypatch.setattr(
+        benchmark_harness, "resolve_full_cuda_nvml_device",
+        lambda _nvml, _device: (0, observed_uuid),
+    )
+    monkeypatch.setattr(benchmark_harness, "resolve_nvml_device_handle", lambda *_args, **_kwargs: 0)
+    context = benchmark_harness.lock_gpu_clocks(0, 1965, 3996, borrow_only=True)
+    if matches:
+        with context:
+            assert control.application_clocks == (1965, 3996)
+    else:
+        with pytest.raises(RuntimeError, match="outside the coordinator GPU UUID roster"), context:
+            pytest.fail("A different physical GPU supplied matching application clocks")
+    assert control.commands == []
+
+
 def test_coordinator_restores_clocks_after_a_real_child_is_killed(
     monkeypatch, gpu_control_plane,
 ) -> None:
@@ -250,22 +278,28 @@ def test_coordinator_maps_child_uuid_permutation_to_owned_local_ordinals(monkeyp
     assert events == [("lock", 1), ("lock", 0), ("restore", 0), ("restore", 1)]
 
 
-def test_first_sigterm_during_clock_restore_is_delivered_after_persistence_restore(
-    monkeypatch, gpu_control_plane,
+@pytest.mark.parametrize("signal_name", ["SIGTERM", "SIGHUP"])
+def test_first_termination_signal_during_clock_restore_is_delivered_after_persistence_restore(
+    monkeypatch, gpu_control_plane, signal_name: str,
 ) -> None:
     control = gpu_control_plane
+    signum = getattr(signal, signal_name, None)
+    if signum is None:
+        pytest.skip(f"{signal_name} is unavailable")
+    original_handler = signal.getsignal(signum)
 
     def interrupt_after_restoring_application_clocks(args):
         result = control.nvidia_smi(args)
         if "--applications-clocks=3996,1965" in args:
-            signal.raise_signal(signal.SIGTERM)
+            signal.raise_signal(signum)
         return result
 
     monkeypatch.setattr(benchmark_harness, "_nvidia_smi", interrupt_after_restoring_application_clocks)
     with pytest.raises(SystemExit) as received:
         with unwind_on_process_termination(), benchmark_harness.lock_gpu_clocks(0, 1500, 3996):
             assert control.persistence_enabled
-    assert received.value.code == 128 + signal.SIGTERM
+    assert received.value.code == 128 + signum
+    assert signal.getsignal(signum) == original_handler
     assert control.application_clocks == (1965, 3996)
     assert not control.persistence_enabled
 

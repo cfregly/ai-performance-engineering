@@ -56,7 +56,11 @@ from core.analysis.performance_analyzer import (
 )
 from core.harness.suite_deadline import SuiteDeadlineAlarm, SuiteDeadlineExceeded
 from core.plugins.loader import load_plugin_apps
-from core.utils.cooperative_subprocess import defer_process_signals, unwind_on_process_termination
+from core.utils.cooperative_subprocess import (
+    PROCESS_TERMINATION_SIGNALS,
+    defer_process_signals,
+    unwind_on_process_termination,
+)
 from core.utils.python_entrypoints import load_module_from_path
 from core.utils.warning_filters import (
     suppress_known_cuda_capability_warnings,
@@ -1725,16 +1729,18 @@ def _execute_benchmarks(
             ]
         return execution_result
     except (SuiteDeadlineExceeded, KeyboardInterrupt, SystemExit, _E2EAbort) as exc:
-        if isinstance(exc, SystemExit) and exc.code != 128 + signal.SIGTERM:
-            raise
+        if isinstance(exc, SystemExit):
+            signum = next((s for s in PROCESS_TERMINATION_SIGNALS if exc.code == 128 + s), None)
+            if signum is None:
+                raise
+            error = f"received {signum.name}"
+        else:
+            error = str(exc) or type(exc).__name__
 
         with defer_process_signals():
             heartbeat_stop.set()
             timed_out = isinstance(exc, SuiteDeadlineExceeded)
             status = "timed_out" if timed_out else "interrupted"
-            error = str(exc) or type(exc).__name__
-            if isinstance(exc, SystemExit):
-                error = "received SIGTERM"
             pending_receipt: Dict[str, Any] = {"error": error, "interrupted": None, "not_run": []}
             if timed_out:
                 pending_receipt["seconds"] = exc.seconds

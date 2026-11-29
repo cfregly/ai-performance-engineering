@@ -244,6 +244,8 @@ class H100Bf16GemmBenchmarkBase(VerificationPayloadMixin, BaseBenchmark):
         return None
 
     def get_config(self) -> BenchmarkConfig:
+        # Inheriting targets retain this thread-mode request in portable runs.
+        # Strict lab runs override it and use subprocess isolation.
         return BenchmarkConfig(iterations=20, warmup=5, use_subprocess=False)
 
     def teardown(self) -> None:
@@ -325,6 +327,8 @@ class Int32ReductionBenchmarkBase(VerificationPayloadMixin, BaseBenchmark):
         return None
 
     def get_config(self) -> BenchmarkConfig:
+        # Inheriting targets retain this thread-mode request in portable runs.
+        # Strict lab runs override it and use subprocess isolation.
         return BenchmarkConfig(iterations=50, warmup=10, use_subprocess=False)
 
     def teardown(self) -> None:

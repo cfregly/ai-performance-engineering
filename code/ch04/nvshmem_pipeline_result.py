@@ -15,6 +15,7 @@ from typing import Any, cast
 
 import torch
 
+from ch04.nvshmem_nccl_provenance import NVSHMEMNCCLProvenanceMixin, split_nccl_provenance
 from core.benchmark.verification import InputSignature, PrecisionFlags, coerce_input_signature
 
 NVSHMEM_PIPELINE_RESULT_CALLBACK = "consume_nvshmem_pipeline_child_results"
@@ -187,7 +188,7 @@ class NVSHMEMPipelineWorkloadResult:
         )
 
 
-class NVSHMEMPipelineChildResultMixin:
+class NVSHMEMPipelineChildResultMixin(NVSHMEMNCCLProvenanceMixin):
     """Require a fresh, matching result from every pipeline worker rank."""
 
     _nvshmem_pipeline_result_context: dict[str, Any] | None = None
@@ -224,6 +225,7 @@ class NVSHMEMPipelineChildResultMixin:
         }
         self._nvshmem_pipeline_result_context = context
         self._nvshmem_pipeline_result_bundle = None
+        self._set_nvshmem_nccl_provenance("pipeline", None)
         for attribute in (
             "_subprocess_verify_output",
             "_subprocess_output_tolerance",
@@ -244,6 +246,7 @@ class NVSHMEMPipelineChildResultMixin:
         launch_wall_ns: int,
         finish_wall_ns: int,
         returncode: int,
+        spec: Any = None,
         **_: Any,
     ) -> None:
         context = self._nvshmem_pipeline_result_context
@@ -274,6 +277,7 @@ class NVSHMEMPipelineChildResultMixin:
         canonical_reference: torch.Tensor | None = None
         canonical_inputs: dict[str, torch.Tensor] | None = None
         canonical_tolerance: tuple[float, float] | None = None
+        nccl_provenance: dict[str, str] | None = None
         for path in paths:
             if path.is_symlink() or not path.is_file():
                 raise RuntimeError(f"Pipeline result must be a regular file: {path}")
@@ -286,11 +290,18 @@ class NVSHMEMPipelineChildResultMixin:
                 "variant": context["variant"],
                 "world_size": expected_world_size,
                 "iterations": context["iterations"],
-                "configuration": context["configuration"],
             }
             for key, expected in expected_fields.items():
                 if payload.get(key) != expected:
                     raise RuntimeError(f"Pipeline result {key} mismatch at {path}")
+            workload_configuration, rank_nccl = split_nccl_provenance(
+                payload.get("configuration"), required=spec is not None,
+            )
+            if workload_configuration != context["configuration"]:
+                raise RuntimeError(f"Pipeline result configuration mismatch at {path}")
+            if payloads and rank_nccl != nccl_provenance:
+                raise RuntimeError("Pipeline result NCCL provenance differs across ranks")
+            nccl_provenance = rank_nccl
             rank = int(payload.get("rank", -1))
             if rank not in range(expected_world_size) or rank in seen_ranks:
                 raise RuntimeError(f"Invalid or duplicate pipeline result rank at {path}")
@@ -382,6 +393,7 @@ class NVSHMEMPipelineChildResultMixin:
         self._subprocess_input_signature = canonical_signature
         self._subprocess_output_tolerance = canonical_tolerance
         self._nvshmem_pipeline_result_bundle = {"ranks": sorted(payloads, key=lambda item: item["rank"])}
+        self._set_nvshmem_nccl_provenance("pipeline", nccl_provenance)
         try:
             shutil.rmtree(result_dir)
         except OSError:

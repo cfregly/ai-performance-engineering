@@ -264,7 +264,7 @@ def get_benchmark() -> BaseBenchmark:
 def main() -> None:
     """Run the chapter tool through the shared standalone benchmark helper."""
     if not torch.cuda.is_available():
-        raise RuntimeError("CUDA required for ch15 KV-cache math tool")
+        raise RuntimeError("SKIPPED: CUDA required for ch15 KV-cache math tool")
 
     from core.harness.benchmark_harness import benchmark_main
 

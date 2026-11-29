@@ -1,4 +1,4 @@
-"""Backward-delivery controls for the Chapter 4 NVSHMEM pipeline."""
+"""Measured delivery controls for the Chapter 4 NVSHMEM pipeline."""
 
 from __future__ import annotations
 
@@ -51,10 +51,11 @@ def test_pipeline_loss_discriminates_upstream_gradient_through_layer_norm() -> N
     assert float(discriminating_gradient.abs().max()) > 1.0
 
 
-def _zero_measured_backward_worker(
+def _measured_delivery_fault_worker(
     rank: int,
     rendezvous_path: str,
     output_path: str,
+    fault: str,
 ) -> None:
     os.environ["GLOO_SOCKET_IFNAME"] = "lo0" if sys.platform == "darwin" else "lo"
     dist.init_process_group(
@@ -85,7 +86,7 @@ def _zero_measured_backward_worker(
             transport="nccl",
         )
 
-        if rank == 1:
+        if fault == "backward_values" and rank == 1:
             original_send = engine.backward_transfer.send
             send_count = 0
 
@@ -99,20 +100,53 @@ def _zero_measured_backward_worker(
 
             engine.backward_transfer.send = send_zero_after_warmup
 
-        schedules = _run_warmed_pipeline_schedules(
-            engine=engine,
-            stage=stage,
-            device=device,
-            rank=rank,
-            world_size=2,
-            dtype=torch.float16,
-            num_microbatches=num_microbatches,
-            microbatch_size=microbatch_size,
-            seq_len=seq_len,
-            hidden_dim=hidden_dim,
-            warmup_schedules=warmup_schedules,
-            measured_schedules=measured_schedules,
-        )
+        schedules_started = 0
+        if fault == "forward_count":
+            original_schedule = engine.run_1f1b_schedule
+
+            def faulty_first_measured_count(input_batches):
+                nonlocal schedules_started
+                schedules_started += 1
+                losses = original_schedule(input_batches)
+                if schedules_started == warmup_schedules + 1:
+                    # Finish the real transfers. Corrupt only the count so both
+                    # ranks can reject this sample without stranding a peer.
+                    engine._schedule_forward_receives += 1 if rank == 0 else -1
+                return losses
+
+            engine.run_1f1b_schedule = faulty_first_measured_count
+
+        try:
+            schedules = _run_warmed_pipeline_schedules(
+                engine=engine,
+                stage=stage,
+                device=device,
+                rank=rank,
+                world_size=2,
+                dtype=torch.float16,
+                num_microbatches=num_microbatches,
+                microbatch_size=microbatch_size,
+                seq_len=seq_len,
+                hidden_dim=hidden_dim,
+                warmup_schedules=warmup_schedules,
+                measured_schedules=measured_schedules,
+            )
+        except RuntimeError as exc:
+            if fault != "forward_count" or "forward receives" not in str(exc):
+                raise
+            outcome = {
+                "error": str(exc),
+                "schedules_started": schedules_started,
+                "actual_lifetime_receives": engine.forward_transfer._completed_receives,
+            }
+            engine.close()
+            outcomes = [None, None]
+            dist.all_gather_object(outcomes, outcome)
+            if rank == 0:
+                torch.save(outcomes, output_path)
+            return
+        if fault == "forward_count":
+            raise AssertionError("The first measured schedule's bad forward count was accepted")
         (
             inputs,
             stage_parameters,
@@ -198,8 +232,8 @@ def test_real_two_rank_gloo_zeroed_measured_gradient_is_rejected(
     rendezvous_path = tmp_path / "gloo-store"
     output_path = tmp_path / "result.pt"
     mp.spawn(
-        _zero_measured_backward_worker,
-        args=(str(rendezvous_path), str(output_path)),
+        _measured_delivery_fault_worker,
+        args=(str(rendezvous_path), str(output_path), "backward_values"),
         nprocs=2,
         join=True,
     )
@@ -233,6 +267,29 @@ def test_real_two_rank_gloo_zeroed_measured_gradient_is_rejected(
             rtol=1e-3,
             atol=1e-3,
         )
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="Gloo is unavailable")
+def test_real_two_rank_gloo_rejects_an_early_forward_count(tmp_path: Path) -> None:
+    output_path = tmp_path / "counts.pt"
+    mp.spawn(
+        _measured_delivery_fault_worker,
+        args=(str(tmp_path / "gloo-store"), str(output_path), "forward_count"),
+        nprocs=2,
+        join=True,
+    )
+
+    first, second = torch.load(output_path, map_location="cpu", weights_only=True)
+    assert first == {
+        "error": "Pipeline rank 0 completed 1 of 0 forward receives",
+        "schedules_started": 2,
+        "actual_lifetime_receives": 0,
+    }
+    assert second == {
+        "error": "Pipeline rank 1 completed 1 of 2 forward receives",
+        "schedules_started": 2,
+        "actual_lifetime_receives": 4,
+    }
 
 
 @pytest.mark.parametrize("variant", ("baseline", "optimized"))

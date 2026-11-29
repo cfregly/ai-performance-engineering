@@ -109,7 +109,15 @@ def test_suite_deadline_stops_remaining_targets_and_retains_partial_results(
     ]
 
 
-@pytest.mark.parametrize("mode", ["ctrl_c", "sigterm", "e2e_abort"])
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "ctrl_c",
+        "sigterm",
+        pytest.param("sighup", marks=pytest.mark.skipif(not hasattr(signal, "SIGHUP"), reason="requires SIGHUP")),
+        "e2e_abort",
+    ],
+)
 def test_suite_interrupt_retains_completed_rows_and_original_signal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str,
 ) -> None:
@@ -117,7 +125,8 @@ def test_suite_interrupt_retains_completed_rows_and_original_signal(
     _write_pair(bench_root / "ch01", "slow")
     _write_pair(bench_root / "ch02", "later")
     _prepare_cuda_hidden_control(monkeypatch)
-    original_handler = signal.getsignal(signal.SIGTERM)
+    signum = signal.SIGHUP if mode == "sighup" else signal.SIGTERM
+    original_handler = signal.getsignal(signum)
 
     def abort_e2e(signum, _frame):
         raise _E2EAbort(f"received {signal.Signals(signum).name}")
@@ -126,15 +135,15 @@ def test_suite_interrupt_retains_completed_rows_and_original_signal(
         assert chapter_dir.name == "ch01"
         deadline_checkpoint.results.append({"example": "done", "status": "succeeded"})
         deadline_checkpoint.active_result = {"example": "slow", "type": "python"}
-        signal.raise_signal(signal.SIGINT if mode == "ctrl_c" else signal.SIGTERM)
+        signal.raise_signal(signal.SIGINT if mode == "ctrl_c" else signum)
         pytest.fail("Suite continued after its cancellation signal")
 
     monkeypatch.setattr(bench_commands, "test_chapter", run_chapter)
-    expected = {"ctrl_c": KeyboardInterrupt, "sigterm": SystemExit, "e2e_abort": _E2EAbort}[mode]
-    if mode == "sigterm":
-        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    expected = {"ctrl_c": KeyboardInterrupt, "sigterm": SystemExit, "sighup": SystemExit, "e2e_abort": _E2EAbort}[mode]
+    if expected is SystemExit:
+        signal.signal(signum, signal.SIG_DFL)
     elif mode == "e2e_abort":
-        signal.signal(signal.SIGTERM, abort_e2e)
+        signal.signal(signum, abort_e2e)
     try:
         with pytest.raises(expected) as stopped:
             bench_commands._execute_benchmarks(
@@ -143,14 +152,14 @@ def test_suite_interrupt_retains_completed_rows_and_original_signal(
                 validity_profile="portable", artifacts_dir=str(tmp_path / "artifacts"),
                 run_id="cancelled",
             )
-        if mode == "sigterm":
-            assert stopped.value.code == 128 + signal.SIGTERM
-            assert signal.getsignal(signal.SIGTERM) == signal.SIG_DFL
+        if expected is SystemExit:
+            assert stopped.value.code == 128 + signum
+            assert signal.getsignal(signum) == signal.SIG_DFL
         if mode == "e2e_abort":
             assert str(stopped.value) == "received SIGTERM"
-            assert signal.getsignal(signal.SIGTERM) == abort_e2e
+            assert signal.getsignal(signum) == abort_e2e
     finally:
-        signal.signal(signal.SIGTERM, original_handler)
+        signal.signal(signum, original_handler)
 
     source = tmp_path / "artifacts/cancelled/results/benchmark_test_results.json"
     payload = json.loads(source.read_text())
@@ -159,6 +168,8 @@ def test_suite_interrupt_retains_completed_rows_and_original_signal(
     assert completed["example"] == "done"
     assert interrupted["status"] == "failed_interrupted"
     assert interrupted["example"] == "slow"
+    if expected is SystemExit:
+        assert payload["suite_interruption"]["error"] == f"received {signum.name}"
     assert payload["suite_interruption"]["not_run"] == [{"chapter": "ch02", "examples": ["later"]}]
     triage = load_benchmark_data(data_file=source)
     assert triage["incomplete_runs"][0]["status"] == "interrupted"

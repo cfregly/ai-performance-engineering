@@ -197,6 +197,18 @@ def test_one_unattributed_failure_is_counted_and_detailed_without_a_cohort(
     assert mcp_overview["unattributed_failures"] == [failure]
     _assert_unattributed_report_parity(cli_payload, mcp_payload, api_overview, mcp_overview)
 
+    from core.report_export import generate_html_report
+
+    html = generate_html_report(data, {}, {}, {}, {}, {})
+    assert (
+        "<div class='stat'>0</div><div class='label'>Incomplete Runs</div>"
+        in html
+    )
+    assert (
+        "<div class='stat'>1</div><div class='label'>Hardware-Unknown Failures</div>"
+        in html
+    )
+
 
 def _assert_unattributed_report_parity(first: dict, *other_payloads: dict) -> None:
     for field in (
@@ -377,11 +389,109 @@ def test_attempt_recency_uses_zoned_completion_and_reports_incomplete_runs(tmp_p
     cli = CliRunner().invoke(bench_commands.app, ["triage", "--json"])
     assert cli.exit_code == 0, cli.output
     for surface in (
-        json.loads(cli.stdout), handlers.benchmark_overview({}), mcp_server.tool_benchmark_triage({}),
+        json.loads(cli.stdout), handlers.benchmark_data({"page_size": 10}),
+        handlers.benchmark_overview({}), mcp_server.tool_benchmark_triage({}),
     ):
         assert surface["incomplete_runs"] == [run]
     cli_text = CliRunner().invoke(bench_commands.app, ["triage"])
     assert "Incomplete run first (timed out)" in cli_text.output
+
+    from core.report_export import generate_html_report
+
+    html = generate_html_report(data, {}, {}, {}, {}, {})
+    assert (
+        "<div class='stat'>1</div><div class='label'>Incomplete Runs</div>"
+        in html
+    )
+    assert (
+        "<div class='stat'>0</div><div class='label'>Hardware-Unknown Failures</div>"
+        in html
+    )
+
+
+def test_compare_separates_timed_out_targets_from_removed_benchmarks(tmp_path: Path) -> None:
+    baseline_path = tmp_path / "baseline.json"
+    candidate_path = tmp_path / "candidate.json"
+    completed = _qualified_result("b200")
+    completed["example"] = "completed"
+    pending = _qualified_result("b200")
+    pending["example"] = "pending"
+    interrupted = _qualified_result("b200")
+    interrupted["example"] = "interrupted"
+    _write_result(
+        baseline_path,
+        run_id="baseline-full",
+        timestamp="2026-11-28T18:00:00+00:00",
+        benchmarks=[completed, pending, interrupted],
+    )
+    timeout = {
+        "seconds": 60,
+        "interrupted": {"chapter": "ch01", "example": "interrupted"},
+        "not_run": [{"chapter": "ch01", "examples": []}],
+    }
+    _write_result(
+        candidate_path,
+        run_id="candidate-timeout",
+        timestamp="2026-11-28T19:00:00+00:00",
+        benchmarks=[
+            completed,
+            {
+                "example": "interrupted",
+                "status": "failed_suite_timeout",
+                "hardware_key": None,
+                "validity_profile": "strict",
+                "error": "Suite deadline reached",
+                "optimizations": [],
+            },
+        ],
+        run_status={"status": "timed_out", "suite_timeout": timeout},
+    )
+
+    comparison = handlers.benchmark_compare(
+        {"baseline": str(baseline_path), "candidate": str(candidate_path), "top": 10}
+    )
+
+    assert comparison["baseline"]["incomplete_runs"] == []
+    assert comparison["candidate"]["incomplete_runs"] == [
+        {
+            "run_id": "candidate-timeout",
+            "source_file": str(candidate_path),
+            "source_timestamp": "2026-11-28T19:00:00+00:00",
+            "status": "timed_out",
+            "suite_timeout": timeout,
+        }
+    ]
+    assert comparison["removed_benchmarks"] == []
+    assert comparison["overlap"]["removed"] == 0
+    assert comparison["overlap"]["candidate_incomplete"] == 2
+    assert comparison["overlap"]["baseline_incomplete"] == 0
+    assert comparison["incomplete_benchmarks"]["baseline"] == []
+    missing = {
+        row["key"]: row for row in comparison["incomplete_benchmarks"]["candidate"]
+    }
+    assert missing["ch01:pending"]["incomplete_status"] == "not_run"
+    assert missing["ch01:interrupted"]["incomplete_status"] == "interrupted"
+    for row in missing.values():
+        assert row["incomplete_side"] == "candidate"
+        assert row["incomplete_run_status"] == "timed_out"
+        assert row["incomplete_run_id"] == "candidate-timeout"
+
+    reversed_comparison = handlers.benchmark_compare(
+        {"baseline": str(candidate_path), "candidate": str(baseline_path), "top": 10}
+    )
+    assert reversed_comparison["baseline"]["incomplete_runs"] == comparison["candidate"][
+        "incomplete_runs"
+    ]
+    assert reversed_comparison["added_benchmarks"] == []
+    assert reversed_comparison["overlap"]["added"] == 0
+    assert reversed_comparison["overlap"]["baseline_incomplete"] == 2
+    missing_from_baseline = {
+        row["key"]: row
+        for row in reversed_comparison["incomplete_benchmarks"]["baseline"]
+    }
+    assert missing_from_baseline["ch01:pending"]["incomplete_status"] == "not_run"
+    assert missing_from_baseline["ch01:interrupted"]["incomplete_status"] == "interrupted"
+    assert all(row["incomplete_side"] == "baseline" for row in missing_from_baseline.values())
 
 
 def test_only_current_same_workload_failure_reaches_headlines_and_mcp(

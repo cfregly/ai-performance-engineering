@@ -42,8 +42,9 @@ class OptimizedCuteDslNvfp4GemmBenchmark(CudaBinaryBenchmark):
 
     def get_config(self):
         config = super().get_config()
-        # Match baseline config and avoid subprocess isolation here; subprocess
-        # mode intermittently hits BrokenPipe under profiling.
+        # Match the baseline portable request. Historical profiling runs
+        # intermittently hit BrokenPipe in subprocess mode. Strict chapter runs
+        # override this request and use subprocess isolation.
         config.use_subprocess = False
         config.execution_mode = ExecutionMode.THREAD
         # Keep NCU capture overhead low and stable for this binary benchmark.

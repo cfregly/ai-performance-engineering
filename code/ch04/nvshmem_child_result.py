@@ -15,6 +15,7 @@ from typing import Any, cast
 
 import torch
 
+from ch04.nvshmem_nccl_provenance import NVSHMEMNCCLProvenanceMixin, split_nccl_provenance
 from core.benchmark.verification import (
     InputSignature,
     PrecisionFlags,
@@ -159,7 +160,7 @@ class NVSHMEMWorkloadResult:
         )
 
 
-class NVSHMEMChildResultMixin:
+class NVSHMEMChildResultMixin(NVSHMEMNCCLProvenanceMixin):
     """Require a fresh, complete rank quorum from the measured torchrun child."""
 
     _nvshmem_child_result_context: dict[str, Any] | None = None
@@ -196,6 +197,7 @@ class NVSHMEMChildResultMixin:
             "retention": "pending-child-result",
         }
         self._nvshmem_child_result_bundle = None
+        self._set_nvshmem_nccl_provenance(workload, None)
         for attribute in (
             "_subprocess_verify_output",
             "_subprocess_output_tolerance",
@@ -217,6 +219,7 @@ class NVSHMEMChildResultMixin:
         launch_wall_ns: int,
         finish_wall_ns: int,
         returncode: int,
+        spec: Any = None,
         **_: Any,
     ) -> None:
         context = self._nvshmem_child_result_context
@@ -244,6 +247,7 @@ class NVSHMEMChildResultMixin:
         seen_ranks: set[int] = set()
         signature: InputSignature | None = None
         tolerance: tuple[float, float] | None = None
+        nccl_provenance: dict[str, str] | None = None
         for path in paths:
             if path.is_symlink() or not path.is_file():
                 raise RuntimeError(f"NVSHMEM child result must be a regular file: {path}")
@@ -260,8 +264,14 @@ class NVSHMEMChildResultMixin:
                 raise RuntimeError(f"NVSHMEM child-result world-size mismatch at {path}")
             if int(payload.get("iterations", -1)) != int(context["iterations"]):
                 raise RuntimeError(f"NVSHMEM child-result iteration mismatch at {path}")
-            if payload.get("configuration") != context["configuration"]:
+            workload_configuration, rank_nccl = split_nccl_provenance(
+                payload.get("configuration"), required=spec is not None,
+            )
+            if workload_configuration != context["configuration"]:
                 raise RuntimeError(f"NVSHMEM child-result configuration mismatch at {path}")
+            if payloads and rank_nccl != nccl_provenance:
+                raise RuntimeError("NVSHMEM child-result NCCL provenance differs across ranks")
+            nccl_provenance = rank_nccl
 
             rank = int(payload.get("rank", -1))
             if rank not in range(expected_world_size) or rank in seen_ranks:
@@ -367,6 +377,7 @@ class NVSHMEMChildResultMixin:
         self._subprocess_output_tolerance = tolerance
         self._subprocess_input_signature = aggregate_signature
         self._nvshmem_child_result_bundle = {"ranks": payloads}
+        self._set_nvshmem_nccl_provenance(context["workload"], nccl_provenance)
         try:
             shutil.rmtree(result_dir)
         except OSError:

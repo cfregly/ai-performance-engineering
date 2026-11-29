@@ -340,6 +340,7 @@ def _load_run_file(path: Path) -> Dict[str, Any]:
         "timestamp": data["timestamp"],
         "outcomes": outcomes,
         "diagnostics": [comparison_record(row) for row in data["diagnostics"]],
+        "incomplete_runs": data.get("incomplete_runs", []),
         "summary": _build_summary(outcomes, data["summary"]),
     }
 
@@ -383,6 +384,7 @@ def benchmark_data(params: Dict[str, Any]) -> Dict[str, Any]:
         "timestamp": data.get("timestamp"),
         "ingest_errors": data.get("ingest_errors", []),
         "summary": _build_summary(outcomes, raw_summary),
+        "incomplete_runs": data.get("incomplete_runs", []),
         "benchmarks": paged,
         "pagination": {
             "page": page,
@@ -602,6 +604,58 @@ def compare_benchmark_files(baseline_path: Path, candidate_path: Path, *, top: i
     baseline = _load_run_file(baseline_path)
     candidate = _load_run_file(candidate_path)
 
+    def incomplete_targets(
+        run: dict[str, Any],
+    ) -> dict[tuple[str, str | None], dict[str, Any]]:
+        targets: dict[tuple[str, str | None], dict[str, Any]] = {}
+        for incomplete_run in run["incomplete_runs"]:
+            receipt_key = (
+                "suite_timeout"
+                if incomplete_run.get("status") == "timed_out"
+                else "suite_interruption"
+            )
+            receipt = incomplete_run.get(receipt_key)
+            if not isinstance(receipt, dict):
+                continue
+            shared = {
+                "incomplete_run_status": incomplete_run.get("status"),
+                "incomplete_run_id": incomplete_run.get("run_id"),
+                "incomplete_source_file": incomplete_run.get("source_file"),
+                "incomplete_source_timestamp": incomplete_run.get("source_timestamp"),
+            }
+            for group in receipt.get("not_run", []):
+                if not isinstance(group, dict) or not isinstance(group.get("chapter"), str):
+                    continue
+                examples = group.get("examples", [])
+                if not examples:
+                    targets[(group["chapter"], None)] = {
+                        **shared,
+                        "incomplete_status": "not_run",
+                    }
+                for example in examples:
+                    if isinstance(example, str):
+                        targets[(group["chapter"], example)] = {
+                            **shared,
+                            "incomplete_status": "not_run",
+                        }
+            interrupted = receipt.get("interrupted")
+            if (
+                isinstance(interrupted, dict)
+                and isinstance(interrupted.get("chapter"), str)
+                and isinstance(interrupted.get("example"), str)
+            ):
+                targets[(interrupted["chapter"], interrupted["example"])] = {
+                    **shared,
+                    "incomplete_status": "interrupted",
+                }
+        return targets
+
+    def incomplete_target(
+        targets: dict[tuple[str, str | None], dict[str, Any]],
+        key: tuple[str, str, str, str, str],
+    ) -> dict[str, Any] | None:
+        return targets.get((key[0], key[1])) or targets.get((key[0], None))
+
     def cohort_key(row: dict) -> tuple[str, str, str, str, str]:
         return (
             row["chapter"], row["name"], row["type"],
@@ -614,6 +668,22 @@ def compare_benchmark_files(baseline_path: Path, candidate_path: Path, *, top: i
     common_keys = sorted(set(base_map.keys()) & set(cand_map.keys()))
     added_keys = sorted(set(cand_map.keys()) - set(base_map.keys()))
     removed_keys = sorted(set(base_map.keys()) - set(cand_map.keys()))
+    baseline_incomplete_targets = incomplete_targets(baseline)
+    candidate_incomplete_targets = incomplete_targets(candidate)
+    baseline_incomplete_states = {
+        key: state
+        for key in added_keys
+        if (state := incomplete_target(baseline_incomplete_targets, key)) is not None
+    }
+    candidate_incomplete_states = {
+        key: state
+        for key in removed_keys
+        if (state := incomplete_target(candidate_incomplete_targets, key)) is not None
+    }
+    baseline_incomplete_keys = list(baseline_incomplete_states)
+    candidate_incomplete_keys = list(candidate_incomplete_states)
+    added_keys = [key for key in added_keys if key not in baseline_incomplete_keys]
+    removed_keys = [key for key in removed_keys if key not in candidate_incomplete_keys]
 
     deltas: List[Dict[str, Any]] = []
     status_transitions: Dict[str, int] = {}
@@ -664,23 +734,43 @@ def compare_benchmark_files(baseline_path: Path, candidate_path: Path, *, top: i
 
     added = [cand_map[key] for key in added_keys]
     removed = [base_map[key] for key in removed_keys]
+    baseline_incomplete = [
+        {
+            **cand_map[key],
+            "incomplete_side": "baseline",
+            **baseline_incomplete_states[key],
+        }
+        for key in baseline_incomplete_keys
+    ]
+    candidate_incomplete = [
+        {
+            **base_map[key],
+            "incomplete_side": "candidate",
+            **candidate_incomplete_states[key],
+        }
+        for key in candidate_incomplete_keys
+    ]
 
     return {
         "baseline": {
             "path": baseline["path"],
             "timestamp": baseline.get("timestamp"),
             "summary": baseline["summary"],
+            "incomplete_runs": baseline["incomplete_runs"],
         },
         "candidate": {
             "path": candidate["path"],
             "timestamp": candidate.get("timestamp"),
             "summary": candidate["summary"],
+            "incomplete_runs": candidate["incomplete_runs"],
         },
         "overlap": {
             "common": len(common_keys),
             "comparable": len(deltas),
             "added": len(added),
             "removed": len(removed),
+            "baseline_incomplete": len(baseline_incomplete),
+            "candidate_incomplete": len(candidate_incomplete),
             "baseline_total": len(base_map),
             "candidate_total": len(cand_map),
         },
@@ -689,6 +779,10 @@ def compare_benchmark_files(baseline_path: Path, candidate_path: Path, *, top: i
         "improvements": improvements,
         "added_benchmarks": added,
         "removed_benchmarks": removed,
+        "incomplete_benchmarks": {
+            "baseline": baseline_incomplete,
+            "candidate": candidate_incomplete,
+        },
         "status_transitions": status_transitions,
         "diagnostics": {"baseline": baseline["diagnostics"], "candidate": candidate["diagnostics"]},
     }

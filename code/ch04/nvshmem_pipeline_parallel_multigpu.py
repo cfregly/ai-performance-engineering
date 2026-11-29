@@ -743,18 +743,21 @@ class NVSHMEMPipelineEngine:
         self.forward_transfer.finish()
         self.backward_transfer.finish()
 
+    def require_schedule_forward_receives(self) -> None:
+        expected = 0 if self.stage_id == 0 else self.num_microbatches
+        completed = self._schedule_forward_receives
+        if completed != expected:
+            raise RuntimeError(
+                f"Pipeline rank {self.stage_id} completed {completed} of {expected} forward receives"
+            )
+
     def record_measured_rank_device(self, input_batches: list[torch.Tensor] | None) -> None:
         """Witness a rank's live operand after the complete 1F1B schedule."""
+        self.require_schedule_forward_receives()
         if self.stage_id == 0:
             record_torchrun_measured_devices(*(input_batches or ()))
         else:
             forward = self.forward_transfer
-            completed = self._schedule_forward_receives
-            if completed == 0 or completed != self.num_microbatches:
-                raise RuntimeError(
-                    f"Pipeline rank {self.stage_id} completed {completed} of "
-                    f"{self.num_microbatches} forward receives"
-                )
             # The cursor now points past the last measured receive destination.
             record_torchrun_measured_devices(forward.buffers[forward._recv_idx - 1])
 
@@ -1114,6 +1117,7 @@ def _run_warmed_pipeline_schedules(
         _synchronize_pipeline_device(device)
         measured_elapsed_s += time.perf_counter() - start_time
 
+        engine.require_schedule_forward_receives()
         expected_backward_receives = (
             0 if rank == world_size - 1 else num_microbatches
         )

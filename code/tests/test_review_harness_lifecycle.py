@@ -131,11 +131,18 @@ class _ForkedDescendantBenchmark(_CpuTransportBenchmark):
         if not self.measuring or self.spawned:
             return
         self.spawned = True
+        ready_read, ready_write = os.pipe()
         child_pid = os.fork()
         if child_pid == 0:
+            os.close(ready_read)
             Path(self.pid_path).write_text(str(os.getpid()), encoding="utf-8")
-            time.sleep(60)
+            os.write(ready_write, b"1")
+            os.close(ready_write)
+            signal.pause()
             os._exit(0)
+        os.close(ready_write)
+        with os.fdopen(ready_read, "rb") as ready:
+            assert ready.read(1) == b"1", "forked descendant exited before readiness"
 
 
 class _InvalidReportedTimingBenchmark(_CpuTransportBenchmark):

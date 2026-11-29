@@ -42,8 +42,9 @@ class BaselineCuteDslNvfp4GemmBenchmark(CudaBinaryBenchmark):
 
     def get_config(self):
         config = super().get_config()
-        # Subprocess isolation intermittently hits BrokenPipe under profiling;
-        # use thread mode for stable benchmark runs.
+        # Portable runs retain thread mode because historical profiling runs
+        # intermittently hit BrokenPipe. Strict chapter runs override this
+        # request and use subprocess isolation.
         config.use_subprocess = False
         config.execution_mode = ExecutionMode.THREAD
         # Keep NCU capture overhead low and stable for this binary benchmark.

@@ -62,6 +62,7 @@ signal.pause()
         (signal.SIGINT, False, 130, "cancellation"),
         (signal.SIGALRM, False, 124, "suite deadline"),
         (signal.SIGTERM, False, 143, "termination"),
+        (signal.SIGHUP, False, 129, "termination"),
         (signal.SIGHUP, True, 129, "e2e abort"),
     ],
 )
@@ -78,7 +79,7 @@ def test_process_interrupt_reaps_owned_child_and_retains_logs(
     artifacts.mkdir()
     environment = os.environ.copy()
     environment["PYTHONPATH"] = str(CODE_ROOT)
-    if owner != "isolated" and e2e_abort:
+    if owner != "isolated" and interrupt_signal == signal.SIGHUP:
         environment["AISP_CANCEL_TEST_DETACHED"] = "1"
 
     if owner.endswith("profiler"):

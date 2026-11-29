@@ -211,6 +211,8 @@ class AsyncInputPipelineBenchmark(VerificationPayloadMixin, BaseBenchmark):
 
     def get_config(self) -> Optional[BenchmarkConfig]:
         # Need multiple iterations so the copy/compute overlap reaches steady state.
+        # Registered lab targets retain this thread-mode request in portable runs.
+        # Strict lab runs override it and use subprocess isolation.
         return BenchmarkConfig(
             iterations=20,
             warmup=8,

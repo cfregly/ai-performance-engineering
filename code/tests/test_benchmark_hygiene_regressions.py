@@ -21482,7 +21482,12 @@ def test_ch15_moe_overlap_and_routing_use_inference_mode() -> None:
             "",
         )
         assert ".detach().cpu()" not in setup_without_remote_staging
-        assert 'inputs={"tokens": self.inputs, "expert_ids": self.expert_ids}' in capture_section
+        if relative.endswith("moe_routing_benchmark_common.py"):
+            assert 'inputs = {"tokens": self.inputs}' in capture_section
+            assert 'inputs["expert_ids"] = self.expert_ids' in capture_section
+            assert "inputs=inputs" in capture_section
+        else:
+            assert 'inputs={"tokens": self.inputs, "expert_ids": self.expert_ids}' in capture_section
         assert "output=self.output" in capture_section
         assert ".detach().cpu().float().clone()" not in capture_section
         if relative.endswith(("baseline_moe_overlap.py", "optimized_moe_overlap_shared_expert.py")):

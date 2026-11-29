@@ -51,7 +51,7 @@ python -m cli.aisp bench watch-e2e --run-id <RUN_ID>
 - Record exact commands, run ids, and artifact paths while working.
 - If the e2e run aborts, fix durability or resume behavior before restarting broad reruns.
 - Prefer `run-e2e-status` over manual JSON/log joins. It normalizes live child progress, stale-orchestrator detection, watcher state, recent events, ledgers, and the exact resume command.
-- `run-e2e` defaults `--full-sweep-suite-timeout 0` so long full-sweep buckets are not killed by the 4-hour aggregate suite watchdog. Per-benchmark and profiler timeouts still apply.
+- `run-e2e` gives Tier 1 and the full sweep separate suite deadlines. A Tier 1 deadline stops the remaining Tier 1 work and keeps its partial result. The full sweep can start with its own deadline. Its default `--full-sweep-suite-timeout 0` disables the aggregate full-sweep deadline. Per-benchmark and profiler timeouts still apply.
 - If a benchmark is unsupported on the current host, emit an explicit `SKIPPED:` result instead of degrading silently.
 - If a speed-goal benchmark lands below `1.05x`, ensure status semantics are correct and visible in structured outputs.
 - For every touched chapter or lab, check the corresponding `book-after/chXX*` material and fix any meaningful mismatch.

@@ -87,6 +87,8 @@ class OptimizedTcgen05MatmulBenchmark(VerificationPayloadMixin, BaseBenchmark):
         return None
 
     def get_config(self) -> BenchmarkConfig:
+        # Match the baseline thread-mode request for explicitly portable runs.
+        # Strict lab runs override it and use subprocess isolation.
         return BenchmarkConfig(iterations=20, warmup=5, use_subprocess=False)
 
 

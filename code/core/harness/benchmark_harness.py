@@ -399,7 +399,7 @@ def _terminate_isolated_worker(
 
 
 def _benchmark_child_preexec() -> None:
-    """Start benchmark workers in a fresh session without inherited suite alarms.
+    """Start benchmark workers with their own session and signal policy.
 
     The top-level bench CLI installs a suite-wide SIGALRM timeout. Benchmark
     workers launched via subprocess/torchrun must clear that inherited timer or
@@ -407,6 +407,10 @@ def _benchmark_child_preexec() -> None:
     parent's timeout message.
     """
     os.setsid()
+    # POSIX preserves ignored signals across exec. The managed launcher must
+    # accept the coordinator's SIGTERM even when the caller ignores it.
+    if signal.getsignal(signal.SIGTERM) == signal.SIG_IGN:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
     sigalrm = getattr(signal, "SIGALRM", None)
     if sigalrm is None:
         return
@@ -658,6 +662,18 @@ def lock_gpu_clocks(
                         "Failed to shut down NVML after resolving the clock-control device",
                         exc=exc,
                     )
+
+    if borrow_only:
+        from core.harness.torchrun_runtime_provenance import (
+            COORDINATOR_LOCKED_GPU_UUIDS_ENV,
+            parse_coordinator_locked_gpu_uuids,
+        )
+
+        lock_roster = parse_coordinator_locked_gpu_uuids(
+            os.environ.get(COORDINATOR_LOCKED_GPU_UUIDS_ENV), required=False,
+        )
+        if lock_roster and gpu_selector not in lock_roster:
+            raise RuntimeError("The borrowed clock device is outside the coordinator GPU UUID roster")
 
     def _query_nvml_state() -> _GpuClockControlState:
         """Return the application-clock and persistence state visible via NVML."""
@@ -3218,16 +3234,17 @@ class BenchmarkHarness:
                 return tokens[0]
         return "0"
 
+    @staticmethod
     def _python_worker_clock_ordinals(
-        self,
-        benchmark: BaseBenchmark,
+        benchmark: BaseBenchmark | None,
         config: BenchmarkConfig,
         env: Dict[str, str],
         worker_device: torch.device,
     ) -> list[int]:
         """Return every child ordinal a Python-launched benchmark may use."""
+        device_ordinal = worker_device.index if worker_device.index is not None else 0
         if getattr(config, "single_gpu", False):
-            return [0]
+            return [device_ordinal]
         required_world_size = getattr(config, "required_world_size", None)
         if required_world_size is None:
             required_world_size = getattr(benchmark, "required_world_size", None)
@@ -3239,7 +3256,7 @@ class BenchmarkHarness:
             or (minimum_visible_gpus is not None and int(minimum_visible_gpus) > 1)
         )
         if not multi_gpu_declared:
-            return [worker_device.index if worker_device.index is not None else 0]
+            return [device_ordinal]
 
         child_mask = env.get("CUDA_VISIBLE_DEVICES")
         if child_mask is None:
@@ -3250,7 +3267,11 @@ class BenchmarkHarness:
             )
         if visible_count < 1:
             raise RuntimeError("A multi-GPU Python worker has no visible CUDA devices")
-        return list(range(visible_count))
+        # A minimum visibility requirement permits workloads that scale to all visible devices.
+        count = int(required_world_size) if required_world_size is not None else visible_count
+        if not device_ordinal < count <= visible_count:
+            raise RuntimeError("The declared CUDA world size does not cover the worker's visible device selection")
+        return list(range(count))
 
     def _resolve_world_size_requirement(
         self,

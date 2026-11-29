@@ -40,8 +40,8 @@ def test_stream_ordered_benchmarks_prefer_kernel_replay_for_ncu() -> None:
     assert optimized.preferred_ncu_replay_mode == "kernel"
     assert baseline.preferred_ncu_metric_set == "minimal"
     assert optimized.preferred_ncu_metric_set == "minimal"
-    assert baseline.get_config().ncu_replay_mode == "application"
-    assert optimized.get_config().ncu_replay_mode == "application"
+    assert baseline.get_config().ncu_replay_mode == "kernel"
+    assert optimized.get_config().ncu_replay_mode == "kernel"
 
 
 def test_stream_ordered_allocator_benchmarks_declare_deterministic_output() -> None:

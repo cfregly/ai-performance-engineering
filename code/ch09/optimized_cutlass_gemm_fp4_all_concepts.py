@@ -42,8 +42,9 @@ class OptimizedCutlassGemmFp4AllConceptsBenchmark(CudaBinaryBenchmark):
 
     def get_config(self):
         config = super().get_config()
-        # Match baseline config and avoid subprocess isolation here; subprocess
-        # mode intermittently hits BrokenPipe when stdout is detached.
+        # Match the baseline portable request. Subprocess runs historically hit
+        # intermittent BrokenPipe failures when stdout was detached. Strict
+        # chapter runs override this request and use subprocess isolation.
         config.use_subprocess = False
         config.execution_mode = ExecutionMode.THREAD
         # Keep NCU capture overhead low and stable for schedule comparisons.

@@ -366,8 +366,9 @@ class OptimizedMoEPadQuantBenchmark(VerificationPayloadMixin, BaseBenchmark):
         return BenchmarkConfig(
             iterations=6,
             warmup=6,
-            # Match the existing MoE journey convention: compile-heavy MoE
-            # surfaces can crash during subprocess teardown on some hosts.
+            # Match the MoE journey portable request. Compile-heavy MoE surfaces
+            # historically crashed during subprocess teardown on some hosts.
+            # Strict lab runs override this request and use subprocess isolation.
             use_subprocess=False,
         )
 

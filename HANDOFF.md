@@ -31,12 +31,12 @@ The August 31 reconciliation took place while this campaign lacked B200 custody.
 The August 31 audit used `3316e0efe985040745ffd926c5f76a6bd4436aff` as its code
 checkpoint. The following dispositions describe that checkpoint.
 
-- all 128 Wave 1 and 141 Wave 2 rows have source dispositions;
-- the 76-row Wave 1 local runtime matrix is 7 verified and 69 pending;
-- all 48 Wave 2 runtime rows have exact final-source hosted CPU regressions, but all 48 remain `awaiting_runtime`;
-- retained CUDA 13 run `33391774950` supplies bounded four-target compiler evidence for 17 pending Wave 1 rows and 9 Wave 2 rows, plus a partial `W2-078` header result;
-- retained hosted CPU run `33391774956` records 4,346 passed, 461 explicit skips, and zero failures/errors; and
-- the full 90-specification/327-package Linux/CUDA dependency install, target numerical/device gates, CUDA/NCCL, sanitizers, profilers, Grace/NVML cells, and performance remain pending where the ledger specifies them.
+- All 128 Wave 1 and 141 Wave 2 rows had source dispositions.
+- The 76-row Wave 1 local runtime matrix had 7 verified and 69 pending.
+- All 48 Wave 2 runtime rows had exact-source hosted CPU regression results and remained `awaiting_runtime`.
+- Retained CUDA 13 run `33391774950` supplied four-target compiler evidence for 17 pending Wave 1 rows and 9 Wave 2 rows, plus a partial `W2-078` header result.
+- Retained hosted CPU run `33391774956` recorded 4,346 passed, 461 explicit skips, and zero failures or errors.
+- The ledger identified the pending Linux and CUDA dependency install, target correctness checks, CUDA and NCCL runs, sanitizers, profilers, Grace and NVML checks, and performance measurements. The full install covered 90 specifications and 327 packages.
 
 The August audit recorded its smaller affected matrix in [the runtime handoff](docs/audits/2026-08-30/evidence/integration/runtime-handoff.md), [status](docs/audits/2026-08-30/STATUS.md), and [ledger](docs/audits/2026-08-30/remediation-ledger.json).
 
@@ -240,7 +240,7 @@ The 486-target plan included an attested Tier 1 runner, CPU coverage tied to the
 
 ## Complete unrun target inventory
 
-This list came from the strict remote dry run on 2026-08-16. Every listed target remains unrun in the full sweep.
+This list came from the strict remote dry run on 2026-08-16. As of August 31, 2026, every listed target still awaited execution in the full sweep.
 
 ```text
 ch01:gemm [1 GPU lane]
