@@ -62,6 +62,11 @@ and include completion on every participating device in the measured boundary.
 Record the devices that actually supply and receive the verified tensors in each
 arm. Match the measured hardware and validity profile before comparing runs.
 
+For an energy-efficiency claim, use energy from the devices doing the measured
+work. Place the energy counter reads around the same synchronized work as the
+timer. Exclude setup, compilation, warmup, other variants, and idle devices.
+Record the counter boundary and leave unsupported efficiency fields empty.
+
 For benchmark classes, run the static hot-path checks as part of the normal linter:
 
 ```bash
@@ -235,6 +240,9 @@ coordinator's restoration of application clocks and persistence by GPU UUID.
 Repeat through the profiler and end-to-end entry points. Include a real child
 in a separate session, normal profiler exit, a hangup, a forced cancellation, and a
 clock transition before checking restoration.
+Test timeouts through MCP and Ctrl-C through the registered tool command
+when those launch a process that owns device state. Verify that the launcher
+retains both streams and the path to any partial receipt after cleanup.
 
 For a training pipeline, verify forward outputs and backward gradients from
 each measured schedule. Use an independent serial reference with the same loss

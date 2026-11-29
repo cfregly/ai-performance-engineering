@@ -2653,7 +2653,7 @@ def tool_clock_lock_check(params: Dict[str, Any]) -> Dict[str, Any]:
                 },
                 "timeout_seconds": {
                     "type": "integer",
-                    "description": "Time before requesting cancellation. Waits for cleanup and retains partial output. Set 0 or null for no MCP deadline.",
+                    "description": "Time before requesting cancellation. Waits for cleanup and retains partial output. Omit it or set 0 for no MCP deadline.",
                     "default": 0,
                 },
                 "timeout_multiplier": {
