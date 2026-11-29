@@ -46,6 +46,7 @@ _E2E_WATCHER_POLL_SECONDS = 15
 _E2E_WATCHER_MAX_AUTO_RESUMES = 3
 _E2E_WATCHER_SUPERVISED_ENV = "AISP_E2E_WATCHER_SUPERVISED"
 _E2E_WATCHER_OWNER_PROCESS_GROUP = "owner_process_group"
+_E2E_WATCHER_OWNER_TOKEN_ENV = "AISP_E2E_WATCHER_OWNER_TOKEN"
 _E2E_CONTRACT_SCHEMA_VERSION = "1.0"
 _E2E_RESULT_EVIDENCE_SCHEMA_VERSION = "1.0"
 _BENCHMARK_RESULT_RELATIVE_PATH = "results/benchmark_test_results.json"
@@ -184,6 +185,19 @@ def _write_json(path: Path, payload: Dict[str, Any]) -> None:
     path.write_text(
         json.dumps(payload, indent=2, sort_keys=True, default=_json_default), encoding="utf-8"
     )
+
+
+def _write_watcher_status(path: Path, payload: Dict[str, Any]) -> None:
+    """Atomically replace watcher status so interruption cannot truncate its receipt."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(
+        f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    )
+    temporary.write_text(
+        json.dumps(payload, indent=2, sort_keys=True, default=_json_default),
+        encoding="utf-8",
+    )
+    os.replace(temporary, path)
 
 
 def _read_json_if_exists(path: Path) -> Optional[Dict[str, Any]]:
@@ -4021,6 +4035,13 @@ def _watcher_status_payload(
     last_action: Optional[Dict[str, Any]],
     snapshot: Dict[str, Any],
 ) -> Dict[str, Any]:
+    owner_process_group = (
+        os.environ.get(_E2E_WATCHER_SUPERVISED_ENV)
+        == _E2E_WATCHER_OWNER_PROCESS_GROUP
+    )
+    owner_invocation_token = str(
+        os.environ.get(_E2E_WATCHER_OWNER_TOKEN_ENV) or ""
+    ).strip()
     current = dict(snapshot.get("current") or {})
     compact_current = {
         "stage": current.get("stage"),
@@ -4044,23 +4065,21 @@ def _watcher_status_payload(
         "recent_events": list(snapshot.get("recent_events") or []),
         "ledgers": dict(snapshot.get("ledgers") or {}),
     }
-    return _json_safe(
-        {
-            "run_id": run_id,
-            "timestamp": _utc_now(),
-            "watcher_pid": watcher_pid,
-            "watch_state": watch_state,
-            "poll_interval_seconds": poll_interval_seconds,
-            "max_auto_resumes": max_auto_resumes,
-            "auto_resume_count": auto_resume_count,
-            "owner_process_group": (
-                os.environ.get(_E2E_WATCHER_SUPERVISED_ENV)
-                == _E2E_WATCHER_OWNER_PROCESS_GROUP
-            ),
-            "last_action": last_action,
-            "last_snapshot": compact_snapshot,
-        }
-    )
+    payload = {
+        "run_id": run_id,
+        "timestamp": _utc_now(),
+        "watcher_pid": watcher_pid,
+        "watch_state": watch_state,
+        "poll_interval_seconds": poll_interval_seconds,
+        "max_auto_resumes": max_auto_resumes,
+        "auto_resume_count": auto_resume_count,
+        "owner_process_group": owner_process_group,
+        "last_action": last_action,
+        "last_snapshot": compact_snapshot,
+    }
+    if owner_process_group and owner_invocation_token:
+        payload["owner_invocation_token"] = owner_invocation_token
+    return _json_safe(payload)
 
 
 def watch_benchmark_e2e_sweep_foreground(
@@ -4097,7 +4116,7 @@ def watch_benchmark_e2e_sweep_foreground(
         watch_state = "watching"
         if inferred_state == "completed":
             watch_state = "completed"
-            _write_json(
+            _write_watcher_status(
                 watch_status_path,
                 _watcher_status_payload(
                     run_id=run_id,
@@ -4132,7 +4151,7 @@ def watch_benchmark_e2e_sweep_foreground(
 
         if inferred_state == "aborted_terminal":
             watch_state = "failed"
-            _write_json(
+            _write_watcher_status(
                 watch_status_path,
                 _watcher_status_payload(
                     run_id=run_id,
@@ -4170,7 +4189,7 @@ def watch_benchmark_e2e_sweep_foreground(
                     run_id=run_id,
                     max_auto_resumes=max_auto_resumes,
                 )
-                _write_json(
+                _write_watcher_status(
                     watch_status_path,
                     _watcher_status_payload(
                         run_id=run_id,
@@ -4212,7 +4231,7 @@ def watch_benchmark_e2e_sweep_foreground(
                     run_id=run_id,
                     reason=blocked_reason,
                 )
-                _write_json(
+                _write_watcher_status(
                     watch_status_path,
                     _watcher_status_payload(
                         run_id=run_id,
@@ -4251,7 +4270,7 @@ def watch_benchmark_e2e_sweep_foreground(
                     attempt=auto_resume_count,
                     command=resume_command,
                 )
-                _write_json(
+                _write_watcher_status(
                     watch_status_path,
                     _watcher_status_payload(
                         run_id=run_id,
@@ -4284,7 +4303,7 @@ def watch_benchmark_e2e_sweep_foreground(
                 )
                 continue
 
-        _write_json(
+        _write_watcher_status(
             watch_status_path,
             _watcher_status_payload(
                 run_id=run_id,
@@ -4307,6 +4326,7 @@ def watch_benchmark_e2e_sweep_run(
     poll_interval_seconds: int = _E2E_WATCHER_POLL_SECONDS,
     max_auto_resumes: int = _E2E_WATCHER_MAX_AUTO_RESUMES,
     start_new_session: bool = True,
+    owner_invocation_token: Optional[str] = None,
 ) -> Dict[str, Any]:
     root = Path(repo_root or _repo_root()).resolve()
     run_dir = e2e_run_dir(run_id, root)
@@ -4344,28 +4364,34 @@ def watch_benchmark_e2e_sweep_run(
         "--max-auto-resumes",
         str(int(max_auto_resumes)),
     ]
+    normalized_owner_token = str(owner_invocation_token or "").strip()
+    watcher_env = None
+    if normalized_owner_token:
+        watcher_env = dict(os.environ)
+        watcher_env[_E2E_WATCHER_OWNER_TOKEN_ENV] = normalized_owner_token
     with launch_log_path.open("a", encoding="utf-8") as log_handle:
         proc = subprocess.Popen(
             cmd,
             cwd=str(root),
+            env=watcher_env,
             stdout=log_handle,
             stderr=subprocess.STDOUT,
             start_new_session=start_new_session,
         )
-    _write_json(
-        status_path,
-        {
-            "run_id": run_id,
-            "timestamp": _utc_now(),
-            "watcher_pid": proc.pid,
-            "watch_state": "launched",
-            "poll_interval_seconds": int(poll_interval_seconds),
-            "max_auto_resumes": int(max_auto_resumes),
-            "auto_resume_count": 0,
-            "owner_process_group": not start_new_session,
-        },
-    )
-    return {
+    watcher_status = {
+        "run_id": run_id,
+        "timestamp": _utc_now(),
+        "watcher_pid": proc.pid,
+        "watch_state": "launched",
+        "poll_interval_seconds": int(poll_interval_seconds),
+        "max_auto_resumes": int(max_auto_resumes),
+        "auto_resume_count": 0,
+        "owner_process_group": not start_new_session,
+    }
+    if not start_new_session and normalized_owner_token:
+        watcher_status["owner_invocation_token"] = normalized_owner_token
+    _write_watcher_status(status_path, watcher_status)
+    result = {
         "success": True,
         "run_id": run_id,
         "run_dir": str(run_dir),
@@ -4375,6 +4401,9 @@ def watch_benchmark_e2e_sweep_run(
         "launch_log_path": str(launch_log_path),
         "owner_process_group": not start_new_session,
     }
+    if not start_new_session and normalized_owner_token:
+        result["owner_invocation_token"] = normalized_owner_token
+    return result
 
 
 def _record_owned_watcher_cancellation(
@@ -4425,7 +4454,7 @@ def _record_owned_watcher_cancellation(
             "cancellation": receipt,
         }
     )
-    _write_json(status_path, status)
+    _write_watcher_status(status_path, status)
     _append_event(
         run_dir / "events.jsonl",
         "watcher_owner_cancelled",
@@ -4475,7 +4504,7 @@ def _record_owned_watcher_terminal_cleanup(
     status["owner_process_group"] = True
     status["watch_state"] = "completed"
     status["ownership_cleanup"] = receipt
-    _write_json(status_path, status)
+    _write_watcher_status(status_path, status)
     _append_event(
         run_dir / "events.jsonl",
         "watcher_owner_cleanup_completed",
@@ -6323,6 +6352,9 @@ def run_benchmark_e2e_sweep(
     watcher_in_owner_process_group = (
         watcher_supervision == _E2E_WATCHER_OWNER_PROCESS_GROUP
     )
+    watcher_owner_token = str(
+        os.environ.get(_E2E_WATCHER_OWNER_TOKEN_ENV) or ""
+    ).strip()
     owned_watcher_info: Optional[Dict[str, Any]] = None
     if (
         auto_resume
@@ -6335,6 +6367,9 @@ def run_benchmark_e2e_sweep(
             poll_interval_seconds=watch_poll_interval_seconds,
             max_auto_resumes=max_auto_resumes,
             start_new_session=not watcher_in_owner_process_group,
+            owner_invocation_token=(
+                watcher_owner_token if watcher_in_owner_process_group else None
+            ),
         )
         if (
             watcher_in_owner_process_group

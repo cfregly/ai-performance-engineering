@@ -201,6 +201,7 @@ def test_owned_e2e_cli_preserves_completed_watcher_cancellation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     run_id = "pid-only-term-receipt"
+    owner_invocation_token = "pid-only-term-token"
     run_dir = tmp_path / run_id
     run_dir.mkdir()
     watcher_status_path = run_dir / "watcher.json"
@@ -209,6 +210,7 @@ def test_owned_e2e_cli_preserves_completed_watcher_cancellation(
         "watcher_pid": 23456,
         "owner_process_group": True,
         "watch_state": "owner_cancelled",
+        "owner_invocation_token": owner_invocation_token,
         "cancellation": {
             "signal": "SIGTERM",
             "cleanup_status": "completed",
@@ -231,11 +233,11 @@ def test_owned_e2e_cli_preserves_completed_watcher_cancellation(
         lambda _run_dir: watcher_status_path,
     )
 
-    def _fake_publisher(_job_store, **kwargs):
-        kwargs["ownership"]["watcher"] = dict(watcher)
-        return lambda _state, _details: None
-
-    monkeypatch.setattr(handlers, "_benchmark_e2e_owner_state_publisher", _fake_publisher)
+    monkeypatch.setattr(
+        handlers.secrets,
+        "token_hex",
+        lambda _byte_count: owner_invocation_token,
+    )
     monkeypatch.setattr(
         "core.utils.cooperative_subprocess.run_cooperative_process",
         lambda *_args, **_kwargs: {
@@ -263,6 +265,60 @@ def test_owned_e2e_cli_preserves_completed_watcher_cancellation(
     assert returned["run_state"] == "aborted"
     assert returned["watcher"]["watch_state"] == "owner_cancelled"
     assert returned["watcher"]["cancellation"]["signal"] == "SIGTERM"
+
+
+def test_fast_owned_watcher_receipt_remains_authentic_after_exit(
+    tmp_path: Path,
+) -> None:
+    status_path = tmp_path / "watcher.json"
+    owner_invocation_token = "fast-watcher-token"
+    script = """
+import json
+import os
+import sys
+from pathlib import Path
+
+Path(sys.argv[1]).write_text(
+    json.dumps(
+        {
+            "run_id": "fast-watcher",
+            "watcher_pid": os.getpid(),
+            "watch_state": "completed",
+            "owner_process_group": True,
+            "owner_invocation_token": sys.argv[2],
+        }
+    ),
+    encoding="utf-8",
+)
+"""
+    watcher = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            script,
+            str(status_path),
+            owner_invocation_token,
+        ],
+        start_new_session=True,
+    )
+    assert watcher.wait() == 0
+
+    assert (
+        handlers._benchmark_e2e_watcher_for_invocation(
+            watcher_status_path=status_path,
+            expected_run_id="fast-watcher",
+            owner_invocation_token="different-invocation",
+        )
+        is None
+    )
+    receipt = handlers._benchmark_e2e_watcher_for_invocation(
+        watcher_status_path=status_path,
+        expected_run_id="fast-watcher",
+        owner_invocation_token=owner_invocation_token,
+    )
+
+    assert receipt is not None
+    assert receipt["run_id"] == "fast-watcher"
 
 
 def _write_async_cpu_control_pair(chapter_dir: Path) -> None:
@@ -359,6 +415,7 @@ watcher = {
     "watcher_pid": os.getpid(),
     "watch_state": "resuming",
     "owner_process_group": True,
+    "owner_invocation_token": os.environ["AISP_E2E_WATCHER_OWNER_TOKEN"],
 }
 write_json(run_dir / "watcher_status.json", watcher)
 write_json(watcher_ready_path, {"watcher_pid": os.getpid()})
@@ -604,6 +661,73 @@ def test_public_async_e2e_owns_nonempty_cpu_sweep_with_suite_deadline(
     )
     assert full_stage["status"] != "planned"
     assert full_stage["attempts"]
+    assert record["owner_process"]["cleanup_status"] == "completed"
+
+
+@pytest.mark.skipif(e2e_sweep.fcntl is None, reason="requires POSIX file locking")
+def test_public_async_e2e_without_auto_resume_starts_no_watcher_observer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bench_root = tmp_path / "bench"
+    chapter_dir = bench_root / "ch99"
+    chapter_dir.mkdir(parents=True)
+    _write_async_cpu_control_pair(chapter_dir)
+
+    job_store = handlers.JobStore(max_workers=1)
+    monkeypatch.setattr(handlers.JobStore, "get", lambda: job_store)
+    run_id = f"async-no-watcher-{time.time_ns()}"
+    queue_lock_path = (
+        e2e_sweep._repo_root() / "artifacts" / "parallel_runs" / "queue.runner.lock"
+    )
+    queue_lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_handle = queue_lock_path.open("a+", encoding="utf-8")
+    observer_names: list[str] = []
+    e2e_sweep.fcntl.flock(lock_handle.fileno(), e2e_sweep.fcntl.LOCK_EX)
+    try:
+        ticket = mcp_server.tool_benchmark_e2e_sweep(
+            {
+                "async": True,
+                "run_id": run_id,
+                "run_tier1": False,
+                "run_full_sweep": True,
+                "run_cluster": False,
+                "run_fabric": False,
+                "bench_root": str(bench_root),
+                "profile": "none",
+                "suite_timeout": 0,
+                "full_sweep_suite_timeout": 0,
+                "artifacts_dir": str(tmp_path / "artifacts"),
+                "validity_profile": "portable",
+                "iterations": 1,
+                "warmup": 0,
+                "auto_resume": False,
+            }
+        )
+        while True:
+            running = job_store.get_status(ticket["job_id"])
+            assert running is not None
+            owner = running.get("owner_process")
+            if isinstance(owner, dict):
+                process_group_id = owner["process_group_id"]
+                observer_names = [
+                    thread.name
+                    for thread in threading.enumerate()
+                    if thread.name == f"e2e-watcher-owner-{process_group_id}"
+                ]
+                break
+            assert running["status"] in {"queued", "running"}
+            threading.Event().wait(0.01)
+    finally:
+        e2e_sweep.fcntl.flock(lock_handle.fileno(), e2e_sweep.fcntl.LOCK_UN)
+        lock_handle.close()
+
+    job_store.wait_for_completion()
+    record = job_store.get_status(ticket["job_id"])
+
+    assert observer_names == []
+    assert record is not None
+    assert record["result"]["run_id"] == run_id
     assert record["owner_process"]["cleanup_status"] == "completed"
 
 
@@ -6881,9 +7005,17 @@ def test_watch_benchmark_e2e_sweep_run_launches_detached_watcher(
         def __init__(self, pid: int) -> None:
             self.pid = pid
 
-    def _fake_popen(cmd, cwd=None, stdout=None, stderr=None, start_new_session=None):  # type: ignore[no-untyped-def]
+    def _fake_popen(  # type: ignore[no-untyped-def]
+        cmd,
+        cwd=None,
+        env=None,
+        stdout=None,
+        stderr=None,
+        start_new_session=None,
+    ):
         captured["cmd"] = cmd
         captured["cwd"] = cwd
+        captured["env"] = env
         captured["stdout_name"] = getattr(stdout, "name", None)
         captured["stderr"] = stderr
         captured["start_new_session"] = start_new_session
@@ -6902,6 +7034,7 @@ def test_watch_benchmark_e2e_sweep_run_launches_detached_watcher(
     assert "--poll-interval-seconds" in captured["cmd"]
     assert "--max-auto-resumes" in captured["cmd"]
     assert captured["cwd"] == str(repo_root)
+    assert captured["env"] is None
     assert captured["start_new_session"] is True
     assert captured["stdout_name"].endswith(f"{run_id}_watcher.launch.log")
     assert result["owner_process_group"] is False
