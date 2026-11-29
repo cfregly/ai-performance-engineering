@@ -65,6 +65,7 @@ from core.utils.cooperative_subprocess import (
     reset_child_termination_signals,
     unwind_on_process_termination,
 )
+from core.utils.exception_notes import add_exception_note
 
 CAPTURE_RECEIPT_SCHEMA = "aisp.ncu-torchrun-capture.v1"
 APPLICATION_CAPTURE_RECEIPT_SCHEMA = "aisp.ncu-torchrun-application-capture.v1"
@@ -3324,7 +3325,7 @@ def run_capture(
                 receipt["clock_release_error"] = f"{type(exc).__name__}: {exc}"
                 _write_json(result.receipt_path, receipt)
             except (OSError, ValueError) as receipt_error:
-                exc.add_note(f"Could not update the capture receipt after clock release: {receipt_error}")
+                add_exception_note(exc, f"Could not update the capture receipt after clock release: {receipt_error}")
         raise
     return result
 

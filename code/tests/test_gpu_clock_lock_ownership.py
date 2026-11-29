@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import os
 import signal
 import subprocess
 import sys
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -94,6 +96,9 @@ def gpu_control_plane(monkeypatch: pytest.MonkeyPatch) -> _FakeGpuControlPlane:
         "get_device_properties",
         lambda _device: SimpleNamespace(
             multi_processor_count=132,
+            major=10,
+            minor=0,
+            name="NVIDIA B200",
             memory_clock_rate=1_000_000,
             memory_bus_width=512,
         ),
@@ -448,3 +453,99 @@ def test_borrowed_clock_without_an_owner_roster_cannot_start(gpu_control_plane, 
         with benchmark_harness.lock_gpu_clocks(0, 1965, 3996, borrow_only=True):
             pytest.fail("Matching application clocks alone did not establish ownership")
     assert control.commands == []
+
+
+def _restore_with_external_nvidia_smi(state_path: Path) -> None:
+    def load_state():
+        return json.loads(state_path.read_text())
+
+    def clock_value(_handle, clock):
+        return load_state()["application_clocks"][clock]
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("AIPERF_TEST_CLOCK_OWNER_GROUP", str(os.getpgrp()))
+        patch.setitem(
+            sys.modules,
+            "pynvml",
+            SimpleNamespace(
+                NVML_CLOCK_SM=0,
+                NVML_CLOCK_MEM=1,
+                nvmlInit=lambda: None,
+                nvmlShutdown=lambda: None,
+                nvmlDeviceGetHandleByIndex=lambda index: index,
+                nvmlDeviceGetApplicationsClock=clock_value,
+                nvmlDeviceGetClockInfo=clock_value,
+                nvmlDeviceGetPersistenceMode=lambda _handle: load_state()["persistence"],
+            ),
+        )
+        patch.setattr(benchmark_harness.torch.cuda, "is_available", lambda: True)
+        patch.setattr(
+            benchmark_harness.torch.cuda,
+            "get_device_properties",
+            lambda _device: SimpleNamespace(multi_processor_count=132),
+        )
+        with unwind_on_process_termination(), benchmark_harness.lock_gpu_clocks(0, 1500, 3996):
+            assert load_state() == {"application_clocks": [1500, 3996], "persistence": 1}
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX signals and process groups")
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
+def test_group_signal_cannot_interrupt_the_external_clock_restore(tmp_path, signum) -> None:
+    original = {"application_clocks": [1965, 3996], "persistence": 0}
+    state_path = tmp_path / "clock-state.json"
+    state_path.write_text(json.dumps(original))
+    smi = tmp_path / "nvidia-smi"
+    smi.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        f"path = Path({str(state_path)!r})\n"
+        "state = json.loads(path.read_text())\n"
+        "operation = sys.argv[3]\n"
+        'if operation == "-pm":\n'
+        '    state["persistence"] = int(sys.argv[4])\n'
+        "else:\n"
+        '    memory, sm = map(int, operation.split("=")[1].split(","))\n'
+        "    if sm == 1965:\n"
+        f'        os.killpg(int(os.environ["AIPERF_TEST_CLOCK_OWNER_GROUP"]), {int(signum)})\n'
+        '    state["application_clocks"] = [sm, memory]\n'
+        "path.write_text(json.dumps(state))\n",
+    )
+    smi.chmod(0o700)
+    child = subprocess.run(
+        [
+            sys.executable, "-c",
+            'import runpy, sys; from pathlib import Path; '
+            'runpy.run_path(sys.argv[1])["_restore_with_external_nvidia_smi"](Path(sys.argv[2]))',
+            __file__, str(state_path),
+        ],
+        env={
+            **os.environ,
+            "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+            "CUDA_VISIBLE_DEVICES": "",
+        },
+        start_new_session=True,
+        capture_output=True,
+        text=True,
+    )
+    expected_exit = -signal.SIGINT if signum == signal.SIGINT else 128 + signum
+    assert child.returncode == expected_exit, child.stderr
+    assert json.loads(state_path.read_text()) == original, child.stderr
+
+
+def test_clock_restore_retries_after_a_confirmed_mismatch(monkeypatch, gpu_control_plane) -> None:
+    attempts = []
+
+    def update(args):
+        if "--applications-clocks=3996,1965" in args:
+            attempts.append(tuple(args))
+            if len(attempts) == 1:
+                raise subprocess.CalledProcessError(9, ["nvidia-smi", *args])
+        return gpu_control_plane.nvidia_smi(args)
+
+    monkeypatch.setattr(benchmark_harness, "_nvidia_smi", update)
+    with benchmark_harness.lock_gpu_clocks(0, 1500, 3996):
+        assert gpu_control_plane.application_clocks == (1500, 3996)
+    assert len(attempts) == 2
+    assert gpu_control_plane.application_clocks == (1965, 3996)
+    assert not gpu_control_plane.persistence_enabled

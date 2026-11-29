@@ -12,6 +12,47 @@ import pytest
 from core.utils import cooperative_subprocess
 
 
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX child signal defaults")
+@pytest.mark.parametrize("signum", cooperative_subprocess.PROCESS_TERMINATION_SIGNALS)
+def test_owned_child_does_not_inherit_ignored_termination(signum) -> None:
+    previous = signal.signal(signum, signal.SIG_IGN)
+    try:
+        result = cooperative_subprocess.run_cooperative_process(
+            [
+                sys.executable,
+                "-c",
+                "import signal, sys; print(signal.getsignal(int(sys.argv[1])) == signal.SIG_DFL)",
+                str(int(signum)),
+            ],
+        )
+    finally:
+        signal.signal(signum, previous)
+    assert result["returncode"] == 0, result["stderr"]
+    assert result["stdout"].strip() == "True"
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGALRM"), reason="requires POSIX suite alarms")
+def test_explicit_abort_during_owned_cleanup_takes_precedence(monkeypatch) -> None:
+    original_popen = subprocess.Popen
+
+    def spawn(*args, **kwargs):
+        process = original_popen(*args, **kwargs)
+        signal.raise_signal(signal.SIGALRM)
+        signal.raise_signal(signal.SIGINT)
+        return process
+
+    monkeypatch.setattr(cooperative_subprocess.subprocess, "Popen", spawn)
+    with pytest.raises(cooperative_subprocess.CooperativeProcessInterrupted) as interrupted:
+        cooperative_subprocess.run_cooperative_process(
+            [sys.executable, "-c", "import signal; signal.pause()"],
+            cancellation_signal=signal.SIGTERM,
+            interrupt_signals=(signal.SIGALRM, signal.SIGINT),
+        )
+    cancellation = interrupted.value.result["cancellation"]
+    assert cancellation["received_signal"] == "SIGINT"
+    assert cancellation["repeated_interrupts"] == 1
+
+
 @pytest.mark.skipif(os.name != "posix", reason="Cooperative cancellation uses POSIX signals")
 @pytest.mark.parametrize("start_new_session", [False, True], ids=["caller-group", "owned-group"])
 @pytest.mark.parametrize("interrupt_phase", ["launch", "forward"])

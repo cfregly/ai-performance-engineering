@@ -99,7 +99,7 @@ Some tools can return an async job ticket (`job_id`) that you can poll via `job_
 
 ## `tools_*` (Non-benchmark Utilities)
 
-These tools are intentionally **not** comparative benchmarks; they run utilities via `aisp tools <name>`.
+These tools run registered utilities via `aisp tools <name>`.
 
 - `tools_kv_cache`
 - `tools_cost_per_token`
@@ -110,7 +110,8 @@ These tools are intentionally **not** comparative benchmarks; they run utilities
 
 Each accepts:
 - `args`: list of strings forwarded to the underlying utility script
-- `timeout_seconds`: max runtime before returning
+- `timeout_seconds`: seconds before requesting cancellation. The launcher waits
+  for cleanup and retains partial output. Set 0 to disable the MCP deadline.
 - `include_context` / `context_level`
 
 Example call shape:

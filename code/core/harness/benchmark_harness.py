@@ -43,6 +43,7 @@ from typing import (
     Dict,
     List,
     Literal,
+    Mapping,
     Optional,
     Sequence,
     Set,
@@ -83,6 +84,7 @@ from core.utils.cooperative_subprocess import (
     reset_child_termination_signals,
     unwind_on_process_termination,
 )
+from core.utils.exception_notes import add_exception_note
 from core.utils.power_sampling import resolve_full_cuda_nvml_device
 
 if TYPE_CHECKING:
@@ -657,13 +659,13 @@ def _nvidia_smi(args: Sequence[str]) -> bytes:
     """Run `nvidia-smi` and retry once with `sudo -n` on permission failure."""
     cmd = ["nvidia-smi", *args]
     try:
-        return subprocess.check_output(cmd, stderr=subprocess.STDOUT)
+        return subprocess.check_output(cmd, stderr=subprocess.STDOUT, start_new_session=os.name == "posix")
     except subprocess.CalledProcessError as exc:
         if not _is_nvidia_smi_permission_error(exc):
             raise
         try:
             sudo_cmd = ["sudo", "-n", "nvidia-smi", *args]
-            out = subprocess.check_output(sudo_cmd, stderr=subprocess.STDOUT)
+            out = subprocess.check_output(sudo_cmd, stderr=subprocess.STDOUT, start_new_session=os.name == "posix")
             if LOGGER_AVAILABLE:
                 logger.info("nvidia-smi required sudo for: %s", " ".join(shlex.quote(x) for x in cmd))
             return out
@@ -1016,7 +1018,38 @@ def lock_gpu_clocks(
         raise
     finally:
         with defer_process_signals():
+            cleanup_started = time.monotonic()
             cleanup_errors: list[str] = []
+
+            def restore_owned_setting(
+                restore: Callable[[], None],
+                matches_entry: Callable[[_GpuClockControlState], bool],
+                setting_name: str,
+            ) -> None:
+                attempts: list[str] = []
+                # Recheck the device after each command before repeating a write.
+                for _ in range(2):
+                    try:
+                        restore()
+                    except Exception as exc:
+                        attempts.append(str(exc))
+                    try:
+                        if matches_entry(_query_nvml_state()):
+                            if attempts and LOGGER_AVAILABLE:
+                                logger.warning("Recovered %s restore after: %s", setting_name, " | ".join(attempts))
+                            return
+                    except Exception as exc:
+                        attempts.append(f"could not query {setting_name} after restore: {exc}")
+                cleanup_errors.extend(attempts)
+                cleanup_errors.append(f"{setting_name} did not return to the entry state after two restore attempts")
+
+            def clocks_match_entry(state: _GpuClockControlState) -> bool:
+                return _application_clocks_match(
+                    state,
+                    entry_state.application_sm_mhz,
+                    entry_state.application_memory_mhz,
+                )
+
             observed: _GpuClockControlState | None = None
             try:
                 observed = _query_nvml_state()
@@ -1024,24 +1057,17 @@ def lock_gpu_clocks(
                 cleanup_errors.append(f"could not query exit state: {exc}")
 
             if clock_mutation_attempted:
-                if observed is None or not _application_clocks_match(
-                    observed,
-                    entry_state.application_sm_mhz,
-                    entry_state.application_memory_mhz,
-                ):
-                    try:
-                        _set_application_clocks(
+                if observed is None or not clocks_match_entry(observed):
+                    restore_owned_setting(
+                        lambda: _set_application_clocks(
                             entry_state.application_sm_mhz,
                             entry_state.application_memory_mhz,
                             action="restore",
-                        )
-                    except Exception as exc:
-                        cleanup_errors.append(str(exc))
-            elif observed is not None and not _application_clocks_match(
-                observed,
-                entry_state.application_sm_mhz,
-                entry_state.application_memory_mhz,
-            ):
+                        ),
+                        clocks_match_entry,
+                        "application clocks",
+                    )
+            elif observed is not None and not clocks_match_entry(observed):
                 cleanup_errors.append(
                     "borrowed GPU application clocks changed while the context was active: "
                     f"entry SM={entry_state.application_sm_mhz}MHz "
@@ -1058,10 +1084,11 @@ def lock_gpu_clocks(
 
             if persistence_mutation_attempted:
                 if observed is None or observed.persistence_enabled != entry_state.persistence_enabled:
-                    try:
-                        _set_persistence(entry_state.persistence_enabled)
-                    except Exception as exc:
-                        cleanup_errors.append(str(exc))
+                    restore_owned_setting(
+                        lambda: _set_persistence(entry_state.persistence_enabled),
+                        lambda state: state.persistence_enabled == entry_state.persistence_enabled,
+                        "persistence mode",
+                    )
             elif observed is not None and observed.persistence_enabled != entry_state.persistence_enabled:
                 cleanup_errors.append(
                     "borrowed GPU persistence mode changed while the context was active: "
@@ -1092,20 +1119,60 @@ def lock_gpu_clocks(
             except Exception as exc:
                 cleanup_errors.append(f"could not verify restored GPU clock state: {exc}")
 
+            cleanup_duration = time.monotonic() - cleanup_started
             if cleanup_errors:
-                cleanup_error = RuntimeError("GPU clock state cleanup failed: " + " | ".join(cleanup_errors))
+                cleanup_error = RuntimeError(
+                    f"GPU clock state cleanup failed after {cleanup_duration:.3f}s: "
+                    + " | ".join(cleanup_errors)
+                )
                 if primary_error is None:
                     raise cleanup_error
-                primary_error.add_note(str(cleanup_error))
+                add_exception_note(primary_error, str(cleanup_error))
                 if LOGGER_AVAILABLE:
                     logger.warning("GPU clock cleanup failed while handling another error: %s", cleanup_error)
             elif clock_mutation_attempted or persistence_mutation_attempted:
                 logger.info(
-                    "GPU clock control state restored: application SM=%dMHz Mem=%dMHz, persistence=%d",
+                    "GPU clock control state restored in %.3fs: application SM=%dMHz Mem=%dMHz, persistence=%d",
+                    cleanup_duration,
                     entry_state.application_sm_mhz,
                     entry_state.application_memory_mhz,
                     int(entry_state.persistence_enabled),
                 )
+
+
+def _worker_parent_cuda_ordinals(env: Mapping[str, str], child_ordinals: Sequence[int]) -> list[int]:
+    """Map the child device mask back to the coordinator CUDA ordinals."""
+    parent_mask = os.environ.get("CUDA_VISIBLE_DEVICES")
+    child_mask = env.get("CUDA_VISIBLE_DEVICES")
+    if env.get("CUDA_DEVICE_ORDER") != os.environ.get("CUDA_DEVICE_ORDER"):
+        raise RuntimeError("A clock-locked worker must inherit the coordinator's CUDA device order")
+
+    device_count = torch.cuda.device_count()
+    if child_mask == parent_mask:
+        parent_ordinals = list(child_ordinals)
+    else:
+        parent_tokens = (
+            parent_mask.split(",") if parent_mask else [str(index) for index in range(device_count)]
+        )
+        parent_devices = {token.strip(): index for index, token in enumerate(parent_tokens)}
+        for index in range(device_count):
+            uuid = normalize_gpu_uuid(getattr(torch.cuda.get_device_properties(index), "uuid", None))
+            if uuid is not None:
+                parent_devices[uuid] = index
+        if child_mask is None:
+            raise RuntimeError("A clock-locked worker cannot remove the coordinator's CUDA device mask")
+        child_tokens = [token.strip() for token in child_mask.split(",")]
+        try:
+            parent_ordinals = [
+                parent_devices[normalize_gpu_uuid(child_tokens[index]) or child_tokens[index]]
+                for index in child_ordinals
+            ]
+        except (IndexError, KeyError) as exc:
+            raise RuntimeError("A clock-locked worker selected a device outside the coordinator's mask") from exc
+
+    if any(index < 0 or index >= device_count for index in parent_ordinals):
+        raise RuntimeError("A clock-locked worker selected an unavailable CUDA ordinal")
+    return list(dict.fromkeys(parent_ordinals))
 
 
 @contextmanager
@@ -1129,37 +1196,7 @@ def _subprocess_clock_scope(
     scope_error: BaseException | None = None
     try:
         try:
-            parent_mask = os.environ.get("CUDA_VISIBLE_DEVICES")
-            child_mask = env.get("CUDA_VISIBLE_DEVICES")
-            if env.get("CUDA_DEVICE_ORDER") != os.environ.get("CUDA_DEVICE_ORDER"):
-                raise RuntimeError("A clock-locked worker must inherit the coordinator's CUDA device order")
-
-            device_count = torch.cuda.device_count()
-            if child_mask == parent_mask:
-                parent_ordinals = list(child_ordinals)
-            else:
-                parent_tokens = (
-                    parent_mask.split(",") if parent_mask else [str(index) for index in range(device_count)]
-                )
-                parent_devices = {token.strip(): index for index, token in enumerate(parent_tokens)}
-                for index in range(device_count):
-                    uuid = normalize_gpu_uuid(getattr(torch.cuda.get_device_properties(index), "uuid", None))
-                    if uuid is not None:
-                        parent_devices[uuid] = index
-                if child_mask is None:
-                    raise RuntimeError("A clock-locked worker cannot remove the coordinator's CUDA device mask")
-                child_tokens = [token.strip() for token in child_mask.split(",")]
-                try:
-                    parent_ordinals = [
-                        parent_devices[normalize_gpu_uuid(child_tokens[index]) or child_tokens[index]]
-                        for index in child_ordinals
-                    ]
-                except (IndexError, KeyError) as exc:
-                    raise RuntimeError("A clock-locked worker selected a device outside the coordinator's mask") from exc
-
-            if any(index < 0 or index >= device_count for index in parent_ordinals):
-                raise RuntimeError("A clock-locked worker selected an unavailable CUDA ordinal")
-            unique_parent_ordinals = list(dict.fromkeys(parent_ordinals))
+            unique_parent_ordinals = _worker_parent_cuda_ordinals(env, child_ordinals)
             locked_uuids = [
                 normalize_gpu_uuid(getattr(torch.cuda.get_device_properties(index), "uuid", None))
                 for index in unique_parent_ordinals
@@ -3897,6 +3934,26 @@ class BenchmarkHarness:
         env[_TORCHRUN_OWNER_ENV] = uuid.uuid4().hex
         if getattr(config, "single_gpu", False):
             env["CUDA_VISIBLE_DEVICES"] = self._select_single_gpu_visible()
+        if self.device.type == "cuda" and torch.cuda.is_available():
+            from core.harness.validity_checks import validate_foreign_cuda_processes
+
+            foreign_errors: list[str] = []
+            for index in _worker_parent_cuda_ordinals(env, range(nproc_per_node)):
+                validation = validate_foreign_cuda_processes(
+                    index,
+                    probe=self._environment_probe,
+                    allow_foreign_gpu_processes=config.allow_foreign_gpu_processes,
+                )
+                foreign_errors.extend(validation.errors)
+                for warning in validation.warnings:
+                    _emit_harness_warning(warning)
+                if LOGGER_AVAILABLE and validation.details:
+                    logger.info("TORCHRUN CUDA PROCESS CHECK cuda:%d: %s", index, validation.details)
+            if foreign_errors:
+                message = _format_environment_invalid_message(foreign_errors)
+                if config.enforce_environment_validation:
+                    raise RuntimeError(message)
+                _emit_harness_warning(message)
         if getattr(config, "lock_gpu_clocks", False) and torch.cuda.is_available():
             env["AISP_LOCK_GPU_CLOCKS"] = "1"
             if getattr(config, "gpu_sm_clock_mhz", None) is not None:
@@ -4452,6 +4509,7 @@ class BenchmarkHarness:
             allow_foreign_gpu_processes=bool(getattr(config, "allow_foreign_gpu_processes", False)),
             expected_device_uuid=config.expected_device_uuid if self.device.type == "cuda" else None,
             expected_compute_capability=config.expected_compute_capability if self.device.type == "cuda" else None,
+            check_foreign_gpu_processes=config.launch_via != LaunchVia.TORCHRUN,
         )
         if LOGGER_AVAILABLE:
             if env_result.details:
@@ -4471,6 +4529,7 @@ class BenchmarkHarness:
             enforce_env = bool(getattr(config, "enforce_environment_validation", True))
             defer_foreign_process_failure = (
                 config.execution_mode == ExecutionMode.SUBPROCESS
+                and config.launch_via != LaunchVia.TORCHRUN
                 and _contains_only_foreign_gpu_process_errors(env_result.errors)
             )
             if enforce_env and not defer_foreign_process_failure:

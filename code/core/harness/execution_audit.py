@@ -28,6 +28,8 @@ from typing import Any
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 
+from core.utils.exception_notes import add_exception_note
+
 PLACEMENT_SCOPE = (
     "PyTorch dispatcher-visible tensor operations on the audited invocation's current thread"
 )
@@ -647,7 +649,7 @@ def _audit_fresh_benchmark(args: argparse.Namespace) -> tuple[ExecutionAuditResu
                 f"{teardown_error}"
             )
             if primary_error is not None:
-                primary_error.add_note(detail)
+                add_exception_note(primary_error, detail)
             else:
                 raise RuntimeError(detail) from teardown_error
 

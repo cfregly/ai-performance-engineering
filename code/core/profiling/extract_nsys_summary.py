@@ -29,10 +29,13 @@ def run_nsys_stats(command: Sequence[str], *, timeout: int) -> subprocess.Comple
     if hasattr(signal, "SIGALRM"):
         interrupt_signals += (signal.SIGALRM,)
     try:
+        # Report parsing owns no device state. Its deadline can stop the child
+        # immediately while the coordinator retains its original capture.
         result = run_cooperative_process(
             command,
             timeout_seconds=timeout,
-            cancellation_signal=signal.SIGTERM,
+            cancellation_signal=signal.SIGKILL,
+            deadline_signal=signal.SIGKILL,
             interrupt_signals=interrupt_signals,
         )
     except CooperativeProcessInterrupted as exc:

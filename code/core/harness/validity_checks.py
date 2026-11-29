@@ -1134,6 +1134,118 @@ def _filter_foreign_cuda_compute_processes(
     return filtered_foreign, details
 
 
+def validate_foreign_cuda_processes(
+    device_index: int,
+    *,
+    probe: Optional[EnvironmentProbe] = None,
+    allow_foreign_gpu_processes: bool = False,
+) -> EnvironmentValidationResult:
+    """Check actual compute clients on one coordinator CUDA ordinal."""
+    probe = probe or EnvironmentProbe()
+    probe_env = probe.effective_env()
+    errors: List[str] = []
+    warnings_list: List[str] = []
+    details: Dict[str, Any] = {}
+    # Only perform live process checks against the real host filesystem.
+    if probe.root.resolve() == Path("/"):
+        details["allow_foreign_gpu_processes"] = bool(allow_foreign_gpu_processes)
+        # Strict mode should reject moderate concurrent workloads too:
+        # a few hundred MiB of active compute can still distort timings.
+        min_foreign_mb = 512.0
+        raw_min_foreign_mb = str(probe_env.get("AISP_FOREIGN_GPU_PROCESS_MIN_MB", "")).strip()
+        if raw_min_foreign_mb:
+            try:
+                min_foreign_mb = float(raw_min_foreign_mb)
+            except ValueError:
+                warnings_list.append(
+                    f"Invalid AISP_FOREIGN_GPU_PROCESS_MIN_MB='{raw_min_foreign_mb}'; using default {min_foreign_mb:.0f}MiB."
+                )
+        foreign_procs, foreign_err = _list_foreign_cuda_compute_processes(
+            device_index=device_index,
+            current_pid=os.getpid(),
+        )
+        if foreign_err:
+            warnings_list.append(f"Could not validate foreign CUDA compute processes: {foreign_err}")
+        else:
+            foreign_procs, owner_details = _filter_foreign_cuda_compute_processes(
+                foreign_procs=foreign_procs,
+                current_pid=os.getpid(),
+                probe_env=probe_env,
+            )
+            details.update(owner_details)
+            details["foreign_cuda_compute_process_min_mb"] = min_foreign_mb
+            significant_foreign = []
+            for proc in foreign_procs:
+                mem = proc.get("used_memory_mb")
+                if mem is None or float(mem) >= min_foreign_mb:
+                    significant_foreign.append(proc)
+            if significant_foreign:
+                # NVML can briefly report just-exited worker processes between phases.
+                # Re-confirm only the would-be blocking sample before failing strict mode.
+                time.sleep(0.15)
+                confirm_procs, confirm_err = _list_foreign_cuda_compute_processes(
+                    device_index=device_index,
+                    current_pid=os.getpid(),
+                )
+                if confirm_err:
+                    warnings_list.append(
+                        "Could not re-confirm foreign CUDA compute processes after initial detection: "
+                        f"{confirm_err}"
+                    )
+                else:
+                    confirm_procs, _ = _filter_foreign_cuda_compute_processes(
+                        foreign_procs=confirm_procs,
+                        current_pid=os.getpid(),
+                        probe_env=probe_env,
+                    )
+                    foreign_procs = confirm_procs
+                    details["foreign_cuda_compute_processes_reconfirmed"] = True
+                    transient_pids = sorted(
+                        {
+                            int(proc.get("pid", -1))
+                            for proc in significant_foreign
+                            if int(proc.get("pid", -1)) > 0
+                        }
+                        - {
+                            int(proc.get("pid", -1))
+                            for proc in foreign_procs
+                            if int(proc.get("pid", -1)) > 0
+                        }
+                    )
+                    if transient_pids:
+                        details["transient_foreign_cuda_compute_process_pids"] = transient_pids
+                    significant_foreign = []
+                    for proc in foreign_procs:
+                        mem = proc.get("used_memory_mb")
+                        if mem is None or float(mem) >= min_foreign_mb:
+                            significant_foreign.append(proc)
+            details["foreign_cuda_compute_processes"] = foreign_procs
+            if significant_foreign:
+                preview: List[str] = []
+                for proc in significant_foreign[:5]:
+                    mem = proc.get("used_memory_mb")
+                    mem_txt = f"{mem:.1f}MiB" if isinstance(mem, (int, float)) else "unknown"
+                    name = proc.get("process_name") or "unknown"
+                    preview.append(f"pid={proc['pid']} name={name} mem={mem_txt}")
+                if len(significant_foreign) > 5:
+                    preview.append(f"+{len(significant_foreign) - 5} more")
+                msg = (
+                    "Foreign CUDA compute process(es) detected on benchmark GPU before run: "
+                    + "; ".join(preview)
+                    + f". CUDA ordinal {device_index}. Threshold={min_foreign_mb:.0f}MiB. "
+                    + "Stop concurrent GPU workloads (for example vLLM serve/bench) before strict benchmarking."
+                )
+                if allow_foreign_gpu_processes:
+                    warnings_list.append(
+                        msg + " Override acknowledged via allow_foreign_gpu_processes=True."
+                    )
+                else:
+                    errors.append(msg)
+    else:
+        details["foreign_cuda_compute_processes"] = []
+    return EnvironmentValidationResult(not errors, errors, warnings_list, details)
+
+
 def validate_environment(
     *,
     device: Optional["torch.device"] = None,
@@ -1142,6 +1254,7 @@ def validate_environment(
     allow_foreign_gpu_processes: bool = False,
     expected_device_uuid: str | None = None,
     expected_compute_capability: str | Sequence[int] | None = None,
+    check_foreign_gpu_processes: bool = True,
 ) -> EnvironmentValidationResult:
     """Validate benchmark environment is suitable (fail-fast on known invalid states)."""
     probe = probe or EnvironmentProbe()
@@ -1258,103 +1371,15 @@ def validate_environment(
                             "Failed to restore the CUDA device after expected GPU identity "
                             f"validation: {exc}"
                         )
-            # Only perform live process checks against the real host filesystem.
-            if probe.root.resolve() == Path("/"):
-                details["allow_foreign_gpu_processes"] = bool(allow_foreign_gpu_processes)
-                # Strict mode should reject moderate concurrent workloads too:
-                # a few hundred MiB of active compute can still distort timings.
-                min_foreign_mb = 512.0
-                raw_min_foreign_mb = str(probe_env.get("AISP_FOREIGN_GPU_PROCESS_MIN_MB", "")).strip()
-                if raw_min_foreign_mb:
-                    try:
-                        min_foreign_mb = float(raw_min_foreign_mb)
-                    except ValueError:
-                        warnings_list.append(
-                            f"Invalid AISP_FOREIGN_GPU_PROCESS_MIN_MB='{raw_min_foreign_mb}'; using default {min_foreign_mb:.0f}MiB."
-                        )
-                foreign_procs, foreign_err = _list_foreign_cuda_compute_processes(
-                    device_index=device_index,
-                    current_pid=os.getpid(),
+            if check_foreign_gpu_processes:
+                processes = validate_foreign_cuda_processes(
+                    device_index,
+                    probe=probe,
+                    allow_foreign_gpu_processes=allow_foreign_gpu_processes,
                 )
-                if foreign_err:
-                    warnings_list.append(f"Could not validate foreign CUDA compute processes: {foreign_err}")
-                else:
-                    foreign_procs, owner_details = _filter_foreign_cuda_compute_processes(
-                        foreign_procs=foreign_procs,
-                        current_pid=os.getpid(),
-                        probe_env=probe_env,
-                    )
-                    details.update(owner_details)
-                    details["foreign_cuda_compute_process_min_mb"] = min_foreign_mb
-                    significant_foreign = []
-                    for proc in foreign_procs:
-                        mem = proc.get("used_memory_mb")
-                        if mem is None or float(mem) >= min_foreign_mb:
-                            significant_foreign.append(proc)
-                    if significant_foreign:
-                        # NVML can briefly report just-exited worker processes between phases.
-                        # Re-confirm only the would-be blocking sample before failing strict mode.
-                        time.sleep(0.15)
-                        confirm_procs, confirm_err = _list_foreign_cuda_compute_processes(
-                            device_index=device_index,
-                            current_pid=os.getpid(),
-                        )
-                        if confirm_err:
-                            warnings_list.append(
-                                "Could not re-confirm foreign CUDA compute processes after initial detection: "
-                                f"{confirm_err}"
-                            )
-                        else:
-                            confirm_procs, _ = _filter_foreign_cuda_compute_processes(
-                                foreign_procs=confirm_procs,
-                                current_pid=os.getpid(),
-                                probe_env=probe_env,
-                            )
-                            foreign_procs = confirm_procs
-                            details["foreign_cuda_compute_processes_reconfirmed"] = True
-                            transient_pids = sorted(
-                                {
-                                    int(proc.get("pid", -1))
-                                    for proc in significant_foreign
-                                    if int(proc.get("pid", -1)) > 0
-                                }
-                                - {
-                                    int(proc.get("pid", -1))
-                                    for proc in foreign_procs
-                                    if int(proc.get("pid", -1)) > 0
-                                }
-                            )
-                            if transient_pids:
-                                details["transient_foreign_cuda_compute_process_pids"] = transient_pids
-                            significant_foreign = []
-                            for proc in foreign_procs:
-                                mem = proc.get("used_memory_mb")
-                                if mem is None or float(mem) >= min_foreign_mb:
-                                    significant_foreign.append(proc)
-                    details["foreign_cuda_compute_processes"] = foreign_procs
-                    if significant_foreign:
-                        preview: List[str] = []
-                        for proc in significant_foreign[:5]:
-                            mem = proc.get("used_memory_mb")
-                            mem_txt = f"{mem:.1f}MiB" if isinstance(mem, (int, float)) else "unknown"
-                            name = proc.get("process_name") or "unknown"
-                            preview.append(f"pid={proc['pid']} name={name} mem={mem_txt}")
-                        if len(significant_foreign) > 5:
-                            preview.append(f"+{len(significant_foreign) - 5} more")
-                        msg = (
-                            "Foreign CUDA compute process(es) detected on benchmark GPU before run: "
-                            + "; ".join(preview)
-                            + f". Threshold={min_foreign_mb:.0f}MiB. "
-                            + "Stop concurrent GPU workloads (for example vLLM serve/bench) before strict benchmarking."
-                        )
-                        if allow_foreign_gpu_processes:
-                            warnings_list.append(
-                                msg + " Override acknowledged via allow_foreign_gpu_processes=True."
-                            )
-                        else:
-                            errors.append(msg)
-            else:
-                details["foreign_cuda_compute_processes"] = []
+                errors.extend(processes.errors)
+                warnings_list.extend(processes.warnings)
+                details.update(processes.details)
     elif identity_expectation is not None:
         errors.append(
             "Expected GPU identity/capability cannot be observed for configured "

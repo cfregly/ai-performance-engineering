@@ -24,7 +24,8 @@ PROCESS_TERMINATION_SIGNALS = tuple(
 
 def reset_child_termination_signals(*, include_sigint: bool = False) -> None:
     """Restore default signal actions in an owned child before it executes."""
-    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    for signum in PROCESS_TERMINATION_SIGNALS:
+        signal.signal(signum, signal.SIG_DFL)
     if include_sigint:
         signal.signal(signal.SIGINT, signal.SIG_DFL)
 
@@ -120,6 +121,7 @@ def run_cooperative_process(
     capture_output: bool = True,
     timeout_seconds: float | None = None,
     cancellation_signal: signal.Signals | None = signal.SIGINT,
+    deadline_signal: signal.Signals = signal.SIGTERM,
     interrupt_signals: Sequence[signal.Signals] = (signal.SIGINT,),
 ) -> dict[str, Any]:
     """Reap an owned child, giving its cleanup time to finish after cancellation."""
@@ -150,9 +152,16 @@ def run_cooperative_process(
         except ProcessLookupError:
             pass
 
+    def active_interrupt() -> signal.Signals:
+        deadline_interrupt = getattr(signal, "SIGALRM", None)
+        return signal.Signals(next(
+            (signum for signum in received_signals if signum != deadline_interrupt),
+            received_signals[0],
+        ))
+
     def forward_cancellation() -> None:
         if received_signals:
-            forward_once(cancellation_signal or signal.Signals(received_signals[0]))
+            forward_once(cancellation_signal or active_interrupt())
 
     def receive_interrupt(signum: int, _frame: Any) -> None:
         received_signals.append(signum)
@@ -167,6 +176,9 @@ def run_cooperative_process(
                     previous_handlers[signum] = previous
                     # Defer exceptions until the launcher is available and reaped.
                     signal.signal(signum, receive_interrupt)
+        inherited_ignore = os.name == "posix" and any(
+            signal.getsignal(signum) == signal.SIG_IGN for signum in PROCESS_TERMINATION_SIGNALS
+        )
         process = subprocess.Popen(
             argv,
             cwd=cwd,
@@ -175,6 +187,7 @@ def run_cooperative_process(
             stderr=subprocess.PIPE if capture_output else None,
             text=True,
             start_new_session=start_new_session,
+            preexec_fn=reset_child_termination_signals if inherited_ignore else None,
         )
         while True:
             try:
@@ -187,7 +200,7 @@ def run_cooperative_process(
             except subprocess.TimeoutExpired:
                 if not received_signals:
                     timeout_hit = True
-                    forward_once(signal.SIGTERM)
+                    forward_once(deadline_signal)
             except KeyboardInterrupt:
                 # Keep the explicit exception route for callers outside the main thread.
                 receive_interrupt(signal.SIGINT, None)
@@ -209,7 +222,7 @@ def run_cooperative_process(
         },
     }
     if received_signals:
-        received_signal = signal.Signals(received_signals[0])
+        received_signal = active_interrupt()
         requested_signal = forwarded_signal or cancellation_signal or received_signal
         result["cancellation"] = {
             "signal": requested_signal.name,

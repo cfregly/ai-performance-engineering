@@ -722,7 +722,11 @@ def ensure_result(
     return attach_context_if_requested(normalized, include_context, context_level)
 
 
-_BENCH_CLI_TIMEOUT = 900  # generous default; keeps CLI invocations from hanging forever
+_BENCH_CLI_TIMEOUT = 900
+_BENCH_RUN_DEADLINE_DESCRIPTION = (
+    "Time before requesting cancellation. Waits for cleanup and retains partial output. "
+    "Omit it or set 0 for no MCP deadline."
+)
 
 
 def _run_cooperative_cli(command: List[str], timeout: Optional[int]) -> Dict[str, Any]:
@@ -2653,7 +2657,7 @@ def tool_clock_lock_check(params: Dict[str, Any]) -> Dict[str, Any]:
                 },
                 "timeout_seconds": {
                     "type": "integer",
-                    "description": "Time before requesting cancellation. Waits for cleanup and retains partial output. Omit it or set 0 for no MCP deadline.",
+                    "description": _BENCH_RUN_DEADLINE_DESCRIPTION,
                     "default": 0,
                 },
                 "timeout_multiplier": {
@@ -3206,8 +3210,8 @@ def _benchmark_next_steps(result: Dict[str, Any]) -> List[Dict[str, Any]]:
                 },
                 "timeout_seconds": {
                     "type": "integer",
-                    "description": "Max runtime before returning with partial output; set 0/null for no timeout",
-                    "default": 900,
+                    "description": _BENCH_RUN_DEADLINE_DESCRIPTION,
+                    "default": 0,
                 },
                 "validity_profile": {
                     "type": "string",
@@ -6345,8 +6349,8 @@ def tool_analyze_whatif(params: Dict[str, Any]) -> Dict[str, Any]:
                 },
                 "timeout_seconds": {
                     "type": "integer",
-                    "description": "Max runtime before returning with partial output; set 0/null for no timeout",
-                    "default": 900,
+                    "description": _BENCH_RUN_DEADLINE_DESCRIPTION,
+                    "default": 0,
                 },
                 "validity_profile": {
                     "type": "string",

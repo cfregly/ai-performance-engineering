@@ -4,11 +4,33 @@ from __future__ import annotations
 
 import os
 import signal
+import subprocess
+import sys
 
 import pytest
 
 from core.profiling import extract_nsys_summary, metrics_extractor
 from core.utils.cooperative_subprocess import PROCESS_TERMINATION_SIGNALS, unwind_on_process_termination
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")
+def test_nsys_stats_job_is_killed_at_its_existing_deadline(tmp_path):
+    marker = tmp_path / "term-handler"
+    child_script = (
+        "import signal\n"
+        "from pathlib import Path\n"
+        "def terminate(*_):\n"
+        f"    Path({str(marker)!r}).touch()\n"
+        "    raise SystemExit(7)\n"
+        "signal.signal(signal.SIGTERM, terminate)\n"
+        "print('stats started', flush=True)\n"
+        "signal.pause()\n"
+    )
+
+    with pytest.raises(subprocess.TimeoutExpired) as timeout:
+        extract_nsys_summary.run_nsys_stats([sys.executable, "-c", child_script], timeout=1)
+    assert timeout.value.stdout.strip() == "stats started"
+    assert not marker.exists()
 
 
 @pytest.mark.parametrize("signum", PROCESS_TERMINATION_SIGNALS, ids=lambda signum: signum.name)
@@ -35,20 +57,24 @@ def test_live_nsys_stats_is_reaped_before_coordinator_exit(tmp_path, phase, sign
     import contextlib
     from pathlib import Path
     import socket
-    import subprocess
-    import sys
     import tempfile
 
     from tests.test_trace_replay_launcher_cancellation import _ready_or_exit
 
     report = tmp_path / "capture.nsys-rep"
     report.touch()
+    term_handler_ran = tmp_path / "term-handler"
     fake_nsys = tmp_path / "nsys"
     fake_nsys.write_text(
         f"#!{sys.executable}\n"
         "import json, os, signal, socket, sys\n"
+        "from pathlib import Path\n"
         "if os.environ['AISP_STATS_TEST_PHASE'] not in sys.argv:\n"
         "    sys.exit(0)\n"
+        "def terminate(*_):\n"
+        f"    Path({str(term_handler_ran)!r}).touch()\n"
+        "    raise SystemExit(7)\n"
+        "signal.signal(signal.SIGTERM, terminate)\n"
         "with socket.socket(socket.AF_UNIX) as client:\n"
         "    client.connect(os.environ['AISP_STATS_TEST_SOCKET'])\n"
         "    client.sendall((json.dumps({'pid': os.getpid(), 'pgid': os.getpgrp()}) + '\\n').encode())\n"
@@ -89,6 +115,7 @@ def test_live_nsys_stats_is_reaped_before_coordinator_exit(tmp_path, phase, sign
                 os.kill(process.pid, signum)
                 stdout, stderr = process.communicate()
                 assert process.returncode == 128 + signum, (stdout, stderr)
+                assert not term_handler_ran.exists()
                 with pytest.raises(ProcessLookupError):
                     os.kill(child_pid, 0)
                 child_pid = None
