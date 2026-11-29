@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import os
+import signal
 import subprocess
 import sys
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 
 import pytest
 
 from core.harness import benchmark_harness
+from core.utils.cooperative_subprocess import unwind_on_process_termination
 
 
 @dataclass
@@ -184,6 +188,86 @@ def test_nested_matching_clock_context_borrows_outer_state(gpu_control_plane) ->
         ("-i", "0", "-pm", "1"),
         ("-i", "0", "-pm", "0"),
     ]
+
+
+def test_managed_child_rejects_unlocked_state_without_mutation(gpu_control_plane) -> None:
+    control = gpu_control_plane
+    with pytest.raises(RuntimeError, match="persistence mode is disabled"):
+        with benchmark_harness.lock_gpu_clocks(0, 1500, 3996, borrow_only=True):
+            pytest.fail("The managed child reached timing without its coordinator's lock")
+    assert control.commands == []
+    assert control.application_clocks == (1965, 3996)
+    assert not control.persistence_enabled
+
+
+def test_coordinator_restores_clocks_after_a_real_child_is_killed(
+    monkeypatch, gpu_control_plane,
+) -> None:
+    control = gpu_control_plane
+    monkeypatch.setattr(benchmark_harness.torch.cuda, "device_count", lambda: 1)
+    env = os.environ.copy()
+    with benchmark_harness._subprocess_clock_scope(
+        env, [0], sm_clock_mhz=1500, mem_clock_mhz=3996,
+    ) as locked:
+        assert locked
+        assert control.application_clocks == (1500, 3996)
+        assert control.persistence_enabled
+        with subprocess.Popen(
+            [sys.executable, "-c", "import os, signal; print(os.environ['AISP_BORROW_GPU_CLOCKS'], flush=True); signal.pause()"],
+            env=env, stdout=subprocess.PIPE, text=True,
+        ) as process:
+            try:
+                assert process.stdout.readline().strip() == "1"
+            finally:
+                process.kill()
+            assert process.wait() == -signal.SIGKILL
+        assert control.application_clocks == (1500, 3996)
+    assert control.application_clocks == (1965, 3996)
+    assert not control.persistence_enabled
+
+
+def test_coordinator_maps_child_uuid_permutation_to_owned_local_ordinals(monkeypatch) -> None:
+    uuids = [f"GPU-00000000-0000-0000-0000-00000000000{digit}" for digit in range(2)]
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "5,6")
+    monkeypatch.setattr(benchmark_harness.torch.cuda, "device_count", lambda: len(uuids))
+    monkeypatch.setattr(
+        benchmark_harness.torch.cuda, "get_device_properties", lambda index: SimpleNamespace(uuid=uuids[index]),
+    )
+    events = []
+
+    @contextmanager
+    def track_lock(index, _sm, _memory):
+        events.append(("lock", index))
+        try:
+            yield
+        finally:
+            events.append(("restore", index))
+
+    monkeypatch.setattr(benchmark_harness, "lock_gpu_clocks", track_lock)
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES=f"{uuids[1]},5")
+    with benchmark_harness._subprocess_clock_scope(env, [0, 1], sm_clock_mhz=1500, mem_clock_mhz=3996):
+        assert events == [("lock", 1), ("lock", 0)]
+    assert events == [("lock", 1), ("lock", 0), ("restore", 0), ("restore", 1)]
+
+
+def test_first_sigterm_during_clock_restore_is_delivered_after_persistence_restore(
+    monkeypatch, gpu_control_plane,
+) -> None:
+    control = gpu_control_plane
+
+    def interrupt_after_restoring_application_clocks(args):
+        result = control.nvidia_smi(args)
+        if "--applications-clocks=3996,1965" in args:
+            signal.raise_signal(signal.SIGTERM)
+        return result
+
+    monkeypatch.setattr(benchmark_harness, "_nvidia_smi", interrupt_after_restoring_application_clocks)
+    with pytest.raises(SystemExit) as received:
+        with unwind_on_process_termination(), benchmark_harness.lock_gpu_clocks(0, 1500, 3996):
+            assert control.persistence_enabled
+    assert received.value.code == 128 + signal.SIGTERM
+    assert control.application_clocks == (1965, 3996)
+    assert not control.persistence_enabled
 
 
 def test_nested_different_clock_context_restores_outer_state(gpu_control_plane) -> None:

@@ -1,42 +1,32 @@
 # B200 autoresearch handoff archive
 
-Updated: 2026-08-31
+Campaign evidence through August 31, 2026. Archive annotation updated November 28, 2026.
 
 This file records the August 2026 autoresearch campaign. For new runs, follow
 the repository's [queueing and monitoring instructions](code/docs/agent-instructions-authority.md#queueing--monitoring-critical)
 and use the allocation and source revision assigned to the current task.
 
-## Goal
+## Historical campaign
 
-Apply the evidence discipline from [Sankalp's autoresearch writeup](https://sankalp.bearblog.dev/autoresearch/) and [Mike's QR v2 writeup](https://ml-mike.com/writing/qr_v2/) to this repository. Validate every discovered benchmark target on the remote B200 host. Keep correctness, provenance, per-case regression limits, and promotion evidence bound to each result.
+The campaign used [Sankalp's autoresearch writeup](https://sankalp.bearblog.dev/autoresearch/) and [Mike's QR v2 writeup](https://ml-mike.com/writing/qr_v2/) as references. It aimed to validate every discovered benchmark target and record correctness, provenance, regression limits, and promotion evidence alongside each result.
 
 Use the source commit recorded with each archived run when reviewing its validation artifacts.
 
-## GPU yield rule used for this campaign
+### Archived GPU yield procedure
 
-If another task asks for the GPUs, stop this sweep at the next safe target boundary.
+The procedure used in August called for a pause at the next safe target boundary, a normalized status receipt, and a record of completed and remaining targets. It limited cancellation to the campaign's own orchestrator and child. The historical plan also called for committing and publishing the checkpoint before releasing the GPUs.
 
-1. Stop the active orchestrator and wait for its child benchmark or profiler process to exit.
-2. Do not kill unrelated jobs.
-3. Run the normalized status command below.
-4. Record the active target, completed targets, and remaining targets in this file.
-5. Commit the updated handoff and source changes.
-6. Push the work branch.
-7. Merge it into `main`.
-8. Push `main` and verify both remote branch tips.
-9. Yield the GPUs.
+The archived command used `--no-auto-resume` to keep a paused sweep from restarting outside its assigned GPU window.
 
-Run with `--no-auto-resume`. This prevents a stopped sweep from restarting while another task owns the GPUs.
+### August 16 pause
 
-## Current resume point
+The campaign yielded both B200s on August 16, 2026.
 
-GPU ownership was yielded on 2026-08-16. Another task owns both B200 GPUs. Do not launch, resume, profile, or isolate a GPU target until that task finishes and GPU ownership is returned.
-
-The paused run ID is `20260816_autoresearch_b200_full_13de588b7`. Its orchestrator is not live. No benchmark or profiler child from this run remains. Keep this package as historical evidence. Do not resume it after installing the next checkpoint. The new resume contract requires the stored clean commit and execution provenance to match the current checkout, so a resumed run cannot combine measurements from two source revisions.
+Run `20260816_autoresearch_b200_full_13de588b7` stopped with no remaining benchmark or profiler child. The later resume contract requires source and execution provenance to match so each resumed measurement belongs to the same revision.
 
 ### Audit remediation pickup (2026-08-31)
 
-B200 custody is unavailable for the active two-wave audit remediation goal. No GPU, SSH, runner, profiler, sanitizer, or device probe was used during the latest reconciliation. A later session may continue only after explicit custody returns and after re-reading this ownership section.
+The August 31 reconciliation took place while this campaign lacked B200 custody. It used no GPU, SSH, runner, profiler, sanitizer, or device probe.
 
 The final code source epoch is `3316e0efe985040745ffd926c5f76a6bd4436aff`; later mainline commits through the commit containing this handoff change CI, documentation, and retained evidence only. Current audit state:
 
@@ -47,7 +37,7 @@ The final code source epoch is `3316e0efe985040745ffd926c5f76a6bd4436aff`; later
 - retained hosted CPU run `33391774956` records 4,346 passed, 461 explicit skips, and zero failures/errors; and
 - the full 90-specification/327-package Linux/CUDA dependency install, target numerical/device gates, CUDA/NCCL, sanitizers, profilers, Grace/NVML cells, and performance remain pending where the ledger specifies them.
 
-Use [the runtime handoff](docs/audits/2026-08-30/evidence/integration/runtime-handoff.md), [current status](docs/audits/2026-08-30/STATUS.md), and [ledger](docs/audits/2026-08-30/remediation-ledger.json) as the pickup records. Do not restart the old 486-target sweep to satisfy these findings. Run the smallest affected target matrix. Do not rerun the full CPU suite merely to reproduce retained evidence; only a later source or dependency change that invalidates it should require a new broad pass.
+The August audit recorded its smaller affected matrix in [the runtime handoff](docs/audits/2026-08-30/evidence/integration/runtime-handoff.md), [status](docs/audits/2026-08-30/STATUS.md), and [ledger](docs/audits/2026-08-30/remediation-ledger.json).
 
 ### Historical autoresearch non-B200 checkpoint
 
@@ -72,7 +62,7 @@ The other tier 1 targets succeeded: `labs/persistent_decode:persistent_decode`, 
 
 The full sweep then stopped before its first target. Batch preflight treated missing optional Phi-3.5-MoE model and TensorRT-LLM engine files as a global failure. The local fix now preserves direct single-target asset checks, defers optional asset checks in mixed batches to the target's existing truthful `SKIPPED` path, and returns structured preflight failures when callers disable process exit.
 
-The strict 486-target full sweep has not run any target. No target is partially complete. All 486 discovered targets remain. After GPU ownership returns, install the published checkpoint in a clean worktree and start a new run ID with `--no-auto-resume`. Do not carry completion credit from the paused package. Tier 1 and the full sweep must both run on the same published commit.
+The strict full sweep stopped before any of its 486 targets started. Its plan reserved a new run ID and required Tier 1 and the sweep to share one published commit.
 
 The dry-run inventory contains 464 single-GPU lane targets and 22 two-GPU lane targets. Some target names contain `multigpu` but remain in the single-GPU lane because their benchmark contract explicitly supports one visible GPU. The lane recorded below is authoritative.
 
@@ -165,9 +155,9 @@ Renew the accepted anchor before its evidence reaches 60 days old by running the
 - The Node 24 action metadata check covers every root `.yml` and `.yaml` workflow. The fixed Tier 1 labels and exact B200 preflight prevent an unverified or different self-hosted runner from recording canonical history.
 - No B200 command, SSH probe, benchmark, or profiler ran during this CI checkpoint.
 
-## Environment contract
+## Archived environment contract
 
-Use environment variables or local shell aliases for transport details. Do not commit hostnames, private paths, keys, tokens, or remote instance identifiers.
+The archived commands used environment variables or local shell aliases for transport details.
 
 Required placeholders:
 
@@ -179,9 +169,9 @@ Required placeholders:
 
 The validated hardware contract is two NVIDIA B200 GPUs with CUDA 13, PyTorch with CUDA 13 support, Triton, Nsight Systems, and Nsight Compute. The host has NVLink between both GPUs. RDMA was not visible, so fabric results may be truthful partial results.
 
-## Preflight after checkout
+## Archived preflight commands
 
-For the unchanged `3316e0efe` code epoch, verify the retained receipts and run the finding-specific focused selectors from the runtime handoff. Do not repeat the full CPU pass solely as ritual preflight. If a later code or dependency change invalidates the retained hosted run, use this broader preflight once for the new epoch:
+The August plan reused receipts for unchanged code at `3316e0efe`. It recorded these broader commands for a future source or dependency change that invalidated the retained hosted run.
 
 ```bash
 git status --short
@@ -193,11 +183,9 @@ CUDA_VISIBLE_DEVICES= COVERAGE_FILE=/tmp/aiperf-coverage \
   --cov=core --cov-report=term-missing
 ```
 
-Do not continue to GPU timing if the applicable focused or invalidation-triggered broad collection fails. Fix collection, then rerun only the affected verification unless the broad epoch itself was invalidated.
+## Archived strict sweep command
 
-## Strict sweep command
-
-Run the command inside `$B200_CANDIDATE_WORKTREE/code`.
+The working directory was `$B200_CANDIDATE_WORKTREE/code`.
 
 ```bash
 "$B200_PYTHON" -m cli.aisp bench run-e2e \
@@ -212,15 +200,13 @@ Run the command inside `$B200_CANDIDATE_WORKTREE/code`.
   --no-auto-resume
 ```
 
-Do not set GPU clocks outside the harness. Run one benchmark or profiler owner at a time.
-
-## Status and pause capture
+## Archived status and pause capture
 
 ```bash
 "$B200_PYTHON" -m cli.aisp bench run-e2e-status --run-id "$RUN_ID"
 ```
 
-The normalized status is the preferred source. Capture these run files before yielding:
+The campaign used normalized status and the following run files to record its pause.
 
 - `artifacts/e2e_runs/$RUN_ID/manifest.json`
 - `artifacts/e2e_runs/$RUN_ID/progress.json`
@@ -230,53 +216,11 @@ The normalized status is the preferred source. Capture these run files before yi
 - `artifacts/e2e_runs/$RUN_ID/summary.json`
 - `artifacts/e2e_runs/$RUN_ID/summary.md`
 
-Generated run artifacts remain ignored by Git. Record their hashes and terminal status in the campaign ledger or this handoff. Do not force-add raw profiler output or generated binaries.
+Generated run artifacts stayed outside Git. The plan recorded hashes and terminal status in the campaign ledger, and required separate evidence for unsupported hardware and missing fabric.
 
-## New-run command after this checkpoint
+## Archived validation plan
 
-Choose a new `$RUN_ID` after reviewing the historical paused package and confirming no other task owns the GPUs. Run from the clean published checkpoint.
-
-```bash
-"$B200_PYTHON" -m cli.aisp bench run-e2e \
-  --run-id "$RUN_ID" \
-  --run-full-sweep \
-  --run-fabric \
-  --cluster-preset common-answer-fast \
-  --validity-profile strict \
-  --profile minimal \
-  --iterations 5 \
-  --warmup 1 \
-  --no-auto-resume
-```
-
-## Historical 486-target autoresearch validation phases
-
-The phases below belong to the separate autoresearch campaign described at the
-top of this file. They are not the acceptance queue for the active two-wave
-audit-remediation goal. For that goal, follow the focused runtime handoff and do
-not rerun the full CPU suite or the 486-target sweep merely to reproduce retained
-evidence. A later source or dependency change that invalidates the retained
-evidence, or a separately authorized autoresearch run, is required before those
-broad reruns are appropriate.
-
-1. Keep all B200 GPU work stopped until the other task releases both GPUs.
-2. Keep source checkpoint `f7ec105e05941c6c6a58e9f064e1ffe041dd00af` as the verified non-B200 source while the GPUs remain occupied.
-3. Continue only CPU-safe regression, audit, lint, and coverage work while the GPUs remain occupied.
-4. Register and attest one eligible Tier 1 runner. If no compatible canonical history exists, make one manual `main` dispatch with `bootstrap_history` and `accept_history_anchor` set to `true`, plus a public `acceptance_note`.
-5. Finish the FlashAttention ALiBi contract investigation with the saved tier 1 profiler evidence.
-6. Install the published checkpoint on the B200 worktree after GPU ownership returns.
-7. Rerun the full CPU-hidden pytest suite with coverage before GPU timing.
-8. Start a new run ID with the strict command above and `--no-auto-resume`.
-9. Verify the block-scaling CUTLASS fix on B200 and rerun the corrected attention target.
-10. Run the strict 486-target sweep.
-11. Run the two-GPU lane only when both GPUs are free.
-12. Record honest `passed`, `failed`, `skipped`, or `partial` status for every target.
-13. Compare candidate and control on representative Chapter 9 and Chapter 19 cases with repeated trials.
-14. Audit manifests, hashes, environment evidence, profiler evidence, and no-regression gates.
-15. Update this handoff with the exact completed and remaining target sets.
-16. Commit, push, merge to `main`, push `main`, and verify remote tips.
-
-"100 percent coverage" means every discovered target has a terminal status and every reachable code path has measured coverage. It does not permit turning unsupported hardware or missing fabric into a false pass.
+The 486-target plan included an attested Tier 1 runner, CPU coverage tied to the published checkpoint, focused retests of the CUTLASS and FlashAttention fixes, and a separate two-GPU lane. It called for repeated Chapter 9 and 19 comparisons and a final check of manifests, hashes, profiler captures, and per-target dispositions before publication. The August status above records the portions that ran.
 
 ## Complete unrun target inventory
 

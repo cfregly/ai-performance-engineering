@@ -143,6 +143,7 @@ class BaselineDecodeDriver:
             )
             self._seq_lens_profiles.append(self._vllm_kernel.seq_lens[:batch_size])
         self._last_logits: list[Optional[torch.Tensor]] = [None] * len(self.trace)
+        self._poisoned_output_bytes: dict[int, int] | None = None
 
     def run(self) -> DecodeMetrics:
         metrics = DecodeMetrics()
@@ -168,17 +169,36 @@ class BaselineDecodeDriver:
 
     def poison_output_slots(self) -> None:
         """Poison every retained ragged output before the next timed replay."""
+        if any(logits is None for logits in self._last_logits):
+            raise RuntimeError(
+                "baseline output freshness requires one complete warmup replay"
+            )
+        poisoned_bytes: dict[int, int] = {}
         for logits in self._last_logits:
-            if logits is not None:
-                logits.fill_(float("nan"))
+            if logits is None:  # Guarded above. Keeps the type narrowing local.
+                raise AssertionError("unreachable missing baseline output")
+            if not logits.is_contiguous():
+                raise RuntimeError("baseline output freshness requires contiguous logits")
+            logits.fill_(float("nan"))
+            poisoned_bytes[logits.data_ptr()] = logits.nbytes
+        if len(poisoned_bytes) != len(self._last_logits):
+            raise RuntimeError("baseline warmup outputs unexpectedly alias storage")
+        self._poisoned_output_bytes = poisoned_bytes
 
     def require_complete_output_slots(self) -> None:
-        """Require every active row from the latest ragged replay to be finite."""
+        """Require each measured span to be poisoned first and finite after replay."""
+        if self._poisoned_output_bytes is None:
+            raise RuntimeError("baseline output storage was not poisoned before measurement")
         for step_idx, (logits, seq_lens) in enumerate(
             zip(self._last_logits, self._seq_lens_profiles, strict=True)
         ):
             if logits is None:
                 raise RuntimeError(f"decode step {step_idx} did not retain measured logits")
+            previous_bytes = self._poisoned_output_bytes.get(logits.data_ptr(), 0)
+            if not logits.is_contiguous() or logits.nbytes > previous_bytes:
+                raise RuntimeError(
+                    f"decode step {step_idx} used unpoisoned output storage"
+                )
             active_logits = logits[seq_lens.ne(0)]
             if active_logits.numel() == 0 or not bool(torch.isfinite(active_logits).all().item()):
                 raise RuntimeError(

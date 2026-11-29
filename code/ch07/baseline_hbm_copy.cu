@@ -39,8 +39,17 @@ int main() {
     CUDA_CHECK(cudaEventCreate(&stop));
     
     const int iterations = 100;
+    const int warmup_iterations = 5;
     const int threads = 256;
     const int blocks = static_cast<int>((n_floats + threads - 1) / threads);
+    {
+        NVTX_RANGE("warmup:scalar_copy_kernel");
+        for (int i = 0; i < warmup_iterations; ++i) {
+            scalar_copy_kernel<<<blocks, threads>>>(d_dst, d_src, n_floats);
+            CUDA_CHECK_LAST_ERROR();
+        }
+        CUDA_CHECK(cudaDeviceSynchronize());
+    }
     if (aisp_capture::enabled()) {
         CUDA_CHECK(cudaMemset(d_dst, 0xff, size_bytes));
     }

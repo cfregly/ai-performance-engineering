@@ -81,11 +81,21 @@ class NVSHMEMPipelineParallelMultiGPU(
         nproc_per_node = int(
             effective_config.nproc_per_node or max(2, torch.cuda.device_count())
         )
+        warmup = int(effective_config.warmup or 0)
+        iterations = int(effective_config.iterations or 0)
+        if warmup < 1:
+            raise ValueError("NVSHMEM pipeline requires at least one warmup schedule")
+        if iterations < 1:
+            raise ValueError("NVSHMEM pipeline requires at least one measured schedule")
         env = self.prepare_nvshmem_pipeline_child_result(
             variant="baseline",
             world_size=nproc_per_node,
-            iterations=1,
-            configuration=self._pipeline_configuration(transport="nccl"),
+            iterations=iterations,
+            configuration=self._pipeline_configuration(
+                transport="nccl",
+                warmup=warmup,
+                iterations=iterations,
+            ),
         )
         return TorchrunLaunchSpec(
             module_name="core.harness.benchmark_worker",
@@ -99,7 +109,7 @@ class NVSHMEMPipelineParallelMultiGPU(
                 "pipeline",
                 "--variant",
                 "baseline",
-                *self._pipeline_args(),
+                *self._pipeline_args(warmup=warmup, iterations=iterations),
             ],
             env={
                 **env,
@@ -110,11 +120,11 @@ class NVSHMEMPipelineParallelMultiGPU(
             name="baseline_nvshmem_pipeline_parallel_multigpu",
             result_callback=NVSHMEM_PIPELINE_RESULT_CALLBACK,
             timing_source="rank0_time_per_iter_ms",
-            timing_iterations_per_sample=1,
+            timing_iterations_per_sample=iterations,
         )
 
     @staticmethod
-    def _pipeline_args() -> list[str]:
+    def _pipeline_args(*, warmup: int, iterations: int) -> list[str]:
         return [
             "--schedule",
             "1f1b",
@@ -126,12 +136,21 @@ class NVSHMEMPipelineParallelMultiGPU(
             "16",
             "--hidden-dim",
             "32",
+            "--warmup",
+            str(warmup),
+            "--iterations",
+            str(iterations),
             "--transport",
             "nccl",
         ]
 
     @staticmethod
-    def _pipeline_configuration(*, transport: str) -> dict[str, int | str]:
+    def _pipeline_configuration(
+        *,
+        transport: str,
+        warmup: int,
+        iterations: int,
+    ) -> dict[str, int | str]:
         return {
             "schedule": "1f1b",
             "batch_size": 64,
@@ -139,6 +158,9 @@ class NVSHMEMPipelineParallelMultiGPU(
             "microbatch_size": 16,
             "seq_len": 16,
             "hidden_dim": 32,
+            "warmup_schedules": warmup,
+            "measured_schedules": iterations,
+            "input_seed_base": 42,
             "transport": transport,
         }
 

@@ -5085,7 +5085,8 @@ def tool_benchmark_data(params: Dict[str, Any]) -> Dict[str, Any]:
     "benchmark_overview",
     "Tags: benchmark, overview, summary. "
     "Summarize the latest benchmark results (status counts, top speedups, per-chapter stats). "
-    "Returns: {summary, status_counts, top_speedups, chapter_stats}. "
+    "Returns: {summary, status_counts, unattributed_attempts, unattributed_attempt_history, "
+    "unattributed_failures, top_speedups, chapter_stats}. "
     "USE when: High-level benchmark summary. "
     'Example: "Give me the latest benchmark summary". ⚡ FAST (~1s).',
     {"type": "object", "properties": with_context_params({})},
@@ -5816,7 +5817,8 @@ def tool_benchmark_compare_runs(params: Dict[str, Any]) -> Dict[str, Any]:
     "Tags: benchmark, triage, analysis, recommendations, next-steps, post-benchmark, actionable. "
     "🔍 POST-BENCHMARK ANALYSIS: Analyze benchmark results and get actionable recommendations. "
     "Returns: {summary, regressions, improvements, unattributed_failures, "
-    "newer_unattributed_attempts, top_issues, recommended_tools, optimization_plan}. "
+    "hardware_unknown_attempts, newer_unattributed_attempts, unattributed_attempt_history, "
+    "unattributed_history, top_issues, recommended_tools, optimization_plan}. "
     "⚡ FAST (~2s). USE AFTER: run_benchmarks completes successfully. "
     'Example: "Analyze my benchmark results" or "What should I optimize based on benchmarks?". '
     "PROVIDES: "
@@ -5831,7 +5833,7 @@ def tool_benchmark_compare_runs(params: Dict[str, Any]) -> Dict[str, Any]:
             {
                 "data_file": {
                     "type": "string",
-                    "description": "Path to benchmark_test_results.json from run_benchmarks (defaults to latest in artifacts/).",
+                    "description": "Path to one benchmark_test_results.json. Omit it to triage the configured aggregate benchmark history.",
                 },
                 "baseline_file": {
                     "type": "string",
@@ -5853,31 +5855,22 @@ def tool_benchmark_triage(params: Dict[str, Any]) -> Dict[str, Any]:
     data_file = params.get("data_file")
     baseline_file = params.get("baseline_file")
 
-    # Find latest benchmark results if not specified
     data_path = Path(data_file) if data_file else None
-    if not data_path:
-        # Search common locations
-        search_paths = [
-            Path("artifacts/benchmark_test_results.json"),
-            Path("benchmark_test_results.json"),
-            Path("artifacts/benchmarks/benchmark_test_results.json"),
-        ]
-        for p in search_paths:
-            if p.exists():
-                data_path = p
-                break
-
-    if not data_path or not data_path.exists():
+    if data_path is not None and not data_path.exists():
         return make_error(
-            "No benchmark results found. Run run_benchmarks first.",
+            f"data_file not found: {data_path}",
             include_context,
             context_level,
-            searched_paths=[str(p) for p in search_paths] if not data_file else None,
             hint="Specify data_file parameter or run run_benchmarks to generate results.",
         )
 
     try:
-        data = load_benchmark_data(data_path)
+        if data_path is not None:
+            data = load_benchmark_data(data_path)
+        else:
+            from core.engine import get_engine
+
+            data = get_engine().benchmark.data()
     except (OSError, ValueError) as exc:
         return make_error(f"Failed to load benchmark data: {exc}", include_context, context_level)
 
@@ -5888,7 +5881,7 @@ def tool_benchmark_triage(params: Dict[str, Any]) -> Dict[str, Any]:
             "Benchmark file contains no results",
             include_context,
             context_level,
-            data_file=str(data_path),
+            data_file=str(data_path) if data_path is not None else None,
         )
 
     def _status_bucket(status: Any) -> str:
@@ -5909,7 +5902,10 @@ def tool_benchmark_triage(params: Dict[str, Any]) -> Dict[str, Any]:
 
     latest = data.get("current_outcomes", benchmarks + diagnostics)
     summary = data.get("summary", {})
+    unattributed_history = data.get("unattributed_history", [])
     unattributed_attempts = data.get("unattributed_attempts", [])
+    newer_unattributed_attempts = data.get("newer_unattributed_attempts", [])
+    unattributed_attempt_history = data.get("unattributed_attempt_history", [])
     unattributed_failures = data.get("unattributed_failures", [])
     latest_diagnostics = [row for row in latest if not is_qualified_benchmark(row)]
     status_counts_raw: Dict[str, int] = {}
@@ -6054,23 +6050,54 @@ def tool_benchmark_triage(params: Dict[str, Any]) -> Dict[str, Any]:
             result["newer_unattributed_attempt"] = row["newer_unattributed_attempt"]
         return result
 
-    def format_unattributed_attempt(attempt: dict) -> dict:
+    def format_unattributed_attempt(attempt: dict, *, detail_field: str) -> dict:
         nested = {
             key: value
             for key, value in attempt.items()
-            if key not in {"benchmark", "chapter", "name", "type", "validity_profile"}
+            if key not in {
+                "benchmark",
+                "chapter",
+                "name",
+                "type",
+                "validity_profile",
+                "recency",
+            }
         }
         return {
             "benchmark": attempt["benchmark"],
             "hardware_key": None,
             "hardware_label": "hardware unknown",
             "validity_profile": attempt.get("validity_profile"),
-            "newer_unattributed_attempt": nested,
+            "recency": attempt.get("recency", "current"),
+            detail_field: nested,
+        }
+
+    def format_unattributed_history(row: dict) -> dict:
+        fields = (
+            "run_id",
+            "source_file",
+            "source_timestamp",
+            "error",
+            "hardware_attribution_error",
+            "history_reason",
+            "recorded_hardware_key",
+            "validity_profile",
+            "requested_local_world_size",
+            "requested_nodes",
+            "requested_world_size",
+            "measured_world_size",
+        )
+        return {
+            "benchmark": f"{row.get('chapter')}:{row.get('name')}",
+            "status": row.get("reported_status", row.get("status", "unknown")),
+            "hardware_label": "hardware unknown",
+            **{field: row[field] for field in fields if row.get(field) is not None},
         }
 
     result = {
         "success": True,
-        "data_file": str(data_path),
+        "data_file": str(data_path) if data_path is not None else None,
+        "data_scope": "file" if data_path is not None else "aggregate",
         "summary": {
             "total_benchmarks": total,
             "passed": passed,
@@ -6086,14 +6113,35 @@ def tool_benchmark_triage(params: Dict[str, Any]) -> Dict[str, Any]:
             "aggregate_scope": summary.get("aggregate_scope", "all_attributed_cohorts"),
             "by_cohort": summary.get("by_cohort", []),
             "unattributed_history_count": summary.get("unattributed_history_count", 0),
+            "unattributed_attempt_count": summary.get(
+                "unattributed_attempt_count", len(unattributed_attempts)
+            ),
+            "unattributed_superseded_attempt_count": summary.get(
+                "unattributed_superseded_attempt_count", 0
+            ),
             "unattributed_failure_count": unattributed_failure_count,
             "unattributed_status_counts": summary.get("unattributed_status_counts", {}),
         },
         "regressions": [format_comparison(row) for row in regressions],
         "improvements": [format_comparison(row) for row in improvements],
         "top_issues": [],
+        "hardware_unknown_attempts": [
+            format_unattributed_attempt(
+                attempt,
+                detail_field="hardware_unknown_attempt",
+            )
+            for attempt in unattributed_attempts
+        ],
         "newer_unattributed_attempts": [
-            format_unattributed_attempt(attempt) for attempt in unattributed_attempts
+            format_unattributed_attempt(
+                attempt,
+                detail_field="newer_unattributed_attempt",
+            )
+            for attempt in newer_unattributed_attempts
+        ],
+        "unattributed_attempt_history": unattributed_attempt_history,
+        "unattributed_history": [
+            format_unattributed_history(row) for row in unattributed_history
         ],
         "unattributed_failures": unattributed_failures,
         "recommended_tools": recommended_tools,

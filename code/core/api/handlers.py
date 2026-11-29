@@ -193,6 +193,12 @@ def _build_summary(
         "aggregate_scope": raw_summary.get("aggregate_scope", "all_attributed_cohorts"),
         "by_cohort": raw_summary.get("by_cohort", []),
         "unattributed_history_count": raw_summary.get("unattributed_history_count", 0),
+        "unattributed_attempt_count": raw_summary.get("unattributed_attempt_count", 0),
+        "unattributed_superseded_attempt_count": raw_summary.get(
+            "unattributed_superseded_attempt_count", 0
+        ),
+        "unattributed_failure_count": raw_summary.get("unattributed_failure_count", 0),
+        "unattributed_status_counts": raw_summary.get("unattributed_status_counts", {}),
     }
 
 
@@ -314,10 +320,12 @@ def _load_run_file(path: Path) -> Dict[str, Any]:
                 "hardware_attribution_error",
                 "evidence_scope",
                 "history_reason",
+                "recorded_hardware_key",
                 "source_timestamp",
                 "requested_local_world_size",
                 "requested_nodes",
                 "requested_world_size",
+                "measured_world_size",
             ):
                 if field in row:
                     record[field] = row[field]
@@ -510,6 +518,7 @@ def benchmark_overview(_: Dict[str, Any]) -> Dict[str, Any]:
     status_counts = {
         "succeeded": summary["succeeded"],
         "failed": summary["failed"],
+        "hardware_unknown_failed": summary["unattributed_failure_count"],
         "skipped": summary["skipped"],
     }
 
@@ -567,6 +576,9 @@ def benchmark_overview(_: Dict[str, Any]) -> Dict[str, Any]:
         "ingest_errors": data.get("ingest_errors", []),
         "summary": summary,
         "status_counts": status_counts,
+        "unattributed_attempts": data.get("unattributed_attempts", []),
+        "unattributed_attempt_history": data.get("unattributed_attempt_history", []),
+        "unattributed_failures": data.get("unattributed_failures", []),
         "top_speedups": top_speedups,
         "chapter_stats": chapter_summary,
     }

@@ -217,6 +217,9 @@ budget and check that lengthy provenance work leaves that budget intact.
 For distributed cancellation, wait until real workers in separate sessions have
 reported their process IDs. Exercise the deadline or interrupt, then verify the
 owned workers exited and the diagnostics were retained.
+At the suite entry point, verify that a deadline preserves completed results
+and leaves later targets unstarted. Exercise forced worker exit and check the
+coordinator's restoration of application clocks and persistence by GPU UUID.
 
 Report these fields:
 

@@ -21,6 +21,7 @@ class _FakeVLLMKernel:
         self.drop_writes: set[int] = set()
         self.eager_replay_steps: int | None = None
         self.eager_output_slots: dict[int, torch.Tensor] = {}
+        self.forced_outputs: dict[int, torch.Tensor] = {}
 
     def __call__(
         self,
@@ -33,7 +34,9 @@ class _FakeVLLMKernel:
         self.call_count += 1
         self.requested_outputs.append(output)
         if output is None:
-            if self.eager_replay_steps is None:
+            if call_index in self.forced_outputs:
+                output = self.forced_outputs[call_index]
+            elif self.eager_replay_steps is None:
                 output = torch.empty_like(tokens)
             else:
                 replay_step = call_index % self.eager_replay_steps
@@ -155,6 +158,19 @@ def test_bucketed_decode_reuses_distinct_output_slots_and_matches_eager_active_w
     torch.testing.assert_close(bucketed_output, eager_output, rtol=0.0, atol=0.0)
 
 
+def test_baseline_rejects_reused_pointer_with_unpoisoned_tail(monkeypatch) -> None:
+    monkeypatch.setattr(baseline, "build_decode_kernel", _fake_decode_kernel)
+    driver = baseline.BaselineDecodeDriver(trace=[3], hidden=4, input_seed=42)
+    storage = torch.zeros((3, 4), dtype=driver.input_bank[7].dtype)
+    driver._last_logits[0] = storage[:1]
+    driver.poison_output_slots()
+    storage[:1].fill_(1)
+    driver._last_logits[0] = storage
+
+    with pytest.raises(RuntimeError, match="decode step 0 used unpoisoned output storage"):
+        driver.require_complete_output_slots()
+
+
 def test_decode_output_metric_is_explicitly_modeled() -> None:
     metrics = baseline.DecodeMetrics(output_bytes=2 * 1024 * 1024, compactions=7)
 
@@ -213,6 +229,7 @@ def test_every_baseline_measured_replay_requires_fresh_active_outputs(monkeypatc
         assert benchmark._driver is not None
         kernel = benchmark._driver.decode_kernel.fn
         kernel.eager_replay_steps = len(benchmark._trace)
+        benchmark.benchmark_fn()
         for _ in range(3):
             benchmark.prepare_timed_iteration()
             benchmark.benchmark_fn()
@@ -225,6 +242,55 @@ def test_every_baseline_measured_replay_requires_fresh_active_outputs(monkeypatc
         with pytest.raises(
             RuntimeError,
             match=r"decode step 3 left unwritten or non-finite active logits",
+        ):
+            benchmark.finalize_iteration_metrics()
+    finally:
+        benchmark.teardown()
+
+
+def test_baseline_rejects_a_finite_stale_result_from_an_unpoisoned_allocator_slot(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(baseline, "build_decode_kernel", _fake_decode_kernel)
+    benchmark = baseline.VLLMDecodeGraphsBenchmark(steps=4, hidden=4, seed=17)
+    benchmark.setup()
+    try:
+        assert benchmark._driver is not None
+        driver = benchmark._driver
+        kernel = driver.decode_kernel.fn
+
+        # Reproduce the harness warmup. These are the only allocations that the
+        # freshness hook poisons before the measured replay.
+        benchmark.benchmark_fn()
+        warmup_slots = [logits for logits in driver._last_logits if logits is not None]
+        assert len(warmup_slots) == len(benchmark._trace)
+        benchmark.prepare_timed_iteration()
+
+        measured_call = kernel.call_count
+        for step_idx, slot in enumerate(warmup_slots[:-1]):
+            kernel.forced_outputs[measured_call + step_idx] = slot
+
+        _, tokens, kv = driver._trace_schedule[-1]
+        wrong_allocator_slot = torch.add(tokens, kv)
+        dropped_call = measured_call + len(benchmark._trace) - 1
+        kernel.forced_outputs[dropped_call] = wrong_allocator_slot
+        kernel.drop_writes.add(dropped_call)
+
+        benchmark.benchmark_fn()
+
+        # The old finite and exact-output checks accept this stale but numerically
+        # correct tensor. Its allocation was never part of the poisoned warm state.
+        assert driver._last_logits[-1] is wrong_allocator_slot
+        assert torch.isfinite(wrong_allocator_slot).all()
+        torch.testing.assert_close(
+            wrong_allocator_slot,
+            torch.add(tokens, kv),
+            rtol=0.0,
+            atol=0.0,
+        )
+        with pytest.raises(
+            RuntimeError,
+            match=r"decode step 3 used unpoisoned output storage",
         ):
             benchmark.finalize_iteration_metrics()
     finally:

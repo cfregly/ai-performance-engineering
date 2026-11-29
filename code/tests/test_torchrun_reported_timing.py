@@ -4,6 +4,7 @@ import json
 import os
 import signal
 import socket
+import sys
 import threading
 from pathlib import Path
 
@@ -25,6 +26,7 @@ from core.harness.run_benchmarks import (
     _expectation_provenance_from_result,
     _timing_configuration_receipt,
 )
+from core.harness.suite_deadline import SuiteDeadlineExceeded
 
 
 class _CpuTorchrunTarget:
@@ -274,7 +276,7 @@ def test_real_torchrun_timeout_reaps_detached_rank_and_retains_output(
 
 @pytest.mark.parametrize(
     ("interrupt_signal", "expected_error"),
-    ((signal.SIGALRM, TimeoutError), (signal.SIGINT, KeyboardInterrupt), (signal.SIGTERM, SystemExit)),
+    ((signal.SIGALRM, SuiteDeadlineExceeded), (signal.SIGINT, KeyboardInterrupt), (signal.SIGTERM, SystemExit)),
 )
 def test_real_torchrun_interrupt_reaps_the_rank_and_retains_output(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupt_signal, expected_error,
@@ -350,6 +352,41 @@ print("worker completed without a timing record", file=sys.stderr, flush=True)
         harness._benchmark_with_torchrun(target, config)
     stderr_log = config.subprocess_stderr_dir / f"torchrun_{target.name}_subprocess.stderr.log"
     assert "worker completed without a timing record" in stderr_log.read_text(encoding="utf-8")
+
+
+def test_missing_torchrun_python_is_a_launch_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    script = tmp_path / "rank.py"
+    script.write_text("print('unused rank')\n")
+    harness, config = _cpu_harness(iterations=1)
+    missing = tmp_path / "missing-python"
+    monkeypatch.setattr(sys, "executable", str(missing))
+    target = _CpuTorchrunTarget(script, timing_iterations_per_sample=1)
+
+    with pytest.raises(RuntimeError, match="selected Python interpreter is missing") as failure:
+        harness._benchmark_with_torchrun(target, config)
+
+    assert "SKIPPED" not in str(failure.value)
+    assert isinstance(failure.value.__cause__, FileNotFoundError)
+    assert failure.value.__cause__.filename == str(missing)
+
+
+def test_missing_torchrun_worker_log_keeps_its_own_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    script = tmp_path / "rank.py"
+    script.write_text("print('rank0 time_per_iter_ms: 1.0', flush=True)\n")
+    harness, config = _cpu_harness(iterations=1)
+    target = _CpuTorchrunTarget(script, timing_iterations_per_sample=1)
+    real_read_text = Path.read_text
+
+    def lose_stdout(path, *args, **kwargs):
+        if path.name == "stdout" and path.parent.name.startswith("aisp-torchrun-"):
+            path.unlink()
+        return real_read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", lose_stdout)
+    with pytest.raises(FileNotFoundError) as failure:
+        harness._benchmark_with_torchrun(target, config)
+
+    assert Path(failure.value.filename).name == "stdout"
 
 
 @pytest.mark.parametrize(

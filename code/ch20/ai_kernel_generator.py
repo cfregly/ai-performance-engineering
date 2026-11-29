@@ -10,7 +10,6 @@ import time
 import torch
 
 from core.benchmark.utils import scalar_tensor_to_float
-from core.utils.compile_utils import enable_tf32
 from core.verification.kernel_correctness.manual_verifier import get_dtype_tolerances
 
 try:
@@ -53,7 +52,6 @@ def _ensure_environment(device_name: str) -> None:
     major, minor = torch.cuda.get_device_capability(device)
     if major < 10:
         print(f"Warning: expected Blackwell SM10x/SM12x GPU, detected SM{major}{minor}.")
-    enable_tf32()
     _DEVICE = device
 
 
@@ -94,8 +92,7 @@ def _reference_causal_mask(q_len: int, kv_len: int, device: torch.device) -> tor
 def _reference_attention(q, k, v, scale, causal):
     q_len = q.shape[2]
     kv_len = k.shape[2]
-    # CUDA setup enables TF32 for the candidate. Keep an explicit FP32 request's
-    # independent oracle in FP64, then round the final reference back to FP32.
+    # Accumulate the independent FP32 reference in FP64 and round the final output once.
     if q.dtype == torch.float32:
         q_reference = q.to(torch.float64)
         k_reference = k.to(torch.float64)
@@ -148,6 +145,11 @@ def _attention_case(*, batch, heads, seqlen, head_dim, dtype, causal=True):
 
 
 def _run_attention(attention, q, k, v, scale, block_mask):
+    kernel_options = (
+        {"BACKEND": "TRITON", "FLOAT32_PRECISION": "ieee"}
+        if q.device.type == "cuda" and q.dtype == torch.float32
+        else None
+    )
     return attention(
         q,
         k,
@@ -155,6 +157,7 @@ def _run_attention(attention, q, k, v, scale, block_mask):
         score_mod=_relative_position_score,
         block_mask=block_mask,
         scale=scale,
+        kernel_options=kernel_options,
     )
 
 

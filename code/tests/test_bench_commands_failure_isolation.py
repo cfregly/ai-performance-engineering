@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import signal
 from pathlib import Path
 
 import pytest
@@ -29,6 +30,65 @@ def _prepare_cuda_hidden_control(
     monkeypatch.setattr(bench_commands, "dump_environment_and_capabilities", lambda: None)
     monkeypatch.setattr(bench_commands, "get_gpu_state", lambda **_kwargs: {})
     monkeypatch.setattr(run_benchmarks_module.torch.cuda, "is_available", lambda: False)
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGALRM"), reason="requires a POSIX suite alarm")
+@pytest.mark.parametrize("exit_on_failure", (False, True))
+def test_suite_deadline_stops_remaining_targets_and_retains_partial_results(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exit_on_failure: bool,
+) -> None:
+    bench_root = tmp_path / "bench"
+    _write_pair(bench_root / "ch01", "slow")
+    _write_pair(bench_root / "ch02", "later")
+    _prepare_cuda_hidden_control(monkeypatch)
+    attempted = []
+
+    def run_chapter(*, chapter_dir, deadline_checkpoint, **kwargs):
+        attempted.append(chapter_dir.name)
+        assert chapter_dir.name == "ch01"
+        deadline_checkpoint.planned_examples = ["done", "slow", "pending"]
+        deadline_checkpoint.results.append({"example": "done", "status": "succeeded"})
+        deadline_checkpoint.active_example = "slow"
+        signal.pause()  # The configured one-shot alarm must unwind the real suite.
+        raise AssertionError("The suite deadline did not interrupt the active chapter")
+
+    monkeypatch.setattr(bench_commands, "test_chapter", run_chapter)
+    artifacts = tmp_path / "artifacts"
+    options = dict(
+        targets=["ch01:slow", "ch02:later"],
+        bench_root=bench_root,
+        output_format="json",
+        profile_type="none",
+        suite_timeout=1,
+        validity_profile="portable",
+        artifacts_dir=str(artifacts),
+        run_id="suite-deadline-control",
+        exit_on_failure=exit_on_failure,
+    )
+    previous_handler = signal.getsignal(signal.SIGALRM)
+    if exit_on_failure:
+        with pytest.raises(SystemExit) as stopped:
+            bench_commands._execute_benchmarks(**options)
+        assert stopped.value.code == 1
+    else:
+        result = bench_commands._execute_benchmarks(**options)
+        assert result["status"] == "timed_out"
+        assert result["total_failed"] == result["total_successful"] == 1
+    assert signal.getsignal(signal.SIGALRM) == previous_handler
+    assert attempted == ["ch01"]
+
+    root = artifacts / "suite-deadline-control"
+    payload = json.loads((root / "results/benchmark_test_results.json").read_text())
+    assert payload["status"] == "timed_out"
+    assert payload["suite_timeout"]["interrupted"] == {"chapter": "ch01", "example": "slow"}
+    assert payload["suite_timeout"]["not_run"] == [
+        {"chapter": "ch01", "examples": ["pending"]}, {"chapter": "ch02", "examples": ["later"]},
+    ]
+    assert payload["results"][0]["benchmarks"] == [{"example": "done", "status": "succeeded"}]
+    events = [json.loads(line) for line in (root / "logs/benchmark_events.jsonl").read_text().splitlines()]
+    assert [(event["event_type"], event.get("status")) for event in events if event["event_type"] == "run_end"] == [
+        ("run_end", "timed_out")
+    ]
 
 
 def test_portable_run_start_reports_effective_clock_control_disabled(

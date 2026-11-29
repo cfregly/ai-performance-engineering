@@ -412,7 +412,7 @@ int main(int argc, char** argv) {
         "output", "cluster_sums", "float32", "4096", h_output.data(),
         num_clusters * sizeof(float));
     const double total_dsmem = std::accumulate(h_output.begin(), h_output.end(), 0.0);
-    
+
     printf("  Sum: %.3f (expected: %.3f)\n", total_dsmem, expected_total);
 
     VERIFY_PRINT_CHECKSUM(total_dsmem);
@@ -433,7 +433,6 @@ int main(int argc, char** argv) {
     printf("\nNote: Full DSMEM benefit requires:\n");
     printf("  - cudaLaunchAttributeClusterDimension for cluster launch\n");
     printf("  - SM 9.0+ (Hopper/Blackwell)\n");
-    printf("  - This example shows the pattern; full implementation needs cluster attributes\n");
     
     // Cleanup
     CUDA_CHECK(cudaEventDestroy(start));

@@ -384,8 +384,9 @@ def test_wrapper_observes_lock_identity_before_running_target(monkeypatch: pytes
     steps = []
 
     @contextmanager
-    def lock_clocks(*, device, sm_clock_mhz, mem_clock_mhz):
+    def lock_clocks(*, device, sm_clock_mhz, mem_clock_mhz, borrow_only):
         assert device == 1
+        assert borrow_only
         steps.append("lock")
         yield
         steps.append("restore")
@@ -402,6 +403,7 @@ def test_wrapper_observes_lock_identity_before_running_target(monkeypatch: pytes
 
     monkeypatch.setenv("LOCAL_RANK", "1")
     monkeypatch.setenv("AISP_LOCK_GPU_CLOCKS", "1")
+    monkeypatch.setenv("AISP_BORROW_GPU_CLOCKS", "1")
     monkeypatch.setenv("AISP_RAMP_GPU_CLOCKS", "0")
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)

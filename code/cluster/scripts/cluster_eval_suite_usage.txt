@@ -1,0 +1,292 @@
+Usage:
+  scripts/run_cluster_eval_suite.sh --hosts <h1,h2,...> [options]
+
+Runs a reusable "field report" eval suite:
+  1) Discovery + TCP sysctl + storage layout + manifest
+  2) Optional: quick friction battery (install/pull/import/download/IP/speed) on all nodes
+  3) Optional: monitoring expectations snapshot (control-plane/GPU/system signals) on all nodes
+  4) Required: hang-triage readiness bundle (py-spy + strace) on all nodes
+  5) Required: fast torchrun NCCL connectivity probe (all nodes)
+  6) Benchmark A: NCCL all_reduce_perf (single-node + multi-node)
+  7) Required: NCCL env sensitivity sweep (CROSS_NIC / QPS / CTAs)
+  8) Optional: cluster health suite (iperf/IB/NCCL/torchdist, with optional GDR)
+  9) Benchmark B: vLLM online serving sweep (containerized, single-node; optional request-rate sweep)
+  10) Optional: vLLM multinode serving benchmark (Ray, 2-node; auto-on for multi-node runs)
+  11) Benchmark C: BF16 GEMM per-GPU sanity (all nodes)
+  12) Benchmark D: GPU STREAM-style memory behavior probe (all nodes)
+  13) Optional FP4 checks: DeepGEMM FP8xFP4 smoke + grouped GEMM (all nodes)
+  14) Optional high-impact extras (ml-engineering parity):
+     MAMF, all-reduce stability, all-reduce latency comp,
+     all_gather_object control-plane comparison, NCCL all-to-all, NCCL algo comparison
+  15) Optional: CPU<->GPU C2C memcpy benchmark (local)
+  16) Optional: NUMA memory-bandwidth probe (all nodes)
+  17) Optional: end-to-end transformer train-step benchmark (single-node + multi-node)
+  18) Optional: checkpoint-like I/O benchmark (all nodes)
+  19) Storage: fio (all nodes)
+  20) Optional: nvbandwidth bundle (all nodes; auto-on for multi-node runs)
+  21) Plots (includes NVLink topology) + SLO-aware vLLM goodput analysis + scorecard + MLPerf-alignment summary + manifest refresh + artifact validation
+
+Notes:
+  - GPU benchmarks are strict: they FAIL if GPU clock lock cannot be acquired.
+  - Preflight is strict: it FAILS if `nvidia-persistenced`, `nvidia-dcgm`, or
+    (multi-node) IMEX domain health is not ready.
+  - Step execution metadata is written under
+    `runs/<run_id>/structured/<run_id>_suite_steps.json`.
+  - For multi-node runs, explicitly pin OOB and NCCL socket interfaces.
+
+Options:
+  --resume                  Resume from existing `suite_steps` for this run id;
+                            completed steps (exit_code=0) are skipped.
+  --run-id <id>            Base RUN_ID prefix (default: YYYY-MM-DD)
+  --hosts <h1,h2,...>      Comma-separated host list (required)
+  --labels <l1,l2,...>     Optional labels (must match host count)
+  --ssh-user <user>        SSH user (default: ubuntu)
+  --ssh-key <path>         SSH key path (default: $SSH_KEY)
+  --oob-if <iface>         Interface for OpenMPI OOB (required for multi-node NCCL)
+  --socket-ifname <iface>  NCCL socket bootstrap interface (default: --oob-if)
+  --nccl-ib-hca <list>     NCCL_IB_HCA allowlist (optional)
+  --nccl-nvls-enable <0|1|2> Export NCCL_NVLS_ENABLE to NCCL ranks (health suite only; default: unset)
+
+  --primary-label <label>  Label for single-node/local steps (default: hostname -s or first --labels entry)
+
+  --connectivity-probe-master-port <port>  Torchrun connectivity probe rendezvous port (default: 29504)
+  --connectivity-probe-barrier-iters <n>   Connectivity probe barrier iterations (default: 5)
+  --connectivity-probe-payload-bytes <n>   Connectivity probe all-reduce payload bytes (default: 8388608)
+  --connectivity-probe-timeout-sec <n>     Connectivity probe distributed timeout in seconds (default: 120)
+
+  --nccl-env-min-bytes <size>   NCCL env sensitivity min bytes (default: 1M)
+  --nccl-env-max-bytes <size>   NCCL env sensitivity max bytes (default: 64M)
+  --nccl-env-warmup <n>         NCCL env sensitivity warmup iterations (default: 5)
+  --nccl-env-iters <n>          NCCL env sensitivity measured iterations (default: 20)
+  --run-nccl-env-sensitivity    Force-enable NCCL env sensitivity sweep (default: on)
+  --skip-nccl-env-sensitivity   Skip NCCL env sensitivity sweep
+
+  --run-quick-friction          Run quick friction battery on all nodes (default: on)
+  --skip-quick-friction         Skip quick friction battery
+  --quick-friction-strict       Fail suite if any quick friction host result is non-ok
+  --quick-friction-checks <csv> Quick friction checks (default: uv_torch_install,pip_torch_install,ngc_pull,torch_import,hf_download,ip_owner,speedtest)
+  --quick-friction-timeout-sec <n>  Per-check timeout for quick friction (default: 900)
+  --quick-friction-torch-version <ver>  Torch version for install checks (default: 2.5.1)
+  --quick-friction-torch-index-url <url>  Torch wheel index URL (default: https://download.pytorch.org/whl/cu124)
+  --quick-friction-ngc-image <ref>  Container image for pull timing check (default: nvcr.io/nvidia/pytorch:24.05-py3)
+  --quick-friction-hf-model <id>    HF model for download timing check (default: openai-community/gpt2)
+  --quick-friction-hf-local-dir-base <path>  Base temp dir for HF download check (default: /tmp)
+  --quick-friction-allow-failed-checks <csv>  Classify these quick-friction check failures as expected (default: auto for localhost, none otherwise)
+
+  --render-localhost-report      Force rendering the run-local localhost report and notes
+  --skip-render-localhost-report Disable localhost field-report package rendering
+
+  --run-monitoring-expectations      Run monitoring expectations snapshot on all nodes (default: on)
+  --skip-monitoring-expectations     Skip monitoring expectations snapshot
+  --monitoring-expectations-strict   Fail suite if any monitoring snapshot host result is non-ok
+  --monitoring-checks <csv>          Monitoring checks (default: kubectl_pods,kubectl_top_nodes,kubectl_top_pods,nvidia_dmon,nvidia_nvlink,dcgmi_discovery,dcgmi_dmon,dmesg_tail)
+  --monitoring-k8s-mode <mode>       Control-plane expectations mode: auto|expect|skip (default: auto)
+  --monitoring-sample-count <n>      Sample count for dmon checks (default: 20)
+  --monitoring-dmesg-lines <n>       dmesg tail lines to capture (default: 400)
+  --monitoring-timeout-sec <n>       Per-check timeout for monitoring checks (default: 180)
+
+  --model <hf_model_id>    vLLM model id (default: openai/gpt-oss-120b)
+  --tp <n>                 vLLM tensor parallel (default: all visible GPUs)
+  --isl <n>                vLLM input seq len (default: 1024)
+  --osl <n>                vLLM output seq len (default: 1024)
+  --concurrency-range "…"  vLLM concurrencies (default: "32 64 128 256 512")
+  --vllm-repeats <n>       Number of vLLM concurrency sweep repetitions (default: 1)
+  --vllm-max-points-per-run <n>
+                           Resume-segmentation budget for vLLM sweep points per invocation.
+                           0 runs all points in one invocation (default: 0).
+  --run-vllm-request-rate-sweep    Run single-node vLLM request-rate sweep (default: off)
+  --skip-vllm-request-rate-sweep   Skip single-node vLLM request-rate sweep
+  --vllm-request-rate-range "..."  Request-rate sweep values (default: "1 2 4 8 16")
+  --vllm-request-rate-repeats <n>  Number of vLLM request-rate sweep repetitions (default: 1)
+  --vllm-request-rate-max-concurrency <n>  Max concurrency cap for request-rate sweep (default: 256)
+  --vllm-request-rate-num-prompts <n>      Prompts per request-rate point (default: max_concurrency*20)
+  --vllm-max-conc-cv-p95-pct <pct>         Optional fail threshold for concurrency sweep tok/s CV p95
+  --vllm-max-rate-cv-p95-pct <pct>         Optional fail threshold for request-rate sweep tok/s CV p95
+  --port <port>            vLLM server port (default: 8888)
+  --vllm-slo-p99-ttft-ms <ms>  SLO threshold for vLLM p99 TTFT (default: 2000)
+  --vllm-slo-p99-tpot-ms <ms>  SLO threshold for vLLM p99 TPOT (default: 200)
+  --run-vllm-multinode     Force-enable 2-node vLLM serving benchmark via Ray
+  --skip-vllm-multinode    Force-disable 2-node vLLM serving benchmark via Ray
+  --vllm-multinode-concurrency <n>  Multinode vLLM max concurrency (single-point mode, default: 64)
+  --vllm-multinode-concurrency-range "..."
+                           Multinode vLLM concurrency sweep values (space/comma-separated).
+                           When set, runs one multinode serve pass per value.
+  --vllm-multinode-num-prompts <n>  Multinode vLLM prompt count (default: concurrency*10)
+  --vllm-multinode-ray-port <port>  Multinode vLLM Ray head port (default: 6379)
+  --vllm-multinode-image <image>    Multinode vLLM container image (default: auto by arch)
+  --vllm-multinode-ray-timeout <sec>     Timeout waiting for Ray cluster (default: 300)
+  --vllm-multinode-server-timeout <sec>  Timeout waiting for vLLM health (default: 1200)
+  --vllm-multinode-worker-startup-wait <sec>  Delay before leader launch (default: 10)
+
+  --enable-fp4             Run FP4 checks on all nodes (default: on)
+  --disable-fp4            Disable FP4 checks
+  --fp4-runtime <mode>     FP4 execution mode: host|container (default: host)
+  --fp4-stack-profile <name>
+                           FP4 stack profile: old_container|orig_parity_container|new_container|host_only
+                           (default: runtime-specific from configs/cluster_perf_stack_profiles.json)
+  --fp4-image <image>      FP4 container image for --fp4-runtime container
+                           (default: fp4-stack-profile image_ref or $CONTAINER_IMAGE)
+  --fp4-preset <name>      Grouped-GEMM preset for FP4 check (default: auto; GB-family uses all)
+  --fp4-warmup <n>         Grouped-GEMM warmup for FP4 check (default: 5)
+  --fp4-iters <n>          Grouped-GEMM measured iterations for FP4 check (default: 30)
+  --fp4-smoke-m <int>      FP4 smoke shape M (default: 4096)
+  --fp4-smoke-n <int>      FP4 smoke shape N (default: 4096)
+  --fp4-smoke-k <int>      FP4 smoke shape K (default: 4096)
+  --fp4-smoke-warmup <n>   FP4 smoke warmup iterations (default: 10)
+  --fp4-smoke-iters <n>    FP4 smoke measured iterations (default: 30)
+  --fp4-smoke-rounds <n>   FP4 paired smoke rounds per host (default: 3)
+  --fp4-smoke-skew-threshold-pct <pct>
+                           Fail FP4 smoke guard when max pairwise median gap exceeds this percent (default: 5)
+
+  --bootstrap-nodes                Bootstrap all nodes before checks (default: on)
+  --skip-bootstrap-nodes           Skip node bootstrap
+  --bootstrap-install-system-packages   Install missing system deps during bootstrap (default: on)
+  --bootstrap-skip-system-packages      Skip system package install during bootstrap
+  --bootstrap-sync-code            Sync scripts/analysis/env requirements to remote nodes (default: on)
+  --bootstrap-skip-sync-code       Skip code sync during bootstrap
+  --bootstrap-install-python-deps  Ensure env/venv + Python deps during bootstrap (default: on)
+  --bootstrap-skip-python-deps     Skip python dep install during bootstrap
+  --bootstrap-host-parity-image <ref>  Source image for host-only parity install
+                                        (default: cluster_perf_orig_parity:latest)
+  --bootstrap-torch-index-url <url>  Legacy fallback torch index (default: https://pypi.ngc.nvidia.com)
+  --bootstrap-torch-version <ver>    Expected torch version after bootstrap parity install
+                                     (default: 2.10.0a0+a36e1d39eb.nv26.01.42222806)
+
+  --fio-test-dir <path>    fio directory (default: /tmp)
+  --fio-file-size <size>   fio size per job (default: 8G)
+  --fio-runtime <sec>      fio runtime per test (default: 30)
+  --fio-repeats <n>        fio repetitions per host (default: 1)
+  --fio-max-seq-bw-cv-pct <pct>  Optional fail threshold for fio seq read/write BW CV
+  --run-nvbandwidth        Force-enable nvbandwidth bundle (all nodes)
+  --skip-nvbandwidth       Force-disable nvbandwidth bundle
+  --nvbandwidth-runtime <host|container>  nvbandwidth runtime (default: host)
+  --nvbandwidth-image <image>             nvbandwidth image for runtime=container
+                                          (default: cluster_perf_orig_parity:latest)
+  --nvbandwidth-bin <path>                nvbandwidth executable for runtime=host (default: nvbandwidth)
+  --nvbandwidth-quick      Use reduced nvbandwidth testcase subset
+
+  --run-gpu-stream         Force-enable GPU STREAM-style benchmark (all nodes; default: on)
+  --skip-gpu-stream        Force-disable GPU STREAM-style benchmark
+  --gpu-stream-device <n>  CUDA device index for STREAM benchmark (default: 0)
+  --gpu-stream-size-mb <n> STREAM benchmark vector size in MB (default: 1024)
+  --gpu-stream-iters <n>   STREAM benchmark measured iterations per op (default: 40)
+  --gpu-stream-warmup <n>  STREAM benchmark warmup iterations per op (default: 10)
+  --gpu-stream-dtype <d>   STREAM benchmark dtype: fp32|fp16|bf16 (default: fp32)
+
+  --health-suite <mode>    Optional multi-node diagnostics:
+                           off|collectives|base|extended (default: collectives)
+  --health-gdr             Enable GPUDirect RDMA checks inside health suite (default: off)
+  --health-gdr-gpu <id>    CUDA device id for health-suite GDR checks (default: 0)
+  --health-gdr-mem-types <csv>  CUDA mem types for GDR checks (default: 0)
+  --health-gdr-use-dmabuf  Also run health-suite GDR checks with --use_cuda_dmabuf
+
+  --enable-mamf            Run MAMF compute-depth scan (default: off)
+  --mamf-mode <mode>       MAMF mode: quick|medium|thorough (default: quick)
+  --mamf-concurrent        Run MAMF on all GPUs concurrently (straggler focus)
+
+  --enable-allreduce-stability  Run all-reduce jitter/stability profile (default: off)
+  --disable-allreduce-stability Force-disable all-reduce jitter/stability (overrides modern profile)
+  --allreduce-payload-gib <f>   Stability payload GiB (default: 2.0)
+  --allreduce-iters <n>         Stability iterations (default: 200)
+  --allreduce-warmup <n>        Stability warmup iterations (default: 20)
+
+  --enable-allreduce-latency-comp  Run 1x-large vs many-small all-reduce comparison (default: off)
+  --allreduce-latency-payload-gib <f>  Latency comparison total payload GiB (default: 4.0)
+  --allreduce-latency-chunks <n>       Latency comparison chunk count (default: 1000)
+  --allreduce-latency-iters <n>        Latency comparison iterations (default: 5)
+  --allreduce-latency-warmup <n>       Latency comparison warmup iterations (default: 1)
+
+  --enable-allgather-control-plane  Run all_gather_object vs tensor collectives benchmark (default: off)
+  --allgather-control-iters <n>      Control-plane benchmark iterations (default: 2000)
+  --allgather-control-warmup <n>     Control-plane benchmark warmup iterations (default: 200)
+  --enable-nccl-alltoall         Run NCCL alltoall_perf benchmark (default: off)
+  --disable-nccl-alltoall        Force-disable NCCL alltoall_perf (overrides modern profile)
+  --nccl-alltoall-min-bytes <size>  NCCL alltoall min bytes (default: 1M)
+  --nccl-alltoall-max-bytes <size>  NCCL alltoall max bytes (default: 64M)
+  --nccl-alltoall-warmup <n>        NCCL alltoall warmup iterations (default: 5)
+  --nccl-alltoall-iters <n>         NCCL alltoall measured iterations (default: 20)
+
+  --enable-nccl-algo-comparison  Run NCCL Ring/Tree/NVLS/auto comparison (default: off)
+  --disable-nccl-algo-comparison Force-disable NCCL algo comparison (overrides modern profile)
+  --nccl-algos <list>            NCCL algorithms for comparison (default: Ring,Tree,NVLS,auto)
+  --run-fabric-eval              Run the fabric verification ladder and scorecard (default: off)
+  --skip-fabric-eval             Skip the fabric verification ladder
+  --nmx-url <url>                NMX base URL for fabric/NVLink management-plane checks
+  --nmx-token <token>            Optional NMX bearer token for management-plane checks
+  --ib-mgmt-host <host>          InfiniBand management host for fabric CLI verification
+  --ib-mgmt-user <user>          SSH user for the InfiniBand management host
+  --ib-mgmt-ssh-key <path>       SSH key path for the InfiniBand management host
+  --cumulus-hosts <hosts>        Comma-separated Cumulus/Spectrum-X switch hosts
+  --cumulus-user <user>          SSH user for Cumulus/Spectrum-X switches
+  --cumulus-ssh-key <path>       SSH key path for Cumulus/Spectrum-X switches
+  --require-management-plane     Require IB/NMX/Cumulus management-plane coverage for publish-grade fabric runs
+  --modern-llm-profile           Enable a modern high-signal LLM profile:
+                                 request-rate sweep on, nvbandwidth on,
+                                 allreduce stability on, NCCL all-to-all on, NCCL algo comparison on,
+                                 allreduce latency-comp on, allgather control-plane on,
+                                 torchrun train-step on,
+                                 strict canonical completeness gating on,
+                                 vLLM/fio repeats promoted to at least 3
+
+  --gpu-hourly-cost-usd <usd>    Optional single-GPU hourly cost for scorecard cost-per-1M-token metrics
+  --coverage-baseline-run-id <id>
+                                  Optional baseline run ID to emit coverage/scorecard delta artifact
+  --strict-multinode-readiness   Enforce fail-fast multi-node readiness invariants when hosts>1 (default: on)
+  --no-strict-multinode-readiness
+                                  Allow warning/skip behavior for missing multi-node prerequisites
+  --multinode-readiness-check-only
+                                  Validate multi-node readiness + emit readiness artifact, then exit (no workloads)
+  --strict-canonical-completeness  Require semantic completeness thresholds for canonical output artifacts
+  --no-strict-canonical-completeness
+                                  Disable semantic completeness thresholds (artifacts still validated)
+  --canonical-min-coverage-pct <pct>
+                                  Minimum subsystem coverage score when strict completeness is enabled (default: 100)
+  --canonical-min-advanced-coverage-pct <pct>
+                                  Minimum advanced coverage score when strict completeness is enabled (default: 85)
+  --partial-resume-max-attempts <n>
+                                  Max auto-resume attempts for rc=75 resumable steps within one suite invocation (default: 64)
+  --disable-auto-partial-resume  Disable automatic in-process retry for rc=75 resumable steps
+
+  --check-ib-sharp         Optional multi-node check: SHARP userspace + forced NCCL CollNet all-reduce
+                           (runs scripts/check_ib_sharp.sh; default: off)
+  --ib-sharp-attempt-start-sharp-am  Best-effort: attempt to install/start sharp_am before rerunning the forced CollNet check
+  --ib-sharp-am-host <h>   Host to start sharp_am on (default: first host in --hosts)
+
+  --run-c2c                Run CPU<->GPU C2C memcpy benchmark on primary node (default: off)
+  --c2c-device <id>        C2C benchmark GPU device (default: 0)
+  --c2c-bw-sizes <csv>     C2C bandwidth sizes in bytes (default: 4194304,67108864,1073741824)
+  --c2c-lat-sizes <csv>    C2C latency sizes in bytes (default: 4,4096,65536)
+  --c2c-bw-iters <n>       C2C bandwidth iterations (default: 20)
+  --c2c-lat-iters <n>      C2C latency iterations (default: 20000)
+  --c2c-warmup <n>         C2C warmup iterations (default: 5)
+
+  --run-numa-mem-bw        Run NUMA memory-bandwidth probe on all nodes (default: off)
+  --numa-bytes <n>         NUMA probe bytes per iteration (default: 1073741824)
+  --numa-iters <n>         NUMA probe iterations (default: 10)
+  --numa-threads <n>       NUMA probe thread count (default: 16)
+  --numa-warmup <n>        NUMA probe warmup iterations (default: 2)
+  --numa-nodes <csv>       Optional explicit NUMA nodes to probe (default: auto)
+  --numa-cpu-node <n>      Optional CPU NUMA node to bind (default: auto)
+
+  --run-train-step         Run torchrun transformer train-step benchmark (default: off)
+  --train-step-single-node Also run a single-node train-step baseline on primary host (default: on when --run-train-step)
+  --train-step-multi-node  Run multi-node train-step on --hosts (default: on when --run-train-step)
+  --train-master-port <p>  Train-step torchrun rendezvous port (default: 29510)
+  --train-steps <n>        Train-step measured steps (default: 30)
+  --train-warmup-steps <n> Train-step warmup steps (default: 5)
+  --train-batch-size <n>   Train-step per-rank batch size (default: 2)
+  --train-seq-len <n>      Train-step sequence length (default: 2048)
+  --train-hidden <n>       Train-step hidden size (default: 4096)
+  --train-layers <n>       Train-step layers (default: 24)
+  --train-heads <n>        Train-step attention heads (default: 32)
+  --train-mlp-ratio <n>    Train-step MLP ratio (default: 4)
+  --train-precision <bf16|fp16>  Train-step precision (default: bf16)
+  --train-fsdp <0|1>       Train-step FSDP FULL_SHARD enable (default: 1)
+  --train-lr <float>       Train-step AdamW learning rate (default: 1e-4)
+
+  --run-checkpoint-io      Run checkpoint-like write/read benchmark on all nodes (default: off)
+  --checkpoint-test-dir <path>  Checkpoint benchmark directory (default: /tmp)
+  --checkpoint-bytes <size>     Bytes per checkpoint file (default: 4G)
+  --checkpoint-block-size <size>  Block size (default: 4M)
+  --checkpoint-files <n>        Number of files (default: 1)
+  --checkpoint-fsync <0|1>      fsync after write (default: 1)

@@ -194,7 +194,7 @@ int main() {
         "output", "group_sums", "float32", "1024", h_output.data(),
         num_groups * sizeof(float));
     const double total = std::accumulate(h_output.begin(), h_output.end(), 0.0);
-    
+
     printf("  Sum: %.3f (expected: %.3f) - %s\n", total, expected_total,
            (total == expected_total) ? "PASS" : "FAIL");
     printf("\nAdvantages over two-pass:\n");

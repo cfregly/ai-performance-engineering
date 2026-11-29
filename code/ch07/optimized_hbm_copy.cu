@@ -56,6 +56,15 @@ int main() {
     const int blocks = num_sms * 32;
 
     const int iterations = 100;
+    const int warmup_iterations = 5;
+    {
+        NVTX_RANGE("warmup:hbm_copy");
+        for (int i = 0; i < warmup_iterations; ++i) {
+            hbm_copy<<<blocks, threads>>>(d_dst, d_src, n_vec8);
+            CUDA_CHECK_LAST_ERROR();
+        }
+        CUDA_CHECK(cudaDeviceSynchronize());
+    }
     if (aisp_capture::enabled()) {
         CUDA_CHECK(cudaMemset(d_dst, 0xff, size_bytes));
     }

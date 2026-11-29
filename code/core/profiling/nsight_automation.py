@@ -19,6 +19,8 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional, Any, Sequence
 
+from core.harness.suite_deadline import SuiteDeadlineExceeded
+from core.utils.cooperative_subprocess import defer_process_signals
 from core.utils.logger import get_logger
 from core.profiling.profiler_config import (
     MINIMAL_METRICS,
@@ -470,47 +472,51 @@ class NsightAutomation:
         })
         
         try:
-            process = subprocess.Popen(
-                nsys_cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                env=self._build_env(
-                    force_lineinfo=force_lineinfo,
-                    extra_env=extra_env,
-                    sanitize_python_startup=sanitize_python_startup,
-                ),
-                cwd=str(self.run_cwd),
-                start_new_session=True,
-            )
+            process = None
             result_stdout = ""
             result_stderr = ""
             try:
+                with defer_process_signals():
+                    process = subprocess.Popen(
+                        nsys_cmd,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        env=self._build_env(
+                            force_lineinfo=force_lineinfo,
+                            extra_env=extra_env,
+                            sanitize_python_startup=sanitize_python_startup,
+                        ),
+                        cwd=str(self.run_cwd),
+                        start_new_session=True,
+                    )
                 result_stdout, result_stderr = process.communicate(
                     timeout=timeout_seconds if timeout_seconds and timeout_seconds > 0 else None,
                 )
-            except KeyboardInterrupt:
-                finalize = self._finalize_timed_out_nsys(
-                    process, grace_seconds=finalize_grace_seconds,
-                )
-                self.last_error = "Nsight Systems capture cancelled"
-                self.last_run.update(
-                    {
-                        "status": "cancelled",
-                        "stdout": str(finalize.get("stdout", "")),
-                        "stderr": str(finalize.get("stderr", "")),
-                        "returncode": process.returncode,
-                        "timeout_hit": False,
-                        "graceful_finalize_attempted": True,
-                        "graceful_finalize_completed": bool(finalize.get("completed")),
-                        "finalize_signals": finalize.get("signals", []),
-                    }
-                )
-                output_path.with_suffix(".stdout.log").write_text(self.last_run["stdout"])
-                output_path.with_suffix(".stderr.log").write_text(self.last_run["stderr"])
-                output_path.with_suffix(".command.json").write_text(
-                    json.dumps(self.last_run, indent=2)
-                )
+            except (KeyboardInterrupt, SuiteDeadlineExceeded):
+                if process is not None:
+                    with defer_process_signals():
+                        finalize = self._finalize_timed_out_nsys(
+                            process, grace_seconds=finalize_grace_seconds,
+                        )
+                        self.last_error = "Nsight Systems capture cancelled"
+                        self.last_run.update(
+                            {
+                                "status": "cancelled",
+                                "stdout": str(finalize.get("stdout", "")),
+                                "stderr": str(finalize.get("stderr", "")),
+                                "returncode": process.returncode,
+                                "timeout_hit": False,
+                                "graceful_finalize_attempted": True,
+                                "graceful_finalize_completed": bool(finalize.get("completed")),
+                                "finalize_signals": finalize.get("signals", []),
+                            }
+                        )
+                        output_path.with_suffix(".stdout.log").write_text(self.last_run["stdout"])
+                        output_path.with_suffix(".stderr.log").write_text(self.last_run["stderr"])
+                        output_path.with_suffix(".command.json").write_text(
+                            json.dumps(self.last_run, indent=2)
+                        )
                 raise
             except subprocess.TimeoutExpired as exc:
                 partial_stdout = str(exc.stdout or "")

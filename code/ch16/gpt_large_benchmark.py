@@ -32,6 +32,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
+from core.benchmark.numerical_accuracy import ScaleInvariantAccuracyLimits, measure_scale_invariant_errors
 from core.benchmark.utils import scalar_tensor_to_float
 from core.harness.arch_config import prefer_flash_sdpa
 
@@ -419,6 +420,7 @@ class BenchmarkResult:
     eager_peak_mem_gb: Optional[float]
     compiled_peak_mem_gb: Optional[float]
     notes: List[str]
+    compiled_output_error: Optional[Dict[str, float]] = None
 
 
 def count_parameters(config: GPTConfig) -> float:
@@ -444,8 +446,8 @@ def benchmark_model(
     iters: int,
     devices: List[torch.device],
     precision_ctx_factory: Optional[Callable[[], contextlib.AbstractContextManager]] = None,
-) -> Dict[str, float]:
-    """Measure average latency/throughput and peak memory."""
+) -> tuple[Dict[str, float], torch.Tensor]:
+    """Return timing, peak memory and the final measured output."""
     for dev in devices:
         if dev.type == "cuda":
             torch.cuda.reset_peak_memory_stats(dev)
@@ -459,8 +461,9 @@ def benchmark_model(
 
     start = time.perf_counter()
     with ctx_factory():
-        for _ in range(iters):
+        for _ in range(iters - 1):
             model(inputs)
+        output = model(inputs)
     for dev in devices:
         if dev.type == "cuda":
             torch.cuda.synchronize(dev)
@@ -477,7 +480,7 @@ def benchmark_model(
         "avg_ms": avg_ms,
         "throughput": throughput,
         "peak_mem_gb": peak_mem_gb,
-    }
+    }, output
 
 
 def run_workload(
@@ -492,6 +495,11 @@ def run_workload(
     skip_compile: bool,
     fp8_mode: str,
 ) -> BenchmarkResult:
+    if iters <= 0 or warmup < 0:
+        raise ValueError("Iterations must be positive and warmup must be nonnegative")
+    if not skip_compile and warmup == 0:
+        raise ValueError("A compiled comparison requires an untimed warmup pass")
+
     notes: List[str] = []
     x = torch.randint(
         0,
@@ -515,68 +523,34 @@ def run_workload(
             resolved_fp8_mode = "weight-only"
             notes.append(transformer_engine_warning())
 
-    precision_ctx_factory: Optional[Callable[[], contextlib.AbstractContextManager]] = None
-    model: Optional[GPTModel] = None
-    while True:
-        try:
-            model = GPTModel(
-                config,
-                devices=devices,
-                dtype=dtype,
-                fp8_mode=resolved_fp8_mode,
-            )
-            break
-        except RuntimeError as exc:
-            if resolved_fp8_mode == "transformer-engine":
-                notes.append(f"Transformer Engine FP8 unavailable ({exc})")
-                resolved_fp8_mode = "none"
-                continue
-            raise
-
+    precision_ctx_factory: Callable[[], contextlib.AbstractContextManager] = contextlib.nullcontext
     if resolved_fp8_mode == "transformer-engine":
-        try:
-            recipe = make_delayed_scaling_recipe()
-            precision_ctx_factory = lambda: te_fp8_autocast(enabled=True, recipe=recipe)
-        except TransformerEngineUnavailable as exc:  # pragma: no cover - config dependent
-            notes.append(f"TE autocast fallback ({exc})")
-            resolved_fp8_mode = "none"
-            model = GPTModel(
-                config,
-                devices=devices,
-                dtype=dtype,
-                fp8_mode=resolved_fp8_mode,
-            )
-
-    if precision_ctx_factory is None:
-        precision_ctx_factory = contextlib.nullcontext
+        recipe = make_delayed_scaling_recipe()
+        precision_ctx_factory = lambda: te_fp8_autocast(enabled=True, recipe=recipe)
 
     notes.append(f"Precision mode: {resolved_fp8_mode}")
     notes.append(f"Attention backend: {config.attention_backend}")
 
-    model.eval()
+    model = GPTModel(config, devices=devices, dtype=dtype, fp8_mode=resolved_fp8_mode).eval()
     for dev in devices:
         if dev.type == "cuda":
             with torch.cuda.device(dev):
                 torch.cuda.empty_cache()
 
-    eager_result: Optional[Dict[str, float]] = None
+    eager_result, eager_output = benchmark_model(model, x, warmup, iters, devices, precision_ctx_factory)
     compiled_result: Optional[Dict[str, float]] = None
+    compiled_output_error = None
 
-    try:
-        eager_result = benchmark_model(model, x, warmup, iters, devices, precision_ctx_factory)
-    except RuntimeError as exc:
-        if "out of memory" in str(exc).lower():
-            notes.append("Eager: OOM")
-        else:
-            raise
-
-    if not skip_compile and eager_result is not None:
+    if skip_compile:
+        if not bool(torch.isfinite(eager_output).all()):
+            raise RuntimeError("Eager inference produced nonfinite logits")
+    else:
         compiled_model = compile_model(
             model,
             mode=compile_mode,
         )
         try:
-            compiled_result = benchmark_model(
+            compiled_result, compiled_output = benchmark_model(
                 compiled_model,
                 x,
                 warmup,
@@ -591,17 +565,24 @@ def run_workload(
             raise
         finally:
             del compiled_model
+        label = "Compiled GPT logits"
+        limit = max(0.01, 2 * torch.finfo(dtype).eps)
+        try:
+            compiled_output_error = measure_scale_invariant_errors(compiled_output, eager_output, label=label)
+            ScaleInvariantAccuracyLimits(limit, limit).check(compiled_output_error, label=label)
+        except (AssertionError, ValueError) as exc:
+            raise RuntimeError(str(exc)) from exc
+        del compiled_output
 
-    if model is not None:
-        del model
+    del eager_output, model
     for dev in devices:
         if dev.type == "cuda":
             with torch.cuda.device(dev):
                 torch.cuda.empty_cache()
 
-    eager_ms = eager_result["avg_ms"] if eager_result else None
-    eager_tps = eager_result["throughput"] if eager_result else None
-    eager_peak_mem = eager_result["peak_mem_gb"] if eager_result else None
+    eager_ms = eager_result["avg_ms"]
+    eager_tps = eager_result["throughput"]
+    eager_peak_mem = eager_result["peak_mem_gb"]
     compiled_ms = compiled_result["avg_ms"] if compiled_result else None
     compiled_tps = compiled_result["throughput"] if compiled_result else None
     compiled_peak_mem = (
@@ -627,6 +608,7 @@ def run_workload(
         eager_peak_mem_gb=eager_peak_mem,
         compiled_peak_mem_gb=compiled_peak_mem,
         notes=notes,
+        compiled_output_error=compiled_output_error,
     )
 
 
@@ -716,7 +698,7 @@ def format_result(result: BenchmarkResult) -> str:
         if result.compiled_peak_mem_gb
         else "n/a"
     )
-    notes = "; ".join(result.notes)
+    notes = ". ".join(result.notes)
     return (
         f"{result.config:<28}"
         f"[attn={result.attention_backend:<9}] "
@@ -817,6 +799,8 @@ def main() -> None:
         if args.fp8_mode != "weight-only":
             print("[info] --fp8-weights flag detected; forcing fp8-mode=weight-only for compatibility.")
         fp8_mode = "weight-only"
+    if fp8_mode == "transformer-engine" and not transformer_engine_available():
+        raise SystemExit(transformer_engine_warning())
     if args.tensor_parallel_gpus > 1 and args.device != "cuda":
         raise ValueError("tensor-parallel-gpus > 1 is only supported with CUDA devices.")
     if args.device == "cuda":
@@ -880,6 +864,7 @@ def main() -> None:
             print(f"Multi-GPU validation failed: {exc}")
 
     results: List[BenchmarkResult] = []
+    failed_workload = False
     for workload in workloads:
         print(f"\n--- {workload.description} ---")
         try:
@@ -894,8 +879,9 @@ def main() -> None:
                 skip_compile=args.skip_compile,
                 fp8_mode=fp8_mode,
             )
-        except RuntimeError as exc:
+        except (RuntimeError, ValueError) as exc:
             print(f"Failed: {exc}")
+            failed_workload = True
             continue
 
         results.append(result)
@@ -922,6 +908,8 @@ def main() -> None:
         args.output_json.parent.mkdir(parents=True, exist_ok=True)
         args.output_json.write_text(json.dumps(payload, indent=2))
         print(f"\nWrote results to {args.output_json}")
+    if failed_workload:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

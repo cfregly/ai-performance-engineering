@@ -28,7 +28,7 @@ import math
 import hashlib
 import stat as stat_module
 import difflib
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, field, fields, replace
 import threading
 from contextlib import ExitStack, contextmanager
 import copy
@@ -81,7 +81,9 @@ from core.harness.validity_profile import (
 )
 from core.harness.validity_checks import detect_execution_environment, _collect_process_lineage_pids
 from core.harness.progress import ProgressEvent, ProgressRecorder
+from core.harness.suite_deadline import SuiteDeadlineExceeded
 from core.harness.triton_cache_utils import reset_triton_runtime_cache
+from core.utils.cooperative_subprocess import defer_process_signals
 from core.benchmark.defaults import BenchmarkDefaults, set_defaults, get_defaults
 from core.benchmark.informational_benchmarks import INFORMATIONAL_BENCHMARKS, is_informational_example
 from core.benchmark.run_manifest import TorchrunHardwareAttribution, get_gpu_state
@@ -3618,6 +3620,7 @@ def _run_profile_subprocess(
 ) -> _ProfileSubprocessResult:
     stdout_log = log_base.with_suffix(".stdout.log")
     stderr_log = log_base.with_suffix(".stderr.log")
+    process: Optional[subprocess.Popen[str]] = None
     process_group_id: Optional[int] = None
     popen_kwargs = dict(
         cwd=str(cwd),
@@ -3625,44 +3628,35 @@ def _run_profile_subprocess(
         start_new_session=True,
         env=env,
     )
-    if capture_output:
-        process = subprocess.Popen(
-            command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            **popen_kwargs,
-        )
-        process_group_id = process.pid
-    else:
-        with stdout_log.open("w") as stdout_handle, stderr_log.open("w") as stderr_handle:
-            process = subprocess.Popen(
-                command,
-                stdout=stdout_handle,
-                stderr=stderr_handle,
-                **popen_kwargs,
-            )
-            process_group_id = process.pid
-
     stdout_text = ""
     stderr_text = ""
     timed_out = False
     interrupted = False
     failure_warning: Optional[str] = None
     try:
+        with defer_process_signals():
+            if capture_output:
+                process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **popen_kwargs)
+            else:
+                with stdout_log.open("w") as stdout_handle, stderr_log.open("w") as stderr_handle:
+                    process = subprocess.Popen(command, stdout=stdout_handle, stderr=stderr_handle, **popen_kwargs)
+            process_group_id = process.pid
         if capture_output:
             stdout_text, stderr_text = process.communicate(timeout=timeout_seconds)
         else:
             process.wait(timeout=timeout_seconds)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, SuiteDeadlineExceeded):
         interrupted = True
-        _terminate_process_group(process, f"{terminate_reason}:cancelled")
-        try:
-            if capture_output:
-                stdout_text, stderr_text = process.communicate()
-            else:
-                process.wait()
-        except (subprocess.SubprocessError, OSError, ValueError) as exc:
-            failure_warning = f"Cancelled profiler could not collect trailing output: {exc}"
+        if process is not None:
+            with defer_process_signals():
+                _terminate_process_group(process, f"{terminate_reason}:cancelled")
+                try:
+                    if capture_output:
+                        stdout_text, stderr_text = process.communicate()
+                    else:
+                        process.wait()
+                except (subprocess.SubprocessError, OSError, ValueError) as exc:
+                    failure_warning = f"Cancelled profiler could not collect trailing output: {exc}"
         raise
     except subprocess.TimeoutExpired:
         timed_out = True
@@ -3675,6 +3669,8 @@ def _run_profile_subprocess(
         except (subprocess.SubprocessError, OSError, ValueError) as exc:
             failure_warning = f"{timeout_collect_error_message}: {exc}"
     except (subprocess.SubprocessError, OSError, ValueError) as exc:
+        if process is None:
+            raise
         failure_warning = f"{wait_error_message}: {exc}"
         _terminate_process_group(process, terminate_reason)
 
@@ -3686,16 +3682,18 @@ def _run_profile_subprocess(
                 stderr_log.write_text(stderr_text)
         if interrupted and failure_warning:
             _append_profile_warning(stderr_log, failure_warning)
-        if interrupted or (not timed_out and failure_warning is None):
+        if process is not None and (interrupted or (not timed_out and failure_warning is None)):
             _reap_process_group_members(
                 process_group_id,
                 reason=terminate_reason,
                 preserve_pids={process.pid},
             )
-        receipt: Dict[str, Any] = {"command": command}
-        if interrupted:
-            receipt.update(status="cancelled", pid=process.pid, returncode=process.returncode)
-        log_base.with_suffix(".command.json").write_text(json.dumps(receipt, indent=2))
+        if process is not None:
+            receipt: Dict[str, Any] = {"command": command}
+            if interrupted:
+                receipt.update(status="cancelled", pid=process.pid, returncode=process.returncode)
+            log_base.with_suffix(".command.json").write_text(json.dumps(receipt, indent=2))
+    assert process is not None
     return _ProfileSubprocessResult(
         process=process,
         stdout_log=stdout_log,
@@ -5699,6 +5697,17 @@ def _expectation_preview_message(update_result: Any) -> str:
     )
 
 
+@dataclass
+class ChapterDeadlineCheckpoint:
+    """Finalized chapter evidence and selection available to the suite on cancellation."""
+
+    results: List[Dict[str, Any]] = field(default_factory=list)
+    manifests: List[Dict[str, Any]] = field(default_factory=list)
+    planned_examples: List[str] = field(default_factory=list)
+    finished_examples: Set[str] = field(default_factory=set)
+    active_example: Optional[str] = None
+
+
 def _test_chapter_impl(
     chapter_dir: Path,
     enable_profiling: bool = False,
@@ -5755,6 +5764,7 @@ def _test_chapter_impl(
     progress_total_benchmarks: Optional[int] = None,
     event_logger: Optional["BenchmarkEventLogger"] = None,
     fail_on_no_benchmarks: bool = False,
+    deadline_checkpoint: Optional[ChapterDeadlineCheckpoint] = None,
 ) -> Dict[str, Any]:
     """Test all benchmarks in a chapter and return results.
     
@@ -5996,6 +6006,8 @@ def _test_chapter_impl(
         only_cuda=only_cuda,
         only_python=only_python,
     )
+    if deadline_checkpoint is not None:
+        deadline_checkpoint.planned_examples = [pair[2] for pair in (*python_pairs, *cuda_pairs)]
     if example_filters:
         logger.info(f"  Filtered to {len(python_pairs)} example(s): {', '.join(sorted(example_filters))}")
     elif suppressed_pairs:
@@ -6283,8 +6295,8 @@ def _test_chapter_impl(
             out.append(prefix[:-1] if prefix.endswith(".") else prefix or "<root>")
         return out
     
-    benchmark_results = []
-    manifest_entries: List[Dict[str, Any]] = []
+    benchmark_results = deadline_checkpoint.results if deadline_checkpoint is not None else []
+    manifest_entries = deadline_checkpoint.manifests if deadline_checkpoint is not None else []
     successful = 0
     failed_error = 0
     failed_regression = 0
@@ -6370,6 +6382,8 @@ def _test_chapter_impl(
 
     def mark_progress(example_label: str) -> None:
         nonlocal done_count
+        if deadline_checkpoint is not None:
+            deadline_checkpoint.finished_examples.add(example_label)
         done_count += 1
         if progress_total:
             percent = ((progress_completed_benchmarks + done_count) / progress_total) * 100.0
@@ -6397,6 +6411,8 @@ def _test_chapter_impl(
 
         # Process Python benchmarks
         for baseline_path, optimized_paths, example_name in python_pairs:
+            if deadline_checkpoint is not None:
+                deadline_checkpoint.active_example = example_name
             logger.info(f"\n  Example: {example_name}")
             logger.info(f"    Baseline: {baseline_path.name}")
             example_type = "cuda" if _is_cuda_wrapper(baseline_path) else "python"
@@ -7320,7 +7336,7 @@ def _test_chapter_impl(
                     get_minimum = getattr(optimized_benchmark, "get_min_speedup_for_success", None)
                     opt_minimum = _coerce_positive_float(get_minimum()) if callable(get_minimum) else None
                     optimized_contracts[opt_name] = (opt_goal, opt_minimum)
-                
+
                 if optimized_benchmark is None:
                     load_error = get_last_load_error() or ""
                     skip_reason = check_hardware_limitation(load_error)
@@ -10998,6 +11014,7 @@ def test_chapter(
     progress_total_benchmarks: Optional[int] = None,
     event_logger: Optional["BenchmarkEventLogger"] = None,
     fail_on_no_benchmarks: bool = False,
+    deadline_checkpoint: Optional[ChapterDeadlineCheckpoint] = None,
 ) -> Dict[str, Any]:
     return _test_chapter_impl(
         chapter_dir,
@@ -11053,6 +11070,7 @@ def test_chapter(
         progress_total_benchmarks=progress_total_benchmarks,
         event_logger=event_logger,
         fail_on_no_benchmarks=fail_on_no_benchmarks,
+        deadline_checkpoint=deadline_checkpoint,
     )
 
 

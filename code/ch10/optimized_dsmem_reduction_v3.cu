@@ -270,7 +270,7 @@ int main() {
         "output", "cluster_sums", "float32", "4096", h_output.data(),
         num_clusters * sizeof(float));
     const double total = std::accumulate(h_output.begin(), h_output.end(), 0.0);
-    
+
     printf("  Sum: %.3f (expected: %.3f) %s\n", total, expected_total,
            (total == expected_total) ? "✓" : "✗");
     printf("  Bandwidth: %.2f GB/s\n", (N * sizeof(float)) / (avg_ms * 1e6));

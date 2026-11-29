@@ -1,309 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Bash 5.3.15 on macOS can block while feeding a here-document to a child.
-if [[ "$OSTYPE" == darwin* && "$BASH_VERSION" == 5.3.15* && -z "${BASH_COMPAT:-}" ]]; then
-  export BASH_COMPAT=50
-fi
+SUITE_SCRIPTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SUITE_ARTIFACT_CHECKER="$SUITE_SCRIPTS_DIR/cluster_eval_suite_artifacts.py"
 
 usage() {
-  cat <<'EOF' >&2
-Usage:
-  scripts/run_cluster_eval_suite.sh --hosts <h1,h2,...> [options]
-
-Runs a reusable "field report" eval suite:
-  1) Discovery + TCP sysctl + storage layout + manifest
-  2) Optional: quick friction battery (install/pull/import/download/IP/speed) on all nodes
-  3) Optional: monitoring expectations snapshot (control-plane/GPU/system signals) on all nodes
-  4) Required: hang-triage readiness bundle (py-spy + strace) on all nodes
-  5) Required: fast torchrun NCCL connectivity probe (all nodes)
-  6) Benchmark A: NCCL all_reduce_perf (single-node + multi-node)
-  7) Required: NCCL env sensitivity sweep (CROSS_NIC / QPS / CTAs)
-  8) Optional: cluster health suite (iperf/IB/NCCL/torchdist, with optional GDR)
-  9) Benchmark B: vLLM online serving sweep (containerized, single-node; optional request-rate sweep)
-  10) Optional: vLLM multinode serving benchmark (Ray, 2-node; auto-on for multi-node runs)
-  11) Benchmark C: BF16 GEMM per-GPU sanity (all nodes)
-  12) Benchmark D: GPU STREAM-style memory behavior probe (all nodes)
-  13) Optional FP4 checks: DeepGEMM FP8xFP4 smoke + grouped GEMM (all nodes)
-  14) Optional high-impact extras (ml-engineering parity):
-     MAMF, all-reduce stability, all-reduce latency comp,
-     all_gather_object control-plane comparison, NCCL all-to-all, NCCL algo comparison
-  15) Optional: CPU<->GPU C2C memcpy benchmark (local)
-  16) Optional: NUMA memory-bandwidth probe (all nodes)
-  17) Optional: end-to-end transformer train-step benchmark (single-node + multi-node)
-  18) Optional: checkpoint-like I/O benchmark (all nodes)
-  19) Storage: fio (all nodes)
-  20) Optional: nvbandwidth bundle (all nodes; auto-on for multi-node runs)
-  21) Plots (includes NVLink topology) + SLO-aware vLLM goodput analysis + scorecard + MLPerf-alignment summary + manifest refresh + artifact validation
-
-Notes:
-  - GPU benchmarks are strict: they FAIL if GPU clock lock cannot be acquired.
-  - Preflight is strict: it FAILS if `nvidia-persistenced`, `nvidia-dcgm`, or
-    (multi-node) IMEX domain health is not ready.
-  - Step execution metadata is written under
-    `runs/<run_id>/structured/<run_id>_suite_steps.json`.
-  - For multi-node runs, explicitly pin OOB and NCCL socket interfaces.
-
-Options:
-  --resume                  Resume from existing `suite_steps` for this run id;
-                            completed steps (exit_code=0) are skipped.
-  --run-id <id>            Base RUN_ID prefix (default: YYYY-MM-DD)
-  --hosts <h1,h2,...>      Comma-separated host list (required)
-  --labels <l1,l2,...>     Optional labels (must match host count)
-  --ssh-user <user>        SSH user (default: ubuntu)
-  --ssh-key <path>         SSH key path (default: $SSH_KEY)
-  --oob-if <iface>         Interface for OpenMPI OOB (required for multi-node NCCL)
-  --socket-ifname <iface>  NCCL socket bootstrap interface (default: --oob-if)
-  --nccl-ib-hca <list>     NCCL_IB_HCA allowlist (optional)
-  --nccl-nvls-enable <0|1|2> Export NCCL_NVLS_ENABLE to NCCL ranks (health suite only; default: unset)
-
-  --primary-label <label>  Label for single-node/local steps (default: hostname -s or first --labels entry)
-
-  --connectivity-probe-master-port <port>  Torchrun connectivity probe rendezvous port (default: 29504)
-  --connectivity-probe-barrier-iters <n>   Connectivity probe barrier iterations (default: 5)
-  --connectivity-probe-payload-bytes <n>   Connectivity probe all-reduce payload bytes (default: 8388608)
-  --connectivity-probe-timeout-sec <n>     Connectivity probe distributed timeout in seconds (default: 120)
-
-  --nccl-env-min-bytes <size>   NCCL env sensitivity min bytes (default: 1M)
-  --nccl-env-max-bytes <size>   NCCL env sensitivity max bytes (default: 64M)
-  --nccl-env-warmup <n>         NCCL env sensitivity warmup iterations (default: 5)
-  --nccl-env-iters <n>          NCCL env sensitivity measured iterations (default: 20)
-  --run-nccl-env-sensitivity    Force-enable NCCL env sensitivity sweep (default: on)
-  --skip-nccl-env-sensitivity   Skip NCCL env sensitivity sweep
-
-  --run-quick-friction          Run quick friction battery on all nodes (default: on)
-  --skip-quick-friction         Skip quick friction battery
-  --quick-friction-strict       Fail suite if any quick friction host result is non-ok
-  --quick-friction-checks <csv> Quick friction checks (default: uv_torch_install,pip_torch_install,ngc_pull,torch_import,hf_download,ip_owner,speedtest)
-  --quick-friction-timeout-sec <n>  Per-check timeout for quick friction (default: 900)
-  --quick-friction-torch-version <ver>  Torch version for install checks (default: 2.5.1)
-  --quick-friction-torch-index-url <url>  Torch wheel index URL (default: https://download.pytorch.org/whl/cu124)
-  --quick-friction-ngc-image <ref>  Container image for pull timing check (default: nvcr.io/nvidia/pytorch:24.05-py3)
-  --quick-friction-hf-model <id>    HF model for download timing check (default: openai-community/gpt2)
-  --quick-friction-hf-local-dir-base <path>  Base temp dir for HF download check (default: /tmp)
-  --quick-friction-allow-failed-checks <csv>  Classify these quick-friction check failures as expected (default: auto for localhost, none otherwise)
-
-  --render-localhost-report      Force rendering the run-local localhost report and notes
-  --skip-render-localhost-report Disable localhost field-report package rendering
-
-  --run-monitoring-expectations      Run monitoring expectations snapshot on all nodes (default: on)
-  --skip-monitoring-expectations     Skip monitoring expectations snapshot
-  --monitoring-expectations-strict   Fail suite if any monitoring snapshot host result is non-ok
-  --monitoring-checks <csv>          Monitoring checks (default: kubectl_pods,kubectl_top_nodes,kubectl_top_pods,nvidia_dmon,nvidia_nvlink,dcgmi_discovery,dcgmi_dmon,dmesg_tail)
-  --monitoring-k8s-mode <mode>       Control-plane expectations mode: auto|expect|skip (default: auto)
-  --monitoring-sample-count <n>      Sample count for dmon checks (default: 20)
-  --monitoring-dmesg-lines <n>       dmesg tail lines to capture (default: 400)
-  --monitoring-timeout-sec <n>       Per-check timeout for monitoring checks (default: 180)
-
-  --model <hf_model_id>    vLLM model id (default: openai/gpt-oss-120b)
-  --tp <n>                 vLLM tensor parallel (default: all visible GPUs)
-  --isl <n>                vLLM input seq len (default: 1024)
-  --osl <n>                vLLM output seq len (default: 1024)
-  --concurrency-range "…"  vLLM concurrencies (default: "32 64 128 256 512")
-  --vllm-repeats <n>       Number of vLLM concurrency sweep repetitions (default: 1)
-  --vllm-max-points-per-run <n>
-                           Resume-segmentation budget for vLLM sweep points per invocation.
-                           0 runs all points in one invocation (default: 0).
-  --run-vllm-request-rate-sweep    Run single-node vLLM request-rate sweep (default: off)
-  --skip-vllm-request-rate-sweep   Skip single-node vLLM request-rate sweep
-  --vllm-request-rate-range "..."  Request-rate sweep values (default: "1 2 4 8 16")
-  --vllm-request-rate-repeats <n>  Number of vLLM request-rate sweep repetitions (default: 1)
-  --vllm-request-rate-max-concurrency <n>  Max concurrency cap for request-rate sweep (default: 256)
-  --vllm-request-rate-num-prompts <n>      Prompts per request-rate point (default: max_concurrency*20)
-  --vllm-max-conc-cv-p95-pct <pct>         Optional fail threshold for concurrency sweep tok/s CV p95
-  --vllm-max-rate-cv-p95-pct <pct>         Optional fail threshold for request-rate sweep tok/s CV p95
-  --port <port>            vLLM server port (default: 8888)
-  --vllm-slo-p99-ttft-ms <ms>  SLO threshold for vLLM p99 TTFT (default: 2000)
-  --vllm-slo-p99-tpot-ms <ms>  SLO threshold for vLLM p99 TPOT (default: 200)
-  --run-vllm-multinode     Force-enable 2-node vLLM serving benchmark via Ray
-  --skip-vllm-multinode    Force-disable 2-node vLLM serving benchmark via Ray
-  --vllm-multinode-concurrency <n>  Multinode vLLM max concurrency (single-point mode, default: 64)
-  --vllm-multinode-concurrency-range "..."
-                           Multinode vLLM concurrency sweep values (space/comma-separated).
-                           When set, runs one multinode serve pass per value.
-  --vllm-multinode-num-prompts <n>  Multinode vLLM prompt count (default: concurrency*10)
-  --vllm-multinode-ray-port <port>  Multinode vLLM Ray head port (default: 6379)
-  --vllm-multinode-image <image>    Multinode vLLM container image (default: auto by arch)
-  --vllm-multinode-ray-timeout <sec>     Timeout waiting for Ray cluster (default: 300)
-  --vllm-multinode-server-timeout <sec>  Timeout waiting for vLLM health (default: 1200)
-  --vllm-multinode-worker-startup-wait <sec>  Delay before leader launch (default: 10)
-
-  --enable-fp4             Run FP4 checks on all nodes (default: on)
-  --disable-fp4            Disable FP4 checks
-  --fp4-runtime <mode>     FP4 execution mode: host|container (default: host)
-  --fp4-stack-profile <name>
-                           FP4 stack profile: old_container|orig_parity_container|new_container|host_only
-                           (default: runtime-specific from configs/cluster_perf_stack_profiles.json)
-  --fp4-image <image>      FP4 container image for --fp4-runtime container
-                           (default: fp4-stack-profile image_ref or $CONTAINER_IMAGE)
-  --fp4-preset <name>      Grouped-GEMM preset for FP4 check (default: auto; GB-family uses all)
-  --fp4-warmup <n>         Grouped-GEMM warmup for FP4 check (default: 5)
-  --fp4-iters <n>          Grouped-GEMM measured iterations for FP4 check (default: 30)
-  --fp4-smoke-m <int>      FP4 smoke shape M (default: 4096)
-  --fp4-smoke-n <int>      FP4 smoke shape N (default: 4096)
-  --fp4-smoke-k <int>      FP4 smoke shape K (default: 4096)
-  --fp4-smoke-warmup <n>   FP4 smoke warmup iterations (default: 10)
-  --fp4-smoke-iters <n>    FP4 smoke measured iterations (default: 30)
-  --fp4-smoke-rounds <n>   FP4 paired smoke rounds per host (default: 3)
-  --fp4-smoke-skew-threshold-pct <pct>
-                           Fail FP4 smoke guard when max pairwise median gap exceeds this percent (default: 5)
-
-  --bootstrap-nodes                Bootstrap all nodes before checks (default: on)
-  --skip-bootstrap-nodes           Skip node bootstrap
-  --bootstrap-install-system-packages   Install missing system deps during bootstrap (default: on)
-  --bootstrap-skip-system-packages      Skip system package install during bootstrap
-  --bootstrap-sync-code            Sync scripts/analysis/env requirements to remote nodes (default: on)
-  --bootstrap-skip-sync-code       Skip code sync during bootstrap
-  --bootstrap-install-python-deps  Ensure env/venv + Python deps during bootstrap (default: on)
-  --bootstrap-skip-python-deps     Skip python dep install during bootstrap
-  --bootstrap-host-parity-image <ref>  Source image for host-only parity install
-                                        (default: cluster_perf_orig_parity:latest)
-  --bootstrap-torch-index-url <url>  Legacy fallback torch index (default: https://pypi.ngc.nvidia.com)
-  --bootstrap-torch-version <ver>    Expected torch version after bootstrap parity install
-                                     (default: 2.10.0a0+a36e1d39eb.nv26.01.42222806)
-
-  --fio-test-dir <path>    fio directory (default: /tmp)
-  --fio-file-size <size>   fio size per job (default: 8G)
-  --fio-runtime <sec>      fio runtime per test (default: 30)
-  --fio-repeats <n>        fio repetitions per host (default: 1)
-  --fio-max-seq-bw-cv-pct <pct>  Optional fail threshold for fio seq read/write BW CV
-  --run-nvbandwidth        Force-enable nvbandwidth bundle (all nodes)
-  --skip-nvbandwidth       Force-disable nvbandwidth bundle
-  --nvbandwidth-runtime <host|container>  nvbandwidth runtime (default: host)
-  --nvbandwidth-image <image>             nvbandwidth image for runtime=container
-                                          (default: cluster_perf_orig_parity:latest)
-  --nvbandwidth-bin <path>                nvbandwidth executable for runtime=host (default: nvbandwidth)
-  --nvbandwidth-quick      Use reduced nvbandwidth testcase subset
-
-  --run-gpu-stream         Force-enable GPU STREAM-style benchmark (all nodes; default: on)
-  --skip-gpu-stream        Force-disable GPU STREAM-style benchmark
-  --gpu-stream-device <n>  CUDA device index for STREAM benchmark (default: 0)
-  --gpu-stream-size-mb <n> STREAM benchmark vector size in MB (default: 1024)
-  --gpu-stream-iters <n>   STREAM benchmark measured iterations per op (default: 40)
-  --gpu-stream-warmup <n>  STREAM benchmark warmup iterations per op (default: 10)
-  --gpu-stream-dtype <d>   STREAM benchmark dtype: fp32|fp16|bf16 (default: fp32)
-
-  --health-suite <mode>    Optional multi-node diagnostics:
-                           off|collectives|base|extended (default: collectives)
-  --health-gdr             Enable GPUDirect RDMA checks inside health suite (default: off)
-  --health-gdr-gpu <id>    CUDA device id for health-suite GDR checks (default: 0)
-  --health-gdr-mem-types <csv>  CUDA mem types for GDR checks (default: 0)
-  --health-gdr-use-dmabuf  Also run health-suite GDR checks with --use_cuda_dmabuf
-
-  --enable-mamf            Run MAMF compute-depth scan (default: off)
-  --mamf-mode <mode>       MAMF mode: quick|medium|thorough (default: quick)
-  --mamf-concurrent        Run MAMF on all GPUs concurrently (straggler focus)
-
-  --enable-allreduce-stability  Run all-reduce jitter/stability profile (default: off)
-  --disable-allreduce-stability Force-disable all-reduce jitter/stability (overrides modern profile)
-  --allreduce-payload-gib <f>   Stability payload GiB (default: 2.0)
-  --allreduce-iters <n>         Stability iterations (default: 200)
-  --allreduce-warmup <n>        Stability warmup iterations (default: 20)
-
-  --enable-allreduce-latency-comp  Run 1x-large vs many-small all-reduce comparison (default: off)
-  --allreduce-latency-payload-gib <f>  Latency comparison total payload GiB (default: 4.0)
-  --allreduce-latency-chunks <n>       Latency comparison chunk count (default: 1000)
-  --allreduce-latency-iters <n>        Latency comparison iterations (default: 5)
-  --allreduce-latency-warmup <n>       Latency comparison warmup iterations (default: 1)
-
-  --enable-allgather-control-plane  Run all_gather_object vs tensor collectives benchmark (default: off)
-  --allgather-control-iters <n>      Control-plane benchmark iterations (default: 2000)
-  --allgather-control-warmup <n>     Control-plane benchmark warmup iterations (default: 200)
-  --enable-nccl-alltoall         Run NCCL alltoall_perf benchmark (default: off)
-  --disable-nccl-alltoall        Force-disable NCCL alltoall_perf (overrides modern profile)
-  --nccl-alltoall-min-bytes <size>  NCCL alltoall min bytes (default: 1M)
-  --nccl-alltoall-max-bytes <size>  NCCL alltoall max bytes (default: 64M)
-  --nccl-alltoall-warmup <n>        NCCL alltoall warmup iterations (default: 5)
-  --nccl-alltoall-iters <n>         NCCL alltoall measured iterations (default: 20)
-
-  --enable-nccl-algo-comparison  Run NCCL Ring/Tree/NVLS/auto comparison (default: off)
-  --disable-nccl-algo-comparison Force-disable NCCL algo comparison (overrides modern profile)
-  --nccl-algos <list>            NCCL algorithms for comparison (default: Ring,Tree,NVLS,auto)
-  --run-fabric-eval              Run the fabric verification ladder and scorecard (default: off)
-  --skip-fabric-eval             Skip the fabric verification ladder
-  --nmx-url <url>                NMX base URL for fabric/NVLink management-plane checks
-  --nmx-token <token>            Optional NMX bearer token for management-plane checks
-  --ib-mgmt-host <host>          InfiniBand management host for fabric CLI verification
-  --ib-mgmt-user <user>          SSH user for the InfiniBand management host
-  --ib-mgmt-ssh-key <path>       SSH key path for the InfiniBand management host
-  --cumulus-hosts <hosts>        Comma-separated Cumulus/Spectrum-X switch hosts
-  --cumulus-user <user>          SSH user for Cumulus/Spectrum-X switches
-  --cumulus-ssh-key <path>       SSH key path for Cumulus/Spectrum-X switches
-  --require-management-plane     Require IB/NMX/Cumulus management-plane coverage for publish-grade fabric runs
-  --modern-llm-profile           Enable a modern high-signal LLM profile:
-                                 request-rate sweep on, nvbandwidth on,
-                                 allreduce stability on, NCCL all-to-all on, NCCL algo comparison on,
-                                 allreduce latency-comp on, allgather control-plane on,
-                                 torchrun train-step on,
-                                 strict canonical completeness gating on,
-                                 vLLM/fio repeats promoted to at least 3
-
-  --gpu-hourly-cost-usd <usd>    Optional single-GPU hourly cost for scorecard cost-per-1M-token metrics
-  --coverage-baseline-run-id <id>
-                                  Optional baseline run ID to emit coverage/scorecard delta artifact
-  --strict-multinode-readiness   Enforce fail-fast multi-node readiness invariants when hosts>1 (default: on)
-  --no-strict-multinode-readiness
-                                  Allow warning/skip behavior for missing multi-node prerequisites
-  --multinode-readiness-check-only
-                                  Validate multi-node readiness + emit readiness artifact, then exit (no workloads)
-  --strict-canonical-completeness  Require semantic completeness thresholds for canonical output artifacts
-  --no-strict-canonical-completeness
-                                  Disable semantic completeness thresholds (artifacts still validated)
-  --canonical-min-coverage-pct <pct>
-                                  Minimum subsystem coverage score when strict completeness is enabled (default: 100)
-  --canonical-min-advanced-coverage-pct <pct>
-                                  Minimum advanced coverage score when strict completeness is enabled (default: 85)
-  --partial-resume-max-attempts <n>
-                                  Max auto-resume attempts for rc=75 resumable steps within one suite invocation (default: 64)
-  --disable-auto-partial-resume  Disable automatic in-process retry for rc=75 resumable steps
-
-  --check-ib-sharp         Optional multi-node check: SHARP userspace + forced NCCL CollNet all-reduce
-                           (runs scripts/check_ib_sharp.sh; default: off)
-  --ib-sharp-attempt-start-sharp-am  Best-effort: attempt to install/start sharp_am before rerunning the forced CollNet check
-  --ib-sharp-am-host <h>   Host to start sharp_am on (default: first host in --hosts)
-
-  --run-c2c                Run CPU<->GPU C2C memcpy benchmark on primary node (default: off)
-  --c2c-device <id>        C2C benchmark GPU device (default: 0)
-  --c2c-bw-sizes <csv>     C2C bandwidth sizes in bytes (default: 4194304,67108864,1073741824)
-  --c2c-lat-sizes <csv>    C2C latency sizes in bytes (default: 4,4096,65536)
-  --c2c-bw-iters <n>       C2C bandwidth iterations (default: 20)
-  --c2c-lat-iters <n>      C2C latency iterations (default: 20000)
-  --c2c-warmup <n>         C2C warmup iterations (default: 5)
-
-  --run-numa-mem-bw        Run NUMA memory-bandwidth probe on all nodes (default: off)
-  --numa-bytes <n>         NUMA probe bytes per iteration (default: 1073741824)
-  --numa-iters <n>         NUMA probe iterations (default: 10)
-  --numa-threads <n>       NUMA probe thread count (default: 16)
-  --numa-warmup <n>        NUMA probe warmup iterations (default: 2)
-  --numa-nodes <csv>       Optional explicit NUMA nodes to probe (default: auto)
-  --numa-cpu-node <n>      Optional CPU NUMA node to bind (default: auto)
-
-  --run-train-step         Run torchrun transformer train-step benchmark (default: off)
-  --train-step-single-node Also run a single-node train-step baseline on primary host (default: on when --run-train-step)
-  --train-step-multi-node  Run multi-node train-step on --hosts (default: on when --run-train-step)
-  --train-master-port <p>  Train-step torchrun rendezvous port (default: 29510)
-  --train-steps <n>        Train-step measured steps (default: 30)
-  --train-warmup-steps <n> Train-step warmup steps (default: 5)
-  --train-batch-size <n>   Train-step per-rank batch size (default: 2)
-  --train-seq-len <n>      Train-step sequence length (default: 2048)
-  --train-hidden <n>       Train-step hidden size (default: 4096)
-  --train-layers <n>       Train-step layers (default: 24)
-  --train-heads <n>        Train-step attention heads (default: 32)
-  --train-mlp-ratio <n>    Train-step MLP ratio (default: 4)
-  --train-precision <bf16|fp16>  Train-step precision (default: bf16)
-  --train-fsdp <0|1>       Train-step FSDP FULL_SHARD enable (default: 1)
-  --train-lr <float>       Train-step AdamW learning rate (default: 1e-4)
-
-  --run-checkpoint-io      Run checkpoint-like write/read benchmark on all nodes (default: off)
-  --checkpoint-test-dir <path>  Checkpoint benchmark directory (default: /tmp)
-  --checkpoint-bytes <size>     Bytes per checkpoint file (default: 4G)
-  --checkpoint-block-size <size>  Block size (default: 4M)
-  --checkpoint-files <n>        Number of files (default: 1)
-  --checkpoint-fsync <0|1>      fsync after write (default: 1)
-EOF
+  cat "$SUITE_SCRIPTS_DIR/cluster_eval_suite_usage.txt" >&2
 }
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT_DIR="$(cd "${SUITE_SCRIPTS_DIR}/.." && pwd)"
 CODE_ROOT="$(cd "${ROOT_DIR}/.." && pwd)"
 export PYTHONPATH="${ROOT_DIR}:${CODE_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
 if [[ ! -f "${ROOT_DIR}/scripts/cluster_perf_stack_profiles.sh" ]]; then
@@ -1514,68 +1219,13 @@ record_suite_step() {
   local rc="$5"
   local log_path="$6"
   local cmd_str="$7"
-  python3 - "$json_path" "$name" "$start" "$end" "$rc" "$log_path" "$cmd_str" <<'PY'
-import json
-import sys
-
-path, name, start, end, rc, log_path, cmd = sys.argv[1:]
-try:
-    with open(path, "r", encoding="utf-8") as f:
-        payload = json.load(f)
-except Exception:
-    payload = []
-
-if not isinstance(payload, list):
-    payload = []
-
-payload.append(
-    {
-        "name": name,
-        "start_time": start,
-        "end_time": end,
-        "exit_code": int(rc),
-        "log_path": log_path,
-        "command": cmd,
-    }
-)
-
-with open(path, "w", encoding="utf-8") as f:
-    json.dump(payload, f, indent=2)
-    f.write("\n")
-PY
+  python3 "$SUITE_ARTIFACT_CHECKER" record_step "$json_path" "$name" "$start" "$end" "$rc" "$log_path" "$cmd_str"
 }
 
 suite_step_completed_ok() {
   local json_path="$1"
   local name="$2"
-  python3 - "$json_path" "$name" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-path = Path(sys.argv[1])
-name = sys.argv[2]
-if not path.exists():
-    raise SystemExit(1)
-try:
-    payload = json.loads(path.read_text(encoding="utf-8"))
-except Exception:
-    raise SystemExit(1)
-if not isinstance(payload, list):
-    raise SystemExit(1)
-for row in payload:
-    if not isinstance(row, dict):
-        continue
-    if row.get("name") != name:
-        continue
-    try:
-        rc = int(row.get("exit_code"))
-    except Exception:
-        continue
-    if rc == 0:
-        raise SystemExit(0)
-raise SystemExit(1)
-PY
+  python3 "$SUITE_ARTIFACT_CHECKER" step_completed "$json_path" "$name"
 }
 
 record_inflight_step() {
@@ -1730,22 +1380,7 @@ label_for_index() {
 vllm_step_failure_message() {
   local step_name="$1"
   local startup_path="$2"
-  python3 - "$SUITE_STEPS_JSON" "$step_name" "$startup_path" <<'PY'
-import sys
-from pathlib import Path
-
-from analysis.vllm_step_contract import summarize_upstream_failure
-
-suite_steps_path = Path(sys.argv[1])
-step_name = sys.argv[2]
-startup_raw = sys.argv[3]
-startup_path = Path(startup_raw) if startup_raw else None
-summary = summarize_upstream_failure(suite_steps_path, step_name, startup_path)
-if summary.get("has_failure"):
-    print(summary.get("message") or step_name)
-    raise SystemExit(0)
-raise SystemExit(1)
-PY
+  python3 "$SUITE_ARTIFACT_CHECKER" vllm_step_failure "$SUITE_STEPS_JSON" "$step_name" "$startup_path"
 }
 
 validate_required_artifacts() {
@@ -1766,29 +1401,7 @@ validate_required_artifacts() {
     done
     path="${STRUCTURED_DIR}/${RUN_ID}_${label}_fio_stability.json"
     if [[ -f "$path" ]]; then
-      if ! python3 - "$path" "$FIO_MAX_SEQ_BW_CV_PCT" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-payload = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-summary = payload.get("summary") or {}
-repeats = int(payload.get("repeats") or 0)
-if repeats <= 0:
-    raise SystemExit("fio stability repeats is not positive")
-for key in ("seq_read_bw_cv_pct", "seq_write_bw_cv_pct"):
-    value = summary.get(key)
-    if value is None:
-        raise SystemExit(f"fio stability missing {key}")
-    if float(value) < 0:
-        raise SystemExit(f"fio stability {key} is negative")
-max_cv_arg = (sys.argv[2] or "").strip()
-if max_cv_arg:
-    max_cv = float(max_cv_arg)
-    for key in ("seq_read_bw_cv_pct", "seq_write_bw_cv_pct"):
-        if float(summary.get(key)) > max_cv:
-            raise SystemExit(f"fio stability {key}={summary.get(key)} exceeds threshold {max_cv}")
-PY
+      if ! python3 "$SUITE_ARTIFACT_CHECKER" fio_repeat_stability "$path" "$FIO_MAX_SEQ_BW_CV_PCT"
       then
         echo "ERROR: invalid fio stability artifact: ${path}" >&2
         missing=1
@@ -1805,21 +1418,7 @@ PY
         missing=1
         continue
       fi
-      if ! python3 - "$path" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-payload = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-if payload.get("test") != "quick_friction":
-    raise SystemExit("unexpected test type")
-status = payload.get("status")
-if status not in {"ok", "degraded", "error"}:
-    raise SystemExit(f"invalid quick friction status: {status}")
-checks = payload.get("checks") or []
-if not checks:
-    raise SystemExit("quick friction checks are empty")
-PY
+      if ! python3 "$SUITE_ARTIFACT_CHECKER" quick_friction "$path"
       then
         echo "ERROR: invalid quick friction artifact: ${path}" >&2
         missing=1
@@ -1836,24 +1435,7 @@ PY
         missing=1
         continue
       fi
-      if ! python3 - "$path" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-payload = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-if payload.get("test") != "monitoring_expectations":
-    raise SystemExit("unexpected test type")
-status = payload.get("status")
-if status not in {"ok", "degraded", "error"}:
-    raise SystemExit(f"invalid monitoring status: {status}")
-checks = payload.get("checks") or []
-if not checks:
-    raise SystemExit("monitoring checks are empty")
-categories = payload.get("categories") or {}
-if not categories:
-    raise SystemExit("monitoring categories are empty")
-PY
+      if ! python3 "$SUITE_ARTIFACT_CHECKER" monitoring_expectations "$path"
       then
         echo "ERROR: invalid monitoring expectations artifact: ${path}" >&2
         missing=1
@@ -1869,21 +1451,7 @@ PY
       missing=1
       continue
     fi
-    if ! python3 - "$path" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-payload = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-status = payload.get("status")
-if status != "ok":
-    raise SystemExit(f"hang triage readiness status is not ok: {status}")
-tools = payload.get("tools") or {}
-if not bool((tools.get("py_spy") or {}).get("available")):
-    raise SystemExit("py-spy is not available")
-if not bool((tools.get("strace") or {}).get("available")):
-    raise SystemExit("strace is not available")
-PY
+    if ! python3 "$SUITE_ARTIFACT_CHECKER" hang_triage_readiness "$path"
     then
       echo "ERROR: invalid hang triage artifact: ${path}" >&2
       missing=1
@@ -1895,22 +1463,7 @@ PY
     echo "ERROR: missing required connectivity probe artifact: ${path}" >&2
     missing=1
   else
-    if ! python3 - "$path" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-payload = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-status = payload.get("status")
-if status != "ok":
-    raise SystemExit(f"connectivity probe status is not ok: {status}")
-ranks = payload.get("ranks") or []
-if not ranks:
-    raise SystemExit("connectivity probe ranks are empty")
-bad = [r for r in ranks if (r or {}).get("status") != "ok"]
-if bad:
-    raise SystemExit(f"connectivity probe has failing ranks: {len(bad)}")
-PY
+    if ! python3 "$SUITE_ARTIFACT_CHECKER" torchrun_connectivity "$path"
     then
       echo "ERROR: invalid connectivity probe artifact: ${path}" >&2
       missing=1
@@ -1923,23 +1476,7 @@ PY
       echo "ERROR: missing required NCCL env sensitivity artifact: ${path}" >&2
       missing=1
     else
-      if ! python3 - "$path" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-payload = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-status = payload.get("status")
-if status != "ok":
-    raise SystemExit(f"nccl env sensitivity status is not ok: {status}")
-if int(payload.get("failure_count", 0)) != 0:
-    raise SystemExit(f"nccl env sensitivity failure_count is non-zero: {payload.get('failure_count')}")
-profiles = payload.get("profiles") or []
-if not profiles:
-    raise SystemExit("nccl env sensitivity profiles are empty")
-if not any((p or {}).get("profile") == "baseline_auto" and (p or {}).get("status") == "ok" for p in profiles):
-    raise SystemExit("nccl env sensitivity missing successful baseline_auto profile")
-PY
+      if ! python3 "$SUITE_ARTIFACT_CHECKER" nccl_env_sensitivity "$path"
       then
         echo "ERROR: invalid NCCL env sensitivity artifact: ${path}" >&2
         missing=1
@@ -1953,25 +1490,7 @@ PY
       echo "ERROR: missing required NCCL all-to-all artifact: ${path}" >&2
       missing=1
     else
-      if ! python3 - "$path" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-payload = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-rows = payload.get("results") or []
-if not rows:
-    raise SystemExit("NCCL all-to-all results are empty")
-total_ranks = int(payload.get("total_ranks") or 0)
-max_busbw = max(float((r or {}).get("busbw_gbps") or 0.0) for r in rows)
-max_algbw = max(float((r or {}).get("algbw_gbps") or 0.0) for r in rows)
-if total_ranks >= 2:
-    if max_busbw <= 0:
-        raise SystemExit("NCCL all-to-all busbw is non-positive for multi-rank run")
-else:
-    if max_algbw <= 0:
-        raise SystemExit("NCCL all-to-all algbw is non-positive for single-rank run")
-PY
+      if ! python3 "$SUITE_ARTIFACT_CHECKER" single_node_alltoall "$path"
       then
         echo "ERROR: invalid NCCL all-to-all artifact: ${path}" >&2
         missing=1
@@ -1984,18 +1503,7 @@ PY
         echo "ERROR: missing required multi-node NCCL all-to-all artifact: ${path}" >&2
         missing=1
       else
-        if ! python3 - "$path" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-payload = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-rows = payload.get("results") or []
-if not rows:
-    raise SystemExit("multi-node NCCL all-to-all results are empty")
-if max(float((r or {}).get("busbw_gbps") or 0.0) for r in rows) <= 0:
-    raise SystemExit("multi-node NCCL all-to-all busbw is non-positive")
-PY
+        if ! python3 "$SUITE_ARTIFACT_CHECKER" two_node_alltoall "$path"
         then
           echo "ERROR: invalid multi-node NCCL all-to-all artifact: ${path}" >&2
           missing=1
@@ -2016,19 +1524,7 @@ PY
       done
       path="${STRUCTURED_DIR}/${RUN_ID}_${label}_nvbandwidth.json"
       if [[ -f "$path" ]]; then
-        if ! python3 - "$path" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-payload = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-status = payload.get("status")
-if status != "ok":
-    raise SystemExit(f"nvbandwidth status is not ok: {status}")
-clock = payload.get("clock_lock") or {}
-if not bool(clock.get("all_devices_locked")):
-    raise SystemExit("nvbandwidth clock_lock.all_devices_locked is false")
-PY
+        if ! python3 "$SUITE_ARTIFACT_CHECKER" nvbandwidth "$path"
         then
           echo "ERROR: invalid nvbandwidth summary: ${path}" >&2
           missing=1
@@ -2049,20 +1545,7 @@ PY
       done
       path="${STRUCTURED_DIR}/${RUN_ID}_${label}_gpu_stream.json"
       if [[ -f "$path" ]]; then
-        if ! python3 - "$path" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-payload = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-if payload.get("status") != "ok":
-    raise SystemExit(f"gpu_stream status is not ok: {payload.get('status')}")
-ops = payload.get("operations") or []
-if not ops:
-    raise SystemExit("gpu_stream operations are empty")
-if max(float(op.get("bandwidth_gbps", 0.0)) for op in ops) <= 0:
-    raise SystemExit("gpu_stream bandwidth values are non-positive")
-PY
+        if ! python3 "$SUITE_ARTIFACT_CHECKER" gpu_stream "$path"
         then
           echo "ERROR: invalid gpu_stream summary: ${path}" >&2
           missing=1
@@ -2084,14 +1567,7 @@ PY
     done
     path="${STRUCTURED_DIR}/${RUN_ID}_${PRIMARY_LABEL}_vllm_serve_sweep.csv"
     if [[ -f "$path" ]]; then
-      if ! python3 - "$path" <<'PY'
-import sys
-from pathlib import Path
-
-from analysis.vllm_step_contract import validate_vllm_serve_csv
-
-validate_vllm_serve_csv(Path(sys.argv[1]))
-PY
+      if ! python3 "$SUITE_ARTIFACT_CHECKER" vllm_serve_csv "$path"
       then
         echo "ERROR: invalid vLLM serve sweep csv: ${path}" >&2
         missing=1
@@ -2099,16 +1575,7 @@ PY
     fi
     path="${STRUCTURED_DIR}/${RUN_ID}_${PRIMARY_LABEL}_vllm_serve_sweep_stability.json"
     if [[ -f "$path" ]]; then
-      if ! python3 - "$path" "$VLLM_MAX_CONC_CV_P95_PCT" <<'PY'
-import sys
-from pathlib import Path
-
-from analysis.vllm_step_contract import validate_vllm_stability_summary
-
-threshold_raw = (sys.argv[2] or "").strip()
-threshold = float(threshold_raw) if threshold_raw else None
-validate_vllm_stability_summary(Path(sys.argv[1]), threshold=threshold, label="vLLM sweep stability")
-PY
+      if ! python3 "$SUITE_ARTIFACT_CHECKER" vllm_concurrency_stability "$path" "$VLLM_MAX_CONC_CV_P95_PCT"
       then
         echo "ERROR: invalid vLLM serve sweep stability: ${path}" >&2
         missing=1
@@ -2123,14 +1590,7 @@ PY
     done
     path="${STRUCTURED_DIR}/${RUN_ID}_${PRIMARY_LABEL}_vllm_serve_slo_goodput.json"
     if [[ -f "$path" ]]; then
-      if ! python3 - "$path" <<'PY'
-import sys
-from pathlib import Path
-
-from analysis.vllm_step_contract import validate_vllm_slo_goodput_summary
-
-validate_vllm_slo_goodput_summary(Path(sys.argv[1]))
-PY
+      if ! python3 "$SUITE_ARTIFACT_CHECKER" vllm_slo_goodput "$path"
       then
         echo "ERROR: invalid vLLM SLO goodput summary: ${path}" >&2
         missing=1
@@ -2151,14 +1611,7 @@ PY
       done
       path="${STRUCTURED_DIR}/${RUN_ID}_${PRIMARY_LABEL}_vllm_serve_request_rate_sweep.csv"
       if [[ -f "$path" ]]; then
-        if ! python3 - "$path" <<'PY'
-import sys
-from pathlib import Path
-
-from analysis.vllm_step_contract import validate_vllm_request_rate_csv
-
-validate_vllm_request_rate_csv(Path(sys.argv[1]))
-PY
+        if ! python3 "$SUITE_ARTIFACT_CHECKER" vllm_request_rate_csv "$path"
         then
           echo "ERROR: invalid vLLM request-rate sweep csv: ${path}" >&2
           missing=1
@@ -2166,16 +1619,7 @@ PY
       fi
       path="${STRUCTURED_DIR}/${RUN_ID}_${PRIMARY_LABEL}_vllm_serve_request_rate_sweep_stability.json"
       if [[ -f "$path" ]]; then
-        if ! python3 - "$path" "$VLLM_MAX_RATE_CV_P95_PCT" <<'PY'
-import sys
-from pathlib import Path
-
-from analysis.vllm_step_contract import validate_vllm_stability_summary
-
-threshold_raw = (sys.argv[2] or "").strip()
-threshold = float(threshold_raw) if threshold_raw else None
-validate_vllm_stability_summary(Path(sys.argv[1]), threshold=threshold, label="vLLM request-rate stability")
-PY
+        if ! python3 "$SUITE_ARTIFACT_CHECKER" vllm_request_rate_stability "$path" "$VLLM_MAX_RATE_CV_P95_PCT"
         then
           echo "ERROR: invalid vLLM request-rate sweep stability: ${path}" >&2
           missing=1
@@ -2183,14 +1627,7 @@ PY
       fi
       path="${STRUCTURED_DIR}/${RUN_ID}_${PRIMARY_LABEL}_vllm_request_rate_slo_goodput.json"
       if [[ -f "$path" ]]; then
-        if ! python3 - "$path" <<'PY'
-import sys
-from pathlib import Path
-
-from analysis.vllm_step_contract import validate_vllm_slo_goodput_summary
-
-validate_vllm_slo_goodput_summary(Path(sys.argv[1]), request_rate=True)
-PY
+        if ! python3 "$SUITE_ARTIFACT_CHECKER" vllm_request_rate_goodput "$path"
         then
           echo "ERROR: invalid vLLM request-rate SLO goodput summary: ${path}" >&2
           missing=1
@@ -2232,29 +1669,7 @@ PY
 
     path="${STRUCTURED_DIR}/${RUN_ID}_${leader_label}_vllm_multinode_serve.json"
     if [[ -f "$path" ]]; then
-      if ! python3 - "$path" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-payload = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-status = payload.get("status")
-if status != "ok":
-    raise SystemExit(f"multinode vLLM status is not ok: {status}")
-rcs = payload.get("return_codes") or {}
-if int(rcs.get("leader", 1)) != 0 or int(rcs.get("worker", 1)) != 0:
-    raise SystemExit(f"multinode vLLM return codes not clean: {rcs}")
-clock = payload.get("clock_lock") or {}
-leader = clock.get("leader") or {}
-worker = clock.get("worker") or {}
-if not bool(leader.get("all_devices_locked")):
-    raise SystemExit("multinode vLLM leader clocks are not locked")
-if not bool(worker.get("all_devices_locked")):
-    raise SystemExit("multinode vLLM worker clocks are not locked")
-metrics = payload.get("metrics") or {}
-if (metrics.get("total_token_throughput") or 0) <= 0:
-    raise SystemExit("multinode vLLM total_token_throughput is not positive")
-PY
+      if ! python3 "$SUITE_ARTIFACT_CHECKER" vllm_multinode_serve "$path"
       then
         echo "ERROR: invalid multinode vLLM summary: ${path}" >&2
         missing=1
@@ -2263,18 +1678,7 @@ PY
 
     path="${STRUCTURED_DIR}/${RUN_ID}_${leader_label}_vllm_multinode_slo_goodput.json"
     if [[ -f "$path" ]]; then
-      if ! python3 - "$path" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-payload = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-if payload.get("status") != "ok":
-    raise SystemExit(f"multinode vLLM SLO goodput status is not ok: {payload.get('status')}")
-summary = payload.get("summary") or {}
-if int(summary.get("concurrency_points", 0)) <= 0:
-    raise SystemExit("multinode vLLM SLO goodput concurrency_points is not positive")
-PY
+      if ! python3 "$SUITE_ARTIFACT_CHECKER" vllm_multinode_goodput "$path"
       then
         echo "ERROR: invalid multinode vLLM SLO goodput summary: ${path}" >&2
         missing=1
@@ -2291,29 +1695,7 @@ PY
       echo "ERROR: health suite summary missing; cannot verify effective GDR." >&2
       missing=1
     else
-      if ! python3 - "${hs_summaries[0]}" "${HEALTH_GDR_MEM_TYPES}" "${HEALTH_GDR_USE_DMABUF}" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-summary_path = Path(sys.argv[1])
-expected_mem_types = [x.strip() for x in sys.argv[2].split(",") if x.strip()]
-expect_dmabuf = bool(int(sys.argv[3]))
-summary = json.loads(summary_path.read_text(encoding="utf-8"))
-gdr = summary.get("gdr") or {}
-if not bool(gdr.get("requested")):
-    raise SystemExit(f"GDR requested flag is false in {summary_path}")
-if not bool(gdr.get("effective_enabled")):
-    reason = gdr.get("disabled_reason")
-    raise SystemExit(f"GDR effective_enabled is false in {summary_path}; reason={reason}")
-actual_mem_types = [str(x).strip() for x in (gdr.get("mem_types") or []) if str(x).strip()]
-if sorted(actual_mem_types) != sorted(expected_mem_types):
-    raise SystemExit(
-        f"GDR mem_types mismatch in {summary_path}: expected={expected_mem_types} actual={actual_mem_types}"
-    )
-if expect_dmabuf and not bool(gdr.get("use_dmabuf")):
-    raise SystemExit(f"GDR use_dmabuf expected true but false in {summary_path}")
-PY
+      if ! python3 "$SUITE_ARTIFACT_CHECKER" cluster_health_gdr "${hs_summaries[0]}" "${HEALTH_GDR_MEM_TYPES}" "${HEALTH_GDR_USE_DMABUF}"
       then
         echo "ERROR: health suite GDR verification failed for ${hs_summaries[0]}" >&2
         missing=1
@@ -2365,42 +1747,7 @@ PY
   if [[ "$STRICT_CANONICAL_COMPLETENESS" -eq 1 ]]; then
     path="${STRUCTURED_DIR}/${RUN_ID}_benchmark_coverage_analysis.json"
     if [[ -f "$path" ]]; then
-      if ! python3 - "$path" "$CANONICAL_MIN_COVERAGE_PCT" "$CANONICAL_MIN_ADVANCED_COVERAGE_PCT" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-coverage_path = Path(sys.argv[1])
-min_cov = int(sys.argv[2])
-min_adv = int(sys.argv[3])
-payload = json.loads(coverage_path.read_text(encoding="utf-8"))
-cov = int(payload.get("coverage_score_pct") or 0)
-adv = int(payload.get("advanced_coverage_score_pct") or 0)
-missing = payload.get("missing_subsystems") or []
-if cov < min_cov:
-    raise SystemExit(f"coverage_score_pct={cov} below required {min_cov}")
-if adv < min_adv:
-    raise SystemExit(f"advanced_coverage_score_pct={adv} below required {min_adv}")
-if missing:
-    raise SystemExit(f"missing_subsystems is not empty: {missing}")
-advanced = payload.get("advanced_coverage") or {}
-required = (
-    "vllm_request_rate_sweep",
-    "vllm_concurrency_repeat_stability",
-    "vllm_request_rate_repeat_stability",
-    "fio_repeat_stability",
-    "allreduce_stability",
-    "allreduce_latency_comp",
-    "allgather_control_plane",
-    "nccl_alltoall",
-    "nccl_algo_comparison",
-    "train_step_workload",
-    "mlperf_alignment",
-)
-for key in required:
-    if not bool(advanced.get(key)):
-        raise SystemExit(f"advanced_coverage[{key}] is false")
-PY
+      if ! python3 "$SUITE_ARTIFACT_CHECKER" canonical_coverage "$path" "$CANONICAL_MIN_COVERAGE_PCT" "$CANONICAL_MIN_ADVANCED_COVERAGE_PCT"
       then
         echo "ERROR: canonical completeness coverage check failed (${path})" >&2
         missing=1
@@ -2409,19 +1756,7 @@ PY
 
     path="${STRUCTURED_DIR}/${RUN_ID}_mlperf_alignment.json"
     if [[ -f "$path" ]]; then
-      if ! python3 - "$path" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-payload = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-if str(payload.get("overall_status") or "").lower() != "aligned":
-    raise SystemExit(f"mlperf alignment overall_status is not aligned: {payload.get('overall_status')}")
-if not bool(payload.get("inference_track_ready")):
-    raise SystemExit("mlperf alignment inference_track_ready is false")
-if not bool(payload.get("training_track_ready")):
-    raise SystemExit("mlperf alignment training_track_ready is false")
-PY
+      if ! python3 "$SUITE_ARTIFACT_CHECKER" mlperf_alignment "$path"
       then
         echo "ERROR: canonical completeness MLPerf alignment check failed (${path})" >&2
         missing=1

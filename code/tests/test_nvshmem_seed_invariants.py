@@ -52,3 +52,42 @@ def test_nvshmem_workers_do_not_reseed_global_torch_generators(module_name: str)
     }
     assert calls.isdisjoint(forbidden)
 
+
+def test_pipeline_warmup_and_measured_corpora_use_distinct_reproducible_seeds() -> None:
+    module = importlib.import_module("ch04.nvshmem_pipeline_parallel_multigpu")
+    arguments = {
+        "device": torch.device("cpu"),
+        "rank": 0,
+        "num_microbatches": 4,
+        "microbatch_size": 2,
+        "seq_len": 3,
+        "hidden_dim": 4,
+        "dtype": torch.float16,
+    }
+
+    warmup = module._make_pipeline_input_batches(
+        **arguments,
+        base_seed=module._PIPELINE_INPUT_SEED,
+    )
+    measured_seed = module._PIPELINE_INPUT_SEED + 5
+    measured = module._make_pipeline_input_batches(**arguments, base_seed=measured_seed)
+    measured_repeat = module._make_pipeline_input_batches(
+        **arguments,
+        base_seed=measured_seed,
+    )
+
+    assert warmup is not None
+    assert measured is not None
+    assert measured_repeat is not None
+    assert len(warmup) == len(measured) == len(measured_repeat) == 4
+    assert any(not torch.equal(first, second) for first, second in zip(warmup, measured))
+    for first, second in zip(measured, measured_repeat):
+        torch.testing.assert_close(first, second, rtol=0.0, atol=0.0)
+    assert (
+        module._make_pipeline_input_batches(
+            **{**arguments, "rank": 1},
+            base_seed=measured_seed,
+        )
+        is None
+    )
+

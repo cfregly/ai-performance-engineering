@@ -33,19 +33,20 @@ from core.harness.benchmark_harness import (
 from core.optimization.symmetric_memory_patch import symmetric_memory_available
 
 
-def _configure_blackwell_nccl() -> None:
+def _configure_blackwell_nccl() -> dict[str, str]:
     try:
         topo = detect_b200_multigpu_topology()
     except Exception:
-        configure_nccl_for_blackwell(verbose=False)
-        return
+        return configure_nccl_for_blackwell(verbose=False)
 
     if topo.get("has_grace_cpu"):
-        configure_nccl_for_gb200_gb300(verbose=False)
-    elif topo.get("num_gpus", 0) >= 2 and topo.get("is_b200_multigpu"):
-        configure_nccl_for_multigpu(num_gpus=topo.get("num_gpus", 2), verbose=False)
-    else:
-        configure_nccl_for_blackwell(verbose=False)
+        return configure_nccl_for_gb200_gb300(verbose=False)
+    if topo.get("num_gpus", 0) >= 2 and topo.get("is_b200_multigpu"):
+        return configure_nccl_for_multigpu(
+            num_gpus=topo.get("num_gpus", 2),
+            verbose=False,
+        )
+    return configure_nccl_for_blackwell(verbose=False)
 
 
 class OptimizedNVSHMEMPipelineParallelMultiGPU(
@@ -112,11 +113,21 @@ class OptimizedNVSHMEMPipelineParallelMultiGPU(
         nproc_per_node = int(
             effective_config.nproc_per_node or max(2, torch.cuda.device_count())
         )
+        warmup = int(effective_config.warmup or 0)
+        iterations = int(effective_config.iterations or 0)
+        if warmup < 1:
+            raise ValueError("NVSHMEM pipeline requires at least one warmup schedule")
+        if iterations < 1:
+            raise ValueError("NVSHMEM pipeline requires at least one measured schedule")
         env = self.prepare_nvshmem_pipeline_child_result(
             variant="optimized",
             world_size=nproc_per_node,
-            iterations=1,
-            configuration=self._pipeline_configuration(transport="nvshmem"),
+            iterations=iterations,
+            configuration=self._pipeline_configuration(
+                transport="nvshmem",
+                warmup=warmup,
+                iterations=iterations,
+            ),
         )
         return TorchrunLaunchSpec(
             module_name="core.harness.benchmark_worker",
@@ -130,7 +141,7 @@ class OptimizedNVSHMEMPipelineParallelMultiGPU(
                 "pipeline",
                 "--variant",
                 "optimized",
-                *self._pipeline_args(),
+                *self._pipeline_args(warmup=warmup, iterations=iterations),
             ],
             env={
                 **env,
@@ -141,11 +152,11 @@ class OptimizedNVSHMEMPipelineParallelMultiGPU(
             name="optimized_nvshmem_pipeline_parallel_multigpu",
             result_callback=NVSHMEM_PIPELINE_RESULT_CALLBACK,
             timing_source="rank0_time_per_iter_ms",
-            timing_iterations_per_sample=1,
+            timing_iterations_per_sample=iterations,
         )
 
     @staticmethod
-    def _pipeline_args() -> list[str]:
+    def _pipeline_args(*, warmup: int, iterations: int) -> list[str]:
         return [
             "--schedule",
             "1f1b",
@@ -157,12 +168,21 @@ class OptimizedNVSHMEMPipelineParallelMultiGPU(
             "16",
             "--hidden-dim",
             "32",
+            "--warmup",
+            str(warmup),
+            "--iterations",
+            str(iterations),
             "--transport",
             "nvshmem",
         ]
 
     @staticmethod
-    def _pipeline_configuration(*, transport: str) -> dict[str, int | str]:
+    def _pipeline_configuration(
+        *,
+        transport: str,
+        warmup: int,
+        iterations: int,
+    ) -> dict[str, int | str]:
         return {
             "schedule": "1f1b",
             "batch_size": 64,
@@ -170,6 +190,9 @@ class OptimizedNVSHMEMPipelineParallelMultiGPU(
             "microbatch_size": 16,
             "seq_len": 16,
             "hidden_dim": 32,
+            "warmup_schedules": warmup,
+            "measured_schedules": iterations,
+            "input_seed_base": 42,
             "transport": transport,
         }
 

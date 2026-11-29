@@ -380,8 +380,8 @@ def test_newer_unattributed_attempt_is_visible_without_retiring_the_cohort(
         ["triage", "--data-file", str(older)],
     )
     assert cli_text.exit_code == 0, cli_text.output
-    assert "NEWER UNATTRIBUTED ATTEMPTS (1 found)" in cli_text.stdout
-    assert "Newer unattributed attempt: failed_error (newer-failed)" in cli_text.stdout
+    assert "CURRENT HARDWARE-UNKNOWN ATTEMPTS (1 found)" in cli_text.stdout
+    assert "Current attempt: failed_error (newer-failed)" in cli_text.stdout
     assert "Requested world size: 2" in cli_text.stdout
     assert "Error: NCCL initialization failed before rank receipts" in cli_text.stdout
     assert (

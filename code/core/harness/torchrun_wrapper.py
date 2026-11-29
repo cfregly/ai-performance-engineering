@@ -206,6 +206,7 @@ def main(argv: list[str] | None = None) -> None:
                 device=local_rank,
                 sm_clock_mhz=_parse_int_env("AISP_GPU_SM_CLOCK_MHZ"),
                 mem_clock_mhz=_parse_int_env("AISP_GPU_MEM_CLOCK_MHZ"),
+                borrow_only=os.environ.get("AISP_BORROW_GPU_CLOCKS") == "1",
             )
             with unwind_on_process_termination(), lock_ctx:
                 if args.aisp_emit_runtime_provenance:

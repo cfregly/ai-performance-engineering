@@ -91,7 +91,7 @@ def test_stream_ordered_prepares_real_shape_before_timed_entry(
     setup_log = capsys.readouterr().out
     if profile:
         assert "profile covers 8 allocation cycles" in setup_log
-        assert "Benchmark timing uses 500" in setup_log
+        assert "Unprofiled timing uses 500" in setup_log
     else:
         assert "profile covers" not in setup_log
     workspace = benchmark._workspace

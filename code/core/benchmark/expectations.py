@@ -482,8 +482,9 @@ class UpdateResult:
 # =============================================================================
 
 
-# Version 4 retires results produced with inventory-based torchrun attribution.
-COMPARISON_VERIFICATION_VERSION = 4
+# Version 5 retires results from before deterministic measured-output freshness
+# and matched NVSHMEM pipeline warmup.
+COMPARISON_VERIFICATION_VERSION = 5
 _FULL_GPU_UUID = re.compile(r"GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 

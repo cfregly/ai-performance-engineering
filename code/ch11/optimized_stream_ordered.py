@@ -63,7 +63,7 @@ class OptimizedStreamOrderedBenchmark(VerificationPayloadMixin, BaseBenchmark):
         if self._active_inner_iterations_count != self.inner_iterations:
             print(
                 f"Stream-ordered allocator profile covers {self._active_inner_iterations_count} allocation cycles "
-                f"per sample. Benchmark timing uses {self.inner_iterations}.",
+                f"per sample. Unprofiled timing uses {self.inner_iterations}.",
                 flush=True,
             )
         module = load_stream_ordered_module()

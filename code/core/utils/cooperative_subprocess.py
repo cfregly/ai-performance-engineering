@@ -6,6 +6,7 @@ import os
 import shlex
 import signal
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Mapping, Sequence
@@ -42,6 +43,41 @@ def unwind_on_process_termination():
         yield
     finally:
         signal.signal(signal.SIGTERM, previous_handler)
+
+
+@contextmanager
+def defer_process_signals():
+    """Finish owned cleanup before delivering a pending process interrupt."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    previous_handlers = {}
+    received = []
+
+    def record(signum, frame):
+        received.append((signum, frame))
+
+    try:
+        for name in ("SIGINT", "SIGTERM", "SIGALRM"):
+            signum = getattr(signal, name, None)
+            if signum is None:
+                continue
+            previous = signal.getsignal(signum)
+            if previous is not None and previous != signal.SIG_IGN:
+                previous_handlers[signum] = signal.signal(signum, record)
+        yield
+    finally:
+        for signum, previous in previous_handlers.items():
+            signal.signal(signum, previous)
+        active_error = sys.exc_info()[1]
+        if received and (active_error is None or isinstance(active_error, Exception)):
+            signum, frame = received[0]
+            previous = previous_handlers[signum]
+            if callable(previous):
+                previous(signum, frame)
+            else:
+                signal.raise_signal(signum)
 
 
 def run_cooperative_process(

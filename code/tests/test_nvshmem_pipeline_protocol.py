@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import os
 import shutil
 import sys
@@ -16,10 +17,13 @@ from ch04.nvshmem_pipeline_parallel_multigpu import (
     NVSHMEMPipelineEngine,
     PipelineStageModule,
     PipelineTransferBuffer,
+    _make_pipeline_input_batches,
     _create_pipeline_control_group,
+    demo_1f1b_pipeline,
     _gather_pipeline_verification,
     _require_global_nvshmem,
     _require_transport_consensus,
+    _run_warmed_pipeline_schedules,
 )
 from ch04.nvshmem_pipeline_result import (
     NVSHMEM_PIPELINE_RESULT_CALLBACK,
@@ -28,6 +32,10 @@ from ch04.nvshmem_pipeline_result import (
     NVSHMEMPipelineChildResultMixin,
     NVSHMEMPipelineWorkloadResult,
     write_nvshmem_pipeline_child_result,
+)
+from ch04.nvshmem_worker import (
+    _configure_worker_environment,
+    _uses_blackwell_nccl_environment,
 )
 from core.harness.torchrun_runtime_provenance import collect_torchrun_measured_devices
 
@@ -59,43 +67,59 @@ def _gloo_pipeline_worker(rank: int, rendezvous_path: str, output_path: str) -> 
             world_size=2,
             transport="nccl",
         )
-        input_batches = (
-            [
-                torch.randn(
-                    microbatch_size,
-                    seq_len,
-                    hidden_dim,
-                    dtype=torch.float16,
-                )
-                for _ in range(num_microbatches)
-            ]
-            if rank == 0
-            else None
+        warmup_input_batches = _make_pipeline_input_batches(
+            device=device,
+            rank=rank,
+            num_microbatches=num_microbatches,
+            microbatch_size=microbatch_size,
+            seq_len=seq_len,
+            hidden_dim=hidden_dim,
+            dtype=torch.float16,
+            base_seed=42,
         )
         if rank != 0:
             with collect_torchrun_measured_devices(enabled=True) as devices:
                 with pytest.raises(RuntimeError, match="completed 0 of 4 forward receives"):
-                    engine.record_measured_rank_device(input_batches)
+                    engine.record_measured_rank_device(warmup_input_batches)
                 assert not devices
-        for schedule in range(2):
-            engine.run_1f1b_schedule(input_batches)
-            engine.finish_transfers()
-            if rank != 0:
-                assert engine.forward_transfer._completed_receives == (schedule + 1) * num_microbatches
-                assert len(engine.final_outputs) == num_microbatches
-            with collect_torchrun_measured_devices(enabled=True) as devices:
-                engine.record_measured_rank_device(input_batches)
-                assert devices == {device}
+
+        warmup_inputs = (
+            torch.stack([tensor.detach().clone() for tensor in warmup_input_batches])
+            if warmup_input_batches is not None
+            else None
+        )
+        schedules = _run_warmed_pipeline_schedules(
+            engine=engine,
+            stage=stage,
+            device=device,
+            rank=rank,
+            world_size=2,
+            dtype=torch.float16,
+            num_microbatches=num_microbatches,
+            microbatch_size=microbatch_size,
+            seq_len=seq_len,
+            hidden_dim=hidden_dim,
+            warmup_schedules=2,
+            measured_schedules=2,
+        )
+        if rank != 0:
+            assert engine.forward_transfer._completed_receives == 4 * num_microbatches
+            assert engine._schedule_forward_receives == num_microbatches
+            assert len(engine.final_outputs) == num_microbatches
+        with collect_torchrun_measured_devices(enabled=True) as devices:
+            engine.record_measured_rank_device(schedules.last_input_batches)
+            assert devices == {device}
         inputs, actual, reference, parameter_count = _gather_pipeline_verification(
             rank=rank,
             world_size=2,
             stage=stage,
-            engine=engine,
-            input_batches=input_batches,
+            measured_input_schedules=schedules.measured_input_schedules,
+            measured_output_schedules=schedules.measured_output_schedules,
             hidden_dim=hidden_dim,
             microbatch_size=microbatch_size,
             seq_len=seq_len,
             num_microbatches=num_microbatches,
+            measured_schedules=2,
             device=device,
         )
         torch.testing.assert_close(actual, reference, rtol=1e-3, atol=1e-3)
@@ -143,6 +167,9 @@ def _gloo_pipeline_worker(rank: int, rendezvous_path: str, output_path: str) -> 
                     "mismatch": mismatch,
                     "unavailable": unavailable,
                     "sideband_ok": sideband_ok,
+                    "warmup_inputs": warmup_inputs,
+                    "warmup_times_s": schedules.warmup_times_s,
+                    "measured_time_per_schedule_s": schedules.measured_time_per_schedule_s,
                 },
                 output_path,
             )
@@ -177,13 +204,69 @@ def test_real_two_rank_gloo_schedule_matches_full_serial_pipeline(tmp_path: Path
     _join_spawn(context)
 
     payload = torch.load(output_path, map_location="cpu", weights_only=True)
-    assert payload["inputs"].shape == (4, 2, 3, 4)
+    assert payload["inputs"].shape == (2, 4, 2, 3, 4)
     assert payload["actual"].shape == payload["reference"].shape
     torch.testing.assert_close(payload["actual"], payload["reference"], rtol=1e-3, atol=1e-3)
     assert payload["parameter_count"] > 0
     assert "selected different" in payload["mismatch"]
     assert "unavailable on at least one rank" in payload["unavailable"]
     assert payload["sideband_ok"] is True
+    assert len(payload["warmup_times_s"]) == 2
+    assert all(elapsed > 0 for elapsed in payload["warmup_times_s"])
+    assert payload["measured_time_per_schedule_s"] > 0
+    assert not torch.equal(payload["warmup_inputs"], payload["inputs"][0])
+    assert not torch.equal(payload["inputs"][0], payload["inputs"][1])
+
+
+def test_registered_pipeline_warms_before_building_and_timing_measured_inputs() -> None:
+    demo_source = inspect.getsource(demo_1f1b_pipeline)
+    runner_source = inspect.getsource(_run_warmed_pipeline_schedules)
+
+    assert demo_source.count("_run_warmed_pipeline_schedules(") == 1
+    warmup = runner_source.index("for schedule_index in range(warmup_schedules):")
+    measured_inputs = runner_source.index("for measured_index in range(measured_schedules):")
+    profile_range = runner_source.index("with selected_nvtx_range():")
+
+    assert warmup < measured_inputs < profile_range
+    assert runner_source.count("engine.run_1f1b_schedule(input_batches)") == 1
+
+
+def test_pipeline_worker_applies_the_same_nccl_environment_to_both_arms() -> None:
+    assert _uses_blackwell_nccl_environment(workload="pipeline", variant="baseline")
+    assert _uses_blackwell_nccl_environment(workload="pipeline", variant="optimized")
+    assert not _uses_blackwell_nccl_environment(
+        workload="training-example",
+        variant="baseline",
+    )
+    assert _uses_blackwell_nccl_environment(
+        workload="training-example",
+        variant="optimized",
+    )
+
+
+def test_pipeline_worker_emits_the_same_configured_nccl_environment_for_both_arms(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from ch04 import optimized_nvshmem_pipeline_parallel_multigpu as optimized_wrapper
+
+    calls: list[str] = []
+
+    def configure() -> dict[str, str]:
+        calls.append("configured")
+        return {"NCCL_ALGO": "Tree,Ring", "NCCL_PROTO": "Simple"}
+
+    monkeypatch.delenv("NCCL_ALGO", raising=False)
+    monkeypatch.delenv("NCCL_PROTO", raising=False)
+    monkeypatch.setattr(optimized_wrapper, "_configure_blackwell_nccl", configure)
+    _configure_worker_environment(workload="pipeline", variant="baseline")
+    baseline_line = capsys.readouterr().out
+    _configure_worker_environment(workload="pipeline", variant="optimized")
+    optimized_line = capsys.readouterr().out
+
+    assert calls == ["configured", "configured"]
+    assert baseline_line == optimized_line
+    assert '"NCCL_ALGO": "Tree,Ring"' in baseline_line
 
 
 def test_control_group_is_gloo_and_collectively_initialized_before_return(
@@ -433,6 +516,9 @@ def _configuration(transport: str) -> dict[str, int | str]:
         "microbatch_size": 2,
         "seq_len": 3,
         "hidden_dim": 2,
+        "warmup_schedules": 5,
+        "measured_schedules": 1,
+        "input_seed_base": 42,
         "transport": transport,
     }
 
@@ -530,6 +616,8 @@ def test_pipeline_wrappers_launch_explicit_transport_and_fresh_result_callback(
     config = benchmark.get_config()
     config.nproc_per_node = 2
     config.nnodes = 1
+    config.warmup = 3
+    config.iterations = 2
     spec = benchmark.get_torchrun_spec(config)
     result_dir = Path(spec.env["AISP_NVSHMEM_PIPELINE_RESULT_DIR"])
     try:
@@ -543,10 +631,14 @@ def test_pipeline_wrappers_launch_explicit_transport_and_fresh_result_callback(
             "--",
         ]
         assert spec.script_args[5:9] == ["--workload", "pipeline", "--variant", variant]
+        warmup_index = spec.script_args.index("--warmup")
+        iterations_index = spec.script_args.index("--iterations")
+        assert spec.script_args[warmup_index + 1] == "3"
+        assert spec.script_args[iterations_index + 1] == "2"
         assert spec.script_args[-2:] == ["--transport", transport]
         assert spec.result_callback == NVSHMEM_PIPELINE_RESULT_CALLBACK
         assert spec.timing_source == "rank0_time_per_iter_ms"
-        assert spec.timing_iterations_per_sample == 1
+        assert spec.timing_iterations_per_sample == 2
         assert spec.env["AISP_DISABLE_SYMMEM_PIPELINE"] == (
             "1" if transport == "nccl" else "0"
         )

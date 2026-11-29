@@ -95,6 +95,7 @@ def symmem_pipeline_disabled() -> bool:
 
 PipelineTransport = Literal["nccl", "nvshmem"]
 _SIGNAL_TIMEOUT_MS = 60_000
+_PIPELINE_INPUT_SEED = 42
 
 
 def _validate_transport(transport: str) -> PipelineTransport:
@@ -115,6 +116,34 @@ def _make_rank_generator(
 ) -> torch.Generator:
     """Build a rank-local input generator without changing harness RNG seeds."""
     return torch.Generator(device=device).manual_seed(base_seed + rank)
+
+
+def _make_pipeline_input_batches(
+    *,
+    device: torch.device,
+    rank: int,
+    num_microbatches: int,
+    microbatch_size: int,
+    seq_len: int,
+    hidden_dim: int,
+    dtype: torch.dtype,
+    base_seed: int,
+) -> list[torch.Tensor] | None:
+    """Create a deterministic schedule-local input corpus on the first stage."""
+    if rank != 0:
+        return None
+    input_generator = _make_rank_generator(device, rank=rank, base_seed=base_seed)
+    return [
+        torch.randn(
+            microbatch_size,
+            seq_len,
+            hidden_dim,
+            device=device,
+            dtype=dtype,
+            generator=input_generator,
+        )
+        for _ in range(num_microbatches)
+    ]
 
 
 def _create_pipeline_control_group(
@@ -222,6 +251,13 @@ def _resolve_microbatch_size(batch_size: int, num_microbatches: int, microbatch_
     if batch_size % num_microbatches != 0:
         raise ValueError("batch_size must be divisible by num_microbatches")
     return batch_size // num_microbatches
+
+
+def _positive_int(value: str) -> int:
+    parsed = int(value)
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return parsed
 
 
 # ============================================================================
@@ -801,12 +837,13 @@ def _gather_pipeline_verification(
     rank: int,
     world_size: int,
     stage: PipelineStageModule,
-    engine: NVSHMEMPipelineEngine,
-    input_batches: list[torch.Tensor] | None,
+    measured_input_schedules: list[list[torch.Tensor]] | None,
+    measured_output_schedules: list[list[torch.Tensor]] | None,
     hidden_dim: int,
     microbatch_size: int,
     seq_len: int,
     num_microbatches: int,
+    measured_schedules: int,
     device: torch.device,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
     """Build the serial full-pipeline oracle outside the measured range."""
@@ -816,11 +853,29 @@ def _gather_pipeline_verification(
     stage_parameters = [torch.empty_like(local_parameters) for _ in range(world_size)]
     dist.all_gather(stage_parameters, local_parameters)
 
-    full_input_shape = (num_microbatches, microbatch_size, seq_len, hidden_dim)
+    full_input_shape = (
+        measured_schedules,
+        num_microbatches,
+        microbatch_size,
+        seq_len,
+        hidden_dim,
+    )
     if rank == 0:
-        if input_batches is None or len(input_batches) != num_microbatches:
+        if (
+            measured_input_schedules is None
+            or len(measured_input_schedules) != measured_schedules
+            or any(
+                len(input_batches) != num_microbatches
+                for input_batches in measured_input_schedules
+            )
+        ):
             raise RuntimeError("Pipeline rank 0 did not preserve every measured input")
-        pipeline_inputs = torch.stack([tensor.detach() for tensor in input_batches])
+        pipeline_inputs = torch.stack(
+            [
+                torch.stack([tensor.detach() for tensor in input_batches])
+                for input_batches in measured_input_schedules
+            ]
+        )
     else:
         pipeline_inputs = torch.empty(
             full_input_shape,
@@ -830,9 +885,21 @@ def _gather_pipeline_verification(
     dist.broadcast(pipeline_inputs, src=0)
 
     if rank == world_size - 1:
-        if len(engine.final_outputs) != num_microbatches:
+        if (
+            measured_output_schedules is None
+            or len(measured_output_schedules) != measured_schedules
+            or any(
+                len(outputs) != num_microbatches
+                for outputs in measured_output_schedules
+            )
+        ):
             raise RuntimeError("Pipeline last rank did not preserve every measured output")
-        actual_output = torch.stack(engine.final_outputs)
+        actual_output = torch.stack(
+            [
+                torch.stack([tensor.detach() for tensor in outputs])
+                for outputs in measured_output_schedules
+            ]
+        )
     else:
         actual_output = torch.empty_like(pipeline_inputs)
     dist.broadcast(actual_output, src=world_size - 1)
@@ -851,6 +918,128 @@ def _gather_pipeline_verification(
     return pipeline_inputs, actual_output, reference_output, parameter_count
 
 
+def _warm_pipeline_engine(
+    *,
+    engine: NVSHMEMPipelineEngine,
+    stage: PipelineStageModule,
+    input_batches: list[torch.Tensor] | None,
+) -> None:
+    """Run one complete untimed schedule and retain its initialized state."""
+    engine.run_1f1b_schedule(input_batches)
+    engine.finish_transfers()
+    if engine.saved_activations:
+        raise RuntimeError("Pipeline warmup left saved activations behind")
+    # Preserve the allocated gradient buffers while preventing warmup values from
+    # becoming part of the measured schedule's accumulated gradients.
+    stage.zero_grad(set_to_none=False)
+
+
+@dataclass
+class _PipelineScheduleRuns:
+    """Untimed warmup diagnostics and complete measured schedule receipts."""
+
+    warmup_times_s: list[float]
+    measured_time_per_schedule_s: float
+    losses: list[float]
+    last_input_batches: list[torch.Tensor] | None
+    measured_input_schedules: list[list[torch.Tensor]] | None
+    measured_output_schedules: list[list[torch.Tensor]] | None
+
+
+def _synchronize_pipeline_device(device: torch.device) -> None:
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+
+
+def _run_warmed_pipeline_schedules(
+    *,
+    engine: NVSHMEMPipelineEngine,
+    stage: PipelineStageModule,
+    rank: int,
+    world_size: int,
+    device: torch.device,
+    dtype: torch.dtype,
+    num_microbatches: int,
+    microbatch_size: int,
+    seq_len: int,
+    hidden_dim: int,
+    warmup_schedules: int,
+    measured_schedules: int,
+) -> _PipelineScheduleRuns:
+    """Warm one engine, then time and retain every requested fresh schedule."""
+    if warmup_schedules < 1:
+        raise ValueError("warmup_schedules must be at least 1")
+    if measured_schedules < 1:
+        raise ValueError("measured_schedules must be at least 1")
+
+    warmup_times_s: list[float] = []
+    for schedule_index in range(warmup_schedules):
+        input_batches = _make_pipeline_input_batches(
+            device=device,
+            rank=rank,
+            num_microbatches=num_microbatches,
+            microbatch_size=microbatch_size,
+            seq_len=seq_len,
+            hidden_dim=hidden_dim,
+            dtype=dtype,
+            base_seed=_PIPELINE_INPUT_SEED + schedule_index,
+        )
+        _synchronize_pipeline_device(device)
+        start_time = time.perf_counter()
+        _warm_pipeline_engine(
+            engine=engine,
+            stage=stage,
+            input_batches=input_batches,
+        )
+        _synchronize_pipeline_device(device)
+        warmup_times_s.append(time.perf_counter() - start_time)
+
+    measured_input_schedules = [] if rank == 0 else None
+    measured_output_schedules = [] if rank == world_size - 1 else None
+    all_losses: list[float] = []
+    measured_elapsed_s = 0.0
+    last_input_batches: list[torch.Tensor] | None = None
+    for measured_index in range(measured_schedules):
+        input_batches = _make_pipeline_input_batches(
+            device=device,
+            rank=rank,
+            num_microbatches=num_microbatches,
+            microbatch_size=microbatch_size,
+            seq_len=seq_len,
+            hidden_dim=hidden_dim,
+            dtype=dtype,
+            base_seed=_PIPELINE_INPUT_SEED + warmup_schedules + measured_index,
+        )
+        _synchronize_pipeline_device(device)
+        start_time = time.perf_counter()
+        with selected_nvtx_range():
+            losses = engine.run_1f1b_schedule(input_batches)
+            engine.finish_transfers()
+        _synchronize_pipeline_device(device)
+        measured_elapsed_s += time.perf_counter() - start_time
+
+        all_losses.extend(losses)
+        last_input_batches = input_batches
+        if measured_input_schedules is not None:
+            if input_batches is None:
+                raise RuntimeError("Pipeline rank 0 did not retain measured inputs")
+            measured_input_schedules.append(input_batches)
+        if measured_output_schedules is not None:
+            if len(engine.final_outputs) != num_microbatches:
+                raise RuntimeError("Pipeline last rank did not retain measured outputs")
+            measured_output_schedules.append(list(engine.final_outputs))
+        stage.zero_grad(set_to_none=False)
+
+    return _PipelineScheduleRuns(
+        warmup_times_s=warmup_times_s,
+        measured_time_per_schedule_s=measured_elapsed_s / measured_schedules,
+        losses=all_losses,
+        last_input_batches=last_input_batches,
+        measured_input_schedules=measured_input_schedules,
+        measured_output_schedules=measured_output_schedules,
+    )
+
+
 def demo_1f1b_pipeline(
     *,
     hidden_dim: int,
@@ -858,6 +1047,8 @@ def demo_1f1b_pipeline(
     seq_len: int,
     num_microbatches: int,
     microbatch_size: int,
+    warmup_schedules: int,
+    measured_schedules: int,
     transport: PipelineTransport = "nvshmem",
 ) -> NVSHMEMPipelineWorkloadResult:
     """
@@ -891,60 +1082,58 @@ def demo_1f1b_pipeline(
         transport=transport,
     )
 
-    # Generate input (only for first stage)
-    input_batches = None
-    if rank == 0:
-        input_generator = _make_rank_generator(device, rank=rank)
-        input_batches = [
-            torch.randn(
-                microbatch_size,
-                seq_len,
-                hidden_dim,
-                device=device,
-                dtype=pipeline_dtype,
-                generator=input_generator,
-            )
-            for _ in range(num_microbatches)
-        ]
+    schedules = _run_warmed_pipeline_schedules(
+        engine=engine,
+        stage=stage,
+        device=device,
+        rank=rank,
+        world_size=world_size,
+        dtype=pipeline_dtype,
+        num_microbatches=num_microbatches,
+        microbatch_size=microbatch_size,
+        seq_len=seq_len,
+        hidden_dim=hidden_dim,
+        warmup_schedules=warmup_schedules,
+        measured_schedules=measured_schedules,
+    )
 
-    # Run one complete 1F1B step. Verification collectives and the serial
-    # reference are deliberately outside this measured application range.
-    torch.cuda.synchronize(device)
-    start_time = time.perf_counter()
-    with selected_nvtx_range():
-        losses = engine.run_1f1b_schedule(input_batches)
-        engine.finish_transfers()
-    torch.cuda.synchronize(device)
-    elapsed = time.perf_counter() - start_time
-
-    engine.record_measured_rank_device(input_batches)
+    engine.record_measured_rank_device(schedules.last_input_batches)
     pipeline_inputs, actual_output, reference_output, parameter_count = (
         _gather_pipeline_verification(
             rank=rank,
             world_size=world_size,
             stage=stage,
-            engine=engine,
-            input_batches=input_batches,
+            measured_input_schedules=schedules.measured_input_schedules,
+            measured_output_schedules=schedules.measured_output_schedules,
             hidden_dim=hidden_dim,
             microbatch_size=microbatch_size,
             seq_len=seq_len,
             num_microbatches=num_microbatches,
+            measured_schedules=measured_schedules,
             device=device,
         )
     )
 
     if rank == 0:
-        print(f"[1f1b] Completed {num_microbatches} microbatches in {elapsed:.2f}s")
-        if losses:
-            print(f"[1f1b] Average loss: {sum(losses)/len(losses):.4f}")
+        warmup_ms = ", ".join(f"{elapsed * 1000.0:.3f}" for elapsed in schedules.warmup_times_s)
+        print(f"[1f1b] Untimed warmup schedule ms: [{warmup_ms}]")
+        print(
+            f"[1f1b] Completed {measured_schedules} measured schedules "
+            f"at {schedules.measured_time_per_schedule_s:.6f}s per schedule"
+        )
+        if schedules.losses:
+            print(
+                f"[1f1b] Average loss: "
+                f"{sum(schedules.losses)/len(schedules.losses):.4f}"
+            )
         print(f"[1f1b] Transport: {transport}")
 
     engine.close()
     return NVSHMEMPipelineWorkloadResult(
         rank=rank,
         world_size=world_size,
-        iterations=1,
-        time_per_iter_ms=elapsed * 1000.0,
+        iterations=measured_schedules,
+        time_per_iter_ms=schedules.measured_time_per_schedule_s * 1000.0,
         transport=transport,
         configuration={
             "schedule": "1f1b",
@@ -953,6 +1142,9 @@ def demo_1f1b_pipeline(
             "microbatch_size": microbatch_size,
             "seq_len": seq_len,
             "hidden_dim": hidden_dim,
+            "warmup_schedules": warmup_schedules,
+            "measured_schedules": measured_schedules,
+            "input_seed_base": _PIPELINE_INPUT_SEED,
             "transport": transport,
         },
         verify_inputs={"pipeline_inputs": pipeline_inputs},
@@ -1060,6 +1252,18 @@ def main() -> NVSHMEMPipelineWorkloadResult | None:
     parser.add_argument("--num-microbatches", type=int, default=16, help="Number of microbatches per step.")
     parser.add_argument("--microbatch-size", type=int, default=None, help="Override microbatch size.")
     parser.add_argument(
+        "--warmup",
+        type=_positive_int,
+        default=5,
+        help="Number of complete untimed 1F1B schedules.",
+    )
+    parser.add_argument(
+        "--iterations",
+        type=_positive_int,
+        default=1,
+        help="Number of complete measured 1F1B schedules.",
+    )
+    parser.add_argument(
         "--virtual-stages",
         type=int,
         default=2,
@@ -1084,6 +1288,8 @@ def main() -> NVSHMEMPipelineWorkloadResult | None:
             seq_len=args.seq_len,
             num_microbatches=args.num_microbatches,
             microbatch_size=microbatch_size,
+            warmup_schedules=args.warmup,
+            measured_schedules=args.iterations,
             transport=args.transport,
         )
     elif args.schedule == "interleaved":
@@ -1103,6 +1309,8 @@ def main() -> NVSHMEMPipelineWorkloadResult | None:
             seq_len=args.seq_len,
             num_microbatches=args.num_microbatches,
             microbatch_size=microbatch_size,
+            warmup_schedules=args.warmup,
+            measured_schedules=args.iterations,
             transport=args.transport,
         )
         dist.barrier()

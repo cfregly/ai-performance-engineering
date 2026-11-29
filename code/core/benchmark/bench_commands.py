@@ -52,6 +52,7 @@ from core.analysis.performance_analyzer import (
     PerformanceAnalyzer,
     load_benchmark_data as load_benchmark_results,
 )
+from core.harness.suite_deadline import SuiteDeadlineAlarm, SuiteDeadlineExceeded
 from core.plugins.loader import load_plugin_apps
 from core.utils.python_entrypoints import load_module_from_path
 from core.utils.warning_filters import (
@@ -382,10 +383,7 @@ def _apply_suite_timeout(seconds: Optional[int]):
     if seconds is None or seconds <= 0:
         return _restore
 
-    def _on_timeout(signum, frame):
-        raise TimeoutError(f"Benchmark suite exceeded timeout of {seconds} seconds")
-
-    signal.signal(sigalrm, _on_timeout)
+    signal.signal(sigalrm, SuiteDeadlineAlarm(seconds))
     if use_itimer:
         signal.setitimer(signal.ITIMER_REAL, float(seconds), 0.0)
     else:
@@ -691,6 +689,7 @@ try:
         import torch  # noqa: F401
         from core.utils.chapter_compare_template import discover_benchmarks
         from core.harness.run_benchmarks import (
+            ChapterDeadlineCheckpoint,
             test_chapter,
             generate_markdown_report,
             BenchmarkEventLogger,
@@ -1130,8 +1129,62 @@ def _execute_benchmarks(
 
     enable_profiling = (profile_type or "none").lower() != "none"
 
-    restore_suite_timeout = _apply_suite_timeout(suite_timeout)
+    all_results: List[Dict[str, Any]] = []
+    run_environment: Dict[str, Any] = {"validity_profile": validity_profile}
+    heartbeat_stop = threading.Event()
+    heartbeat_thread = None
+    progress_recorder = None
+    active_unit = None
+    restore_suite_timeout = lambda: None
+
+    def _write_results(*, deadline: Optional[Dict[str, Any]] = None) -> None:
+        payload = {
+            "run_id": artifact_manager.run_id,
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            **run_environment,
+            "results": all_results,
+        }
+        if deadline is not None:
+            payload.update(status="timed_out", suite_timeout=deadline)
+        with output_json.open("w", encoding="utf-8") as stream:
+            json.dump(payload, stream, indent=2)
+
+    def _save_manifest() -> Optional[str]:
+        manifests = [manifest for result in all_results for manifest in result.get("manifests", [])]
+        if not manifests:
+            return None
+        with artifact_manager.manifest_path.open("w", encoding="utf-8") as stream:
+            json.dump(
+                {
+                    "run_id": artifact_manager.run_id,
+                    "git": run_git_info,
+                    "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                    "manifests": manifests,
+                },
+                stream,
+                indent=2,
+            )
+        logger.info(f"Manifest saved to: {artifact_manager.manifest_path}")
+        return str(artifact_manager.manifest_path)
+
+    def _failed_count(summary: Dict[str, Any]) -> int:
+        summary_failed = int(summary.get("failed", 0) or 0)
+        derived_failed = sum(
+            int(summary.get(key, 0) or 0)
+            for key in (
+                "failed_error",
+                "failed_verification",
+                "failed_regression",
+                "failed_no_speedup",
+                "failed_expectation_invalid",
+                "failed_generic",
+                "failed_other",
+            )
+        )
+        return max(summary_failed, derived_failed)
+
     try:
+        restore_suite_timeout = _apply_suite_timeout(suite_timeout)
         progress_recorder = ProgressRecorder(
             run_id=artifact_manager.run_id,
             progress_path=artifact_manager.progress_dir / "run_progress.json",
@@ -1201,7 +1254,6 @@ def _execute_benchmarks(
             gpu_clock_mhz=gpu_state.get("gpu_clock_mhz"),
             memory_clock_mhz=gpu_state.get("memory_clock_mhz"),
         )
-        heartbeat_stop = threading.Event()
         stale_progress_seconds = max(60, int(os.environ.get("AISP_STALE_PROGRESS_SECONDS", "900")))
         stale_phases = {
             "baseline_nsys",
@@ -1472,26 +1524,13 @@ def _execute_benchmarks(
         heartbeat_thread = threading.Thread(target=_heartbeat_loop, daemon=True)
         heartbeat_thread.start()
 
-        all_results = []
-        output_json = artifact_manager.get_result_path("benchmark_test_results.json")
-
         def _record_result(result: Dict[str, Any]) -> None:
             all_results.append(result)
             if output_format in ["json", "both"]:
-                with open(output_json, "w") as f:
-                    json.dump(
-                        {
-                            "run_id": artifact_manager.run_id,
-                            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                            **run_environment,
-                            "results": all_results,
-                        },
-                        f,
-                        indent=2,
-                    )
+                _write_results()
                 logger.info(f"JSON results checkpoint saved to: {output_json}")
 
-        for chapter_dir, only_examples in execution_units:
+        for unit_index, (chapter_dir, only_examples) in enumerate(execution_units):
             chapter_id = chapter_slug(chapter_dir, active_bench_root, bench_root=active_bench_root)
             unit_key = (
                 chapter_dir.resolve(),
@@ -1521,6 +1560,8 @@ def _execute_benchmarks(
                 _record_result(result)
                 continue
 
+            active_checkpoint = ChapterDeadlineCheckpoint()
+            active_unit = (unit_index, active_checkpoint)
             result, unit_exception = _run_test_chapter_with_failure_boundary(
                 isolate_failures=not exit_on_failure,
                 chapter_dir=chapter_dir,
@@ -1574,6 +1615,7 @@ def _execute_benchmarks(
                 llm_explain=llm_explain,
                 fail_on_no_benchmarks=explicit_targets,
                 event_logger=event_logger,
+                deadline_checkpoint=active_checkpoint,
             )
             if unit_exception is not None:
                 exc = unit_exception
@@ -1614,56 +1656,14 @@ def _execute_benchmarks(
             )
         )
 
-        manifests = []
-        for result in all_results:
-            manifests.extend(result.get("manifests", []))
-
-        if manifests:
-            with open(artifact_manager.manifest_path, "w") as f:
-                json.dump(
-                    {
-                        "run_id": artifact_manager.run_id,
-                        "git": run_git_info,
-                        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                        "manifests": manifests,
-                    },
-                    f,
-                    indent=2,
-                )
-            logger.info(f"Manifest saved to: {artifact_manager.manifest_path}")
+        manifest_path = _save_manifest()
 
         if output_format in ["json", "both"]:
-            with open(output_json, "w") as f:
-                json.dump(
-                    {
-                        "run_id": artifact_manager.run_id,
-                        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                        **run_environment,
-                        "results": all_results,
-                    },
-                    f,
-                    indent=2,
-                )
+            _write_results()
             logger.info(f"JSON results saved to: {output_json}")
         if output_format in ["markdown", "both"]:
             generate_markdown_report(all_results, output_md, bench_root=active_bench_root)
             logger.info(f"Markdown report saved to: {output_md}")
-
-        def _failed_count(summary: Dict[str, Any]) -> int:
-            summary_failed = int(summary.get("failed", 0) or 0)
-            derived_failed = sum(
-                int(summary.get(key, 0) or 0)
-                for key in (
-                    "failed_error",
-                    "failed_verification",
-                    "failed_regression",
-                    "failed_no_speedup",
-                    "failed_expectation_invalid",
-                    "failed_generic",
-                    "failed_other",
-                )
-            )
-            return max(summary_failed, derived_failed)
 
         total_failed = sum(_failed_count(r.get("summary", {})) for r in all_results)
         total_successful = sum(r.get("summary", {}).get("successful", 0) for r in all_results)
@@ -1685,9 +1685,6 @@ def _execute_benchmarks(
                 for issue in issues
             ],
         )
-        heartbeat_stop.set()
-        heartbeat_thread.join(timeout=5.0)
-        event_logger.close()
         if total_failed > 0 and exit_on_failure:
             sys.exit(1)
         execution_result = {
@@ -1695,7 +1692,7 @@ def _execute_benchmarks(
             "artifact_root": str(artifact_manager.run_dir),
             "output_json": str(output_json),
             "output_markdown": (str(output_md) if output_format in ["markdown", "both"] else None),
-            "manifest_path": (str(artifact_manager.manifest_path) if manifests else None),
+            "manifest_path": manifest_path,
             "bench_root": str(active_bench_root),
             "total_failed": total_failed,
             "total_successful": total_successful,
@@ -1710,8 +1707,96 @@ def _execute_benchmarks(
                 for issue in issues
             ]
         return execution_result
+    except SuiteDeadlineExceeded as exc:
+        heartbeat_stop.set()
+        next_unit = len(all_results)
+        deadline: Dict[str, Any] = {
+            "seconds": exc.seconds,
+            "error": str(exc),
+            "interrupted": None,
+            "not_run": [],
+        }
+        if active_unit is not None and active_unit[0] == next_unit:
+            active_checkpoint = active_unit[1]
+            path, requested = execution_units[next_unit]
+            chapter = chapter_slug(path, active_bench_root, bench_root=active_bench_root)
+            finished = active_checkpoint.finished_examples | {row["example"] for row in active_checkpoint.results}
+            example = active_checkpoint.active_example
+            if example in finished:
+                example = None
+            deadline["interrupted"] = {"chapter": chapter, "example": example}
+            pending = [
+                name for name in active_checkpoint.planned_examples or requested or []
+                if name not in finished and name != example
+            ]
+            if pending:
+                deadline["not_run"].append({"chapter": chapter, "examples": pending})
+            rows = active_checkpoint.results
+            if rows or active_checkpoint.manifests:
+                statuses = [str(row.get("status") or "unknown") for row in rows]
+                all_results.append({
+                    "chapter": chapter,
+                    "status": "interrupted_suite_timeout",
+                    "benchmarks": rows,
+                    "manifests": active_checkpoint.manifests,
+                    "summary": {
+                        "total_benchmarks": len(rows),
+                        "successful": statuses.count("succeeded"),
+                        "failed": sum(status == "failed" or status.startswith("failed_") for status in statuses),
+                        "total_skipped": statuses.count("skipped"),
+                    },
+                })
+            next_unit += 1
+        deadline["not_run"].extend(
+            {"chapter": chapter_slug(path, active_bench_root, bench_root=active_bench_root), "examples": examples or []}
+            for path, examples in execution_units[next_unit:]
+        )
+        _write_results(deadline=deadline)
+        manifest_path = _save_manifest()
+        output_markdown = None
+        if output_format in ["markdown", "both"]:
+            generate_markdown_report(all_results, output_md, bench_root=active_bench_root)
+            with output_md.open("a", encoding="utf-8") as stream:
+                stream.write(f"\n## Suite timed out\n\n{exc}. The JSON receipt lists the remaining targets.\n")
+            output_markdown = str(output_md)
+        if progress_recorder is not None:
+            progress_recorder.emit(ProgressEvent(
+                phase="run", phase_index=2, total_phases=2,
+                step="timed_out", step_detail=str(exc),
+            ))
+        logger.error("%s. Partial results saved to %s", exc, output_json)
+        total_failed = 1 + sum(_failed_count(result.get("summary", {})) for result in all_results)
+        total_successful = sum(result.get("summary", {}).get("successful", 0) for result in all_results)
+        total_skipped = sum(result.get("summary", {}).get("total_skipped", 0) for result in all_results)
+        emit_event(
+            event_logger, logger, "run_end", status="timed_out", suite_timeout=deadline,
+            total_chapters=len(all_results), total_failed=total_failed,
+            total_successful=total_successful, total_skipped=total_skipped,
+            output_json=str(output_json), output_markdown=output_markdown,
+        )
+        if exit_on_failure:
+            sys.exit(1)
+        return {
+            "run_id": artifact_manager.run_id,
+            "artifact_root": str(artifact_manager.run_dir),
+            "output_json": str(output_json),
+            "output_markdown": output_markdown,
+            "manifest_path": manifest_path,
+            "bench_root": str(active_bench_root),
+            "status": "timed_out",
+            "suite_timeout": deadline,
+            "error": str(exc),
+            "total_failed": total_failed,
+            "total_successful": total_successful,
+            "total_skipped": total_skipped,
+            "results": all_results,
+        }
     finally:
         restore_suite_timeout()
+        heartbeat_stop.set()
+        if heartbeat_thread is not None and heartbeat_thread.is_alive():
+            heartbeat_thread.join(timeout=5.0)
+        event_logger.close()
 
 
 if TYPER_AVAILABLE:
@@ -4066,7 +4151,7 @@ if TYPER_AVAILABLE:
             typer.echo(
                 f"   • {row['benchmark']} [hardware unknown, {profile}]: {attempt['status']}"
             )
-            typer.echo(f"     Newer unattributed attempt: {attempt['status']} ({source})")
+            typer.echo(f"     Current attempt: {attempt['status']} ({source})")
             requested_size = attempt.get("requested_world_size")
             requested_label = "Requested world size"
             if requested_size is None:
@@ -4081,7 +4166,7 @@ if TYPER_AVAILABLE:
 
         if result["newer_unattributed_attempts"]:
             typer.echo(
-                f"\n⚠️  NEWER UNATTRIBUTED ATTEMPTS "
+                f"\n⚠️  CURRENT HARDWARE-UNKNOWN ATTEMPTS "
                 f"({len(result['newer_unattributed_attempts'])} found):"
             )
             for row in result["newer_unattributed_attempts"]:

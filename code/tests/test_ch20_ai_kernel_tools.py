@@ -83,6 +83,28 @@ def test_cuda_selection_fails_when_unavailable_without_relabeling_cpu(monkeypatc
     assert generator._DEVICE.type == "cpu"
 
 
+@pytest.mark.parametrize(
+    ("device", "dtype", "options"),
+    [
+        ("cuda", torch.float32, {"BACKEND": "TRITON", "FLOAT32_PRECISION": "ieee"}),
+        ("cuda", torch.bfloat16, None),
+        ("cpu", torch.float32, None),
+    ],
+)
+def test_generator_requests_ieee_arithmetic_for_explicit_cuda_fp32(device, dtype, options):
+    tensors = [SimpleNamespace(device=torch.device(device), dtype=dtype) for _ in range(3)]
+    mask = object()
+
+    def record_kernel_options(q, k, v, *, score_mod, block_mask, scale, kernel_options):
+        assert (q, k, v) == tuple(tensors)
+        assert score_mod is generator._relative_position_score
+        assert block_mask is mask
+        assert scale == 0.125
+        return kernel_options
+
+    assert generator._run_attention(record_kernel_options, *tensors, 0.125, mask) == options
+
+
 def test_cpu_and_cuda_attention_do_not_share_the_compiled_cache(monkeypatch):
     monkeypatch.setattr(generator, "_DEVICE", torch.device("cpu"))
     monkeypatch.setattr(generator, "_COMPILED_FLEX", None)

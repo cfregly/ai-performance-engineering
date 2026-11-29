@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import json
 import os
 import sys
 
@@ -30,6 +31,31 @@ _WORKLOAD_MODULES = {
 }
 
 
+def _uses_blackwell_nccl_environment(*, workload: str, variant: str) -> bool:
+    """Apply the same NCCL controls to both pipeline comparison arms."""
+    return workload == "pipeline" or variant == "optimized"
+
+
+def _configure_worker_environment(*, workload: str, variant: str) -> None:
+    if not _uses_blackwell_nccl_environment(workload=workload, variant=variant):
+        return
+    from ch04.optimized_nvshmem_pipeline_parallel_multigpu import (
+        _configure_blackwell_nccl,
+    )
+
+    configured = _configure_blackwell_nccl()
+    if workload == "pipeline":
+        resolved = {
+            name: os.environ.get(name, configured_value)
+            for name, configured_value in configured.items()
+        }
+        print(
+            "[nvshmem-worker] pipeline NCCL environment: "
+            + json.dumps(resolved, sort_keys=True),
+            flush=True,
+        )
+
+
 def _parse_args() -> tuple[argparse.Namespace, list[str]]:
     parser = argparse.ArgumentParser(description="Run one NVSHMEM benchmark variant.")
     parser.add_argument("--workload", choices=tuple(_WORKLOAD_MODULES), required=True)
@@ -39,12 +65,7 @@ def _parse_args() -> tuple[argparse.Namespace, list[str]]:
 
 def _run_workload() -> None:
     args, workload_args = _parse_args()
-    if args.variant == "optimized":
-        from ch04.optimized_nvshmem_pipeline_parallel_multigpu import (
-            _configure_blackwell_nccl,
-        )
-
-        _configure_blackwell_nccl()
+    _configure_worker_environment(workload=args.workload, variant=args.variant)
 
     module_name = _WORKLOAD_MODULES[args.workload]
     module = importlib.import_module(module_name)

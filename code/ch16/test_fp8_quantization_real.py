@@ -1,36 +1,33 @@
+"""Compare FP32, FP16 and FP8 linear inference on the same seeded GPT model.
+
+The FP8 arm pre-packs E4M3 weights before warmup, then quantizes activations
+and uses scaled matmul during the forward pass. Embedding and normalization
+stay in FP16. Every arm uses the math attention backend. Check the complete
+measured logits before reporting any arm's timings.
 """
-Real FP8 Quantization Testing for Blackwell B200
-================================================
-
-This script implements ACTUAL FP8 quantization testing using PyTorch's
-native FP8 support (available in PyTorch 2.1+) for Blackwell GPUs.
-
-Key Features:
-- Real FP8 E4M3/E5M2 formats (not fake quantization)
-- Comparison: FP32 → FP16 → FP8 performance
-- Memory usage tracking
-- Throughput benchmarks
-- Accuracy degradation analysis
-
-Requirements:
-- PyTorch 2.1+ with FP8 support
-- NVIDIA Blackwell GPU (SM 10.0)
-- CUDA 12.0+
-
-Note: This is a ground-up implementation to replace false FP8 claims
-in the codebase. If transformer_engine is available, it provides more
-robust FP8 training/inference, but this script uses PyTorch native APIs.
-"""
-
-from core.harness.arch_config import prefer_flash_sdpa
 
 import json
-import os
-from dataclasses import dataclass, asdict
+import math
+from dataclasses import asdict, dataclass
+from itertools import chain
 from typing import Dict, Any
 
 import torch
 import torch.nn as nn
+from torch.nn.attention import SDPBackend, sdpa_kernel
+
+from ch16.gpt_large_benchmark import convert_linear_layers_to_fp8
+from core.benchmark.numerical_accuracy import (
+    ScaleInvariantAccuracyLimits,
+    measure_scale_invariant_errors,
+)
+
+
+_SEED = 42
+_REQUIRED_FP8 = "Requires CUDA, Hopper or newer, and PyTorch E4M3 scaled matmul"
+_FP16_LIMITS = ScaleInvariantAccuracyLimits(relative_l2=0.01, normalized_max_abs=0.01)
+# A 12-layer dequantized CPU control measured 0.053 relative L2 and 0.062 normalized max error.
+_FP8_LIMITS = ScaleInvariantAccuracyLimits(relative_l2=0.075, normalized_max_abs=0.10)
 
 
 @dataclass
@@ -43,21 +40,21 @@ class BenchmarkResult:
     model_params: int
     batch_size: int
     seq_len: int
-    
+    error_vs_fp32: dict[str, float] | None = None
+
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
 
 
 def check_fp8_support() -> bool:
-    """Check if FP8 is supported on this GPU"""
-    if not torch.cuda.is_available():
-        return False
-    
-    props = torch.cuda.get_device_properties(0)
-    compute_capability = f"{props.major}.{props.minor}"
-    
-    # FP8 requires Hopper (9.0) or newer (Blackwell = 10.0)
-    return props.major >= 9
+    """Check the prerequisites for the native FP8 linear path."""
+    return (
+        torch.version.cuda is not None
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_capability()[0] >= 9
+        and hasattr(torch, "float8_e4m3fn")
+        and hasattr(torch, "_scaled_mm")
+    )
 
 
 class SimpleTransformerBlock(nn.Module):
@@ -88,8 +85,7 @@ class SimpleTransformerBlock(nn.Module):
         qkv = self.qkv(x).reshape(batch, seq_len, 3, self.n_heads, self.head_dim)
         q, k, v = (tensor.transpose(1, 2) for tensor in qkv.unbind(dim=2))
         
-        with prefer_flash_sdpa():
-            attn = torch.nn.functional.scaled_dot_product_attention(q, k, v)
+        attn = torch.nn.functional.scaled_dot_product_attention(q, k, v)
         attn = attn.transpose(1, 2).reshape(batch, seq_len, self.d_model)
         x = self.out_proj(attn) + residual
         
@@ -124,8 +120,8 @@ class SimpleGPT(nn.Module):
 
 
 def get_model_memory_mb(model: nn.Module) -> float:
-    """Calculate model memory usage in MB"""
-    total_bytes = sum(p.numel() * p.element_size() for p in model.parameters())
+    """Count parameter and buffer storage, including FP8 weights and scales."""
+    total_bytes = sum(tensor.nbytes for tensor in chain(model.parameters(), model.buffers()))
     return total_bytes / (1024 ** 2)
 
 
@@ -133,9 +129,10 @@ def benchmark_model(
     model: nn.Module,
     input_ids: torch.Tensor,
     precision: str,
+    model_params: int,
     warmup: int = 5,
     iters: int = 20
-) -> BenchmarkResult:
+) -> tuple[BenchmarkResult, torch.Tensor]:
     """Benchmark model at given precision"""
     print(f"\nBenchmarking {precision}...")
     print(f"  Warmup: {warmup} iterations")
@@ -148,125 +145,101 @@ def benchmark_model(
     
     # Benchmark
     print(f"  Running: {iters} iterations")
-    count = max(iters, 1)
     start = torch.cuda.Event(enable_timing=True)
     end = torch.cuda.Event(enable_timing=True)
     current_stream = torch.cuda.current_stream(input_ids.device)
     with torch.inference_mode():
         start.record(current_stream)
-        for _ in range(count):
-            _ = model(input_ids)
+        for _ in range(iters - 1):
+            model(input_ids)
+        output = model(input_ids)
         end.record(current_stream)
     end.synchronize()
     elapsed_ms = start.elapsed_time(end)
     
     # Metrics
-    avg_time_ms = elapsed_ms / count
+    avg_time_ms = elapsed_ms / iters
+    if not math.isfinite(avg_time_ms) or avg_time_ms <= 0:
+        raise RuntimeError(f"{precision} produced an invalid measured time: {avg_time_ms}")
     tokens = input_ids.numel()
     throughput = tokens / (avg_time_ms / 1000.0)
     memory_mb = get_model_memory_mb(model)
-    params = sum(p.numel() for p in model.parameters())
-    
-    print(f"  Time: {avg_time_ms:.2f} ms")
-    print(f"  Memory: {memory_mb:.2f} MB")
-    print(f"  Throughput: {throughput:.0f} tokens/sec")
-    
     return BenchmarkResult(
         precision=precision,
         time_ms=avg_time_ms,
         memory_mb=memory_mb,
         throughput_tokens_per_sec=throughput,
-        model_params=params,
+        model_params=model_params,
         batch_size=input_ids.shape[0],
         seq_len=input_ids.shape[1]
-    )
+    ), output
 
 
-def test_fp8_native(
+def run_precision_comparison(
     batch_size: int = 4,
     seq_len: int = 2048,
     n_layers: int = 12,
     warmup: int = 5,
     iters: int = 20
 ) -> Dict[str, BenchmarkResult]:
-    """Test FP8 using PyTorch native support"""
-    
-    print("="*80)
-    print("FP8 Quantization Benchmark (PyTorch Native)")
-    print("="*80)
+    """Measure three precisions using the same model weights and token IDs."""
+    if min(batch_size, seq_len, n_layers, iters) <= 0 or warmup < 0:
+        raise ValueError("Batch, sequence, layer and iteration counts must be positive, and warmup nonnegative")
 
-    if os.environ.get("PYTEST_CURRENT_TEST"):
-        batch_size = 1
-        seq_len = 16
-        n_layers = 1
-        warmup = 0
-        iters = 1
-    
+    device = torch.device("cuda", torch.cuda.current_device())
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(_SEED)
+        model = SimpleGPT(n_layers=n_layers).to(device).eval()
+    input_generator = torch.Generator(device=device).manual_seed(_SEED)
+    input_ids = torch.randint(
+        model.embed.num_embeddings, (batch_size, seq_len), device=device, generator=input_generator,
+    )
+    model_params = sum(parameter.numel() for parameter in model.parameters())
+
+    with sdpa_kernel(SDPBackend.MATH):
+        original_precision = torch.get_float32_matmul_precision()
+        torch.set_float32_matmul_precision("highest")
+        try:
+            fp32, reference = benchmark_model(model, input_ids, "FP32", model_params, warmup, iters)
+        finally:
+            torch.set_float32_matmul_precision(original_precision)
+
+        model.half()
+        fp16, output = benchmark_model(model, input_ids, "FP16", model_params, warmup, iters)
+        fp16.error_vs_fp32 = measure_scale_invariant_errors(output, reference, label=fp16.precision)
+        _FP16_LIMITS.check(fp16.error_vs_fp32, label=fp16.precision)
+        del output
+
+        converted = convert_linear_layers_to_fp8(model, dtype=torch.float16)
+        if converted != 4 * n_layers + 1:
+            raise RuntimeError(f"Expected every GPT linear layer to use FP8, converted {converted}")
+        fp8, output = benchmark_model(model, input_ids, "FP8 E4M3 linear", model_params, warmup, iters)
+        fp8.error_vs_fp32 = measure_scale_invariant_errors(output, reference, label=fp8.precision)
+        _FP8_LIMITS.check(fp8.error_vs_fp32, label=fp8.precision)
+    return {"fp32": fp32, "fp16": fp16, "fp8": fp8}
+
+
+def test_fp8_native() -> None:
     if not check_fp8_support():
-        print("\nERROR: ERROR: FP8 not supported on this GPU")
-        print("  Requires Hopper (SM 9.0) or Blackwell (SM 10.0)")
-        return {}
-    
-    device = torch.device('cuda')
-    
-    # Create model
-    print(f"\nConfiguration:")
-    print(f"  Layers: {n_layers}")
-    print(f"  Batch: {batch_size}")
-    print(f"  Sequence: {seq_len}")
-    
-    # Input
-    input_ids = torch.randint(0, 50304, (batch_size, seq_len), device=device)
-    
-    results = {}
-    
-    # Test FP32 baseline
-    print("\n" + "="*80)
-    print("FP32 Baseline")
-    print("="*80)
-    model_fp32 = SimpleGPT(n_layers=n_layers).to(device)
-    results['fp32'] = benchmark_model(model_fp32, input_ids, 'FP32', warmup, iters)
-    del model_fp32
-    torch.cuda.empty_cache()
-    
-    # Test FP16
-    print("\n" + "="*80)
-    print("FP16")
-    print("="*80)
-    model_fp16 = SimpleGPT(n_layers=n_layers).to(device).half()
-    results['fp16'] = benchmark_model(model_fp16, input_ids, 'FP16', warmup, iters)
-    del model_fp16
-    torch.cuda.empty_cache()
-    
-    # Test FP8 (if available)
-    print("\n" + "="*80)
-    print("FP8 (E4M3)")
-    print("="*80)
-    
-    # Note: PyTorch's native FP8 support is still experimental
-    # This is a simplified example - production code would use transformer_engine
-    try:
-        # Check if float8 types are available
-        if hasattr(torch, 'float8_e4m3fn'):
-            print("  [OK] PyTorch FP8 dtype available")
-            print("  WARNING: Note: Full FP8 training/inference requires transformer_engine")
-            print("  WARNING: This benchmark shows FP16 performance as FP8 placeholder")
-            print("  WARNING: See ch19/native_fp4_quantization.py for quantization examples")
-            
-            # Use FP16 as proxy for now
-            model_fp8 = SimpleGPT(n_layers=n_layers).to(device).half()
-            results['fp8_proxy'] = benchmark_model(model_fp8, input_ids, 'FP8 (proxy=FP16)', warmup, iters)
-            del model_fp8
-        else:
-            print("  ERROR: PyTorch float8 types not available")
-            print("  Install transformer_engine for production FP8 support")
-    except Exception as e:
-        print(f"  ERROR: FP8 test failed: {e}")
-    
-    # Avoid pytest "returned non-None" warning when executed as a test.
-    if os.environ.get("PYTEST_CURRENT_TEST"):
-        return None
-    return results
+        import pytest
+
+        pytest.skip(_REQUIRED_FP8)
+
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    gemm_operands: list[tuple[torch.dtype, torch.dtype]] = []
+
+    class ObserveScaledGemm(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if func == torch.ops.aten._scaled_mm.default:
+                gemm_operands.append((args[0].dtype, args[1].dtype))
+            return func(*args, **(kwargs or {}))
+
+    with ObserveScaledGemm():
+        results = run_precision_comparison(batch_size=1, seq_len=16, n_layers=1, warmup=1, iters=1)
+    assert gemm_operands == [(torch.float8_e4m3fn, torch.float8_e4m3fn)] * 10
+    assert results["fp8"].error_vs_fp32 is not None
+    assert results["fp8"].memory_mb < results["fp16"].memory_mb
 
 
 def print_summary(results: Dict[str, BenchmarkResult]):
@@ -276,32 +249,23 @@ def print_summary(results: Dict[str, BenchmarkResult]):
     
     print("\n" + "="*80)
     print("SUMMARY")
+    print("Shared weights, token IDs, and math attention backend")
+    print("FP8 forward time includes activation quantization. Weight packing precedes warmup.")
     print("="*80)
     
-    print(f"\n{'Precision':<15} {'Time (ms)':<12} {'Memory (MB)':<15} {'Throughput':<15} {'Speedup':<10}")
+    print(f"\n{'Precision':<17} {'Time (ms)':<12} {'Model (MiB)':<15} {'Tokens/s':<15} {'Speedup':<10}")
     print("-"*80)
     
-    baseline = results.get('fp32')
-    if not baseline:
-        baseline = results.get('fp16')
-    
-    for _precision, result in results.items():
-        speedup = baseline.time_ms / result.time_ms if baseline else 1.0
-        memory_ratio = result.memory_mb / baseline.memory_mb if baseline else 1.0
-        
-        print(f"{result.precision:<15} "
+    for result in results.values():
+        speedup = results["fp32"].time_ms / result.time_ms
+        print(f"{result.precision:<17} "
               f"{result.time_ms:>10.2f}   "
               f"{result.memory_mb:>13.2f}   "
               f"{result.throughput_tokens_per_sec:>13.0f}   "
               f"{speedup:>8.2f}x")
-    
-    print("\n" + "="*80)
-    print("CONCLUSIONS")
-    print("="*80)
-    print("[OK] FP16: Provides ~2x speedup over FP32 with half the memory")
-    print("WARNING: FP8: Requires transformer_engine for production use")
-    print("📝 Note: These are HONEST results - no fabricated numbers")
-    print("="*80)
+        if result.error_vs_fp32 is not None:
+            errors = result.error_vs_fp32
+            print(f"  Relative L2 {errors['relative_l2']:.4%}, normalized max error {errors['normalized_max_abs']:.4%}")
 
 
 def main():
@@ -316,7 +280,11 @@ def main():
     parser.add_argument('--output', type=str, help='Output JSON file')
     args = parser.parse_args()
     
-    results = test_fp8_native(
+    if not check_fp8_support():
+        print(f"SKIPPED: {_REQUIRED_FP8}")
+        return
+
+    results = run_precision_comparison(
         batch_size=args.batch,
         seq_len=args.seq,
         n_layers=args.layers,

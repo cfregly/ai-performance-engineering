@@ -545,6 +545,18 @@ def run_benchmark(input_data: Dict[str, Any]) -> Dict[str, Any]:
         finally:
             sys.argv = original_argv
     
+    benchmark_stdout_fd = input_data.get("benchmark_stdout_fd")
+    if benchmark_stdout_fd is not None:
+        # Stream Python diagnostics separately from the result JSON on fd 1.
+        # A cancelled worker may never return from _execute() to flush a buffer.
+        with os.fdopen(int(benchmark_stdout_fd), "wb", buffering=0) as raw_stdout:
+            os.set_inheritable(raw_stdout.fileno(), False)
+            with io.TextIOWrapper(raw_stdout, encoding="utf-8", write_through=True) as benchmark_stdout:
+                with redirect_stdout(benchmark_stdout):
+                    result = _execute()
+        _start_serialization()
+        return result
+
     stdout_buffer = io.StringIO()
     with redirect_stdout(stdout_buffer):
         result = _execute()

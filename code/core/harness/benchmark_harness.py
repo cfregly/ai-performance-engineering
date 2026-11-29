@@ -75,8 +75,9 @@ from core.harness.device_identity_contract import (
     DeviceIdentityContract,
     build_device_identity_expectation,
 )
+from core.harness.suite_deadline import SuiteDeadlineExceeded
 from core.harness.verify_output_codec import deserialize_verify_tensor, snapshot_verify_output
-from core.utils.cooperative_subprocess import unwind_on_process_termination
+from core.utils.cooperative_subprocess import defer_process_signals, unwind_on_process_termination
 from core.utils.power_sampling import resolve_full_cuda_nvml_device
 
 if TYPE_CHECKING:
@@ -545,13 +546,20 @@ def ramp_gpu_clocks(device: int = 0, duration_ms: float = 50.0, max_iters: int =
 
 
 @contextmanager
-def lock_gpu_clocks(device: int = 0, sm_clock_mhz: Optional[int] = None, mem_clock_mhz: Optional[int] = None):
+def lock_gpu_clocks(
+    device: int = 0,
+    sm_clock_mhz: Optional[int] = None,
+    mem_clock_mhz: Optional[int] = None,
+    *,
+    borrow_only: bool = False,
+):
     """Hold verified application clocks while preserving an enclosing lock.
 
     Matching nested contexts borrow the application-clock state. A context that
     changes application clocks or persistence mode restores the exact queryable
     entry state when it exits. Hard-clock commands are deliberately not used:
     their prior ranges cannot be queried here and therefore cannot be restored.
+    A managed child verifies its coordinator's lock without changing it.
     """
     if not torch.cuda.is_available():
         raise RuntimeError("lock_gpu_clocks requires CUDA")
@@ -717,12 +725,12 @@ def lock_gpu_clocks(device: int = 0, sm_clock_mhz: Optional[int] = None, mem_clo
     primary_error: BaseException | None = None
 
     try:
-        if not entry_state.persistence_enabled:
+        if not borrow_only and not entry_state.persistence_enabled:
             persistence_mutation_attempted = True
             _set_persistence(True)
 
         active_state = _query_nvml_state()
-        if not _application_clocks_match(active_state, target_sm, target_mem):
+        if not borrow_only and not _application_clocks_match(active_state, target_sm, target_mem):
             # Mark ownership before the command because nvidia-smi can change the
             # state and still report an error. Cleanup must cover that case.
             clock_mutation_attempted = True
@@ -763,96 +771,159 @@ def lock_gpu_clocks(device: int = 0, sm_clock_mhz: Optional[int] = None, mem_clo
         primary_error = exc
         raise
     finally:
-        cleanup_errors: list[str] = []
-        observed: _GpuClockControlState | None = None
-        try:
-            observed = _query_nvml_state()
-        except Exception as exc:
-            cleanup_errors.append(f"could not query exit state: {exc}")
+        with defer_process_signals():
+            cleanup_errors: list[str] = []
+            observed: _GpuClockControlState | None = None
+            try:
+                observed = _query_nvml_state()
+            except Exception as exc:
+                cleanup_errors.append(f"could not query exit state: {exc}")
 
-        if clock_mutation_attempted:
-            if observed is None or not _application_clocks_match(
+            if clock_mutation_attempted:
+                if observed is None or not _application_clocks_match(
+                    observed,
+                    entry_state.application_sm_mhz,
+                    entry_state.application_memory_mhz,
+                ):
+                    try:
+                        _set_application_clocks(
+                            entry_state.application_sm_mhz,
+                            entry_state.application_memory_mhz,
+                            action="restore",
+                        )
+                    except Exception as exc:
+                        cleanup_errors.append(str(exc))
+            elif observed is not None and not _application_clocks_match(
                 observed,
                 entry_state.application_sm_mhz,
                 entry_state.application_memory_mhz,
             ):
-                try:
-                    _set_application_clocks(
-                        entry_state.application_sm_mhz,
-                        entry_state.application_memory_mhz,
-                        action="restore",
-                    )
-                except Exception as exc:
-                    cleanup_errors.append(str(exc))
-        elif observed is not None and not _application_clocks_match(
-            observed,
-            entry_state.application_sm_mhz,
-            entry_state.application_memory_mhz,
-        ):
-            cleanup_errors.append(
-                "borrowed GPU application clocks changed while the context was active: "
-                f"entry SM={entry_state.application_sm_mhz}MHz "
-                f"Mem={entry_state.application_memory_mhz}MHz, "
-                f"exit SM={observed.application_sm_mhz}MHz "
-                f"Mem={observed.application_memory_mhz}MHz"
-            )
-
-        try:
-            observed = _query_nvml_state()
-        except Exception as exc:
-            cleanup_errors.append(f"could not query state before persistence restore: {exc}")
-            observed = None
-
-        if persistence_mutation_attempted:
-            if observed is None or observed.persistence_enabled != entry_state.persistence_enabled:
-                try:
-                    _set_persistence(entry_state.persistence_enabled)
-                except Exception as exc:
-                    cleanup_errors.append(str(exc))
-        elif observed is not None and observed.persistence_enabled != entry_state.persistence_enabled:
-            cleanup_errors.append(
-                "borrowed GPU persistence mode changed while the context was active: "
-                f"entry={int(entry_state.persistence_enabled)} "
-                f"exit={int(observed.persistence_enabled)}"
-            )
-
-        try:
-            restored = _query_nvml_state()
-            if not _application_clocks_match(
-                restored,
-                entry_state.application_sm_mhz,
-                entry_state.application_memory_mhz,
-            ):
                 cleanup_errors.append(
-                    "application-clock restore mismatch: "
-                    f"expected SM={entry_state.application_sm_mhz}MHz "
+                    "borrowed GPU application clocks changed while the context was active: "
+                    f"entry SM={entry_state.application_sm_mhz}MHz "
                     f"Mem={entry_state.application_memory_mhz}MHz, "
-                    f"observed SM={restored.application_sm_mhz}MHz "
-                    f"Mem={restored.application_memory_mhz}MHz"
+                    f"exit SM={observed.application_sm_mhz}MHz "
+                    f"Mem={observed.application_memory_mhz}MHz"
                 )
-            if restored.persistence_enabled != entry_state.persistence_enabled:
-                cleanup_errors.append(
-                    "persistence restore mismatch: "
-                    f"expected={int(entry_state.persistence_enabled)} "
-                    f"observed={int(restored.persistence_enabled)}"
-                )
-        except Exception as exc:
-            cleanup_errors.append(f"could not verify restored GPU clock state: {exc}")
 
-        if cleanup_errors:
-            cleanup_error = RuntimeError("GPU clock state cleanup failed: " + " | ".join(cleanup_errors))
-            if primary_error is None:
-                raise cleanup_error
-            primary_error.add_note(str(cleanup_error))
-            if LOGGER_AVAILABLE:
-                logger.warning("GPU clock cleanup failed while handling another error: %s", cleanup_error)
-        elif clock_mutation_attempted or persistence_mutation_attempted:
-            logger.info(
-                "GPU clock control state restored: application SM=%dMHz Mem=%dMHz, persistence=%d",
-                entry_state.application_sm_mhz,
-                entry_state.application_memory_mhz,
-                int(entry_state.persistence_enabled),
-            )
+            try:
+                observed = _query_nvml_state()
+            except Exception as exc:
+                cleanup_errors.append(f"could not query state before persistence restore: {exc}")
+                observed = None
+
+            if persistence_mutation_attempted:
+                if observed is None or observed.persistence_enabled != entry_state.persistence_enabled:
+                    try:
+                        _set_persistence(entry_state.persistence_enabled)
+                    except Exception as exc:
+                        cleanup_errors.append(str(exc))
+            elif observed is not None and observed.persistence_enabled != entry_state.persistence_enabled:
+                cleanup_errors.append(
+                    "borrowed GPU persistence mode changed while the context was active: "
+                    f"entry={int(entry_state.persistence_enabled)} "
+                    f"exit={int(observed.persistence_enabled)}"
+                )
+
+            try:
+                restored = _query_nvml_state()
+                if not _application_clocks_match(
+                    restored,
+                    entry_state.application_sm_mhz,
+                    entry_state.application_memory_mhz,
+                ):
+                    cleanup_errors.append(
+                        "application-clock restore mismatch: "
+                        f"expected SM={entry_state.application_sm_mhz}MHz "
+                        f"Mem={entry_state.application_memory_mhz}MHz, "
+                        f"observed SM={restored.application_sm_mhz}MHz "
+                        f"Mem={restored.application_memory_mhz}MHz"
+                    )
+                if restored.persistence_enabled != entry_state.persistence_enabled:
+                    cleanup_errors.append(
+                        "persistence restore mismatch: "
+                        f"expected={int(entry_state.persistence_enabled)} "
+                        f"observed={int(restored.persistence_enabled)}"
+                    )
+            except Exception as exc:
+                cleanup_errors.append(f"could not verify restored GPU clock state: {exc}")
+
+            if cleanup_errors:
+                cleanup_error = RuntimeError("GPU clock state cleanup failed: " + " | ".join(cleanup_errors))
+                if primary_error is None:
+                    raise cleanup_error
+                primary_error.add_note(str(cleanup_error))
+                if LOGGER_AVAILABLE:
+                    logger.warning("GPU clock cleanup failed while handling another error: %s", cleanup_error)
+            elif clock_mutation_attempted or persistence_mutation_attempted:
+                logger.info(
+                    "GPU clock control state restored: application SM=%dMHz Mem=%dMHz, persistence=%d",
+                    entry_state.application_sm_mhz,
+                    entry_state.application_memory_mhz,
+                    int(entry_state.persistence_enabled),
+                )
+
+
+@contextmanager
+def _subprocess_clock_scope(
+    env: Dict[str, str],
+    child_ordinals: Sequence[int],
+    *,
+    sm_clock_mhz: Optional[int],
+    mem_clock_mhz: Optional[int],
+    portable: bool = False,
+):
+    """Own each selected clock in the coordinator until the child has exited."""
+    env.pop("AISP_BORROW_GPU_CLOCKS", None)
+    clocks = ExitStack()
+    try:
+        try:
+            parent_mask = os.environ.get("CUDA_VISIBLE_DEVICES")
+            child_mask = env.get("CUDA_VISIBLE_DEVICES")
+            if env.get("CUDA_DEVICE_ORDER") != os.environ.get("CUDA_DEVICE_ORDER"):
+                raise RuntimeError("A clock-locked worker must inherit the coordinator's CUDA device order")
+
+            device_count = torch.cuda.device_count()
+            if child_mask == parent_mask:
+                parent_ordinals = list(child_ordinals)
+            else:
+                parent_tokens = (
+                    parent_mask.split(",") if parent_mask else [str(index) for index in range(device_count)]
+                )
+                parent_devices = {token.strip(): index for index, token in enumerate(parent_tokens)}
+                for index in range(device_count):
+                    uuid = normalize_gpu_uuid(getattr(torch.cuda.get_device_properties(index), "uuid", None))
+                    if uuid is not None:
+                        parent_devices[uuid] = index
+                if child_mask is None:
+                    raise RuntimeError("A clock-locked worker cannot remove the coordinator's CUDA device mask")
+                child_tokens = [token.strip() for token in child_mask.split(",")]
+                try:
+                    parent_ordinals = [
+                        parent_devices[normalize_gpu_uuid(child_tokens[index]) or child_tokens[index]]
+                        for index in child_ordinals
+                    ]
+                except (IndexError, KeyError) as exc:
+                    raise RuntimeError("A clock-locked worker selected a device outside the coordinator's mask") from exc
+
+            if any(index < 0 or index >= device_count for index in parent_ordinals):
+                raise RuntimeError("A clock-locked worker selected an unavailable CUDA ordinal")
+            for index in dict.fromkeys(parent_ordinals):
+                clocks.enter_context(lock_gpu_clocks(index, sm_clock_mhz, mem_clock_mhz))
+        except (RuntimeError, ValueError) as exc:
+            with defer_process_signals():
+                clocks.__exit__(*sys.exc_info())
+            if not portable:
+                raise
+            _emit_harness_warning("Portable worker will run without locked clocks", exc=exc)
+            yield False
+            return
+
+        env["AISP_BORROW_GPU_CLOCKS"] = "1"
+        yield True
+    finally:
+        with defer_process_signals():
+            clocks.__exit__(*sys.exc_info())
 
 
 def _configure_quick_wins() -> None:
@@ -3553,17 +3624,32 @@ class BenchmarkHarness:
                 env["AISP_TORCHRUN_RESULT_LAUNCH_WALL_NS"] = str(launch_wall_ns)
                 env["AISP_TORCHRUN_RESULT_LAUNCH_MONOTONIC_NS"] = str(launch_monotonic_ns)
             capture_name = f"torchrun_{spec.name or benchmark.__class__.__name__}"
+            clock_scope = (
+                _subprocess_clock_scope(
+                    env,
+                    range(nproc_per_node),
+                    sm_clock_mhz=int(env["AISP_GPU_SM_CLOCK_MHZ"]) if env.get("AISP_GPU_SM_CLOCK_MHZ") else None,
+                    mem_clock_mhz=int(env["AISP_GPU_MEM_CLOCK_MHZ"]) if env.get("AISP_GPU_MEM_CLOCK_MHZ") else None,
+                )
+                if env.get("AISP_LOCK_GPU_CLOCKS") == "1" and torch.cuda.is_available()
+                else nullcontext()
+            )
             # On interruption, collect both streams even if a rank still has an
             # inherited descriptor open. A file capture does not require pipe EOF.
             with (
                 unwind_on_process_termination(),
                 tempfile.TemporaryDirectory(prefix="aisp-torchrun-") as capture_dir,
+                clock_scope,
             ):
                 stdout_path = Path(capture_dir) / "stdout"
                 stderr_path = Path(capture_dir) / "stderr"
                 process = None
                 try:
-                    with stdout_path.open("wb") as stdout_sink, stderr_path.open("wb") as stderr_sink:
+                    with (
+                        stdout_path.open("wb") as stdout_sink,
+                        stderr_path.open("wb") as stderr_sink,
+                        defer_process_signals(),
+                    ):
                         start = time.perf_counter()
                         process = subprocess.Popen(
                             full_cmd,
@@ -3576,7 +3662,8 @@ class BenchmarkHarness:
                 except BaseException as exc:
                     if process is None:
                         raise
-                    cleanup_errors = _terminate_torchrun(process, grace_seconds=2.0)
+                    with defer_process_signals():
+                        cleanup_errors = _terminate_torchrun(process, grace_seconds=2.0)
                     if isinstance(exc, subprocess.TimeoutExpired):
                         return self._create_timeout_result(
                             stage="measurement",
@@ -3593,13 +3680,15 @@ class BenchmarkHarness:
                     elapsed = time.perf_counter() - start
                     finish_monotonic_ns = time.monotonic_ns()
                     finish_wall_ns = time.time_ns()
-                    _cleanup_process_group(process.pid)
+                    with defer_process_signals():
+                        _cleanup_process_group(process.pid)
                 finally:
-                    if process is not None:
-                        stdout = stdout_path.read_text(encoding="utf-8", errors="replace")
-                        stderr = stderr_path.read_text(encoding="utf-8", errors="replace")
-                        _maybe_write_subprocess_stream(stdout, capture_name, config, stream="stdout")
-                        _maybe_write_subprocess_stderr(stderr, capture_name, config)
+                    with defer_process_signals():
+                        if process is not None:
+                            stdout = stdout_path.read_text(encoding="utf-8", errors="replace")
+                            stderr = stderr_path.read_text(encoding="utf-8", errors="replace")
+                            _maybe_write_subprocess_stream(stdout, capture_name, config, stream="stdout")
+                            _maybe_write_subprocess_stderr(stderr, capture_name, config)
             if process.returncode != 0:
                 stderr_lines = [line.strip() for line in (stderr or "").splitlines() if line.strip()]
                 skip_reason = extract_torchrun_skip_reason(
@@ -3671,8 +3760,12 @@ class BenchmarkHarness:
                         benchmark._verification_input_hashes = hash_verification_inputs(
                             benchmark.get_verify_inputs()
                         )
-        except FileNotFoundError:
-            raise RuntimeError("SKIPPED: torchrun not found in PATH.")
+        except FileNotFoundError as exc:
+            if exc.filename == full_cmd[0]:
+                raise RuntimeError(
+                    f"Torchrun could not start because the selected Python interpreter is missing: {full_cmd[0]}"
+                ) from exc
+            raise
 
         stdout_lines = stdout.splitlines() if stdout else []
         filtered_lines = _filter_logs(stdout_lines, dedupe=spec.parse_rank0_only)
@@ -4572,8 +4665,12 @@ class BenchmarkHarness:
         
         try:
             import signal
+            child_streams.enter_context(unwind_on_process_termination())
             stdout_file = child_streams.enter_context(tempfile.TemporaryFile())
             stderr_file = child_streams.enter_context(tempfile.TemporaryFile())
+            benchmark_stdout_file = child_streams.enter_context(tempfile.TemporaryFile())
+            benchmark_stdout_fd = benchmark_stdout_file.fileno()
+            input_data["benchmark_stdout_fd"] = benchmark_stdout_fd
             progress_read_fd, progress_write_fd = os.pipe()
             child_streams.callback(os.close, progress_read_fd)
             input_data["progress_fd"] = progress_write_fd
@@ -4581,10 +4678,12 @@ class BenchmarkHarness:
             def read_worker_output() -> tuple[str, str]:
                 stdout_file.seek(0)
                 stderr_file.seek(0)
-                return (
-                    stdout_file.read().decode("utf-8", errors="replace"),
-                    stderr_file.read().decode("utf-8", errors="replace"),
-                )
+                benchmark_stdout_file.seek(0)
+                stdout = stdout_file.read().decode("utf-8", errors="replace")
+                benchmark_stdout = benchmark_stdout_file.read().decode("utf-8", errors="replace")
+                raw_log = "\n".join(stream for stream in (benchmark_stdout, stdout) if stream)
+                _maybe_write_subprocess_stream(raw_log, benchmark_name, config, stream="stdout")
+                return stdout, stderr_file.read().decode("utf-8", errors="replace")
 
             runner_root = Path(__file__).resolve().parents[2]
             source_root = find_repo_root(module_path)
@@ -4614,29 +4713,42 @@ class BenchmarkHarness:
                 env["CUDA_VISIBLE_DEVICES"] = self._select_single_gpu_visible()
                 if self.device.type == "cuda":
                     input_data["device"] = "cuda:0"
+            if self.device.type == "cuda" and getattr(config, "lock_gpu_clocks", False):
+                worker_device = torch.device(input_data["device"])
+                portable_mode = str(getattr(config, "validity_profile", "strict")).strip().lower() == "portable"
+                locked = child_streams.enter_context(_subprocess_clock_scope(
+                    env,
+                    [worker_device.index if worker_device.index is not None else 0],
+                    sm_clock_mhz=getattr(config, "gpu_sm_clock_mhz", None),
+                    mem_clock_mhz=getattr(config, "gpu_mem_clock_mhz", None),
+                    portable=portable_mode,
+                ))
+                if not locked:
+                    config_dict["lock_gpu_clocks"] = False
             launched_monotonic = time.monotonic()
-            process = subprocess.Popen(
-                [
-                    sys.executable,
-                    "-m",
-                    "core.harness.isolated_runner",
-                    "--aisp-owner-run-id",
-                    owner_run_id,
-                    "--aisp-owner-pid",
-                    owner_pid,
-                ],
-                stdin=subprocess.PIPE,
-                stdout=stdout_file,
-                stderr=stderr_file,
-                text=True,
-                env=env,
-                cwd=worker_cwd,
-                preexec_fn=_benchmark_child_preexec,
-                pass_fds=(progress_write_fd,),
-            )
+            with defer_process_signals():
+                process = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-m",
+                        "core.harness.isolated_runner",
+                        "--aisp-owner-run-id",
+                        owner_run_id,
+                        "--aisp-owner-pid",
+                        owner_pid,
+                    ],
+                    stdin=subprocess.PIPE,
+                    stdout=stdout_file,
+                    stderr=stderr_file,
+                    text=True,
+                    env=env,
+                    cwd=worker_cwd,
+                    preexec_fn=_benchmark_child_preexec,
+                    pass_fds=(progress_write_fd, benchmark_stdout_fd),
+                )
+                child_pgid = process.pid  # _benchmark_child_preexec() starts a fresh session.
             os.close(progress_write_fd)
             progress_write_fd = None
-            child_pgid = process.pid  # _benchmark_child_preexec() starts a fresh session.
             execution_process_ids = {0: process.pid}
             if LOGGER_AVAILABLE:
                 logger.info(
@@ -4679,7 +4791,6 @@ class BenchmarkHarness:
                 if parent_timeout is not None:
                     _terminate_process_group(process, child_pgid, grace_seconds=2.0)
                     stdout, stderr = read_worker_output()
-                    _maybe_write_subprocess_stream(stdout, benchmark_name, config, stream="stdout")
                     _maybe_write_subprocess_stderr(stderr, benchmark_name, config)
                     budget_detail = (
                         f" using the {parent_timeout.budget_stage} budget"
@@ -4705,7 +4816,6 @@ class BenchmarkHarness:
             _cleanup_process_group(child_pgid)
 
             stdout, stderr = read_worker_output()
-            _maybe_write_subprocess_stream(stdout, benchmark_name, config, stream="stdout")
             if subprocess_failed or process.returncode != 0:
                 error_msg = f"Subprocess exited with code {process.returncode}"
                 errors.append(error_msg)
@@ -4946,18 +5056,18 @@ class BenchmarkHarness:
                     times_ms = cast(List[float], [])
                     child_timing = None
         
-        except KeyboardInterrupt:
-            if process is not None:
-                _terminate_process_group(process, child_pgid, grace_seconds=2.0)
-                try:
-                    stdout, stderr = read_worker_output()
-                    _maybe_write_subprocess_stream(stdout, benchmark_name, config, stream="stdout")
-                    _maybe_write_subprocess_stderr(stderr, benchmark_name, config)
-                except (subprocess.SubprocessError, OSError, ValueError) as exc:
-                    _emit_harness_warning(
-                        f"Cancelled benchmark worker {process.pid} could not retain trailing output",
-                        exc=exc,
-                    )
+        except (KeyboardInterrupt, SuiteDeadlineExceeded, SystemExit):
+            with defer_process_signals():
+                if process is not None:
+                    _terminate_process_group(process, child_pgid, grace_seconds=2.0)
+                    try:
+                        stdout, stderr = read_worker_output()
+                        _maybe_write_subprocess_stderr(stderr, benchmark_name, config)
+                    except (subprocess.SubprocessError, OSError, ValueError) as exc:
+                        _emit_harness_warning(
+                            f"Cancelled benchmark worker {process.pid} could not retain trailing output",
+                            exc=exc,
+                        )
             raise
         except Exception as e:
             if process is not None and process.poll() is None:
@@ -4975,14 +5085,17 @@ class BenchmarkHarness:
                     os.close(progress_write_fd)
                 except OSError:
                     pass
-            child_streams.close()
             try:
-                Path(verify_output_path).unlink(missing_ok=True)
-            except OSError as exc:
-                _emit_harness_warning(
-                    f"Failed to remove subprocess verify-output file {verify_output_path}",
-                    exc=exc,
-                )
+                with defer_process_signals():
+                    child_streams.__exit__(*sys.exc_info())
+            finally:
+                try:
+                    Path(verify_output_path).unlink(missing_ok=True)
+                except OSError as exc:
+                    _emit_harness_warning(
+                        f"Failed to remove subprocess verify-output file {verify_output_path}",
+                        exc=exc,
+                    )
         
         if not times_ms and child_timing is None:
             # Build comprehensive error message with context
@@ -5413,17 +5526,19 @@ class BenchmarkHarness:
 
                     if getattr(config, "lock_gpu_clocks", False) and self.device.type == "cuda":
                         device_index = self.device.index if self.device.index is not None else 0
+                        borrowed_clocks = os.environ.get("AISP_BORROW_GPU_CLOCKS") == "1"
                         try:
                             lock_stack.enter_context(
                                 lock_gpu_clocks(
                                     device=device_index,
                                     sm_clock_mhz=getattr(config, "gpu_sm_clock_mhz", None),
                                     mem_clock_mhz=getattr(config, "gpu_mem_clock_mhz", None),
+                                    borrow_only=borrowed_clocks,
                                 )
                             )
                             clock_lock_active = True
                         except Exception:
-                            if not portable_mode:
+                            if not portable_mode or borrowed_clocks:
                                 raise
                             if LOGGER_AVAILABLE:
                                 logger.warning(
@@ -5598,7 +5713,10 @@ class BenchmarkHarness:
                         try:
                             target_sm = getattr(config, "gpu_sm_clock_mhz", None)
                             target_mem = getattr(config, "gpu_mem_clock_mhz", None)
-                            if target_sm is not None and target_mem is not None:
+                            if borrowed_clocks:
+                                with lock_gpu_clocks(device_index, target_sm, target_mem, borrow_only=True):
+                                    pass
+                            elif target_sm is not None and target_mem is not None:
                                 target_sm_i = int(target_sm)
                                 target_mem_i = int(target_mem)
                                 selected_props = torch.cuda.get_device_properties(device_index)
@@ -5657,7 +5775,7 @@ class BenchmarkHarness:
                             # the real measurement environment (not the post-reset state).
                             locked_gpu_metrics = query_gpu_telemetry(device_index=device_index, force_refresh=True)
                         except Exception:
-                            if not portable_mode:
+                            if not portable_mode or borrowed_clocks:
                                 raise
                             if LOGGER_AVAILABLE:
                                 logger.warning(

@@ -2233,9 +2233,9 @@ def test_ch04_distributed_demo_elapsed_timing_uses_monotonic_clock() -> None:
         maxsplit=1,
     )[0]
     pipeline_1f1b = sources["nvshmem_pipeline"].split(
-        "def demo_1f1b_pipeline",
+        "def _run_warmed_pipeline_schedules",
         maxsplit=1,
-    )[1].split("def demo_interleaved_pipeline", maxsplit=1)[0]
+    )[1].split("def demo_1f1b_pipeline", maxsplit=1)[0]
     pipeline_interleaved = sources["nvshmem_pipeline"].split(
         "def demo_interleaved_pipeline",
         maxsplit=1,
@@ -2267,8 +2267,9 @@ def test_ch04_distributed_demo_elapsed_timing_uses_monotonic_clock() -> None:
 
     for section in (pipeline_1f1b, pipeline_interleaved):
         assert "start_time = time.perf_counter()" in section
-        assert "elapsed = time.perf_counter() - start_time" in section
         assert "time.time()" not in section
+    assert "measured_elapsed_s += time.perf_counter() - start_time" in pipeline_1f1b
+    assert "elapsed = time.perf_counter() - start_time" in pipeline_interleaved
 
 
 def test_ch04_training_pipeline_defers_step_loss_sync_until_logging() -> None:

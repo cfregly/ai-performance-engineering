@@ -28,6 +28,8 @@ connection.connect(os.environ["AISP_CANCEL_TEST_SOCKET"])
 def shutdown(signum, frame):
     os.write(1, b"owned child stopped\\n")
     os.write(2, b"owned child stderr stopped\\n")
+    if os.environ.get("AISP_CANCEL_TEST_PY_STDOUT"):
+        print("owned child Python stdout stopped", end="")
     connection.close()
     raise SystemExit(0)
 
@@ -35,14 +37,21 @@ signal.signal(signal.SIGINT, shutdown)
 signal.signal(signal.SIGTERM, shutdown)
 os.write(1, b"owned child ready\\n")
 os.write(2, b"owned child stderr ready\\n")
+if os.environ.get("AISP_CANCEL_TEST_PY_STDOUT"):
+    print("owned child Python stdout ready", flush=True)
 connection.sendall(json.dumps({"pid": os.getpid(), "pgid": os.getpgrp()}).encode())
 signal.pause()
 """
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX signals and process groups")
-@pytest.mark.parametrize("owner", ["captured_profiler", "streamed_profiler", "nsys", "isolated"])
-def test_keyboard_interrupt_reaps_owned_child_and_retains_logs(tmp_path: Path, owner: str) -> None:
+@pytest.mark.parametrize("suite_deadline", (False, True))
+@pytest.mark.parametrize(
+    "owner", ["captured_profiler", "streamed_profiler", "nsys", "isolated"],
+)
+def test_process_interrupt_reaps_owned_child_and_retains_logs(
+    tmp_path: Path, owner: str, suite_deadline: bool,
+) -> None:
     child = tmp_path / "waiting_child.py"
     child.write_text(textwrap.dedent(WAITING_CHILD), encoding="utf-8")
     artifacts = tmp_path / "artifacts"
@@ -91,6 +100,7 @@ automation.profile_nsys(
         stderr_log = artifacts / "capture.stderr.log"
         receipt = artifacts / "capture.command.json"
     else:
+        environment["AISP_CANCEL_TEST_PY_STDOUT"] = "1"
         fixture = tmp_path / "cancellation_benchmark.py"
         fixture.write_text(
             "import os\n"
@@ -123,13 +133,22 @@ harness._benchmark_with_subprocess(module.CancellationBenchmark(), config)
 
     worker = tmp_path / "worker.py"
     worker.write_text(
-        "import os, sys\nfrom pathlib import Path\n"
+        "import os, signal, sys\nfrom pathlib import Path\n"
+        "from core.benchmark.bench_commands import _apply_suite_timeout\n"
+        "from core.harness.suite_deadline import SuiteDeadlineExceeded\n"
         f"artifacts = Path({str(artifacts)!r})\n"
+        f"restore_alarm = _apply_suite_timeout(60 if {suite_deadline!r} else None)\n"
+        "signal.alarm(0)  # The test delivers its alarm once the child reports readiness.\n"
         "try:\n"
         + textwrap.indent(textwrap.dedent(invocation).strip(), "    ")
         + "\nexcept KeyboardInterrupt:\n"
         "    print('owner propagated cancellation', flush=True)\n"
         "    raise SystemExit(130)\n"
+        "except SuiteDeadlineExceeded:\n"
+        "    print('owner propagated suite deadline', flush=True)\n"
+        "    raise SystemExit(124)\n"
+        "finally:\n"
+        "    restore_alarm()\n"
         "raise AssertionError('owner did not propagate cancellation')\n",
         encoding="utf-8",
     )
@@ -152,17 +171,20 @@ harness._benchmark_with_subprocess(module.CancellationBenchmark(), config)
                 ready = json.loads(connection.recv(4096))
                 child_pid = ready["pid"]
                 assert ready["pgid"] == child_pid
-                os.kill(process.pid, signal.SIGINT)
+                os.kill(process.pid, signal.SIGALRM if suite_deadline else signal.SIGINT)
                 stdout, stderr = process.communicate()
 
-                assert process.returncode == 130, stdout + stderr
-                assert "owner propagated cancellation" in stdout
+                assert process.returncode == (124 if suite_deadline else 130), stdout + stderr
+                assert f"owner propagated {'suite deadline' if suite_deadline else 'cancellation'}" in stdout
                 with pytest.raises(ProcessLookupError):
                     os.kill(child_pid, 0)
                 assert "owned child ready" in stdout_log.read_text()
                 assert "owned child stopped" in stdout_log.read_text()
                 assert "owned child stderr ready" in stderr_log.read_text()
                 assert "owned child stderr stopped" in stderr_log.read_text()
+                if owner.startswith("isolated"):
+                    assert "owned child Python stdout ready" in stdout_log.read_text()
+                    assert "owned child Python stdout stopped" in stdout_log.read_text()
                 if receipt is not None:
                     record = json.loads(receipt.read_text())
                     assert record["status"] == "cancelled"

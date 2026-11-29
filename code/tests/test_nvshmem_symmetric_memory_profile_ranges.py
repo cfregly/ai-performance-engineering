@@ -147,7 +147,7 @@ def test_nvshmem_wrapper_passes_its_declared_range_to_the_worker(
     (
         (
             "ch04.nvshmem_pipeline_parallel_multigpu",
-            "demo_1f1b_pipeline",
+            "_run_warmed_pipeline_schedules",
             "engine.run_1f1b_schedule(input_batches)",
             None,
         ),

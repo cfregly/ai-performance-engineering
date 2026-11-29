@@ -732,14 +732,28 @@ def test_malformed_input_is_explicit_and_discovered_scan_retains_error(tmp_path:
 
 
 @pytest.mark.parametrize(
-    ("latest_result", "latest_status"),
+    ("latest_result", "latest_status", "attempt_run_id", "attempt_status"),
     [
-        ({"status": "failed_verification", "best_speedup": 99.0}, "failed_verification"),
-        ({"status": "succeeded", "best_speedup": 99.0, "optimizations": []}, "unqualified"),
+        (
+            {"status": "failed_verification", "best_speedup": 99.0},
+            "failed_verification",
+            "latest",
+            "failed_verification",
+        ),
+        (
+            {"status": "succeeded", "best_speedup": 99.0, "optimizations": []},
+            "unqualified",
+            "later",
+            "failed_verification",
+        ),
     ],
 )
 def test_header_only_diagnostics_do_not_retire_an_attributed_measurement(
-    tmp_path: Path, latest_result: dict, latest_status: str
+    tmp_path: Path,
+    latest_result: dict,
+    latest_status: str,
+    attempt_run_id: str,
+    attempt_status: str,
 ) -> None:
     old = tmp_path / "artifacts/a/benchmark_test_results.json"
     new = tmp_path / "artifacts/b/benchmark_test_results.json"
@@ -783,8 +797,8 @@ def test_header_only_diagnostics_do_not_retire_an_attributed_measurement(
     assert by_target["broke"]["run_id"] == "earlier"
     assert by_target["broke"]["speedup"] == 8.0
     attempt = by_target["broke"]["newer_unattributed_attempt"]
-    assert attempt["run_id"] == "latest"
-    assert attempt["status"] == latest_result["status"]
+    assert attempt["run_id"] == attempt_run_id
+    assert attempt["status"] == attempt_status
     assert "hardware_key" not in attempt
     leaderboard = PerformanceAnalyzer(lambda: data).get_categorized_leaderboards()
     assert [entry["name"] for entry in leaderboard["leaderboards"]["speed"]["entries"]] == [
@@ -795,7 +809,7 @@ def test_header_only_diagnostics_do_not_retire_an_attributed_measurement(
     ranking, diagnostics = output.read_text(encoding="utf-8").split("Run Diagnostics")
     assert "broke" in ranking and "8.00x" in ranking
     assert "old_only" in ranking
-    assert f"Newer unattributed attempt {latest_result['status']} from latest" in ranking
+    assert f"Newer unattributed attempt {attempt_status} from {attempt_run_id}" in ranking
     assert latest_status in diagnostics
 
 
