@@ -167,6 +167,60 @@ def test_unhandled_owner_abort_reaps_the_real_child(tmp_path, monkeypatch, hard_
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP], ids=["SIGTERM", "SIGHUP"])
+def test_unexpected_owner_error_keeps_shutdown_received_during_cleanup(monkeypatch, signum) -> None:
+    real_popen = subprocess.Popen
+    spawned = []
+    owner_error = RuntimeError("unexpected owner error")
+    script = (
+        "import signal, sys\n"
+        "def restore(*_):\n"
+        "    print('cleanup stdout', flush=True)\n"
+        "    print('cleanup stderr', file=sys.stderr, flush=True)\n"
+        "    raise SystemExit(23)\n"
+        "signal.signal(signal.SIGTERM, restore)\n"
+        "print('ready', flush=True)\n"
+        "signal.pause()\n"
+    )
+
+    def spawn(*args, **kwargs):
+        child = real_popen(*args, **kwargs)
+        spawned.append(child)
+        assert child.stdout.readline() == "ready\n"
+        communicate = child.communicate
+
+        def finish_cleanup(*args, **kwargs):
+            signal.raise_signal(signum)
+            return communicate(*args, **kwargs)
+
+        def fail_first_wait(*args, **kwargs):
+            child.communicate = finish_cleanup
+            raise owner_error
+
+        child.communicate = fail_first_wait
+        return child
+
+    monkeypatch.setattr(cooperative_subprocess.subprocess, "Popen", spawn)
+    try:
+        with pytest.raises(cooperative_subprocess.CooperativeProcessInterrupted) as error:
+            cooperative_subprocess.run_cooperative_process(
+                [sys.executable, "-c", script], cancellation_signal=None,
+            )
+        assert error.value.__cause__ is owner_error
+        result = error.value.result
+        assert result["returncode"] == 23
+        assert result["cancellation"]["received_signal"] == signum.name
+        assert result["cancellation"]["signal"] == signal.SIGTERM.name
+        assert result["stdout"] == "cleanup stdout\n"
+        assert result["stderr"] == "cleanup stderr\n"
+    finally:
+        for child in spawned:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")
 def test_configured_hard_deadline_reaps_a_child_after_owner_cancels(monkeypatch) -> None:
     real_popen = subprocess.Popen
     real_killpg = os.killpg

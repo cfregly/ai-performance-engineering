@@ -239,6 +239,7 @@ def run_cooperative_process(
     pending_forward_signal: signal.Signals | None = None
     forwarded_signal: signal.Signals | None = None
     timeout_hit = False
+    interrupted_error: Exception | None = None
     state_callback_errors: list[str] = []
     process_lock = threading.RLock()
     stdout = ""
@@ -382,19 +383,23 @@ def run_cooperative_process(
                 except KeyboardInterrupt:
                     # Keep the explicit exception route for callers outside the main thread.
                     receive_interrupt(signal.SIGINT, None)
-    except BaseException:
+    except BaseException as exc:
         if process is not None and process.poll() is None:
             with defer_process_signals():
                 forward_once(cancellation_signal or signal.SIGTERM)
                 if hard_deadline and deadline is not None and deadline_is_active():
                     try:
-                        process.communicate(timeout=max(0, deadline - time.perf_counter()))
+                        stdout, stderr = process.communicate(timeout=max(0, deadline - time.perf_counter()))
                     except subprocess.TimeoutExpired:
                         signal_deadline(process)
-                        process.communicate()
+                        stdout, stderr = process.communicate()
                 else:
-                    process.communicate()
-        raise
+                    stdout, stderr = process.communicate()
+        if not isinstance(exc, Exception) or not any(
+            signum in PROCESS_TERMINATION_SIGNALS for signum in (*received_signals, *owner_signals)
+        ):
+            raise
+        interrupted_error = exc
     finally:
         for signum, previous in previous_handlers.items():
             signal.signal(signum, previous)
@@ -447,6 +452,8 @@ def run_cooperative_process(
             result["cancellation"]["received_signals"] = [
                 signal.Signals(signum).name for signum in interruptions
             ]
+        if interrupted_error is not None:
+            raise CooperativeProcessInterrupted(result) from interrupted_error
         raise CooperativeProcessInterrupted(result)
     return result
 
