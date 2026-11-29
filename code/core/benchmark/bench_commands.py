@@ -1834,6 +1834,7 @@ def _execute_benchmarks(
                                 "baseline_file",
                                 "torchrun_attempt",
                                 "python_attempt",
+                                "attempt_state",
                             )
                             if key in active
                         },
@@ -4941,6 +4942,14 @@ if TYPER_AVAILABLE:
             typer.echo(str(exc), err=True)
             raise typer.Exit(1) from exc
 
+        def retirement_policy_detail(record: dict) -> str:
+            policy = record.get("retirement_policy")
+            return (
+                f", retirement policy {str(policy).replace('_', ' ')}"
+                if policy
+                else ""
+            )
+
         for heading, rows in (
             ("🚨 Regressions", comparison["regressions"]),
             ("✅ Improvements", comparison["improvements"]),
@@ -4981,7 +4990,7 @@ if TYPER_AVAILABLE:
             for side, run in incomplete_runs:
                 source = run.get("run_id") or run.get("source_file") or "unknown source"
                 status = str(run.get("status") or "unknown").replace("_", " ")
-                typer.echo(f"  {side} {source}: {status}")
+                typer.echo(f"  {side} {source}: {status}{retirement_policy_detail(run)}")
 
         incomplete_targets = [
             (side, row)
@@ -4994,7 +5003,10 @@ if TYPER_AVAILABLE:
                 source = row.get("incomplete_run_id") or row.get("incomplete_source_file")
                 source_detail = f" in {source}" if source else ""
                 status = str(row.get("incomplete_status") or "incomplete").replace("_", " ")
-                typer.echo(f"  {side} {row['key']}: {status}{source_detail}")
+                typer.echo(
+                    f"  {side} {row['key']}: {status}{source_detail}"
+                    f"{retirement_policy_detail(row)}"
+                )
 
         for heading, rows in (
             ("Added targets", comparison["added_benchmarks"]),

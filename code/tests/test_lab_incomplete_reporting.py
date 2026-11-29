@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from typer.testing import CliRunner
 
 from core.analysis.performance_analyzer import benchmark_triage_fields, load_benchmark_data
+from core.analysis.reporting import generator as report_generator
 from core.analysis.reporting.generator import generate_report
 from core.api import handlers
 from core.benchmark import bench_commands
 from core.harness import run_benchmarks as run_benchmarks_module
+from core.harness.benchmark_harness import BenchmarkConfig
 from core.harness.suite_deadline import SuiteDeadlineExceeded
 from tests.comparison_fixtures import comparison_receipts
 
@@ -141,6 +144,7 @@ def test_lab_timeout_writes_canonical_result_and_receipt_names(
     assert payload["results"][0]["benchmarks"][1]["python_attempt"] == {
         "requested_device_count": 2
     }
+    assert "attempt_state" not in payload["results"][0]["benchmarks"][1]
 
 
 def test_lab_timeout_before_discovery_records_chapter_scope(
@@ -669,6 +673,11 @@ def test_compare_normalizes_historic_lab_receipt_and_cli_lists_all_target_states
     assert [row["key"] for row in comparison["incomplete_benchmarks"]["candidate"]] == [
         "labs_demo:pending"
     ]
+    (pending_state,) = comparison["incomplete_benchmarks"]["candidate"]
+    assert pending_state["retirement_policy"] == "matching_recorded_cohort_outcome"
+    assert pending_state["incomplete_validity_profile"] == "strict"
+    assert pending_state["incomplete_hardware_inventory"] == B200_INVENTORY
+    assert pending_state["incomplete_execution_filters"] == FULL_EXECUTION_FILTERS
     assert [row["key"] for row in comparison["added_benchmarks"]] == ["labs_demo:added"]
     assert [row["key"] for row in comparison["removed_benchmarks"]] == ["labs_demo:removed"]
 
@@ -991,6 +1000,359 @@ def test_unknown_historic_scope_stays_current_and_reported_as_unknown(
     assert "labs_demo:*" not in html
 
 
+def test_real_selected_target_interruption_before_launch_retires_after_sized_success(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bench_root = tmp_path / "bench"
+    _write_pair(bench_root / "labs" / "demo", "selected")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    monkeypatch.setattr(bench_commands, "BENCHMARK_AVAILABLE", True)
+    monkeypatch.setattr(bench_commands, "TEST_FUNCTIONS_AVAILABLE", True)
+    monkeypatch.setattr(bench_commands, "dump_environment_and_capabilities", lambda: None)
+    monkeypatch.setattr(bench_commands, "get_gpu_state", lambda **_kwargs: {})
+    monkeypatch.setattr(run_benchmarks_module, "dump_environment_and_capabilities", lambda: None)
+    monkeypatch.setattr(run_benchmarks_module, "get_gpu_state", lambda **_kwargs: {})
+    monkeypatch.setattr(run_benchmarks_module, "reset_cuda_state", lambda **_kwargs: None)
+    monkeypatch.setattr(run_benchmarks_module, "reset_gpu_state", lambda: None)
+    monkeypatch.setattr(run_benchmarks_module, "clean_build_directories", lambda _path: None)
+    monkeypatch.setattr(run_benchmarks_module, "_reap_benchmark_process_leftovers", lambda *_args, **_kwargs: None)
+
+    actual_torch = run_benchmarks_module.torch
+
+    class CudaGate:
+        def __getattr__(self, name):
+            return getattr(actual_torch.cuda, name)
+
+        @staticmethod
+        def is_available() -> bool:
+            return True
+
+        @staticmethod
+        def device_count() -> int:
+            return 1
+
+    class TorchGate:
+        cuda = CudaGate()
+
+        def __getattr__(self, name):
+            return getattr(actual_torch, name)
+
+    monkeypatch.setattr(run_benchmarks_module, "torch", TorchGate())
+    checkpoint = None
+
+    def run_real_chapter(**kwargs):
+        nonlocal checkpoint
+        checkpoint = kwargs["deadline_checkpoint"]
+        return run_benchmarks_module._test_chapter_impl(**kwargs)
+
+    def interrupt_before_load(_path):
+        assert checkpoint is not None
+        assert checkpoint.active_result["example"] == "selected"
+        assert checkpoint.active_result["attempt_state"] == "not_launched"
+        raise SuiteDeadlineExceeded(60)
+
+    monkeypatch.setattr(bench_commands, "test_chapter", run_real_chapter)
+    monkeypatch.setattr(run_benchmarks_module, "load_benchmark", interrupt_before_load)
+
+    result = bench_commands._execute_benchmarks(
+        targets=["labs/demo:selected"],
+        bench_root=bench_root,
+        output_format="json",
+        profile_type="none",
+        suite_timeout=0,
+        validity_profile="portable",
+        artifacts_dir=str(tmp_path / "artifacts"),
+        run_id="selected-before-launch",
+        exit_on_failure=False,
+    )
+    source = Path(result["output_json"])
+    payload = json.loads(source.read_text(encoding="utf-8"))
+    (interrupted,) = payload["results"][0]["benchmarks"]
+    assert interrupted["type"] == "python"
+    assert interrupted["attempt_state"] == "not_launched"
+    assert "baseline_device" not in interrupted
+
+    inventory = payload["hardware_inventory"]
+    success = {
+        **_qualified_result("selected"),
+        "validity_profile": "portable",
+        "python_attempt": {"requested_device_count": 1},
+    }
+    _write_run(
+        tmp_path / "artifacts" / "success" / "benchmark_test_results.json",
+        run_id="sized-success",
+        timestamp="2026-11-29T11:00:00Z",
+        chapter="labs_demo",
+        benchmarks=[success],
+        run_state={
+            "validity_profile": "portable",
+            "hardware_inventory": inventory,
+            "execution_filters": FULL_EXECUTION_FILTERS,
+        },
+    )
+
+    data = load_benchmark_data(bench_roots=[tmp_path])
+
+    assert data["unattributed_failures"] == []
+    history = {row["run_id"]: row for row in data["unattributed_attempt_history"]}
+    assert history["selected-before-launch"]["attempt_state"] == "not_launched"
+    assert history["selected-before-launch"]["superseded_by"]["run_id"] == "sized-success"
+
+
+def test_device_binding_retires_no_launch_checkpoint_before_harness_work() -> None:
+    device = run_benchmarks_module.torch.device("cpu")
+    result = {"attempt_state": "not_launched"}
+    benchmark = SimpleNamespace(
+        _device=device,
+        required_world_size=None,
+        multi_gpu_required=False,
+    )
+    config = BenchmarkConfig(
+        device=device,
+        validity_profile="portable",
+        enforce_environment_validation=False,
+    )
+
+    run_benchmarks_module._record_baseline_device(
+        result,
+        benchmark,
+        device,
+        config,
+        single_device=True,
+    )
+
+    assert "attempt_state" not in result
+    assert result["baseline_device"] == "cpu"
+    assert result["hardware_key"] == "cpu"
+
+
+def test_untyped_native_no_launch_is_wildcard_but_typed_python_is_not(
+    tmp_path: Path,
+) -> None:
+    run_state = {
+        "validity_profile": "strict",
+        "hardware_inventory": B200_INVENTORY,
+        "execution_filters": FULL_EXECUTION_FILTERS,
+    }
+    _write_run(
+        tmp_path / "artifacts" / "failures" / "benchmark_test_results.json",
+        run_id="native-preflight",
+        timestamp="2026-11-29T10:00:00Z",
+        chapter="labs_demo",
+        benchmarks=[
+            {
+                "example": "native_untyped",
+                "status": "failed_error",
+                "hardware_key": None,
+                "optimizations": [],
+            },
+            {
+                "example": "typed_python",
+                "type": "python",
+                "status": "failed_error",
+                "attempt_state": "not_launched",
+                "hardware_key": None,
+                "optimizations": [],
+            },
+        ],
+        run_state=run_state,
+        chapter_state={"status": "failed_preflight"},
+    )
+    cuda_outcomes = []
+    for name in ("native_untyped", "typed_python"):
+        outcome = _qualified_result(name)
+        outcome["type"] = "cuda"
+        cuda_outcomes.append(outcome)
+    _write_run(
+        tmp_path / "artifacts" / "cuda-success" / "benchmark_test_results.json",
+        run_id="cuda-success",
+        timestamp="2026-11-29T11:00:00Z",
+        chapter="labs_demo",
+        benchmarks=cuda_outcomes,
+        run_state=run_state,
+    )
+
+    data = load_benchmark_data(bench_roots=[tmp_path])
+
+    assert [row["name"] for row in data["unattributed_failures"]] == ["typed_python"]
+    history = {
+        (row["run_id"], row["name"]): row
+        for row in data["unattributed_attempt_history"]
+    }
+    assert history[("native-preflight", "native_untyped")]["type_recorded"] is False
+    assert history[("native-preflight", "native_untyped")]["superseded_by"]["run_id"] == "cuda-success"
+    assert history[("native-preflight", "typed_python")]["type_recorded"] is True
+    assert history[("native-preflight", "typed_python")]["recency"] == "current"
+
+
+def test_same_cohort_capability_skip_retires_only_its_incomplete_target(
+    tmp_path: Path,
+) -> None:
+    scope = {
+        "validity_profile": "strict",
+        "hardware_inventory": B200_INVENTORY,
+        "execution_filters": FULL_EXECUTION_FILTERS,
+    }
+    timeout = {
+        "seconds": 60,
+        "interrupted": None,
+        "not_run": [{"chapter": "labs_demo", "examples": ["pending"]}],
+    }
+    _write_run(
+        tmp_path / "artifacts" / "timeout" / "benchmark_test_results.json",
+        run_id="pending-timeout",
+        timestamp="2026-11-29T10:00:00Z",
+        chapter="labs_demo",
+        benchmarks=[],
+        run_state={"status": "timed_out", "suite_timeout": timeout, **scope},
+    )
+    _write_run(
+        tmp_path / "artifacts" / "unrelated" / "benchmark_test_results.json",
+        run_id="unrelated-chapter-completion",
+        timestamp="2026-11-29T11:00:00Z",
+        chapter="labs_demo",
+        benchmarks=[_qualified_result("other")],
+        run_state=scope,
+        chapter_state={"status": "completed", "execution_scope": {"scope": "chapter"}},
+    )
+    mismatched_skip = {
+        "example": "pending",
+        "type": "cuda",
+        "status": "skipped",
+        "hardware_key": None,
+        "error": "Capability unavailable",
+        "skip_reason": "Required CUDA capability is unavailable",
+        "optimizations": [],
+    }
+    generic_skip = {
+        **mismatched_skip,
+        "error": "Example excluded by policy",
+    }
+    generic_skip.pop("skip_reason")
+    _write_run(
+        tmp_path / "artifacts" / "generic-skip" / "benchmark_test_results.json",
+        run_id="generic-skip",
+        timestamp="2026-11-29T11:30:00Z",
+        chapter="labs_demo",
+        benchmarks=[generic_skip],
+        run_state=scope,
+    )
+    _write_run(
+        tmp_path / "artifacts" / "mismatched-skip" / "benchmark_test_results.json",
+        run_id="mismatched-skip",
+        timestamp="2026-11-29T12:00:00Z",
+        chapter="labs_demo",
+        benchmarks=[mismatched_skip],
+        run_state={**scope, "hardware_inventory": H100_INVENTORY},
+    )
+
+    still_current = load_benchmark_data(bench_roots=[tmp_path])
+    assert [run["run_id"] for run in still_current["incomplete_runs"]] == ["pending-timeout"]
+
+    _write_run(
+        tmp_path / "artifacts" / "matching-skip" / "benchmark_test_results.json",
+        run_id="matching-capability-skip",
+        timestamp="2026-11-29T13:00:00Z",
+        chapter="labs_demo",
+        benchmarks=[mismatched_skip],
+        run_state=scope,
+    )
+
+    retired = load_benchmark_data(bench_roots=[tmp_path])
+    assert retired["incomplete_runs"] == []
+    history = {run["run_id"]: run for run in retired["incomplete_run_history"]}
+    assert history["pending-timeout"]["superseded_by"]["run_id"] == "matching-capability-skip"
+
+
+def test_unknown_scope_policy_is_visible_and_compare_does_not_relabel_other_chapters(
+    tmp_path: Path,
+) -> None:
+    baseline = tmp_path / "baseline.json"
+    baseline.write_text(
+        json.dumps(
+            {
+                "run_id": "baseline",
+                "timestamp": "2026-11-29T10:00:00Z",
+                "results": [
+                    {"chapter": "labs_x", "benchmarks": [_qualified_result("possibly_missing")]},
+                    {"chapter": "ch04", "benchmarks": [_qualified_result("actually_removed")]},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    candidate = tmp_path / "candidate.json"
+    unknown = {
+        "seconds": 60,
+        "interrupted": {"chapter": "labs/x", "example": None},
+        "not_run": [],
+    }
+    _write_run(
+        candidate,
+        run_id="historic-unknown",
+        timestamp="2026-11-29T11:00:00Z",
+        chapter="labs_x",
+        benchmarks=[],
+        run_state={"status": "timed_out", "suite_timeout": unknown},
+    )
+
+    data = load_benchmark_data(data_file=candidate)
+    (current,) = data["incomplete_runs"]
+    assert current["retirement_policy"] == "manual_review_missing_scope_and_cohort"
+    assert current["remaining_targets"] == []
+
+    html_path = generate_report(data, tmp_path / "unknown.html", format="html")
+    html = html_path.read_text(encoding="utf-8")
+    assert "Incomplete Runs Without Recorded Cohort" in html
+    assert "Retirement Policy" in html
+    assert "Manual review, scope and cohort unavailable" in html
+    assert "Recorded Cohort" in html
+    assert "not recorded" in html
+    assert "scope unavailable" in html
+
+    pdf_lines = report_generator._incomplete_run_pdf_lines(data["incomplete_runs"])
+    assert pdf_lines == [
+        "historic-unknown | timed out | 2026-11-29T11:00:00Z | scope unavailable | "
+        "Manual review, scope and cohort unavailable | not recorded"
+    ]
+    try:
+        from pypdf import PdfReader
+    except ImportError:
+        PdfReader = None
+    if report_generator.REPORTLAB_AVAILABLE and PdfReader is not None:
+        pdf_path = generate_report(data, tmp_path / "unknown.pdf", format="pdf")
+        pdf_text = " ".join(
+            "\n".join(page.extract_text() or "" for page in PdfReader(pdf_path).pages).split()
+        )
+        assert "Incomplete Runs Without Recorded Cohort" in pdf_text
+        assert "Retirement Policy" in pdf_text
+        assert "Manual review, scope and cohort unavailable" in pdf_text
+        assert "scope unavailable" in pdf_text
+        assert "not recorded" in pdf_text
+
+    comparison = handlers.compare_benchmark_files(baseline, candidate, top=10)
+    (incomplete,) = comparison["incomplete_benchmarks"]["candidate"]
+    assert incomplete["key"] == "labs_x:possibly_missing"
+    assert incomplete["incomplete_status"] == "incomplete, scope unavailable"
+    assert incomplete["retirement_policy"] == "manual_review_missing_scope_and_cohort"
+    assert incomplete["incomplete_validity_profile"] is None
+    assert incomplete["incomplete_hardware_inventory"] is None
+    assert incomplete["incomplete_execution_filters"] is None
+    assert [row["key"] for row in comparison["removed_benchmarks"]] == [
+        "ch04:actually_removed"
+    ]
+
+    cli = CliRunner().invoke(
+        bench_commands.app,
+        ["compare-runs", "--baseline", str(baseline), "--candidate", str(candidate)],
+    )
+    assert cli.exit_code == 0, cli.output
+    assert "candidate labs_x:possibly_missing: incomplete, scope unavailable" in cli.stdout
+    assert "retirement policy manual review missing scope and cohort" in cli.stdout
+    assert "ch04:actually_removed" in cli.stdout
+
+
 def test_report_renders_only_remaining_incomplete_targets(
     tmp_path: Path,
 ) -> None:
@@ -1032,6 +1394,10 @@ def test_report_renders_only_remaining_incomplete_targets(
 
     assert "labs_demo:still_pending" in html
     assert "labs_demo:retired_target" not in html
+    assert "Matching recorded cohort outcome" in html
+    assert "profile strict" in html
+    assert "inventory 1 visible CUDA device(s): NVIDIA B200" in html
+    assert "filters Python and CUDA" in html
 
 
 def test_report_shows_current_incomplete_and_hardware_unknown_failures(

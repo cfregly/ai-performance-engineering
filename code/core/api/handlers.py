@@ -635,6 +635,12 @@ def compare_benchmark_files(baseline_path: Path, candidate_path: Path, *, top: i
                 "incomplete_run_id": incomplete_run.get("run_id"),
                 "incomplete_source_file": incomplete_run.get("source_file"),
                 "incomplete_source_timestamp": incomplete_run.get("source_timestamp"),
+                "retirement_policy": incomplete_run.get("retirement_policy"),
+                "target_scopes": list(incomplete_run.get("target_scopes") or []),
+                "remaining_targets": list(incomplete_run.get("remaining_targets") or []),
+                "incomplete_validity_profile": incomplete_run.get("validity_profile"),
+                "incomplete_hardware_inventory": incomplete_run.get("hardware_inventory"),
+                "incomplete_execution_filters": incomplete_run.get("execution_filters"),
             }
             not_run = receipt.get("not_run", [])
             if not isinstance(not_run, list):
@@ -682,6 +688,11 @@ def compare_benchmark_files(baseline_path: Path, candidate_path: Path, *, top: i
                     targets[(chapter, None)] = {
                         **shared,
                         "incomplete_status": "interrupted",
+                    }
+                elif not incomplete_run.get("target_scopes"):
+                    targets[(chapter, None)] = {
+                        **shared,
+                        "incomplete_status": "incomplete, scope unavailable",
                     }
         return targets
 

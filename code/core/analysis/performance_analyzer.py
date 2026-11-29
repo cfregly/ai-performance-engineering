@@ -250,7 +250,9 @@ def _normalize_benchmark(
     chapter: str, bench: dict, *, source: Path, run_id: Optional[str], timestamp: str
 ) -> dict:
     name = bench["example"]
-    bench_type = bench.get("type") or "python"
+    raw_type = bench.get("type")
+    type_recorded = isinstance(raw_type, str) and bool(raw_type.strip())
+    bench_type = raw_type or "python"
     if not isinstance(bench_type, str):
         raise ValueError(f"Invalid type for {chapter}:{name} in {source}")
     numbers = {
@@ -318,6 +320,11 @@ def _normalize_benchmark(
         "gpu_power": gpu_metrics.get("power_draw_w"),
         "gpu_util": gpu_metrics.get("utilization_gpu_pct"),
         "error": bench.get("error"),
+        **(
+            {"skip_reason": bench["skip_reason"]}
+            if isinstance(bench.get("skip_reason"), str) and bench["skip_reason"].strip()
+            else {}
+        ),
         "p75_ms": bench.get("baseline_p75_ms"),
         "baseline_story_metadata": baseline_story,
         "best_optimization_story_metadata": optimized_story,
@@ -332,6 +339,11 @@ def _normalize_benchmark(
         "source_timestamp": timestamp,
         "run_id": run_id,
         **({"attempt_state": attempt_state} if attempt_state is not None else {}),
+        **(
+            {"type_recorded": False}
+            if not type_recorded and attempt_state == "not_launched"
+            else {}
+        ),
         **_requested_attempt_size(bench),
         **_measured_attempt_size(bench),
         **summary_evidence,
@@ -447,6 +459,13 @@ def _is_unattributed_attempt(row: dict, *, qualified: bool) -> bool:
     return qualified or _is_failed_status(row.get("reported_status", row.get("status")))
 
 
+def _attempt_type_scope(row: dict) -> Optional[str]:
+    """Treat only an explicitly untyped no-launch receipt as type-neutral."""
+    if row.get("type_recorded") is False and row.get("attempt_state") == "not_launched":
+        return None
+    return row["type"]
+
+
 def _intended_workload(row: dict) -> tuple[Optional[int], Optional[int], Optional[str]]:
     world_size = row.get("requested_world_size")
     if world_size is None:
@@ -479,6 +498,7 @@ def _attributed_outcome_detail(row: dict) -> dict:
         "source_timestamp",
         "hardware_key",
         "validity_profile",
+        "skip_reason",
         "requested_local_world_size",
         "requested_nodes",
         "requested_world_size",
@@ -792,6 +812,7 @@ def _unattributed_attempt_detail(
         "chapter": row["chapter"],
         "name": row["name"],
         "type": row["type"],
+        "type_recorded": row.get("type_recorded", True),
         "recency": recency,
         **(
             {"validity_profile": row["validity_profile"]}
@@ -818,7 +839,15 @@ def benchmark_triage_fields(data: dict) -> dict:
             "recency": attempt.get("recency", "current"),
             detail_field: {
                 key: value for key, value in attempt.items()
-                if key not in {"benchmark", "chapter", "name", "type", "validity_profile", "recency"}
+                if key not in {
+                    "benchmark",
+                    "chapter",
+                    "name",
+                    "type",
+                    "type_recorded",
+                    "validity_profile",
+                    "recency",
+                }
             },
         }
 
@@ -926,18 +955,51 @@ def _same_incomplete_run_cohort(left: dict, right: dict) -> bool:
     return left_filters is not None and left_filters == right_filters
 
 
+def _has_recorded_incomplete_cohort(run: dict) -> bool:
+    return all(
+        run.get(field) is not None
+        for field in ("validity_profile", "hardware_inventory", "execution_filters")
+    )
+
+
+def _incomplete_retirement_policy(
+    run: dict,
+    scopes: list[tuple[str, Optional[str]]],
+) -> str:
+    has_scope = bool(scopes)
+    has_cohort = _has_recorded_incomplete_cohort(run)
+    if has_scope and has_cohort:
+        return "matching_recorded_cohort_outcome"
+    if not has_scope and not has_cohort:
+        return "manual_review_missing_scope_and_cohort"
+    if not has_scope:
+        return "manual_review_missing_scope"
+    return "manual_review_missing_cohort"
+
+
+def _is_terminal_capability_outcome(outcome: dict) -> bool:
+    status = str(outcome.get("reported_status", outcome.get("status")) or "").strip().lower()
+    if status.startswith("skipped_hardware"):
+        return True
+    skip_reason = outcome.get("skip_reason")
+    return (
+        (status == "skip" or status == "skipped")
+        and isinstance(skip_reason, str)
+        and bool(skip_reason.strip())
+    )
+
+
 def _incomplete_run_allows_outcome(incomplete_run: dict, outcome: dict) -> bool:
     """Require the recorded profile, inventory, and execution filters to match."""
     if incomplete_run.get("validity_profile") != outcome.get("validity_profile"):
         return False
     if incomplete_run.get("execution_filters") != outcome.get("execution_filters"):
         return False
-    if (
-        incomplete_run.get("hardware_inventory") is None
-        or outcome.get("hardware_key") is None
-        or outcome.get("run_hardware_inventory") != incomplete_run.get("hardware_inventory")
-    ):
+    inventory = incomplete_run.get("hardware_inventory")
+    if inventory is None or outcome.get("run_hardware_inventory") != inventory:
         return False
+    if outcome.get("hardware_key") is None:
+        return _is_terminal_capability_outcome(outcome)
     return _inventory_allows_outcome(incomplete_run, outcome)
 
 
@@ -1141,7 +1203,7 @@ def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[
                     unattributed_outcomes.append(row)
                     if _is_unattributed_attempt(row, qualified=qualified):
                         target_key = (
-                            row["chapter"], row["name"], row["type"], validity_profile,
+                            row["chapter"], row["name"], _attempt_type_scope(row), validity_profile,
                         )
                         unattributed_attempt_events[target_key].append((attempt_timestamp[0], row))
                     continue
@@ -1230,6 +1292,7 @@ def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[
             "target_scopes": [_incomplete_scope_label(scope) for scope in scopes],
             "remaining_targets": remaining_scopes,
             "superseded_targets": superseded_scopes,
+            "retirement_policy": _incomplete_retirement_policy(incomplete_run, scopes),
         }
         if superseded:
             history_entry["superseded_by"] = max(
@@ -1237,7 +1300,7 @@ def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[
                 key=incomplete_event_order,
             )[1]
         else:
-            incomplete_runs.append(incomplete_run)
+            incomplete_runs.append(history_entry)
         incomplete_run_history.append(history_entry)
 
     latest_outcomes = {key: row for key, (_, row) in selected.items()}
@@ -1261,12 +1324,24 @@ def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[
     def event_order(event: tuple[float, dict]) -> tuple:
         return (event[0], str(event[1].get("run_id") or ""), str(event[1].get("source_file") or ""))
 
+    def attributed_target_events(target_key: tuple) -> list[tuple[float, dict]]:
+        if target_key[2] is not None:
+            return attributed_events.get(target_key, [])
+        chapter, name, _, profile = target_key
+        return [
+            event
+            for (event_chapter, event_name, _event_type, event_profile), events
+            in attributed_events.items()
+            if event_chapter == chapter and event_name == name and event_profile == profile
+            for event in events
+        ]
+
     for target_key, attempt_events in sorted(
         unattributed_attempt_events.items(),
         key=lambda item: (
             item[0][0],
             item[0][1],
-            item[0][2],
+            item[0][2] or "",
             item[0][3] or "",
         ),
     ):
@@ -1286,7 +1361,7 @@ def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[
             else:
                 superseding = max(
                     (
-                        event for event in attributed_events.get(target_key, [])
+                        event for event in attributed_target_events(target_key)
                         if event[0] > attempt_timestamp
                         and _same_intended_workload(attempt_row, event[1])
                         and _inventory_allows_outcome(attempt_row, event[1])
@@ -1314,9 +1389,14 @@ def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[
         if latest_outcomes.get(key) is not qualified:
             continue
         target_key = (key[0], key[1], key[2], key[4])
+        wildcard_key = (key[0], key[1], None, key[4])
         attempt = max(
             (
-                event for event in current_unattributed_rows.get(target_key, [])
+                event
+                for event in (
+                    *current_unattributed_rows.get(target_key, []),
+                    *current_unattributed_rows.get(wildcard_key, []),
+                )
                 if event[0] > qualified_timestamp
                 and _same_intended_workload(event[1], qualified)
                 and _inventory_allows_outcome(event[1], qualified)

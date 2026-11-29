@@ -230,6 +230,78 @@ def _incomplete_run_scope_labels(run: dict) -> list[str]:
     return labels
 
 
+def _incomplete_run_policy_label(run: dict) -> str:
+    labels = {
+        "matching_recorded_cohort_outcome": "Matching recorded cohort outcome",
+        "manual_review_missing_scope": "Manual review, scope unavailable",
+        "manual_review_missing_cohort": "Manual review, cohort unavailable",
+        "manual_review_missing_scope_and_cohort": (
+            "Manual review, scope and cohort unavailable"
+        ),
+    }
+    policy = run.get("retirement_policy")
+    return labels.get(str(policy), "Policy not recorded")
+
+
+def _has_recorded_incomplete_cohort(run: dict) -> bool:
+    return all(
+        run.get(field) is not None
+        for field in ("validity_profile", "hardware_inventory", "execution_filters")
+    )
+
+
+def _incomplete_run_cohort_label(run: dict) -> str:
+    parts = []
+    missing = []
+    profile = run.get("validity_profile")
+    if profile is not None:
+        parts.append(f"profile {profile}")
+    else:
+        missing.append("profile")
+
+    inventory = run.get("hardware_inventory")
+    if isinstance(inventory, dict):
+        count = inventory.get("visible_cuda_device_count")
+        models = inventory.get("visible_cuda_models")
+        if isinstance(count, int) and isinstance(models, list):
+            model_label = ", ".join(str(model or "model unavailable") for model in models)
+            parts.append(f"inventory {count} visible CUDA device(s): {model_label or 'none'}")
+        else:
+            missing.append("inventory")
+    else:
+        missing.append("inventory")
+
+    filters = run.get("execution_filters")
+    if isinstance(filters, dict):
+        if filters.get("only_cuda") is True:
+            filter_label = "CUDA only"
+        elif filters.get("only_python") is True:
+            filter_label = "Python only"
+        else:
+            filter_label = "Python and CUDA"
+        parts.append(f"filters {filter_label}")
+    else:
+        missing.append("filters")
+    if not parts:
+        return "not recorded"
+    if missing:
+        parts.append(f"not recorded: {', '.join(missing)}")
+    return " | ".join(parts)
+
+
+def _incomplete_run_pdf_lines(incomplete_runs: list[dict]) -> list[str]:
+    lines = []
+    for run in incomplete_runs:
+        source = str(run.get("run_id") or run.get("source_file") or "unknown source")
+        status = str(run.get("status") or "unknown").replace("_", " ")
+        timestamp = str(run.get("source_timestamp") or "unknown time")
+        scopes = ", ".join(_incomplete_run_scope_labels(run)) or "scope unavailable"
+        policy = _incomplete_run_policy_label(run)
+        cohort = _incomplete_run_cohort_label(run)
+        lines.append(f"{source} | {status} | {timestamp} | {scopes} | {policy} | {cohort}")
+    return lines
+
+
 class ReportGenerator:
     """
     Generate PDF and HTML reports from benchmark data.
@@ -549,31 +621,49 @@ class ReportGenerator:
 
         incomplete_section = ""
         if incomplete_runs:
-            rows = []
-            for run in incomplete_runs:
-                source = str(run.get("run_id") or run.get("source_file") or "unknown source")
-                status = str(run.get("status") or "unknown").replace("_", " ")
-                timestamp = str(run.get("source_timestamp") or "unknown time")
-                scopes = ", ".join(_incomplete_run_scope_labels(run)) or "scope unavailable"
-                receipt_key = (
-                    "suite_timeout" if run.get("status") == "timed_out" else "suite_interruption"
-                )
-                receipt = run.get(receipt_key)
-                error = receipt.get("error") if isinstance(receipt, dict) else None
-                rows.append(
-                    f"<tr><td>{escape(source)}</td><td>{escape(status)}</td>"
-                    f"<td>{escape(timestamp)}</td><td>{escape(scopes)}</td>"
-                    f"<td>{escape(str(error or ''))}</td></tr>"
-                )
-            incomplete_section = f"""
-            <div class="section">
-                <h2 class="section-title">Incomplete Runs</h2>
-                <table>
-                    <thead><tr><th>Run</th><th>Status</th><th>Timestamp</th><th>Incomplete Scope</th><th>Reason</th></tr></thead>
-                    <tbody>{"".join(rows)}</tbody>
-                </table>
-            </div>
-            """
+            def incomplete_table(title: str, runs: list[dict]) -> str:
+                if not runs:
+                    return ""
+                rows = []
+                for run in runs:
+                    source = str(run.get("run_id") or run.get("source_file") or "unknown source")
+                    status = str(run.get("status") or "unknown").replace("_", " ")
+                    timestamp = str(run.get("source_timestamp") or "unknown time")
+                    scopes = ", ".join(_incomplete_run_scope_labels(run)) or "scope unavailable"
+                    receipt_key = (
+                        "suite_timeout"
+                        if run.get("status") == "timed_out"
+                        else "suite_interruption"
+                    )
+                    receipt = run.get(receipt_key)
+                    error = receipt.get("error") if isinstance(receipt, dict) else None
+                    rows.append(
+                        f"<tr><td>{escape(source)}</td><td>{escape(status)}</td>"
+                        f"<td>{escape(timestamp)}</td><td>{escape(scopes)}</td>"
+                        f"<td>{escape(_incomplete_run_policy_label(run))}</td>"
+                        f"<td>{escape(_incomplete_run_cohort_label(run))}</td>"
+                        f"<td>{escape(str(error or ''))}</td></tr>"
+                    )
+                return f"""
+                <div class="section">
+                    <h2 class="section-title">{escape(title)}</h2>
+                    <table>
+                        <thead><tr><th>Run</th><th>Status</th><th>Timestamp</th><th>Incomplete Scope</th>
+                        <th>Retirement Policy</th><th>Recorded Cohort</th><th>Reason</th></tr></thead>
+                        <tbody>{"".join(rows)}</tbody>
+                    </table>
+                </div>
+                """
+
+            recorded_runs = [run for run in incomplete_runs if _has_recorded_incomplete_cohort(run)]
+            unrecorded_runs = [
+                run for run in incomplete_runs if not _has_recorded_incomplete_cohort(run)
+            ]
+            incomplete_section = incomplete_table("Incomplete Runs", recorded_runs)
+            incomplete_section += incomplete_table(
+                "Incomplete Runs Without Recorded Cohort",
+                unrecorded_runs,
+            )
 
         hardware_unknown_section = ""
         if hardware_unknown_failures:
@@ -1011,17 +1101,24 @@ class ReportGenerator:
         story.append(bench_table)
 
         if incomplete_runs:
-            story.append(Spacer(1, 20))
-            story.append(Paragraph("Incomplete Runs", heading_style))
-            for run in incomplete_runs:
-                source = run.get("run_id") or run.get("source_file") or "unknown source"
-                status = str(run.get("status") or "unknown").replace("_", " ")
-                timestamp = run.get("source_timestamp") or "unknown time"
-                scopes = ", ".join(_incomplete_run_scope_labels(run)) or "scope unavailable"
+            recorded_runs = [run for run in incomplete_runs if _has_recorded_incomplete_cohort(run)]
+            unrecorded_runs = [
+                run for run in incomplete_runs if not _has_recorded_incomplete_cohort(run)
+            ]
+            for title, runs in (
+                ("Incomplete Runs", recorded_runs),
+                ("Incomplete Runs Without Recorded Cohort", unrecorded_runs),
+            ):
+                if not runs:
+                    continue
+                story.append(Spacer(1, 20))
+                story.append(Paragraph(title, heading_style))
                 story.append(Paragraph(
-                    escape(f"{source} | {status} | {timestamp} | {scopes}"),
+                    "Run | Status | Timestamp | Incomplete Scope | Retirement Policy | Recorded Cohort",
                     styles["Normal"],
                 ))
+                for line in _incomplete_run_pdf_lines(runs):
+                    story.append(Paragraph(escape(line), styles["Normal"]))
 
         if hardware_unknown_failures:
             story.append(Spacer(1, 20))

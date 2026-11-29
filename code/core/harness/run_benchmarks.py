@@ -5444,6 +5444,7 @@ def _record_baseline_device(
     single_device: bool,
 ) -> None:
     """Bind an attempted arm to its selected device before setup can fail."""
+    result.pop("attempt_state", None)
     device = torch.device(getattr(benchmark, "_device", None) or harness_device)
     if device.type == harness_device.type == "cuda" and device.index is None and harness_device.index is not None:
         device = harness_device
@@ -6524,6 +6525,7 @@ def _test_chapter_impl(
             result_entry = {
                 'example': example_name,
                 'type': example_type,
+                'attempt_state': 'not_launched',
                 'baseline_file': baseline_path.name,
                 'baseline_time_ms': None,
                 'baseline_throughput': None,

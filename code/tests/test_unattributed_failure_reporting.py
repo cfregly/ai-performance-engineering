@@ -459,6 +459,11 @@ def test_compare_separates_timed_out_targets_from_removed_benchmarks(tmp_path: P
             "source_timestamp": "2026-11-28T19:00:00+00:00",
             "status": "timed_out",
             "suite_timeout": timeout,
+            "recency": "current",
+            "target_scopes": ["ch01:interrupted", "ch01:*"],
+            "remaining_targets": ["ch01:interrupted", "ch01:*"],
+            "superseded_targets": [],
+            "retirement_policy": "manual_review_missing_cohort",
         }
     ]
     assert comparison["removed_benchmarks"] == []
