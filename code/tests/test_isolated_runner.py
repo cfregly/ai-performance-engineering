@@ -38,10 +38,10 @@ isolated_runner.main()
         child_pid = int(child_pid_path.read_text())
         result = json.loads(completed.stdout)
         assert result["success"] is True
-        assert result["worker_exit_cleanup"] == {
-            "live_descendant_pids": [child_pid],
-            "errors": [],
-        }
+        receipt = result["worker_exit_cleanup"]
+        assert receipt["live_descendant_pids"] == [child_pid]
+        assert receipt["process_names"].get(str(child_pid))
+        assert receipt["errors"] == []
         assert not psutil.pid_exists(child_pid)
     finally:
         if child_pid_path.exists():

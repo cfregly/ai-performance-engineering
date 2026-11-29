@@ -8,6 +8,7 @@ import os
 import signal
 import subprocess
 import sys
+import textwrap
 import time
 import uuid
 from collections.abc import Iterator
@@ -308,8 +309,8 @@ def test_a_vanished_pid_does_not_make_the_process_group_scan_incomplete(monkeypa
     assert _live_process_group_members(42) == ([], True)
 
 
-@pytest.mark.parametrize("launcher", ["native", "profiler", "nsys", "torchrun", "isolated"])
-def test_zero_exit_cannot_admit_a_detached_child(tmp_path: Path, launcher: str, monkeypatch) -> None:
+@pytest.mark.parametrize("launcher", ["native", "profiler", "nsys", "torchrun", "isolated", "isolated-direct"])
+def test_launcher_accounts_for_descendants_on_normal_exit(tmp_path: Path, launcher: str, monkeypatch) -> None:
     child_path = tmp_path / "detached.pid"
     owner_code = (
         "import subprocess, sys\n"
@@ -385,6 +386,10 @@ def test_zero_exit_cannot_admit_a_detached_child(tmp_path: Path, launcher: str, 
             assert any("left live owned" in error for error in result.errors)
         else:
             script = tmp_path / "worker.py"
+            teardown_code = (
+                textwrap.indent(owner_code, "        ") if launcher == "isolated-direct"
+                else f"        subprocess.run([sys.executable, '-c', {owner_code!r}], check=True)\n"
+            )
             script.write_text(
                 "import subprocess\n"
                 "import sys\n"
@@ -405,7 +410,7 @@ def test_zero_exit_cannot_admit_a_detached_child(tmp_path: Path, launcher: str, 
                 "    def get_output_tolerance(self):\n"
                 "        return (0.0, 0.0)\n"
                 "    def teardown(self):\n"
-                f"        subprocess.run([sys.executable, '-c', {owner_code!r}], check=True)\n",
+                + teardown_code,
             )
             spec = importlib.util.spec_from_file_location("detached_child_benchmark", script)
             assert spec and spec.loader
@@ -423,7 +428,15 @@ def test_zero_exit_cannot_admit_a_detached_child(tmp_path: Path, launcher: str, 
                 enable_memory_tracking=False,
             )
             result = BenchmarkHarness(config=config).benchmark(module.DetachedChildBenchmark())
-            assert any("left live owned" in error for error in result.errors)
+            if launcher == "isolated-direct":
+                child_pid = int(child_path.read_text())
+                assert result.errors == []
+                receipt = json.loads(result.model_dump_json())["worker_exit_cleanup"]
+                assert receipt["live_descendant_pids"] == [child_pid]
+                assert receipt["process_names"].get(str(child_pid))
+                assert receipt["errors"] == []
+            else:
+                assert any("left live owned" in error for error in result.errors)
         assert not _process_is_live(int(child_path.read_text()))
     finally:
         if child_path.exists():

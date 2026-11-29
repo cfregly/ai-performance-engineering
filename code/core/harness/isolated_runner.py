@@ -22,7 +22,7 @@ Protocol:
     "success": true/false,
     "result_json": "<serialized PydanticBenchmarkResult>",
     "errors": [...],
-    "worker_exit_cleanup": {"live_descendant_pids": [...], "errors": [...]}
+    "worker_exit_cleanup": {"live_descendant_pids": [...], "process_names": {...}, "errors": [...]}
   }
 
 The cleanup receipt is present when the exit sweep observed live descendants
@@ -189,6 +189,12 @@ def _reap_descendant_processes(grace_seconds: float = 5.0) -> dict[str, Any]:
         except psutil.AccessDenied:
             errors.append(f"Could not inspect isolated benchmark worker descendant PID {child.pid}")
             live.append(child)
+    process_names = {}
+    for child in live:
+        try:
+            process_names[child.pid] = child.name()
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
     errors.extend(
         _terminate_snapshotted_descendants(
             live,
@@ -196,7 +202,11 @@ def _reap_descendant_processes(grace_seconds: float = 5.0) -> dict[str, Any]:
             owner_label="Isolated benchmark worker",
         )
     )
-    receipt = {"live_descendant_pids": sorted(child.pid for child in live), "errors": errors}
+    receipt = {
+        "live_descendant_pids": sorted(child.pid for child in live),
+        "process_names": process_names,
+        "errors": errors,
+    }
     if live:
         _emit_runner_warning("Isolated worker reclaimed live descendants at exit", **receipt)
     for error in errors:

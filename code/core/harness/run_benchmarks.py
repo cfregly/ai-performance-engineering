@@ -6703,6 +6703,9 @@ def _test_chapter_impl(
                     device_observation=result_entry,
                 )
                 baseline_result = baseline_run.result
+                baseline_cleanup = getattr(baseline_result, "worker_exit_cleanup", None)
+                if baseline_cleanup is not None:
+                    result_entry["baseline_worker_exit_cleanup"] = baseline_cleanup.model_dump(mode="json")
                 baseline_errors = list(getattr(baseline_result, "errors", None) or [])
                 if baseline_errors:
                     error_message = baseline_errors[0].strip()
@@ -7550,6 +7553,9 @@ def _test_chapter_impl(
                         for field in observation_fields
                         if field in device_observation
                     }
+                    optimized_cleanup = getattr(optimized_result, "worker_exit_cleanup", None)
+                    if optimized_cleanup is not None:
+                        arm_observation["worker_exit_cleanup"] = optimized_cleanup.model_dump(mode="json")
                     optimized_errors = list(getattr(optimized_result, "errors", None) or [])
                     if optimized_errors:
                         error_message = optimized_errors[0].strip()

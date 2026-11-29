@@ -111,6 +111,7 @@ from core.benchmark.models import (
     ProtonMetrics,
     TorchMetrics,
     ThroughputStats,
+    WorkerExitCleanup,
 )
 from core.harness.validity_checks import (
     EnvironmentProbe,
@@ -4902,6 +4903,7 @@ class BenchmarkHarness:
         child_gpu_metrics: Optional[Dict[str, Optional[float | str]]] = None
         child_evaluation: Optional[EvaluationProvenance] = None
         child_runtime_provenance: Optional[RuntimeProvenance] = None
+        child_exit_cleanup: Optional[WorkerExitCleanup] = None
         child_device: Optional[str] = None
         child_timeout_stage: Optional[str] = None
         child_timeout_duration: Optional[float] = None
@@ -5272,7 +5274,8 @@ class BenchmarkHarness:
                         logger.debug(f"Stripped non-JSON suffix from subprocess output: {suffix[:200]}")
                     exit_cleanup = result_dict.get("worker_exit_cleanup")
                     if isinstance(exit_cleanup, dict):
-                        errors.extend(exit_cleanup.get("errors", ()))
+                        child_exit_cleanup = WorkerExitCleanup.model_validate(exit_cleanup)
+                        errors.extend(child_exit_cleanup.errors)
                         if LOGGER_AVAILABLE:
                             logger.info("ISOLATED WORKER EXIT CLEANUP: %s", exit_cleanup)
                     result_success = bool(result_dict.get("success"))
@@ -5660,6 +5663,7 @@ class BenchmarkHarness:
                 result.runtime_provenance = child_runtime_provenance.model_copy(deep=True)
             if child_story_metadata is not None:
                 result.story_metadata = copy.deepcopy(child_story_metadata)
+            result.worker_exit_cleanup = child_exit_cleanup
             result.execution_process_ids = dict(execution_process_ids)
             result.local_world_size = 1
             result.device = child_device
@@ -5682,6 +5686,7 @@ class BenchmarkHarness:
             result.evaluation = child_evaluation.model_copy(deep=True)
         if child_runtime_provenance is not None:
             result.runtime_provenance = child_runtime_provenance.model_copy(deep=True)
+        result.worker_exit_cleanup = child_exit_cleanup
         result.execution_process_ids = dict(execution_process_ids)
         result.local_world_size = 1
         result.device = child_device

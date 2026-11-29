@@ -336,6 +336,14 @@ class ThroughputStats(BaseModel):
     )
 
 
+class WorkerExitCleanup(BaseModel):
+    """Observed live children and cleanup errors from the isolated worker."""
+
+    live_descendant_pids: List[int] = Field(default_factory=list)
+    process_names: Dict[int, str] = Field(default_factory=dict)
+    errors: List[str] = Field(default_factory=list)
+
+
 class BenchmarkResult(BaseModel):
     """Comprehensive benchmark result with timing, memory, and profiling data."""
     
@@ -402,6 +410,11 @@ class BenchmarkResult(BaseModel):
     execution_process_ids: Dict[int, int] = Field(
         default_factory=dict,
         description="Worker PIDs independently retained by the execution transport, keyed by local rank",
+    )
+    worker_exit_cleanup: Optional[WorkerExitCleanup] = Field(
+        None,
+        exclude_if=lambda receipt: receipt is None,
+        description="Observed isolated-worker descendants and cleanup diagnostics",
     )
     torchrun_hardware: Optional[TorchrunHardwareAttribution] = Field(
         None,
