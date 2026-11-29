@@ -270,6 +270,9 @@ clock transition before checking restoration.
 Test timeouts through MCP and Ctrl-C through the registered tool command
 when those launch a process that owns device state. Verify that the launcher
 retains both streams and the path to any partial receipt after cleanup.
+Send TERM or HUP while Ctrl-C cleanup is in progress. Keep the stdio input
+open and verify that the server exits and saves both streams while the
+client waits for stdout.
 Trigger a recoverable E2E failure and wait for the watcher to start the retry.
 Check that the MCP job still owns cancellation after the first process exits.
 Cancel the live retry in one control and let it finish in another. Check

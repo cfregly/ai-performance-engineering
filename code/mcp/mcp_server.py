@@ -116,6 +116,7 @@ import signal
 import shlex
 import sys
 import subprocess
+import tempfile
 import time
 import threading
 import traceback
@@ -11696,6 +11697,38 @@ class MCPServer:
         sys.stderr.write(f"{message}\n")
         sys.stderr.flush()
 
+    def _retain_stdio_interruption(
+        self, result: Dict[str, Any], shutdown_signal: signal.Signals, *, request: Any,
+    ) -> None:
+        """Publish the full cleanup receipt locally before reporting its path."""
+        event = {
+            "event": "owned_process_interrupted",
+            "shutdown_signal": shutdown_signal.name,
+        }
+        directory = _QUEUE_DIR / "interruptions"
+        temporary = None
+        try:
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=directory, prefix="owned-process-",
+                suffix=".partial", delete=False,
+            ) as stream:
+                temporary = Path(stream.name)
+                receipt = redact_sensitive_data({**event, "result": result}, source=request)
+                json.dump(receipt, stream)
+                stream.write("\n")
+            destination = temporary.with_suffix(".json")
+            temporary.replace(destination)
+            event["receipt_path"] = str(destination)
+        except OSError as exc:
+            event["artifact_error"] = type(exc).__name__
+        finally:
+            if temporary is not None:
+                with contextlib.suppress(OSError):
+                    temporary.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            self._write_stdio_warning(json.dumps(event))
+
     def _emit_stdio_json(self, payload: Dict[str, Any], *, failure_context: str) -> bool:
         """Emit a JSON-RPC payload to stdout and report transport failures visibly."""
         try:
@@ -11935,13 +11968,9 @@ class MCPServer:
                         self._complete_request(response_id)
 
             except CooperativeProcessInterrupted as exc:
-                receipt = {
-                    "event": "owned_process_interrupted",
-                    "shutdown_signal": _owner_cleanup_signal(exc).name,
-                    "result": exc.result,
-                }
-                with contextlib.suppress(OSError):
-                    self._write_stdio_warning(json.dumps(redact_sensitive_data(receipt, source=message)))
+                self._retain_stdio_interruption(
+                    exc.result, _owner_cleanup_signal(exc), request=message,
+                )
                 raise
             except json.JSONDecodeError as e:
                 print(f"JSON decode error: {e}", file=sys.stderr)

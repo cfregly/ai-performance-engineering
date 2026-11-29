@@ -272,6 +272,8 @@ def test_sync_ncu_reaps_the_profiler_before_stdio_server_exits(
         "    raise SystemExit(f'Unsupported fixture command: {sys.argv[1:]}')\n"
         "def restore(signum, frame):\n"
         "    Path(os.environ['AISP_NCU_MARKER']).write_text(signal.Signals(signum).name)\n"
+        "    print('ncu cleanup stdout ' + 'x' * 131_072, flush=True)\n"
+        "    print('ncu cleanup stderr', file=sys.stderr, flush=True)\n"
         "    raise SystemExit(23)\n"
         "for signum in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):\n"
         "    signal.signal(signum, restore)\n"
@@ -358,9 +360,20 @@ def test_sync_ncu_reaps_the_profiler_before_stdio_server_exits(
             process.send_signal(signum)
             exit_code = process.wait()
             stderr.seek(0)
-            assert exit_code == 128 + signum, stderr.read()
+            server_log = stderr.read()
+            assert exit_code == 128 + signum, server_log
             assert marker.exists(), f"Profiler did not receive {signum.name}"
             assert marker.read_text(encoding="utf-8") == signum.name
+            event, = [
+                json.loads(line) for line in server_log.splitlines()
+                if line.startswith('{"event": "owned_process_interrupted"')
+            ]
+            receipt = json.loads(Path(event["receipt_path"]).read_text(encoding="utf-8"))
+            assert "ncu cleanup stdout " + "x" * 131_072 in receipt["result"]["stdout"]
+            assert "ncu cleanup stderr" in receipt["result"]["stderr"]
+            assert receipt["result"]["returncode"] == 23
+            assert receipt["result"]["cancellation"]["received_signal"] == signum.name
+            assert "ncu cleanup stdout" not in server_log
             with pytest.raises(ProcessLookupError):
                 os.kill(child_pid, 0)
             child_pid = None

@@ -116,8 +116,12 @@ def test_public_launchers_wait_for_owned_cleanup_and_retain_output(tmp_path, sur
         command = [
             sys.executable, "-c",
             "import os, sys\n"
+            "from pathlib import Path\n"
             "from mcp import mcp_server\n"
             "mcp_server._subprocess_env = lambda: dict(os.environ)\n"
+            "mcp_server._QUEUE_DIR = Path(os.environ['AISP_REPLAY_TEST_QUEUE_DIR'])\n"
+            "mcp_server._QUEUE_SCRIPT_PATH = mcp_server._QUEUE_DIR / 'bench_queue.sh'\n"
+            "mcp_server._QUEUE_LOG_PATH = mcp_server._QUEUE_DIR / 'queue.log'\n"
             "sys.argv = ['mcp_server', '--serve']\n"
             "mcp_server.main()\n",
         ]
@@ -138,6 +142,8 @@ def test_public_launchers_wait_for_owned_cleanup_and_retain_output(tmp_path, sur
     environment["AISP_REPLAY_TEST_FIXTURE"] = str(fixture)
     environment["AISP_REPLAY_TEST_MARKER"] = str(marker)
     environment["AISP_REPLAY_TEST_TOOL"] = tool
+    queue_dir = tmp_path / "queue"
+    environment["AISP_REPLAY_TEST_QUEUE_DIR"] = str(queue_dir)
     environment["AISP_REPLAY_HOLD_CLEANUP"] = "1" if shutdown is not None else "0"
     child_pid = None
     with tempfile.TemporaryDirectory(prefix="aisp-launch-", dir="/tmp") as socket_directory:
@@ -187,16 +193,23 @@ def test_public_launchers_wait_for_owned_cleanup_and_retain_output(tmp_path, sur
                 child_pid = None
                 if surface == "stdio":
                     assert process.returncode == 128 + (shutdown or signum), stdout + stderr
-                    receipt, = [
+                    event, = [
                         json.loads(line) for line in stderr.splitlines()
                         if line.startswith('{"event": "owned_process_interrupted"')
                     ]
+                    receipt_path = Path(event["receipt_path"])
+                    assert receipt_path.parent == queue_dir / "interruptions"
+                    raw_receipt = receipt_path.read_text(encoding="utf-8")
+                    receipt = json.loads(raw_receipt)
+                    assert event["shutdown_signal"] == receipt["shutdown_signal"]
                     assert receipt["shutdown_signal"] == (shutdown or signum).name
                     result = receipt["result"]
                     assert "CPU replay cleanup completed" in result["stdout"]
                     assert "CPU replay stderr cleanup completed" in result["stderr"]
                     assert "<redacted>" in result["stdout"]
                     assert "fixture-only-secret" not in stderr
+                    assert "fixture-only-secret" not in raw_receipt
+                    assert "CPU replay cleanup completed" not in stderr
                     assert result["cancellation"]["received_signal"] == signum.name
                     return
                 if surface == "cli":
