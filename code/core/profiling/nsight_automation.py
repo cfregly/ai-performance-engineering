@@ -25,6 +25,12 @@ from core.utils.cooperative_subprocess import (
     reset_child_termination_signals,
     unwind_on_process_termination,
 )
+from core.utils.exception_notes import add_exception_note
+from core.utils.launch_ownership import (
+    mark_launch_environment,
+    reap_remaining_launch_processes,
+    terminate_marked_launch_processes,
+)
 from core.utils.logger import get_logger
 from core.profiling.profiler_config import (
     MINIMAL_METRICS,
@@ -492,6 +498,21 @@ class NsightAutomation:
             process = None
             result_stdout = ""
             result_stderr = ""
+            launch_env = self._build_env(
+                force_lineinfo=force_lineinfo,
+                extra_env=extra_env,
+                sanitize_python_startup=sanitize_python_startup,
+            )
+            launch_owner_marker = mark_launch_environment(launch_env)
+
+            def drain_detached_children(process: subprocess.Popen) -> list[str]:
+                return terminate_marked_launch_processes(
+                    launch_owner_marker,
+                    excluded_pids={process.pid, os.getpid()},
+                    grace_seconds=2.0,
+                    owner_label="Nsight Systems",
+                )
+
             try:
                 with defer_process_signals():
                     process = subprocess.Popen(
@@ -499,11 +520,7 @@ class NsightAutomation:
                         stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE,
                         text=True,
-                        env=self._build_env(
-                            force_lineinfo=force_lineinfo,
-                            extra_env=extra_env,
-                            sanitize_python_startup=sanitize_python_startup,
-                        ),
+                        env=launch_env,
                         cwd=str(self.run_cwd),
                         start_new_session=True,
                         preexec_fn=_reset_nsys_child_signals,
@@ -517,6 +534,10 @@ class NsightAutomation:
                         process,
                         grace_seconds=finalize_grace_seconds,
                     )
+                    finalize["descendant_cleanup_errors"] = [
+                        *finalize.get("descendant_cleanup_errors", []),
+                        *drain_detached_children(process),
+                    ]
                 result_stdout = _retain_cumulative_stream(finalize.get("stdout", ""), exc.stdout)
                 result_stderr = _retain_cumulative_stream(finalize.get("stderr", ""), exc.stderr)
                 self.last_run.update(
@@ -558,12 +579,18 @@ class NsightAutomation:
                 logger.error(self.last_error)
                 self._write_interrupted_nsys_logs(output_path)
                 return None
-            except BaseException:
+            except BaseException as exc:
                 if process is not None:
                     with defer_process_signals():
                         finalize = self._finalize_timed_out_nsys(
                             process, grace_seconds=finalize_grace_seconds,
                         )
+                        cleanup_errors = [
+                            *finalize.get("descendant_cleanup_errors", []),
+                            *drain_detached_children(process),
+                        ]
+                        for detail in cleanup_errors:
+                            add_exception_note(exc, detail)
                         self.last_error = "Nsight Systems capture cancelled"
                         self.last_run.update(
                             {
@@ -575,11 +602,26 @@ class NsightAutomation:
                                 "graceful_finalize_attempted": True,
                                 "graceful_finalize_completed": bool(finalize.get("completed")),
                                 "finalize_signals": finalize.get("signals", []),
-                                "descendant_cleanup_errors": finalize.get("descendant_cleanup_errors", []),
+                                "descendant_cleanup_errors": cleanup_errors,
                             }
                         )
                         self._write_interrupted_nsys_logs(output_path)
                 raise
+            with defer_process_signals():
+                cleanup_errors = reap_remaining_launch_processes(
+                    launch_owner_marker, owner_label="Nsight Systems",
+                )
+                if cleanup_errors:
+                    self.last_error = " | ".join(cleanup_errors)
+                    self.last_run.update(
+                        status="failed",
+                        stdout=result_stdout,
+                        stderr=result_stderr,
+                        returncode=process.returncode,
+                        descendant_cleanup_errors=cleanup_errors,
+                    )
+                    self._write_interrupted_nsys_logs(output_path)
+                    return None
             result = subprocess.CompletedProcess(
                 args=nsys_cmd,
                 returncode=process.returncode,

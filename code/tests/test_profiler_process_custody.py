@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import signal
@@ -15,15 +16,26 @@ from pathlib import Path
 
 import psutil
 import pytest
+import torch
 
-from core.harness.benchmark_harness import _cleanup_process_group, _terminate_torchrun
+from core.benchmark.cuda_binary_benchmark import _run_subprocess_capture
+from core.harness.benchmark_harness import (
+    BenchmarkConfig,
+    BenchmarkHarness,
+    ExecutionMode,
+    _cleanup_process_group,
+    _live_process_group_members,
+    _terminate_torchrun,
+)
 from core.harness.run_benchmarks import _run_profile_subprocess
 from core.profiling.ncu_torchrun_capture import (
     _run_all_matching_report_import,
     _run_clock_owned_capture,
 )
 from core.profiling.nsight_automation import NsightAutomation
+from core.utils.launch_ownership import mark_launch_environment, reap_remaining_launch_processes
 from tests.test_ncu_torchrun_capture import _application_plan, _plan, _torchrun_command
+from tests.test_torchrun_reported_timing import _CpuTorchrunTarget, _cpu_harness
 
 pytestmark = pytest.mark.skipif(
     os.name != "posix",
@@ -197,7 +209,7 @@ def test_ncu_launches_reset_sigterm_without_changing_owner(
     assert json.loads(marker.read_text(encoding="utf-8"))["SIGTERM"] == "default"
 
 
-def test_torchrun_cleanup_reaps_only_late_rank_from_same_launch(tmp_path: Path) -> None:
+def test_torchrun_cleanup_reaps_only_late_rank_from_same_launch(tmp_path: Path, monkeypatch) -> None:
     owner_marker = f"opus-12b-{uuid.uuid4().hex}"
     broad_owner = {
         "AISP_BENCHMARK_OWNER_RUN_ID": "shared-run",
@@ -210,15 +222,13 @@ def test_torchrun_cleanup_reaps_only_late_rank_from_same_launch(tmp_path: Path) 
     )
     preexisting = subprocess.Popen(
         [sys.executable, "-c", "import signal; signal.pause()"],
-        env=shared_environment,
+        env={**shared_environment, _TORCHRUN_OWNER_ENV: uuid.uuid4().hex},
         start_new_session=True,
     )
     launcher = None
     unrelated = None
     owned_child_pid = None
     try:
-        preexisting_started = psutil.Process(preexisting.pid).create_time()
-        time.sleep(0.05)
         ready_path = tmp_path / "launcher.ready"
         child_path = tmp_path / "late-rank.json"
         child_code = (
@@ -252,9 +262,6 @@ def test_torchrun_cleanup_reaps_only_late_rank_from_same_launch(tmp_path: Path) 
             start_new_session=True,
         )
         _wait_for_path(ready_path)
-        launcher_started = psutil.Process(launcher.pid).create_time()
-        assert preexisting_started < launcher_started
-
         unrelated_environment = dict(shared_environment)
         unrelated_environment[_TORCHRUN_OWNER_ENV] = f"unrelated-{uuid.uuid4().hex}"
         unrelated = subprocess.Popen(
@@ -263,6 +270,13 @@ def test_torchrun_cleanup_reaps_only_late_rank_from_same_launch(tmp_path: Path) 
             start_new_session=True,
         )
 
+        original_create_time = psutil.Process.create_time
+
+        def skewed_create_time(process):
+            value = original_create_time(process)
+            return value + 1.0 if process.pid == launcher.pid else value
+
+        monkeypatch.setattr(psutil.Process, "create_time", skewed_create_time)
         errors = _terminate_torchrun(launcher, grace_seconds=0.2)
         _wait_for_path(child_path)
         owned_child_pid = int(json.loads(child_path.read_text(encoding="utf-8"))["pid"])
@@ -281,6 +295,160 @@ def test_torchrun_cleanup_reaps_only_late_rank_from_same_launch(tmp_path: Path) 
         if unrelated is not None:
             _stop_process(unrelated)
         _stop_process(preexisting)
+
+
+def test_a_vanished_pid_does_not_make_the_process_group_scan_incomplete(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    def vanished(_pid):
+        raise ProcessLookupError
+
+    monkeypatch.setattr(psutil, "process_iter", lambda _attrs: [SimpleNamespace(pid=42)])
+    monkeypatch.setattr(os, "getpgid", vanished)
+    assert _live_process_group_members(42) == ([], True)
+
+
+@pytest.mark.parametrize("launcher", ["native", "profiler", "nsys", "torchrun", "isolated"])
+def test_zero_exit_cannot_admit_a_detached_child(tmp_path: Path, launcher: str, monkeypatch) -> None:
+    child_path = tmp_path / "detached.pid"
+    owner_code = (
+        "import subprocess, sys\n"
+        "from pathlib import Path\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import signal; signal.pause()'], "
+        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, "
+        "start_new_session=True)\n"
+        f"Path({str(child_path)!r}).write_text(str(child.pid))\n"
+        "print('launcher completed', flush=True)\n"
+    )
+    command = [sys.executable, "-c", owner_code]
+    try:
+        if launcher == "native":
+            with pytest.raises(RuntimeError, match="left live owned") as failure:
+                _run_subprocess_capture(command, cwd=tmp_path, timeout=None)
+            receipt = failure.value.native_subprocess_receipt
+            assert receipt.returncode == 0
+            assert "launcher completed" in receipt.stdout
+        elif launcher == "profiler":
+            result = _run_profile_subprocess(
+                command=command,
+                cwd=tmp_path,
+                env=os.environ.copy(),
+                timeout_seconds=None,
+                log_base=tmp_path / "capture",
+                terminate_reason="profiler fixture",
+                capture_output=True,
+                timeout_collect_error_message="unexpected timeout",
+                wait_error_message="unexpected wait error",
+            )
+            assert result.process.returncode == 0
+            assert "left live owned" in (result.failure_warning or "")
+            assert "launcher completed" in result.stdout_log.read_text()
+        elif launcher == "nsys":
+            nsys = tmp_path / "nsys"
+            nsys.write_text(
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                "if sys.argv[1:] == ['--version']:\n"
+                "    print('Nsight Systems fixture')\n"
+                "    raise SystemExit(0)\n"
+                + owner_code
+                + 'Path(sys.argv[sys.argv.index("--output") + 1]).write_bytes(b"captured report")\n',
+            )
+            nsys.chmod(0o700)
+            monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+            automation = NsightAutomation(tmp_path / "artifacts")
+            report = automation.profile_nsys(
+                command=[sys.executable, "-c", "raise AssertionError('fixture must not run')"],
+                output_name="capture",
+                trace_cuda=False,
+                trace_nvtx=False,
+                trace_osrt=False,
+                sanitize_python_startup=False,
+            )
+            assert report is None
+            assert automation.last_run["returncode"] == 0
+            assert "left live owned" in (automation.last_error or "")
+            assert "launcher completed" in automation.last_run["stdout"]
+        elif launcher == "torchrun":
+            script = tmp_path / "worker.py"
+            script.write_text(
+                owner_code
+                + "from time import perf_counter_ns\n"
+                + "start = perf_counter_ns()\n"
+                + "assert sum(index * index for index in range(1000)) > 0\n"
+                + 'print(f"rank0 time_per_iter_ms: {(perf_counter_ns() - start) / 1e6}", flush=True)\n',
+            )
+            harness, config = _cpu_harness(iterations=1)
+            result = harness._benchmark_with_torchrun(
+                _CpuTorchrunTarget(script, timing_iterations_per_sample=1), config,
+            )
+            assert any("left live owned" in error for error in result.errors)
+        else:
+            script = tmp_path / "worker.py"
+            script.write_text(
+                "import subprocess\n"
+                "import sys\n"
+                "import torch\n"
+                "from core.harness.benchmark_harness import BaseBenchmark\n"
+                "class DetachedChildBenchmark(BaseBenchmark):\n"
+                "    allow_cpu = True\n"
+                "    def setup(self):\n"
+                "        self.input = torch.arange(16, dtype=torch.float32)\n"
+                "    def benchmark_fn(self):\n"
+                "        self.output = self.input * 2\n"
+                "    def get_verify_inputs(self):\n"
+                '        return {"input": self.input}\n'
+                "    def get_verify_output(self):\n"
+                "        return self.output\n"
+                "    def get_input_signature(self):\n"
+                '        return {"shape": tuple(self.input.shape), "dtype": str(self.input.dtype)}\n'
+                "    def get_output_tolerance(self):\n"
+                "        return (0.0, 0.0)\n"
+                "    def teardown(self):\n"
+                f"        subprocess.run([sys.executable, '-c', {owner_code!r}], check=True)\n",
+            )
+            spec = importlib.util.spec_from_file_location("detached_child_benchmark", script)
+            assert spec and spec.loader
+            module = importlib.util.module_from_spec(spec)
+            monkeypatch.setitem(sys.modules, spec.name, module)
+            spec.loader.exec_module(module)
+            config = BenchmarkConfig(
+                device=torch.device("cpu"),
+                iterations=1,
+                warmup=5,
+                execution_mode=ExecutionMode.SUBPROCESS,
+                validity_profile="portable",
+                enforce_environment_validation=False,
+                enable_profiling=False,
+                enable_memory_tracking=False,
+            )
+            result = BenchmarkHarness(config=config).benchmark(module.DetachedChildBenchmark())
+            assert any("left live owned" in error for error in result.errors)
+        assert not _process_is_live(int(child_path.read_text()))
+    finally:
+        if child_path.exists():
+            child_pid = int(child_path.read_text())
+            if _process_is_live(child_pid):
+                with suppress(ProcessLookupError):
+                    os.kill(child_pid, signal.SIGKILL)
+
+
+def test_enclosing_launch_still_owns_children_with_a_nested_marker() -> None:
+    env = os.environ.copy()
+    enclosing = mark_launch_environment(env)
+    nested = mark_launch_environment(env)
+    assert enclosing != nested
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import signal; signal.pause()"],
+        env=env,
+        start_new_session=True,
+    )
+    try:
+        cleanup_errors = reap_remaining_launch_processes(enclosing, owner_label="test launcher")
+        assert str(child.pid) in cleanup_errors[0]
+        assert child.wait() == -signal.SIGTERM
+    finally:
+        _stop_process(child)
 
 
 def test_cleanup_process_group_does_not_spend_grace_on_zombie_leader() -> None:

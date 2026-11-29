@@ -36,11 +36,18 @@ from core.harness.benchmark_harness import (
     BaseBenchmark,
     BenchmarkConfig,
     _benchmark_child_preexec,
+    _cleanup_process_group,
     _terminate_process_group,
 )
 from core.harness.cuda_capabilities import pipeline_runtime_allowed
 from core.profiling import gpu_telemetry
 from core.utils.cooperative_subprocess import defer_process_signals
+from core.utils.exception_notes import add_exception_note
+from core.utils.launch_ownership import (
+    mark_launch_environment,
+    reap_remaining_launch_processes,
+    terminate_marked_launch_processes,
+)
 
 # Default regex for parsing VERIFY_CHECKSUM from stdout
 VERIFY_CHECKSUM_REGEX = r"VERIFY_CHECKSUM:\s*([0-9.eE+-]+)"
@@ -84,7 +91,7 @@ def _run_subprocess_capture(
     args: Sequence[str],
     *,
     cwd: Path,
-    timeout: int,
+    timeout: Optional[int],
     env_overrides: Optional[dict[str, str]] = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run a subprocess while capturing stdout/stderr without pipe breakage.
@@ -106,6 +113,7 @@ def _run_subprocess_capture(
         env.setdefault("AISP_BENCHMARK_OWNER_PID", owner_pid)
     if env_overrides:
         env.update(env_overrides)
+    launch_owner_marker = mark_launch_environment(env)
     command = list(args)
     with tempfile.TemporaryFile() as stdout_file, tempfile.TemporaryFile() as stderr_file:
         process = subprocess.Popen(
@@ -129,20 +137,28 @@ def _run_subprocess_capture(
                 stderr=stderr,
             )
 
+        def stop_owned_processes(error: BaseException) -> None:
+            _terminate_process_group(process, process.pid, grace_seconds=2.0)
+            for detail in terminate_marked_launch_processes(
+                launch_owner_marker,
+                excluded_pids={process.pid, os.getpid()},
+                grace_seconds=2.0,
+                owner_label="native benchmark",
+            ):
+                add_exception_note(error, detail)
+
         try:
             process.wait(timeout=timeout)
         except subprocess.TimeoutExpired as exc:
-            _terminate_process_group(process, process.pid, grace_seconds=2.0)
-            completed = captured_result()
-            raise subprocess.TimeoutExpired(
-                command,
-                timeout,
-                output=completed.stdout,
-                stderr=completed.stderr,
-            ) from exc
+            with defer_process_signals():
+                stop_owned_processes(exc)
+                completed = captured_result()
+                exc.output = completed.stdout
+                exc.stderr = completed.stderr
+            raise
         except BaseException as exc:
             with defer_process_signals():
-                _terminate_process_group(process, process.pid, grace_seconds=2.0)
+                stop_owned_processes(exc)
                 completed = captured_result()
                 setattr(exc, "native_subprocess_receipt", completed)
                 for stream_name, stream, content in (
@@ -173,7 +189,15 @@ def _run_subprocess_capture(
                                 tuple(failures),
                             )
             raise
-        return captured_result()
+        with defer_process_signals():
+            cleanup_errors = reap_remaining_launch_processes(launch_owner_marker, owner_label="native benchmark")
+            _cleanup_process_group(process.pid)
+            completed = captured_result()
+            if cleanup_errors:
+                error = RuntimeError(" | ".join(cleanup_errors))
+                setattr(error, "native_subprocess_receipt", completed)
+                raise error
+        return completed
 
 
 def _extract_binary_skip_message(completed: subprocess.CompletedProcess[str]) -> Optional[str]:

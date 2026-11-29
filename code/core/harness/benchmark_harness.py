@@ -28,7 +28,6 @@ import tempfile
 import threading
 import time
 import traceback
-import uuid
 import warnings
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
@@ -85,6 +84,12 @@ from core.utils.cooperative_subprocess import (
     unwind_on_process_termination,
 )
 from core.utils.exception_notes import add_exception_note
+from core.utils.launch_ownership import (
+    LAUNCH_OWNER_ENV as _TORCHRUN_OWNER_ENV,
+    mark_launch_environment,
+    reap_remaining_launch_processes,
+    terminate_marked_launch_processes,
+)
 from core.utils.power_sampling import resolve_full_cuda_nvml_device
 
 if TYPE_CHECKING:
@@ -198,7 +203,6 @@ _NCU_FIRST_CLASS_METRIC_PREFIXES = (
     "ncu_occupancy_pct",
 )
 
-_TORCHRUN_OWNER_ENV = "AISP_TORCHRUN_OWNER_ID"
 
 
 def _parse_subprocess_output_tolerances(
@@ -258,9 +262,9 @@ def _live_process_group_members(pgid: int) -> tuple[list[psutil.Process], bool]:
             if process.info.get("status") in {psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD}:
                 continue
             members.append(process)
-        except psutil.NoSuchProcess:
+        except (psutil.NoSuchProcess, ProcessLookupError):
             continue
-        except (PermissionError, ProcessLookupError, psutil.AccessDenied, OSError):
+        except (PermissionError, psutil.AccessDenied, OSError):
             complete = False
     return members, complete
 
@@ -402,105 +406,13 @@ def _terminate_snapshotted_descendants(
     return errors
 
 
-def _torchrun_owner_identity(process: subprocess.Popen) -> tuple[Optional[str], Optional[float]]:
-    """Read the launch marker and immutable start time before terminating torchrun."""
+def _process_launch_owner_marker(process: subprocess.Popen) -> str | None:
+    """Read the launch marker before terminating a child process."""
     try:
-        launcher = psutil.Process(process.pid)
-        owner_marker = str(launcher.environ().get(_TORCHRUN_OWNER_ENV, "")).strip()
-        return (owner_marker or None), launcher.create_time()
+        owner_marker = str(psutil.Process(process.pid).environ().get(_TORCHRUN_OWNER_ENV, "")).strip()
+        return owner_marker or None
     except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
-        return None, None
-
-
-def _owner_marked_processes(
-    owner_marker: str,
-    *,
-    launch_started_at: float,
-    excluded_pids: set[int],
-) -> list[psutil.Process]:
-    """Find live processes from one launch without trusting a reused PID."""
-    owned: list[psutil.Process] = []
-    for process in psutil.process_iter(["pid", "create_time", "status"]):
-        try:
-            if process.pid in excluded_pids:
-                continue
-            created = process.info.get("create_time")
-            if created is None:
-                created = process.create_time()
-            if float(created) < float(launch_started_at):
-                continue
-            if process.info.get("status") in {psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD}:
-                continue
-            if process.environ().get(_TORCHRUN_OWNER_ENV) != owner_marker:
-                continue
-            if process.create_time() != created:
-                continue
-            owned.append(process)
-        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
-            continue
-    return owned
-
-
-def _terminate_owner_marked_processes(
-    owner_marker: str,
-    *,
-    launch_started_at: float,
-    excluded_pids: set[int],
-    grace_seconds: float,
-    owner_label: str,
-) -> list[str]:
-    """Drain processes that inherited one launch's marker, including late ranks."""
-    errors: list[str] = []
-    grace = max(float(grace_seconds), 0.0)
-    signaled: set[tuple[int, float]] = set()
-
-    def signal_owned(sig: signal.Signals) -> list[psutil.Process]:
-        candidates = _owner_marked_processes(
-            owner_marker,
-            launch_started_at=launch_started_at,
-            excluded_pids=excluded_pids,
-        )
-        for candidate in candidates:
-            try:
-                identity = (candidate.pid, candidate.create_time())
-                if identity in signaled and sig == signal.SIGTERM:
-                    continue
-                candidate.send_signal(sig)
-                signaled.add(identity)
-            except psutil.NoSuchProcess:
-                continue
-            except psutil.AccessDenied:
-                detail = (
-                    f"Could not send {sig.name} to {owner_label} PID {candidate.pid}"
-                )
-                if detail not in errors:
-                    errors.append(detail)
-        return candidates
-
-    signal_owned(signal.SIGTERM)
-    deadline = time.monotonic() + grace
-    while time.monotonic() < deadline:
-        if not signal_owned(signal.SIGTERM):
-            return errors
-        time.sleep(0.05)
-
-    signal_owned(signal.SIGKILL)
-    deadline = time.monotonic() + grace
-    while time.monotonic() < deadline:
-        remaining = signal_owned(signal.SIGKILL)
-        if not remaining:
-            return errors
-        time.sleep(0.05)
-
-    for candidate in _owner_marked_processes(
-        owner_marker,
-        launch_started_at=launch_started_at,
-        excluded_pids=excluded_pids,
-    ):
-        errors.append(
-            f"{owner_label} PID {candidate.pid} is still running after owner-marker cleanup"
-        )
-    return errors
+        return None
 
 
 def _terminate_torchrun(
@@ -508,13 +420,9 @@ def _terminate_torchrun(
     *,
     grace_seconds: float,
     owner_marker: Optional[str] = None,
-    launch_started_at: Optional[float] = None,
 ) -> list[str]:
     """Retain owned rank identities before the elastic agent can exit."""
-    if owner_marker is None or launch_started_at is None:
-        detected_marker, detected_started_at = _torchrun_owner_identity(process)
-        owner_marker = owner_marker or detected_marker
-        launch_started_at = launch_started_at or detected_started_at
+    owner_marker = owner_marker or _process_launch_owner_marker(process)
     descendants, cleanup_errors = _snapshot_descendant_processes(
         process.pid,
         owner_label="torchrun",
@@ -530,11 +438,10 @@ def _terminate_torchrun(
             owner_label="Torchrun",
         )
     )
-    if owner_marker is not None and launch_started_at is not None:
+    if owner_marker:
         cleanup_errors.extend(
-            _terminate_owner_marked_processes(
+            terminate_marked_launch_processes(
                 owner_marker,
-                launch_started_at=launch_started_at,
                 excluded_pids={process.pid, os.getpid()},
                 grace_seconds=grace_seconds,
                 owner_label="Torchrun-owned rank",
@@ -548,8 +455,10 @@ def _terminate_isolated_worker(
     pgid: Optional[int],
     *,
     grace_seconds: float,
+    owner_marker: str | None = None,
 ) -> list[str]:
     """Stop an isolated worker and descendants that created their own sessions."""
+    owner_marker = owner_marker or _process_launch_owner_marker(process)
     descendants, cleanup_errors = _snapshot_descendant_processes(
         process.pid,
         owner_label="isolated benchmark worker",
@@ -562,6 +471,15 @@ def _terminate_isolated_worker(
             owner_label="Isolated benchmark worker",
         )
     )
+    if owner_marker:
+        cleanup_errors.extend(
+            terminate_marked_launch_processes(
+                owner_marker,
+                excluded_pids={process.pid, os.getpid()},
+                grace_seconds=grace_seconds,
+                owner_label="isolated benchmark worker",
+            )
+        )
     return cleanup_errors
 
 
@@ -3931,7 +3849,7 @@ class BenchmarkHarness:
                 env[key] = os.environ[key]
         print(f"[harness] torchrun env passthrough: {getattr(config, 'env_passthrough', [])}", flush=True)
         env.update(spec.env)
-        env[_TORCHRUN_OWNER_ENV] = uuid.uuid4().hex
+        launch_owner_marker = mark_launch_environment(env)
         if getattr(config, "single_gpu", False):
             env["CUDA_VISIBLE_DEVICES"] = self._select_single_gpu_visible()
         if self.device.type == "cuda" and torch.cuda.is_available():
@@ -4035,8 +3953,7 @@ class BenchmarkHarness:
                         cleanup_errors = _terminate_torchrun(
                             process,
                             grace_seconds=2.0,
-                            owner_marker=env[_TORCHRUN_OWNER_ENV],
-                            launch_started_at=launch_wall_ns / 1e9,
+                            owner_marker=launch_owner_marker,
                         )
                     if isinstance(exc, subprocess.TimeoutExpired):
                         return self._create_timeout_result(
@@ -4048,6 +3965,7 @@ class BenchmarkHarness:
                             config=config,
                         )
                     for error in cleanup_errors:
+                        add_exception_note(exc, error)
                         _emit_harness_warning(error)
                     raise
                 else:
@@ -4055,6 +3973,10 @@ class BenchmarkHarness:
                     finish_monotonic_ns = time.monotonic_ns()
                     finish_wall_ns = time.time_ns()
                     with defer_process_signals():
+                        errors.extend(reap_remaining_launch_processes(
+                            launch_owner_marker,
+                            owner_label="torchrun",
+                        ))
                         _cleanup_process_group(process.pid)
                 finally:
                     with defer_process_signals():
@@ -5068,6 +4990,7 @@ class BenchmarkHarness:
         input_data["verify_output_max_bytes"] = _VERIFY_OUTPUT_MAX_BYTES
         process: Optional[subprocess.Popen[str]] = None
         child_pgid: Optional[int] = None
+        launch_owner_marker = None
         progress_read_fd: Optional[int] = None
         progress_write_fd: Optional[int] = None
         child_streams = ExitStack()
@@ -5118,6 +5041,7 @@ class BenchmarkHarness:
             owner_pid = os.environ.get("AISP_BENCHMARK_OWNER_PID", str(os.getpid()))
             env.setdefault("AISP_BENCHMARK_OWNER_RUN_ID", owner_run_id)
             env.setdefault("AISP_BENCHMARK_OWNER_PID", owner_pid)
+            launch_owner_marker = mark_launch_environment(env)
             if getattr(config, "single_gpu", False):
                 env["CUDA_VISIBLE_DEVICES"] = self._select_single_gpu_visible()
                 if self.device.type == "cuda":
@@ -5205,6 +5129,7 @@ class BenchmarkHarness:
                         process,
                         child_pgid,
                         grace_seconds=2.0,
+                        owner_marker=launch_owner_marker,
                     )
                 )
                 parent_timeout = None
@@ -5215,6 +5140,7 @@ class BenchmarkHarness:
                             process,
                             child_pgid,
                             grace_seconds=2.0,
+                            owner_marker=launch_owner_marker,
                         )
                     )
                     stdout, stderr = read_worker_output()
@@ -5240,7 +5166,11 @@ class BenchmarkHarness:
                         watchdog=stage_watchdog,
                     )
 
-            _cleanup_process_group(child_pgid)
+            with defer_process_signals():
+                errors.extend(reap_remaining_launch_processes(
+                    launch_owner_marker, owner_label="isolated benchmark worker",
+                ))
+                _cleanup_process_group(child_pgid)
 
             stdout, stderr = read_worker_output()
             if subprocess_failed or process.returncode != 0:
@@ -5491,8 +5421,10 @@ class BenchmarkHarness:
                         process,
                         child_pgid,
                         grace_seconds=2.0,
+                        owner_marker=launch_owner_marker,
                     )
                     for cleanup_error in cleanup_errors:
+                        add_exception_note(exc, cleanup_error)
                         _emit_harness_warning(cleanup_error)
                     try:
                         stdout, stderr = read_worker_output()
@@ -5512,6 +5444,7 @@ class BenchmarkHarness:
                                 process,
                                 child_pgid,
                                 grace_seconds=2.0,
+                                owner_marker=launch_owner_marker,
                             )
                         )
                     try:
@@ -5537,8 +5470,10 @@ class BenchmarkHarness:
                         process,
                         child_pgid,
                         grace_seconds=2.0,
+                        owner_marker=launch_owner_marker,
                     )
                     for cleanup_error in cleanup_errors:
+                        add_exception_note(exc, cleanup_error)
                         _emit_harness_warning(cleanup_error)
                     try:
                         stdout, stderr = read_worker_output()

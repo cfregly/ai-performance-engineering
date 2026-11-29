@@ -55,7 +55,6 @@ import subprocess
 import time
 import tempfile
 import signal
-import uuid
 from urllib.parse import quote
 from core.harness.hardware_capabilities import detect_capabilities
 from core.utils.chapter_compare_template import (
@@ -73,7 +72,6 @@ from core.harness.benchmark_harness import (
     _benchmark_config_receipt,
     _lookup_target_extra_args,
     _subprocess_clock_scope,
-    _TORCHRUN_OWNER_ENV,
     _terminate_torchrun,
     resolve_torchrun_nproc_per_node,
 )
@@ -92,6 +90,7 @@ from core.utils.cooperative_subprocess import (
     reset_child_termination_signals,
     unwind_on_process_termination,
 )
+from core.utils.launch_ownership import mark_launch_environment, reap_remaining_launch_processes
 from core.benchmark.defaults import BenchmarkDefaults, set_defaults, get_defaults
 from core.benchmark.informational_benchmarks import INFORMATIONAL_BENCHMARKS, is_informational_example
 from core.benchmark.run_manifest import TorchrunHardwareAttribution, get_gpu_state
@@ -3544,14 +3543,12 @@ def _terminate_process_group(
     timeout_seconds: Optional[float] = None,
     *,
     owner_marker: Optional[str] = None,
-    launch_started_at: Optional[float] = None,
 ) -> None:
     """Reap the profiler and its ranks, including ranks in their own sessions."""
     cleanup_errors = _terminate_torchrun(
         process,
         grace_seconds=2.0,
         owner_marker=owner_marker,
-        launch_started_at=launch_started_at,
     )
     if LOGGER_AVAILABLE:
         if timeout_seconds is not None:
@@ -3674,8 +3671,7 @@ def _run_profile_subprocess(
     process: Optional[subprocess.Popen[str]] = None
     process_group_id: Optional[int] = None
     child_env = dict(env)
-    child_env[_TORCHRUN_OWNER_ENV] = uuid.uuid4().hex
-    launch_started_at = time.time()
+    launch_owner_marker = mark_launch_environment(child_env)
     popen_kwargs = dict(
         cwd=str(cwd),
         text=True,
@@ -3707,8 +3703,7 @@ def _run_profile_subprocess(
                 process,
                 terminate_reason,
                 timeout_seconds=timeout_seconds,
-                owner_marker=child_env[_TORCHRUN_OWNER_ENV],
-                launch_started_at=launch_started_at,
+                owner_marker=launch_owner_marker,
             )
             try:
                 if capture_output:
@@ -3725,8 +3720,7 @@ def _run_profile_subprocess(
             _terminate_process_group(
                 process,
                 terminate_reason,
-                owner_marker=child_env[_TORCHRUN_OWNER_ENV],
-                launch_started_at=launch_started_at,
+                owner_marker=launch_owner_marker,
             )
     except BaseException:
         interrupted = True
@@ -3735,8 +3729,7 @@ def _run_profile_subprocess(
                 _terminate_process_group(
                     process,
                     f"{terminate_reason}:cancelled",
-                    owner_marker=child_env[_TORCHRUN_OWNER_ENV],
-                    launch_started_at=launch_started_at,
+                    owner_marker=launch_owner_marker,
                 )
                 try:
                     if capture_output:
@@ -3747,6 +3740,14 @@ def _run_profile_subprocess(
                     failure_warning = f"Cancelled profiler could not collect trailing output: {exc}"
         raise
 
+    else:
+        with defer_process_signals():
+            cleanup_errors = reap_remaining_launch_processes(
+                launch_owner_marker, owner_label="profiler",
+            )
+            if cleanup_errors:
+                failure_warning = " | ".join(cleanup_errors)
+
     finally:
         if capture_output:
             if stdout_text:
@@ -3755,7 +3756,7 @@ def _run_profile_subprocess(
                 stderr_log.write_text(stderr_text)
         if interrupted and failure_warning:
             _append_profile_warning(stderr_log, failure_warning)
-        if process is not None and (interrupted or (not timed_out and failure_warning is None)):
+        if process is not None and (interrupted or not timed_out):
             _reap_process_group_members(
                 process_group_id,
                 reason=terminate_reason,
@@ -3765,6 +3766,8 @@ def _run_profile_subprocess(
             receipt: Dict[str, Any] = {"command": command}
             if interrupted:
                 receipt.update(status="cancelled", pid=process.pid, returncode=process.returncode)
+            elif failure_warning:
+                receipt.update(status="failed", error=failure_warning, pid=process.pid, returncode=process.returncode)
             log_base.with_suffix(".command.json").write_text(json.dumps(receipt, indent=2))
     assert process is not None
     return _ProfileSubprocessResult(
