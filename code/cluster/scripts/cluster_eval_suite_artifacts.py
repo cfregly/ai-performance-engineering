@@ -6,7 +6,9 @@ import sys
 from pathlib import Path
 
 
-def _finite_metric(value: float | str, label: str) -> float:
+def _finite_metric(value: object, label: str, *, allow_numeric_string: bool = True) -> float:
+    if not allow_numeric_string and isinstance(value, str):
+        raise SystemExit(f"{label} must be a finite JSON number")
     try:
         metric = float(value)
     except (TypeError, ValueError, OverflowError):
@@ -177,11 +179,16 @@ def single_node_alltoall(argv: list[str]) -> None:
     if not rows:
         raise SystemExit("NCCL all-to-all results are empty")
     total_ranks = int(payload.get("total_ranks") or 0)
+    peak_bandwidth_by_metric = {
+        metric: max(
+            _finite_metric((row or {}).get(f"{metric}_gbps") or 0.0, f"NCCL all-to-all {metric}")
+            for row in rows
+        )
+        for metric in ("busbw", "algbw")
+    }
     metric, cohort = ("busbw", "multi-rank") if total_ranks >= 2 else ("algbw", "single-rank")
     label = f"NCCL all-to-all {metric}"
-    peak_bandwidth = max(
-        _finite_metric((row or {}).get(f"{metric}_gbps") or 0.0, label) for row in rows
-    )
+    peak_bandwidth = peak_bandwidth_by_metric[metric]
     if peak_bandwidth <= 0:
         raise SystemExit(f"{label} is non-positive for {cohort} run")
 
@@ -279,9 +286,11 @@ def vllm_multinode_serve(argv: list[str]) -> None:
     if not bool(worker.get("all_devices_locked")):
         raise SystemExit("multinode vLLM worker clocks are not locked")
     metrics = payload.get("metrics") or {}
+    throughput_value = metrics.get("total_token_throughput") or 0
     throughput = _finite_metric(
-        metrics.get("total_token_throughput") or 0,
+        throughput_value,
         "multinode vLLM total_token_throughput",
+        allow_numeric_string=False,
     )
     if throughput <= 0:
         raise SystemExit("multinode vLLM total_token_throughput is not positive")

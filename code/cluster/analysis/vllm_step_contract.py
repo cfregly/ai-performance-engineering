@@ -2,8 +2,19 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 from pathlib import Path
 from typing import Any, Dict, Optional
+
+
+def _finite_metric(value: Any, label: str) -> float:
+    try:
+        metric = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"{label} must be a finite number") from None
+    if not math.isfinite(metric):
+        raise ValueError(f"{label} must be a finite number")
+    return metric
 
 
 def _load_json(path: Path) -> Dict[str, Any]:
@@ -126,7 +137,10 @@ def validate_vllm_serve_csv(csv_path: Path) -> None:
     for idx, row in enumerate(rows, start=1):
         completed = int(float((row.get("completed") or 0.0)))
         failed = int(float((row.get("failed") or 0.0)))
-        total_tok = float((row.get("total_token_throughput") or 0.0))
+        total_tok = _finite_metric(
+            row.get("total_token_throughput") or 0.0,
+            f"vLLM serve sweep row {idx} total_token_throughput",
+        )
         if completed <= 0:
             raise ValueError(f"vLLM serve sweep row {idx} has completed={completed} (must be > 0)")
         if failed > 0:
@@ -144,7 +158,10 @@ def validate_vllm_request_rate_csv(csv_path: Path) -> None:
     for idx, row in enumerate(rows, start=1):
         completed = int(float((row.get("completed") or 0.0)))
         failed = int(float((row.get("failed") or 0.0)))
-        total_tok = float((row.get("total_token_throughput") or 0.0))
+        total_tok = _finite_metric(
+            row.get("total_token_throughput") or 0.0,
+            f"request-rate sweep row {idx} total_token_throughput",
+        )
         if completed <= 0:
             raise ValueError(f"request-rate sweep row {idx} has completed={completed} (must be > 0)")
         if failed > 0:
@@ -164,11 +181,14 @@ def validate_vllm_stability_summary(stability_path: Path, *, threshold: Optional
     value = summary.get("total_token_throughput_cv_pct_p95")
     if value is None:
         raise ValueError(f"{label} missing total_token_throughput_cv_pct_p95")
-    cv = float(value)
+    cv = _finite_metric(value, f"{label} CV")
     if cv < 0:
         raise ValueError(f"{label} CV is negative")
-    if threshold is not None and cv > threshold:
-        raise ValueError(f"{label} CV p95={cv} exceeds threshold {threshold}")
+    finite_threshold = None
+    if threshold is not None:
+        finite_threshold = _finite_metric(threshold, f"{label} threshold")
+    if finite_threshold is not None and cv > finite_threshold:
+        raise ValueError(f"{label} CV p95={cv} exceeds threshold {finite_threshold}")
 
 
 def validate_vllm_slo_goodput_summary(slo_path: Path, *, request_rate: bool = False) -> None:
@@ -183,7 +203,15 @@ def validate_vllm_slo_goodput_summary(slo_path: Path, *, request_rate: bool = Fa
         return
     if int(summary.get("concurrency_points", 0)) <= 0:
         raise ValueError("vLLM SLO goodput concurrency_points is not positive")
-    if float(summary.get("peak_total_tok_s", 0.0)) <= 0:
+    peak_total_tok_s = _finite_metric(
+        summary.get("peak_total_tok_s", 0.0),
+        "vLLM SLO goodput peak_total_tok_s",
+    )
+    if peak_total_tok_s <= 0:
         raise ValueError("vLLM SLO goodput peak_total_tok_s is not positive")
-    if float(summary.get("max_goodput_tok_s", 0.0)) < 0:
+    max_goodput_tok_s = _finite_metric(
+        summary.get("max_goodput_tok_s", 0.0),
+        "vLLM SLO goodput max_goodput_tok_s",
+    )
+    if max_goodput_tok_s < 0:
         raise ValueError("vLLM SLO goodput max_goodput_tok_s is negative")

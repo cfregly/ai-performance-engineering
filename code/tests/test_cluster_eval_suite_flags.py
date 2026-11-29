@@ -12,6 +12,26 @@ from pathlib import Path
 import pytest
 
 
+def _run_artifact_check(
+    check: str,
+    artifact: Path,
+    *extra: str,
+) -> subprocess.CompletedProcess[str]:
+    repo_root = Path(__file__).resolve().parents[1]
+    script = repo_root / "cluster/scripts/cluster_eval_suite_artifacts.py"
+    env = os.environ.copy()
+    import_roots = [str(repo_root / "cluster"), str(repo_root)]
+    if env.get("PYTHONPATH"):
+        import_roots.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(import_roots)
+    return subprocess.run(
+        [sys.executable, str(script), check, str(artifact), *extra],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+
+
 @pytest.mark.parametrize(
     "check",
     [
@@ -43,18 +63,159 @@ def test_cluster_artifact_metrics_must_be_finite(tmp_path: Path, check: str, val
     }
     artifact = tmp_path / "artifact.json"
     artifact.write_text(json.dumps(payloads[check]), encoding="utf-8")
-    script = Path(__file__).resolve().parents[1] / "cluster/scripts/cluster_eval_suite_artifacts.py"
     extra = ["10"] if check == "fio_repeat_stability" else []
-    completed = subprocess.run(
-        [sys.executable, str(script), check, str(artifact), *extra],
-        capture_output=True,
-        text=True,
-    )
+    completed = _run_artifact_check(check, artifact, *extra)
     if math.isfinite(value):
         assert completed.returncode == 0, completed.stderr
     else:
         assert completed.returncode == 1, completed.stderr
         assert "must be a finite number" in completed.stderr
+
+
+@pytest.mark.parametrize(
+    ("check", "metric"),
+    [
+        pytest.param("vllm_serve_csv", "total_token_throughput", id="serve-throughput"),
+        pytest.param(
+            "vllm_request_rate_csv",
+            "total_token_throughput",
+            id="request-rate-throughput",
+        ),
+        pytest.param(
+            "vllm_concurrency_stability",
+            "total_token_throughput_cv_pct_p95",
+            id="concurrency-cv",
+        ),
+        pytest.param(
+            "vllm_request_rate_stability",
+            "total_token_throughput_cv_pct_p95",
+            id="request-rate-cv",
+        ),
+        pytest.param("vllm_slo_goodput", "peak_total_tok_s", id="peak-throughput"),
+        pytest.param("vllm_slo_goodput", "max_goodput_tok_s", id="maximum-goodput"),
+    ],
+)
+@pytest.mark.parametrize(
+    "value",
+    [3.0, math.nan, math.inf, -math.inf],
+    ids=["finite", "nan", "positive-infinity", "negative-infinity"],
+)
+def test_vllm_artifact_metrics_must_be_finite(
+    tmp_path: Path,
+    check: str,
+    metric: str,
+    value: float,
+) -> None:
+    artifact = tmp_path / ("artifact.csv" if check.endswith("_csv") else "artifact.json")
+    extra: list[str] = []
+    if check.endswith("_csv"):
+        artifact.write_text(
+            f"completed,failed,total_token_throughput\n1,0,{value}\n",
+            encoding="utf-8",
+        )
+    elif check.endswith("_stability"):
+        artifact.write_text(
+            json.dumps({"summary": {"points": 1, metric: value}}),
+            encoding="utf-8",
+        )
+        extra = ["10"]
+    else:
+        summary = {
+            "concurrency_points": 1,
+            "peak_total_tok_s": 4.0,
+            "max_goodput_tok_s": 2.0,
+        }
+        summary[metric] = value
+        artifact.write_text(
+            json.dumps({"status": "ok", "summary": summary}),
+            encoding="utf-8",
+        )
+
+    completed = _run_artifact_check(check, artifact, *extra)
+    if math.isfinite(value):
+        assert completed.returncode == 0, completed.stderr
+    else:
+        assert completed.returncode == 1, completed.stderr
+        assert "must be a finite number" in completed.stderr
+
+
+@pytest.mark.parametrize(
+    "threshold",
+    [math.nan, math.inf, -math.inf],
+    ids=["nan", "positive-infinity", "negative-infinity"],
+)
+def test_vllm_stability_threshold_must_be_finite(tmp_path: Path, threshold: float) -> None:
+    artifact = tmp_path / "artifact.json"
+    artifact.write_text(
+        json.dumps({"summary": {"points": 1, "total_token_throughput_cv_pct_p95": 3.0}}),
+        encoding="utf-8",
+    )
+
+    completed = _run_artifact_check("vllm_concurrency_stability", artifact, str(threshold))
+
+    assert completed.returncode == 1, completed.stderr
+    assert "threshold must be a finite number" in completed.stderr
+
+
+def test_vllm_csv_numeric_string_throughput_remains_valid(tmp_path: Path) -> None:
+    artifact = tmp_path / "artifact.csv"
+    artifact.write_text(
+        "completed,failed,total_token_throughput\n1,0,12.5\n",
+        encoding="utf-8",
+    )
+
+    completed = _run_artifact_check("vllm_serve_csv", artifact)
+
+    assert completed.returncode == 0, completed.stderr
+
+
+def test_single_node_alltoall_validates_non_governing_metric(tmp_path: Path) -> None:
+    artifact = tmp_path / "artifact.json"
+    artifact.write_text(
+        json.dumps(
+            {
+                "total_ranks": 2,
+                "results": [{"busbw_gbps": 12.0, "algbw_gbps": "not-a-number"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    completed = _run_artifact_check("single_node_alltoall", artifact)
+
+    assert completed.returncode == 1, completed.stderr
+    assert "NCCL all-to-all algbw must be a finite number" in completed.stderr
+
+
+@pytest.mark.parametrize(
+    ("throughput", "expected_returncode"),
+    [(12.0, 0), ("12.0", 1)],
+    ids=["json-number", "json-string"],
+)
+def test_vllm_multinode_throughput_requires_json_number(
+    tmp_path: Path,
+    throughput: float | str,
+    expected_returncode: int,
+) -> None:
+    artifact = tmp_path / "artifact.json"
+    lock_state = {"all_devices_locked": True}
+    artifact.write_text(
+        json.dumps(
+            {
+                "status": "ok",
+                "return_codes": {"leader": 0, "worker": 0},
+                "clock_lock": {"leader": lock_state, "worker": lock_state},
+                "metrics": {"total_token_throughput": throughput},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    completed = _run_artifact_check("vllm_multinode_serve", artifact)
+
+    assert completed.returncode == expected_returncode, completed.stderr
+    if isinstance(throughput, str):
+        assert "must be a finite JSON number" in completed.stderr
 
 
 def test_usage_returns_under_default_bash_mode() -> None:
