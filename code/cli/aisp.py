@@ -78,6 +78,7 @@ if __package__ in {None, ""}:
     )
 
 from core.plugins.loader import load_plugin_apps
+from core.utils.cooperative_subprocess import normalize_subprocess_returncode
 from core.utils.dotenv import load_repo_dotenv
 
 try:
@@ -1642,7 +1643,7 @@ if typer:
             cmd = [bin_path, "-b", min_bytes, "-e", max_bytes, "-g", str(gpus)]
             typer.echo(f"Running: {' '.join(cmd)}")
             result = subprocess.run(cmd)
-            raise typer.Exit(code=result.returncode)
+            raise typer.Exit(code=normalize_subprocess_returncode(result.returncode))
         else:
             typer.echo(f"{bin_name} not found. Install nccl-tests:")
             typer.echo("  git clone https://github.com/NVIDIA/nccl-tests")

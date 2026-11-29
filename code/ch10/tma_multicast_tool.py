@@ -101,4 +101,10 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode >= 0:
+            raise
+        print(exc, file=sys.stderr)
+        raise SystemExit(128 - exc.returncode) from None

@@ -10,4 +10,4 @@ from core.utils.cuda_demo_runner import run_cuda_demo
 
 if __name__ == "__main__":
     chapter_dir = Path(__file__).parent
-    sys.exit(run_cuda_demo(chapter_dir, "streams_overlap_demo"))
+    sys.exit(run_cuda_demo(chapter_dir, "streams_overlap_demo", extra_args=sys.argv[1:]))

@@ -3,8 +3,11 @@ import sys
 import json
 import os
 import shutil
+import signal
 from pathlib import Path
 from uuid import uuid4
+
+import pytest
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -26,6 +29,32 @@ def test_help_exits_cleanly():
     result = _run_cli(["help"])
     assert result.returncode == 0
     assert "aisp" in result.stdout.lower()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX child exit status")
+def test_nccl_benchmark_propagates_child_signal(tmp_path):
+    binary = tmp_path / "all_reduce_perf"
+    binary.write_text(
+        "#!/bin/sh\nprintf 'argv=<%s>\\n' \"$@\"\nkill -KILL $$\n", encoding="utf-8"
+    )
+    binary.chmod(0o700)
+    env = dict(os.environ, PATH=os.pathsep.join((str(tmp_path), os.defpath)))
+
+    result = subprocess.run(
+        [
+            sys.executable, "-m", "cli.aisp", "benchmark", "nccl",
+            "--min", "4M", "--max", "16M", "--gpus", "2",
+        ],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 128 + signal.SIGKILL, result.stdout + result.stderr
+    assert [
+        line for line in result.stdout.splitlines() if line.startswith("argv=")
+    ] == ["argv=<-b>", "argv=<4M>", "argv=<-e>", "argv=<16M>", "argv=<-g>", "argv=<2>"]
 
 
 def test_mcp_server_import():

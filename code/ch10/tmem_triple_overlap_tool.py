@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import subprocess
+import sys
 from pathlib import Path
 
 
@@ -54,11 +55,20 @@ def main(argv: list[str] | None = None) -> int:
     if not args.no_build:
         _run(["make", "-j", "4", binary], cwd=chapter_dir)
 
-    cmd = [f"./{binary}", *args.tool_args]
+    binary_args = args.tool_args
+    if binary_args[:1] == ["--"]:
+        binary_args = binary_args[1:]
+    cmd = [f"./{binary}", *binary_args]
     print(f"\n=== {binary} ===")
     _run(cmd, cwd=chapter_dir)
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode >= 0:
+            raise
+        print(exc, file=sys.stderr)
+        raise SystemExit(128 - exc.returncode) from None

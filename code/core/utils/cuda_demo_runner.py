@@ -2,12 +2,22 @@
 
 from __future__ import annotations
 
+import argparse
 import subprocess
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Iterable, Optional, Sequence
 
 from core.benchmark.cuda_binary_benchmark import ARCH_SUFFIX, detect_supported_arch
 from core.utils.cooperative_subprocess import normalize_subprocess_returncode
+
+
+def run_fixed_cuda_demo(chapter_dir: Path, binary_name: str, argv: Sequence[str]) -> int:
+    """Check that no workload options were supplied before building the demo."""
+    parser = argparse.ArgumentParser(
+        prog=binary_name, description="Run the CUDA demo with its fixed workload."
+    )
+    parser.parse_args(argv)
+    return run_cuda_demo(chapter_dir, binary_name)
 
 
 def run_cuda_demo(
