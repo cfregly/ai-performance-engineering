@@ -7,12 +7,14 @@ import json
 import os
 import signal
 import subprocess
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
+import psutil
 import pytest
 
 import mcp.mcp_server as mcp_server
@@ -141,6 +143,240 @@ def get_benchmark():
     (chapter_dir / "optimized_async_cpu.py").write_text(source, encoding="utf-8")
 
 
+def _write_async_e2e_recovery_standin(
+    tmp_path: Path,
+    *,
+    run_id: str,
+    mode: str,
+) -> tuple[list[str], Path, Path, Path]:
+    run_dir = e2e_sweep.e2e_run_dir(run_id)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    gate_path = tmp_path / "release-recovery"
+    watcher_ready_path = tmp_path / "watcher-ready.json"
+    retry_ready_path = tmp_path / "retry-ready.json"
+    watcher_script = tmp_path / "recovery_watcher.py"
+    watcher_script.write_text(
+        '''from __future__ import annotations
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+run_dir = Path(sys.argv[1])
+gate_path = Path(sys.argv[2])
+watcher_ready_path = Path(sys.argv[3])
+retry_ready_path = Path(sys.argv[4])
+mode = sys.argv[5]
+
+def write_json(path, value):
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    temporary.write_text(json.dumps(value), encoding="utf-8")
+    os.replace(temporary, path)
+
+watcher = {
+    "run_id": run_dir.name,
+    "watcher_pid": os.getpid(),
+    "watch_state": "resuming",
+    "owner_process_group": True,
+}
+write_json(run_dir / "watcher_status.json", watcher)
+write_json(watcher_ready_path, {"watcher_pid": os.getpid()})
+if mode == "complete":
+    while not gate_path.exists():
+        time.sleep(0.01)
+    write_json(
+        run_dir / "summary.json",
+        {
+            "run_id": run_dir.name,
+            "run_state": "completed",
+            "overall_status": "succeeded",
+            "success": True,
+            "recovered": True,
+        },
+    )
+    watcher["watch_state"] = "completed"
+    write_json(run_dir / "watcher_status.json", watcher)
+else:
+    retry = subprocess.Popen(
+        [sys.executable, "-c", "import signal; signal.pause()"]
+    )
+    write_json(retry_ready_path, {"retry_pid": retry.pid})
+    retry.wait()
+''',
+        encoding="utf-8",
+    )
+    initial_script = tmp_path / "initial_e2e_cli.py"
+    initial_script.write_text(
+        '''from __future__ import annotations
+import json
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+run_dir = Path(sys.argv[1])
+watcher_script = Path(sys.argv[2])
+gate_path = Path(sys.argv[3])
+watcher_ready_path = Path(sys.argv[4])
+retry_ready_path = Path(sys.argv[5])
+mode = sys.argv[6]
+subprocess.Popen(
+    [
+        sys.executable,
+        str(watcher_script),
+        str(run_dir),
+        str(gate_path),
+        str(watcher_ready_path),
+        str(retry_ready_path),
+        mode,
+    ],
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+)
+while not watcher_ready_path.exists():
+    time.sleep(0.01)
+aborted = {
+    "run_id": run_dir.name,
+    "run_state": "aborted",
+    "overall_status": "aborted",
+    "success": False,
+    "resume_available": True,
+    "error": "recoverable stage exception",
+}
+(run_dir / "summary.json").write_text(json.dumps(aborted), encoding="utf-8")
+print(json.dumps(aborted))
+raise SystemExit(1)
+''',
+        encoding="utf-8",
+    )
+    command = [
+        sys.executable,
+        str(initial_script),
+        str(run_dir),
+        str(watcher_script),
+        str(gate_path),
+        str(watcher_ready_path),
+        str(retry_ready_path),
+        mode,
+    ]
+    return command, gate_path, watcher_ready_path, retry_ready_path
+
+
+def _wait_for_path(path: Path) -> dict[str, object]:
+    while not path.exists():
+        time.sleep(0.01)
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _wait_for_pid_stop_running(pid: int) -> None:
+    while True:
+        try:
+            status = psutil.Process(pid).status()
+        except psutil.NoSuchProcess:
+            return
+        if status in {psutil.STATUS_DEAD, psutil.STATUS_ZOMBIE}:
+            return
+        time.sleep(0.01)
+
+
+def test_async_e2e_recovery_keeps_owner_and_returns_authoritative_result(
+    tmp_path: Path,
+) -> None:
+    run_id = f"async-recovery-complete-{time.time_ns()}"
+    command, gate_path, watcher_ready_path, _retry_ready_path = (
+        _write_async_e2e_recovery_standin(tmp_path, run_id=run_id, mode="complete")
+    )
+    job_store = handlers.JobStore(max_workers=1)
+    ticket = job_store.queue_job(
+        "benchmark_e2e_sweep",
+        lambda: handlers._run_owned_benchmark_e2e_cli(
+            command,
+            job_store=job_store,
+            expected_run_id=run_id,
+        ),
+    )
+
+    _wait_for_path(watcher_ready_path)
+    running = job_store.get_status(ticket["job_id"])
+    assert running is not None
+    _wait_for_pid_stop_running(running["owner_process"]["process_id"])
+    running = job_store.get_status(ticket["job_id"])
+    assert running is not None
+    assert running["status"] == "running"
+    assert running["owner_process"]["cleanup_status"] == "running"
+
+    gate_path.touch()
+    job_store.wait_for_completion()
+    record = job_store.get_status(ticket["job_id"])
+
+    assert record is not None
+    assert record["status"] == "completed"
+    assert record["result"]["run_id"] == run_id
+    assert record["result"]["run_state"] == "completed"
+    assert record["result"]["recovered"] is True
+    assert record["result"]["watcher"]["ownership_cleanup"]["cleanup_status"] == "completed"
+    assert record["owner_process"]["cleanup_status"] == "completed"
+    assert record["owner_process"]["process_group_cleanup_status"] == "completed"
+
+
+@pytest.mark.parametrize(
+    "signum",
+    [signal.SIGTERM, signal.SIGHUP],
+    ids=["sigterm", "sighup"],
+)
+def test_async_e2e_shutdown_reaches_live_recovery_child(
+    tmp_path: Path,
+    signum: signal.Signals,
+) -> None:
+    run_id = f"async-recovery-cancel-{signum.name.lower()}-{time.time_ns()}"
+    command, _gate_path, watcher_ready_path, retry_ready_path = (
+        _write_async_e2e_recovery_standin(tmp_path, run_id=run_id, mode="cancel")
+    )
+    job_store = handlers.JobStore(max_workers=1)
+    ticket = job_store.queue_job(
+        "benchmark_e2e_sweep",
+        lambda: handlers._run_owned_benchmark_e2e_cli(
+            command,
+            job_store=job_store,
+            expected_run_id=run_id,
+        ),
+    )
+
+    watcher = _wait_for_path(watcher_ready_path)
+    retry = _wait_for_path(retry_ready_path)
+    running = job_store.get_status(ticket["job_id"])
+    assert running is not None
+    _wait_for_pid_stop_running(running["owner_process"]["process_id"])
+    running = job_store.get_status(ticket["job_id"])
+    assert running is not None
+    assert running["status"] == "running"
+    process_group_id = running["owner_process"]["process_group_id"]
+
+    job_store.wait_for_owner_cleanup(signum, reason="test recovery owner shutdown")
+    record = job_store.get_status(ticket["job_id"])
+    terminal_watcher = json.loads(
+        e2e_sweep.e2e_watcher_status_path(e2e_sweep.e2e_run_dir(run_id)).read_text(
+            encoding="utf-8"
+        )
+    )
+
+    assert record is not None
+    assert record["status"] == "error"
+    assert record["cancellation"]["signal"] == signum.name
+    assert record["cancellation"]["cleanup_status"] == "completed"
+    assert record["owner_process"]["cleanup_status"] == "completed"
+    assert record["owner_process"]["process_group_cleanup_status"] == "completed"
+    assert terminal_watcher["watch_state"] == "owner_cancelled"
+    assert terminal_watcher["cancellation"]["signal"] == signum.name
+    assert terminal_watcher["cancellation"]["cleanup_status"] == "completed"
+    assert handlers._benchmark_e2e_process_group_is_live(process_group_id) is False
+    for pid in (watcher["watcher_pid"], retry["retry_pid"]):
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+
+
 def test_public_async_e2e_owns_nonempty_cpu_sweep_with_suite_deadline(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -218,6 +454,62 @@ def test_async_e2e_result_decoder_selects_requested_terminal_result() -> None:
         )
         is None
     )
+
+
+def test_public_async_e2e_reused_run_id_preserves_current_failure_and_old_receipts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run_id = f"async-existing-run-{time.time_ns()}"
+    run_dir = e2e_sweep.e2e_run_dir(run_id)
+    run_dir.mkdir(parents=True)
+    old_summary = json.dumps(
+        {
+            "run_id": run_id,
+            "run_state": "completed",
+            "overall_status": "succeeded",
+            "success": True,
+            "old_receipt": True,
+        },
+        indent=2,
+    ).encode("utf-8")
+    old_watcher = json.dumps(
+        {
+            "run_id": run_id,
+            "watcher_pid": 424242,
+            "watch_state": "completed",
+            "owner_process_group": True,
+            "ownership_cleanup": {"cleanup_status": "pending old receipt"},
+        },
+        indent=2,
+    ).encode("utf-8")
+    summary_path = run_dir / "summary.json"
+    watcher_status_path = e2e_sweep.e2e_watcher_status_path(run_dir)
+    summary_path.write_bytes(old_summary)
+    watcher_status_path.write_bytes(old_watcher)
+
+    job_store = handlers.JobStore(max_workers=1)
+    monkeypatch.setattr(handlers.JobStore, "get", lambda: job_store)
+    ticket = mcp_server.tool_benchmark_e2e_sweep(
+        {
+            "async": True,
+            "run_id": run_id,
+            "run_tier1": False,
+            "run_full_sweep": False,
+            "run_cluster": False,
+            "run_fabric": False,
+            "profile": "none",
+        }
+    )
+    job_store.wait_for_completion()
+    record = job_store.get_status(ticket["job_id"])
+
+    assert record is not None
+    assert record["status"] == "error"
+    assert record["result"]["success"] is False
+    assert record["result"]["run_id"] == run_id
+    assert record["result"]["error"] == f"Refusing to overwrite existing E2E run {run_id!r}"
+    assert summary_path.read_bytes() == old_summary
+    assert watcher_status_path.read_bytes() == old_watcher
 
 
 @pytest.mark.skipif(e2e_sweep.fcntl is None, reason="requires POSIX file locking")

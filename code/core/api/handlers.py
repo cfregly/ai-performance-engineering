@@ -5,8 +5,9 @@ from __future__ import annotations
 import json
 import os
 import signal
+import time
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from core.analysis.performance_analyzer import load_benchmark_data, benchmark_triage_fields
 from core.benchmark.target_overrides import normalize_target_label
@@ -20,6 +21,102 @@ class BenchmarkRequestError(ValueError):
 
 class BenchmarkInputNotFoundError(FileNotFoundError):
     """An explicitly selected benchmark input file does not exist."""
+
+
+def _benchmark_e2e_process_group_is_live(process_group_id: int) -> bool:
+    """Return whether the dedicated async E2E process group still exists."""
+    from core.harness.benchmark_harness import _process_group_has_live_members
+
+    return _process_group_has_live_members(process_group_id)
+
+
+def _benchmark_e2e_watcher_in_process_group(
+    *,
+    watcher_status_path: Path,
+    watcher_status_before: Optional[bytes],
+    process_group_id: int,
+) -> Optional[Dict[str, Any]]:
+    """Return a changed watcher receipt only when its process belongs to this launch."""
+    try:
+        current_bytes = watcher_status_path.read_bytes()
+    except OSError:
+        return None
+    if current_bytes == watcher_status_before:
+        return None
+    try:
+        watcher = json.loads(current_bytes)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(watcher, dict) or watcher.get("owner_process_group") is not True:
+        return None
+    watcher_pid = watcher.get("watcher_pid")
+    if type(watcher_pid) is not int or watcher_pid <= 0:
+        return None
+    try:
+        if os.getpgid(watcher_pid) != process_group_id:
+            return None
+    except (ProcessLookupError, PermissionError, OSError):
+        return None
+    return watcher
+
+
+def _benchmark_e2e_owner_state_publisher(
+    job_store: JobStore,
+    *,
+    watcher_status_path: Path,
+    watcher_status_before: Optional[bytes],
+    ownership: Dict[str, Any],
+) -> Callable[[str, Dict[str, Any]], None]:
+    """Keep E2E cancellation registered until every owned group member exits."""
+    process_group_id: Optional[int] = None
+
+    def _publish(state: str, details: Dict[str, Any]) -> None:
+        nonlocal process_group_id
+        if state == "started":
+            raw_process_group_id = details.get("process_group_id")
+            if type(raw_process_group_id) is int and raw_process_group_id > 0:
+                process_group_id = raw_process_group_id
+        if state == "cleanup_completed" and process_group_id is not None:
+            owned_watcher = _benchmark_e2e_watcher_in_process_group(
+                watcher_status_path=watcher_status_path,
+                watcher_status_before=watcher_status_before,
+                process_group_id=process_group_id,
+            )
+            if owned_watcher is not None:
+                ownership["watcher"] = owned_watcher
+            while _benchmark_e2e_process_group_is_live(process_group_id):
+                if "watcher" not in ownership:
+                    owned_watcher = _benchmark_e2e_watcher_in_process_group(
+                        watcher_status_path=watcher_status_path,
+                        watcher_status_before=watcher_status_before,
+                        process_group_id=process_group_id,
+                    )
+                    if owned_watcher is not None:
+                        ownership["watcher"] = owned_watcher
+                time.sleep(0.05)
+            details = {
+                **details,
+                "process_group_id": process_group_id,
+                "process_group_cleanup_status": "completed",
+            }
+        job_store.publish_current_owner_state(state, details)
+
+    return _publish
+
+
+def _is_benchmark_e2e_terminal_result(
+    value: Any,
+    *,
+    expected_run_id: str,
+) -> bool:
+    return (
+        isinstance(value, dict)
+        and value.get("run_id") == expected_run_id
+        and value.get("run_state") in {"completed", "aborted"}
+        and isinstance(value.get("overall_status"), str)
+        and bool(str(value.get("overall_status") or "").strip())
+        and type(value.get("success")) is bool
+    )
 
 
 def _last_benchmark_e2e_result(
@@ -38,14 +135,7 @@ def _last_benchmark_e2e_result(
             value, _end = decoder.raw_decode(text, start)
         except json.JSONDecodeError:
             continue
-        if (
-            isinstance(value, dict)
-            and value.get("run_id") == expected_run_id
-            and value.get("run_state") in {"completed", "aborted"}
-            and isinstance(value.get("overall_status"), str)
-            and bool(str(value.get("overall_status") or "").strip())
-            and type(value.get("success")) is bool
-        ):
+        if _is_benchmark_e2e_terminal_result(value, expected_run_id=expected_run_id):
             return value
     return None
 
@@ -60,28 +150,97 @@ def _run_owned_benchmark_e2e_cli(
     from core.benchmark.e2e_sweep import (
         _E2E_WATCHER_OWNER_PROCESS_GROUP,
         _E2E_WATCHER_SUPERVISED_ENV,
+        _read_json_if_exists,
+        _record_owned_watcher_cancellation,
+        _record_owned_watcher_terminal_cleanup,
+        e2e_run_dir,
+        e2e_watcher_status_path,
     )
     from core.utils.cooperative_subprocess import (
+        CooperativeProcessInterrupted,
         PROCESS_TERMINATION_SIGNALS,
         run_cooperative_process,
     )
 
     env = dict(os.environ)
     env[_E2E_WATCHER_SUPERVISED_ENV] = _E2E_WATCHER_OWNER_PROCESS_GROUP
-    completed = run_cooperative_process(
-        command,
-        env=env,
-        cwd=Path(__file__).resolve().parents[2],
-        start_new_session=os.name == "posix",
-        timeout_seconds=None,
-        cancellation_signal=None,
-        interrupt_signals=(signal.SIGINT, *PROCESS_TERMINATION_SIGNALS),
-        state_callback=job_store.publish_current_owner_state,
-    )
+    run_dir = e2e_run_dir(expected_run_id)
+    watcher_status_path = e2e_watcher_status_path(run_dir)
+    try:
+        watcher_status_before = watcher_status_path.read_bytes()
+    except OSError:
+        watcher_status_before = None
+    ownership: Dict[str, Any] = {}
+    try:
+        completed = run_cooperative_process(
+            command,
+            env=env,
+            cwd=Path(__file__).resolve().parents[2],
+            start_new_session=os.name == "posix",
+            timeout_seconds=None,
+            cancellation_signal=None,
+            interrupt_signals=(signal.SIGINT, *PROCESS_TERMINATION_SIGNALS),
+            state_callback=_benchmark_e2e_owner_state_publisher(
+                job_store,
+                watcher_status_path=watcher_status_path,
+                watcher_status_before=watcher_status_before,
+                ownership=ownership,
+            ),
+        )
+    except CooperativeProcessInterrupted as exc:
+        watcher = dict(ownership.get("watcher") or {})
+        watcher_cancellation = watcher.get("cancellation")
+        cancellation = dict(exc.result.get("cancellation") or {})
+        signal_name = str(
+            cancellation.get("received_signal") or cancellation.get("signal") or ""
+        ).strip()
+        if (
+            signal_name
+            and watcher.get("owner_process_group") is True
+            and not (
+                watcher.get("watch_state") == "owner_cancelled"
+                and isinstance(watcher_cancellation, dict)
+                and watcher_cancellation.get("cleanup_status") == "completed"
+            )
+        ):
+            _record_owned_watcher_cancellation(
+                run_id=expected_run_id,
+                run_dir=run_dir,
+                watcher_info=watcher,
+                signal_name=signal_name,
+            )
+        raise
+
     result = _last_benchmark_e2e_result(
         str(completed.get("stdout") or ""),
         expected_run_id=expected_run_id,
     )
+    watcher = dict(ownership.get("watcher") or {})
+    watcher_cleanup = watcher.get("ownership_cleanup")
+    if (
+        watcher.get("owner_process_group") is True
+        and not (
+            isinstance(watcher_cleanup, dict)
+            and watcher_cleanup.get("cleanup_status") == "completed"
+        )
+    ):
+        _record_owned_watcher_terminal_cleanup(
+            run_id=expected_run_id,
+            run_dir=run_dir,
+            watcher_info=watcher,
+        )
+
+    if watcher:
+        persisted_result = _read_json_if_exists(run_dir / "summary.json") or {}
+        if _is_benchmark_e2e_terminal_result(
+            persisted_result,
+            expected_run_id=expected_run_id,
+        ):
+            terminal_watcher = _read_json_if_exists(watcher_status_path)
+            if terminal_watcher:
+                persisted_result = {**persisted_result, "watcher": terminal_watcher}
+            return persisted_result
+
     if result is not None:
         return result
 
