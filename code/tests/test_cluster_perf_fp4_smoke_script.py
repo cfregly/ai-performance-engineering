@@ -25,6 +25,7 @@ def test_container_smoke_mounts_external_structured_dir_and_preserves_argv(tmp_p
     for relative_path in (
         "scripts/run_cluster_perf_fp4_smoke.sh",
         "scripts/lib_artifact_dirs.sh",
+        "scripts/lib_owned_container_custody.sh",
         "scripts/cluster_perf_stack_profiles.sh",
         "configs/cluster_perf_stack_profiles.json",
     ):

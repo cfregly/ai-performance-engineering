@@ -103,6 +103,7 @@ resolve_pinned_image() {
 }
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+CONTAINER_CUSTODY_HELPER="${ROOT_DIR}/scripts/lib_owned_container_custody.sh"
 # shellcheck source=../lib_artifact_dirs.sh
 source "${ROOT_DIR}/scripts/lib_artifact_dirs.sh"
 RUN_ID="$(date +%Y-%m-%d)"
@@ -282,6 +283,13 @@ REMOTE_WORKER_LOCK="/tmp/${RUN_ID}_${WORKER_LABEL}_vllm_multinode_worker_clock_l
 
 WORKER_CONTAINER_NAME="vllm_multinode_worker_$(sanitize "${RUN_ID}_${WORKER_LABEL}")"
 LEADER_CONTAINER_NAME="vllm_multinode_leader_$(sanitize "${RUN_ID}_${LEADER_LABEL}")"
+CONTAINER_OWNER_STARTED_AT="$(date +%s)"
+WORKER_CONTAINER_OWNER_TOKEN="$(
+  printf '%s' "${WORKER_CONTAINER_NAME}_${CONTAINER_OWNER_STARTED_AT}_$$" | tr -c '[:alnum:]_.-' '_'
+)"
+LEADER_CONTAINER_OWNER_TOKEN="$(
+  printf '%s' "${LEADER_CONTAINER_NAME}_${CONTAINER_OWNER_STARTED_AT}_$$" | tr -c '[:alnum:]_.-' '_'
+)"
 
 HF_CACHE_DIR="${HF_HOME:-$HOME/.cache/huggingface}"
 TIKTOKEN_CACHE="${HOME}/.cache/tiktoken_rs"
@@ -352,6 +360,7 @@ GLOO_IFNAME="$7"
 CROSS_NIC="$8"
 IB_HCA="$9"
 CONTAINER_NAME="${10}"
+CONTAINER_OWNER_TOKEN="${11}"
 
 cd "$ROOT_DIR"
 
@@ -361,7 +370,12 @@ if [[ ! -S "/run/nvidia-persistenced/socket" ]]; then
   fi
 fi
 
-cmd=(docker run --rm --name "$CONTAINER_NAME" --gpus all --privileged --ipc=host --network host --ulimit memlock=-1 --ulimit stack=67108864)
+cmd=(
+  bash "${ROOT_DIR}/scripts/lib_owned_container_custody.sh"
+  run-owned "$CONTAINER_NAME" "$CONTAINER_OWNER_TOKEN" --
+  --gpus all --privileged --ipc=host --network host
+  --ulimit memlock=-1 --ulimit stack=67108864
+)
 if [[ -d /dev/infiniband ]]; then
   cmd+=( -v /dev/infiniband:/dev/infiniband )
 fi
@@ -397,8 +411,14 @@ stop_remote_worker() {
   fi
 
   WORKER_STOP_REQUESTED=1
-  "${SSH_BASE[@]}" "$WORKER_TARGET" "docker exec '$WORKER_CONTAINER_NAME' bash -lc 'ray stop --force >/dev/null 2>&1 || true'" >/dev/null 2>&1 || true
-  "${SSH_BASE[@]}" "$WORKER_TARGET" "docker stop -t 30 '$WORKER_CONTAINER_NAME' >/dev/null 2>&1 || true" >/dev/null 2>&1 || true
+  if ! "${SSH_BASE[@]}" "$WORKER_TARGET" \
+    "bash '$CONTAINER_CUSTODY_HELPER' exec-owned '$WORKER_CONTAINER_NAME' '$WORKER_CONTAINER_OWNER_TOKEN' -- bash -lc 'ray stop --force >/dev/null 2>&1 || true'"; then
+    echo "ERROR: owned worker container command failed for ${WORKER_CONTAINER_NAME}." >&2
+  fi
+  if ! "${SSH_BASE[@]}" "$WORKER_TARGET" \
+    "bash '$CONTAINER_CUSTODY_HELPER' stop-owned '$WORKER_CONTAINER_NAME' '$WORKER_CONTAINER_OWNER_TOKEN'"; then
+    echo "ERROR: owned worker container cleanup failed for ${WORKER_CONTAINER_NAME}." >&2
+  fi
 
   local waited=0
   while kill -0 "$WORKER_SSH_PID" >/dev/null 2>&1 && [[ "$waited" -lt 30 ]]; do
@@ -440,7 +460,7 @@ echo ""
 set +e
 RUN_ID="$RUN_ID" LABEL="$WORKER_LABEL" \
   "${SSH_BASE[@]}" "$WORKER_TARGET" \
-  "bash -s -- '$ROOT_DIR' '$REMOTE_WORKER_LOCK' '$PINNED_IMAGE' '$LEADER_HOST' '$RAY_PORT' '$SOCKET_IFNAME' '$GLOO_SOCKET_IFNAME' '$NCCL_CROSS_NIC' '$NCCL_IB_HCA' '$WORKER_CONTAINER_NAME'" \
+  "bash -s -- '$ROOT_DIR' '$REMOTE_WORKER_LOCK' '$PINNED_IMAGE' '$LEADER_HOST' '$RAY_PORT' '$SOCKET_IFNAME' '$GLOO_SOCKET_IFNAME' '$NCCL_CROSS_NIC' '$NCCL_IB_HCA' '$WORKER_CONTAINER_NAME' '$WORKER_CONTAINER_OWNER_TOKEN'" \
   < "$WORKER_REMOTE_SCRIPT" >"$WORKER_LOG" 2>&1 &
 WORKER_SSH_PID=$!
 set -e
@@ -451,7 +471,6 @@ if ! kill -0 "$WORKER_SSH_PID" >/dev/null 2>&1; then
 fi
 
 LEADER_DOCKER_ARGS=(
-  docker run --rm --name "$LEADER_CONTAINER_NAME"
   --gpus all
   --privileged
   --ipc=host
@@ -494,12 +513,17 @@ LEADER_DOCKER_ARGS+=(
   "$SERVER_READY_TIMEOUT" "$RAY_READY_TIMEOUT" "$CONCURRENCY" "$NUM_PROMPTS"
   /results "$(basename "$RESULT_JSON_RAW")" "/results/$(basename "$SERVER_LOG")" "/results/$(basename "$BENCH_LOG")"
 )
+LEADER_CONTAINER_CMD=(
+  bash "$CONTAINER_CUSTODY_HELPER" run-owned
+  "$LEADER_CONTAINER_NAME" "$LEADER_CONTAINER_OWNER_TOKEN" --
+  "${LEADER_DOCKER_ARGS[@]}"
+)
 
 set +e
 RUN_ID="$RUN_ID" LABEL="$LEADER_LABEL" \
   "${ROOT_DIR}/scripts/run_with_gpu_clocks.sh" \
   --lock-meta-out "$LEADER_LOCK_META" \
-  -- "${LEADER_DOCKER_ARGS[@]}" > >(tee "$LEADER_LOG") 2>&1
+  -- "${LEADER_CONTAINER_CMD[@]}" > >(tee "$LEADER_LOG") 2>&1
 LEADER_RC=$?
 set -e
 

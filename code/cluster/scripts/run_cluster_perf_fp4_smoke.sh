@@ -29,6 +29,7 @@ EOF
 }
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CONTAINER_CUSTODY_HELPER="${ROOT_DIR}/scripts/lib_owned_container_custody.sh"
 if [[ ! -f "${ROOT_DIR}/scripts/cluster_perf_stack_profiles.sh" ]]; then
   echo "ERROR: missing stack profile helper: ${ROOT_DIR}/scripts/cluster_perf_stack_profiles.sh" >&2
   exit 1
@@ -209,8 +210,14 @@ else
     echo "ERROR: docker not found for --runtime container." >&2
     exit 2
   fi
+  container_owner_token="$(
+    printf '%s' "fp4_smoke_${RUN_ID}_${LABEL}_$(date +%s)_$$" | tr -c '[:alnum:]_.-' '_'
+  )"
+  container_name="${container_owner_token}_container"
   container_cmd=(
-    docker run --rm --gpus all --ipc=host
+    bash "$CONTAINER_CUSTODY_HELPER" run-owned
+    "$container_name" "$container_owner_token" --
+    --gpus all --ipc=host
     --ulimit memlock=-1
     --ulimit stack=67108864
     -e "CLUSTER_PERF_ALLOW_TF32=${MATH_ALLOW_TF32}"

@@ -33,6 +33,7 @@ EOF
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 CODE_ROOT="$(cd "${ROOT_DIR}/.." && pwd)"
+CONTAINER_CUSTODY_HELPER="${ROOT_DIR}/scripts/lib_owned_container_custody.sh"
 # shellcheck source=../lib_artifact_dirs.sh
 source "${ROOT_DIR}/scripts/lib_artifact_dirs.sh"
 RUN_ID="$(date +%Y-%m-%d)"
@@ -171,8 +172,15 @@ run_host_nvbandwidth() {
 }
 
 run_container_nvbandwidth() {
+  local container_owner_token=""
+  local container_name=""
+  container_owner_token="$(
+    printf '%s' "nvbandwidth_${RUN_ID}_${LABEL}_$(date +%s)_$$" | tr -c '[:alnum:]_.-' '_'
+  )"
+  container_name="${container_owner_token}_container"
   local -a docker_args=(
-    docker run --rm
+    bash "$CONTAINER_CUSTODY_HELPER" run-owned
+    "$container_name" "$container_owner_token" --
     --gpus all
     --ipc=host
     --network host

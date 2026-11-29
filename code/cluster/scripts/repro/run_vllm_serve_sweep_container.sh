@@ -105,6 +105,7 @@ POLLER_PID=""
 TAIL_PID=""
 
 stop_current_container() {
+  local cleanup_rc=0
   if [[ -n "${TAIL_PID:-}" ]]; then
     kill "$TAIL_PID" 2>/dev/null || true
     wait "$TAIL_PID" 2>/dev/null || true
@@ -115,16 +116,21 @@ stop_current_container() {
     wait "$POLLER_PID" 2>/dev/null || true
     POLLER_PID=""
   fi
-  stop_owned_container_and_wait "$CURRENT_CONTAINER_NAME" "$CURRENT_CONTAINER_OWNER_TOKEN"
+  stop_owned_container_and_wait "$CURRENT_CONTAINER_NAME" "$CURRENT_CONTAINER_OWNER_TOKEN" || cleanup_rc=$?
   CURRENT_CONTAINER_NAME=""
   CURRENT_CONTAINER_OWNER_TOKEN=""
+  return "$cleanup_rc"
 }
 
 on_container_signal() {
   local exit_code="$1"
+  local cleanup_rc=0
   trap - TERM HUP INT
   set +e
-  stop_current_container
+  stop_current_container || cleanup_rc=$?
+  if [[ "$cleanup_rc" -ne 0 ]]; then
+    echo "ERROR: owned Docker container cleanup failed while preserving signal exit code ${exit_code}." >&2
+  fi
   exit "$exit_code"
 }
 
