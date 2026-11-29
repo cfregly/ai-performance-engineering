@@ -7,7 +7,8 @@ retained evidence and a guide for interpreting its results.
 Use Ctrl-C to stop an active `aisp tools` or `aisp demos` command and let
 its child clean up. On POSIX terminals, Ctrl-\ requests cleanup with
 SIGTERM and the launcher exits with status 131. Ctrl-Z suspends the
-launcher while the child session continues.
+launcher while the child session continues. If the child terminates
+from a signal, the launcher exits with 128 plus the signal number.
 
 ## Summary
 Reference implementation of high-performance PyTorch, CUDA, and Triton workloads for NVIDIA Blackwell platforms.

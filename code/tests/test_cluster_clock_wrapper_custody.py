@@ -617,6 +617,9 @@ def _run_synchronized_wrapper_error(
             env={
                 **os.environ,
                 "CUDA_VISIBLE_DEVICES": "",
+                "OMPI_COMM_WORLD_LOCAL_RANK": "0",
+                "OMPI_COMM_WORLD_RANK": "0",
+                "OMPI_COMM_WORLD_SIZE": "1",
                 "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
                 "RAMP_GPU_CLOCKS": "0",
             },
