@@ -282,6 +282,22 @@ def run_cooperative_process(
             hard_deadline or not (received_signals or owner_signals)
         )
 
+    def signal_deadline(child: subprocess.Popen[str]) -> None:
+        nonlocal timeout_hit
+        timeout_hit = True
+        notify_state(
+            "deadline_reached",
+            timeout_seconds=timeout_seconds,
+            signal=deadline_signal.name,
+            reached_at=time.time(),
+        )
+        with process_lock:
+            if hard_deadline and forwarded_signal is not None:
+                if forwarded_signal != deadline_signal:
+                    signal_child(child, deadline_signal)
+            else:
+                forward_once(deadline_signal)
+
     def mapped_cancellation(signum: signal.Signals) -> signal.Signals:
         return forward_map.get(signum, cancellation_signal or signum)
 
@@ -362,19 +378,7 @@ def run_cooperative_process(
                     break
                 except subprocess.TimeoutExpired:
                     if deadline_is_active():
-                        timeout_hit = True
-                        notify_state(
-                            "deadline_reached",
-                            timeout_seconds=timeout_seconds,
-                            signal=deadline_signal.name,
-                            reached_at=time.time(),
-                        )
-                        with process_lock:
-                            if hard_deadline and forwarded_signal is not None:
-                                if forwarded_signal != deadline_signal:
-                                    signal_child(process, deadline_signal)
-                            else:
-                                forward_once(deadline_signal)
+                        signal_deadline(process)
                 except KeyboardInterrupt:
                     # Keep the explicit exception route for callers outside the main thread.
                     receive_interrupt(signal.SIGINT, None)
@@ -382,7 +386,14 @@ def run_cooperative_process(
         if process is not None and process.poll() is None:
             with defer_process_signals():
                 forward_once(cancellation_signal or signal.SIGTERM)
-                process.communicate()
+                if hard_deadline and deadline is not None and deadline_is_active():
+                    try:
+                        process.communicate(timeout=max(0, deadline - time.perf_counter()))
+                    except subprocess.TimeoutExpired:
+                        signal_deadline(process)
+                        process.communicate()
+                else:
+                    process.communicate()
         raise
     finally:
         for signum, previous in previous_handlers.items():

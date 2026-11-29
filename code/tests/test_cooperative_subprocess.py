@@ -102,7 +102,8 @@ def test_owner_registration_failure_prevents_process_launch(
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")
-def test_unhandled_owner_abort_reaps_the_real_child(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("hard_deadline", [False, True])
+def test_unhandled_owner_abort_reaps_the_real_child(tmp_path, monkeypatch, hard_deadline) -> None:
     marker = tmp_path / "restored"
     monkeypatch.setenv("AISP_ABORT_TEST_MARKER", str(marker))
     script = (
@@ -111,12 +112,13 @@ def test_unhandled_owner_abort_reaps_the_real_child(tmp_path, monkeypatch) -> No
         "def restore(*_):\n"
         "    Path(os.environ['AISP_ABORT_TEST_MARKER']).touch()\n"
         "    raise SystemExit(23)\n"
-        "signal.signal(signal.SIGTERM, restore)\n"
+        f"signal.signal(signal.SIGTERM, {'signal.SIG_IGN' if hard_deadline else 'restore'})\n"
         "print('ready', flush=True)\n"
         "signal.pause()\n"
     )
     real_popen = subprocess.Popen
     spawned = []
+    states = []
     abort = SystemExit(47)
 
     def spawn(*args, **kwargs):
@@ -124,9 +126,17 @@ def test_unhandled_owner_abort_reaps_the_real_child(tmp_path, monkeypatch) -> No
         spawned.append(child)
         assert child.stdout.readline() == "ready\n"
         communicate = child.communicate
+        bounded_cleanup_started = False
 
-        def interrupt_wait():
-            child.communicate = communicate
+        def cleanup_wait(timeout=None):
+            nonlocal bounded_cleanup_started
+            if hard_deadline and not bounded_cleanup_started:
+                assert timeout is not None, "Abort cleanup dropped the configured hard deadline"
+                bounded_cleanup_started = True
+            return communicate(timeout=timeout)
+
+        def interrupt_wait(timeout=None):
+            child.communicate = cleanup_wait
             raise abort
 
         child.communicate = interrupt_wait
@@ -136,11 +146,19 @@ def test_unhandled_owner_abort_reaps_the_real_child(tmp_path, monkeypatch) -> No
     try:
         with pytest.raises(SystemExit) as error:
             cooperative_subprocess.run_cooperative_process(
-                [sys.executable, "-c", script], cancellation_signal=None,
+                [sys.executable, "-c", script],
+                cancellation_signal=None,
+                timeout_seconds=1 if hard_deadline else None,
+                deadline_signal=signal.SIGKILL if hard_deadline else signal.SIGTERM,
+                state_callback=lambda state, details: states.append(state),
             )
         assert error.value is abort
-        assert spawned[0].poll() == 23
-        assert marker.exists()
+        if hard_deadline:
+            assert spawned[0].poll() == -signal.SIGKILL
+            assert states == ["starting", "started", "deadline_reached", "cleanup_completed"]
+        else:
+            assert spawned[0].poll() == 23
+            assert marker.exists()
     finally:
         for child in spawned:
             if child.poll() is None:

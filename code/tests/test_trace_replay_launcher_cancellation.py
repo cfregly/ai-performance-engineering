@@ -84,6 +84,9 @@ def test_public_launchers_wait_for_owned_cleanup_and_retain_output(tmp_path, sur
         "    Path(os.environ['AISP_REPLAY_TEST_MARKER']).write_text(signal.Signals(signum).name)\n"
         "    print('CPU replay cleanup completed', flush=True)\n"
         "    print('CPU replay stderr cleanup completed', file=sys.stderr, flush=True)\n"
+        "    for argument in sys.argv[1:]:\n"
+        "        if argument.startswith('--token='):\n"
+        "            print(argument.split('=', 1)[1], flush=True)\n"
         "    raise SystemExit(0)\n"
         "for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):\n"
         "    signal.signal(signum, cleanup)\n"
@@ -153,7 +156,10 @@ def test_public_launchers_wait_for_owned_cleanup_and_retain_output(tmp_path, sur
                     assert process.stdin is not None
                     request = {
                         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                        "params": {"name": "tools_trace_replay", "arguments": {"args": ["replay"]}},
+                        "params": {
+                            "name": "tools_trace_replay",
+                            "arguments": {"args": ["replay", "--token=fixture-only-secret"]},
+                        },
                     }
                     process.stdin.write(json.dumps(request) + "\n")
                     process.stdin.flush()
@@ -181,6 +187,17 @@ def test_public_launchers_wait_for_owned_cleanup_and_retain_output(tmp_path, sur
                 child_pid = None
                 if surface == "stdio":
                     assert process.returncode == 128 + (shutdown or signum), stdout + stderr
+                    receipt, = [
+                        json.loads(line) for line in stderr.splitlines()
+                        if line.startswith('{"event": "owned_process_interrupted"')
+                    ]
+                    assert receipt["shutdown_signal"] == (shutdown or signum).name
+                    result = receipt["result"]
+                    assert "CPU replay cleanup completed" in result["stdout"]
+                    assert "CPU replay stderr cleanup completed" in result["stderr"]
+                    assert "<redacted>" in result["stdout"]
+                    assert "fixture-only-secret" not in stderr
+                    assert result["cancellation"]["received_signal"] == signum.name
                     return
                 if surface == "cli":
                     assert process.returncode != 0

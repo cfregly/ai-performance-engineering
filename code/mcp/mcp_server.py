@@ -11905,6 +11905,7 @@ class MCPServer:
     async def _run_stdio_loop(self):
         """Read and answer MCP messages until the stdio transport closes."""
         import sys
+        from core.utils.cooperative_subprocess import CooperativeProcessInterrupted
 
         print(f"AISP MCP Server v{self.version} - {len(TOOLS)} tools available", file=sys.stderr)
 
@@ -11933,6 +11934,15 @@ class MCPServer:
                     ):
                         self._complete_request(response_id)
 
+            except CooperativeProcessInterrupted as exc:
+                receipt = {
+                    "event": "owned_process_interrupted",
+                    "shutdown_signal": _owner_cleanup_signal(exc).name,
+                    "result": exc.result,
+                }
+                with contextlib.suppress(OSError):
+                    self._write_stdio_warning(json.dumps(redact_sensitive_data(receipt, source=message)))
+                raise
             except json.JSONDecodeError as e:
                 print(f"JSON decode error: {e}", file=sys.stderr)
                 self._emit_stdio_json(
