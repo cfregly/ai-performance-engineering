@@ -1,0 +1,101 @@
+"""Exercise native subprocess cancellation with real local processes."""
+
+from __future__ import annotations
+
+import os
+import signal
+import subprocess
+import sys
+from contextlib import suppress
+from pathlib import Path
+
+import pytest
+
+from core.benchmark.cuda_binary_benchmark import CudaBinaryBenchmark
+
+pytestmark = pytest.mark.skipif(
+    os.name != "posix" or not hasattr(signal, "SIGUSR1"),
+    reason="requires POSIX owner signals and process groups",
+)
+
+
+class _NativeCancellation(BaseException):
+    """Stand in for a suite-level cancellation."""
+
+
+def _pid_exists(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def test_native_cancellation_retains_streams_and_original_interrupt(tmp_path: Path) -> None:
+    pid_path = tmp_path / "native-stand-in.pid"
+    stand_in = tmp_path / "native-stand-in"
+    cancellation = _NativeCancellation("cancel native stand-in")
+    stand_in.write_text(
+        "\n".join(
+            (
+                f"#!{sys.executable}",
+                "import os",
+                "import signal",
+                "import sys",
+                "from pathlib import Path",
+                f"pid_path = Path({str(pid_path)!r})",
+                "def finish(_signum, _frame):",
+                "    print('stdout-during-cancellation', flush=True)",
+                "    print('stderr-during-cancellation', file=sys.stderr, flush=True)",
+                "    raise SystemExit(0)",
+                "signal.signal(signal.SIGTERM, finish)",
+                "pid_path.write_text(str(os.getpid()), encoding='utf-8')",
+                "print('stdout-before-cancellation', flush=True)",
+                "print('stderr-before-cancellation', file=sys.stderr, flush=True)",
+                "os.kill(os.getppid(), signal.SIGUSR1)",
+                "signal.pause()",
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    stand_in.chmod(0o755)
+
+    benchmark = object.__new__(CudaBinaryBenchmark)
+    benchmark.exec_path = stand_in
+    benchmark.run_args = []
+    benchmark.chapter_dir = tmp_path
+    benchmark.timeout_seconds = 30
+    benchmark.capture_spec = None
+
+    def cancel_owner(_signum: int, _frame: object) -> None:
+        raise cancellation
+
+    previous_handler = signal.signal(signal.SIGUSR1, cancel_owner)
+    child_pid: int | None = None
+    try:
+        with pytest.raises(_NativeCancellation) as caught:
+            benchmark._run_once()
+        child_pid = int(pid_path.read_text(encoding="utf-8"))
+        receipt = caught.value.native_subprocess_receipt
+
+        assert caught.value is cancellation
+        assert isinstance(receipt, subprocess.CompletedProcess)
+        assert receipt.args == [str(stand_in)]
+        assert receipt.returncode == 0
+        assert receipt.stdout.splitlines() == [
+            "stdout-before-cancellation",
+            "stdout-during-cancellation",
+        ]
+        assert receipt.stderr.splitlines() == [
+            "stderr-before-cancellation",
+            "stderr-during-cancellation",
+        ]
+        assert not _pid_exists(child_pid)
+    finally:
+        signal.signal(signal.SIGUSR1, previous_handler)
+        if child_pid is None and pid_path.exists():
+            child_pid = int(pid_path.read_text(encoding="utf-8"))
+        if child_pid is not None and _pid_exists(child_pid):
+            with suppress(ProcessLookupError):
+                os.kill(child_pid, signal.SIGKILL)

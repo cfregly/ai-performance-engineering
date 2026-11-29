@@ -89,6 +89,10 @@ def _run_subprocess_capture(
 
     Use temporary files instead of PIPE to avoid BrokenPipe when the parent
     stdout is detached (e.g., queue runner sessions).
+
+    Cancellation re-raises the original exception with a
+    ``native_subprocess_receipt`` containing the reaped child's command,
+    return code, stdout, and stderr.
     """
     env = os.environ.copy()
     owner_run_id = str(os.environ.get("AISP_BENCHMARK_OWNER_RUN_ID", "")).strip()
@@ -99,42 +103,45 @@ def _run_subprocess_capture(
         env.setdefault("AISP_BENCHMARK_OWNER_PID", owner_pid)
     if env_overrides:
         env.update(env_overrides)
+    command = list(args)
     with tempfile.TemporaryFile() as stdout_file, tempfile.TemporaryFile() as stderr_file:
         process = subprocess.Popen(
-            list(args),
+            command,
             cwd=cwd,
             stdout=stdout_file,
             stderr=stderr_file,
             env=env,
             preexec_fn=_benchmark_child_preexec,
         )
-        try:
-            returncode = process.wait(timeout=timeout)
-        except subprocess.TimeoutExpired as exc:
-            _terminate_process_group(process, process.pid, grace_seconds=2.0)
+
+        def captured_result() -> subprocess.CompletedProcess[str]:
             stdout_file.seek(0)
             stderr_file.seek(0)
             stdout = stdout_file.read().decode("utf-8", errors="replace")
             stderr = stderr_file.read().decode("utf-8", errors="replace")
-            raise subprocess.TimeoutExpired(
-                list(args),
-                timeout,
-                output=stdout,
+            return subprocess.CompletedProcess(
+                args=command,
+                returncode=getattr(process, "returncode", None),
+                stdout=stdout,
                 stderr=stderr,
-            ) from exc
-        except BaseException:
+            )
+
+        try:
+            process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
             _terminate_process_group(process, process.pid, grace_seconds=2.0)
+            completed = captured_result()
+            raise subprocess.TimeoutExpired(
+                command,
+                timeout,
+                output=completed.stdout,
+                stderr=completed.stderr,
+            ) from exc
+        except BaseException as exc:
+            _terminate_process_group(process, process.pid, grace_seconds=2.0)
+            setattr(exc, "native_subprocess_receipt", captured_result())
             raise
-        stdout_file.seek(0)
-        stderr_file.seek(0)
-        stdout = stdout_file.read().decode("utf-8", errors="replace")
-        stderr = stderr_file.read().decode("utf-8", errors="replace")
-        return subprocess.CompletedProcess(
-            args=list(args),
-            returncode=returncode,
-            stdout=stdout,
-            stderr=stderr,
-        )
+        return captured_result()
 
 
 def _extract_binary_skip_message(completed: subprocess.CompletedProcess[str]) -> Optional[str]:
