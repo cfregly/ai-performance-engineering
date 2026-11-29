@@ -75,3 +75,25 @@ def test_registered_demo_reaches_explicit_cuda_gate(
     combined_output = stdout + stderr
     assert process.returncode != 0, combined_output
     assert expected_diagnostic in combined_output
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX child exit status")
+@pytest.mark.parametrize("killed_stage", ["build", "demo"])
+def test_native_demo_reports_shell_exit_for_signaled_process(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    killed_stage: str,
+) -> None:
+    from core.utils import cuda_demo_runner
+
+    monkeypatch.setattr(cuda_demo_runner, "detect_supported_arch", lambda: "sm_100")
+    monkeypatch.setenv("PATH", os.pathsep.join((str(tmp_path), os.environ.get("PATH", ""))))
+    make = tmp_path / "make"
+    make_action = "kill -KILL $$" if killed_stage == "build" else "exit 0"
+    make.write_text(f"#!/bin/sh\n{make_action}\n", encoding="utf-8")
+    make.chmod(0o700)
+    binary = tmp_path / "demo_sm100"
+    binary.write_text("#!/bin/sh\nkill -KILL $$\n", encoding="utf-8")
+    binary.chmod(0o700)
+
+    assert cuda_demo_runner.run_cuda_demo(tmp_path, "demo") == 128 + signal.SIGKILL

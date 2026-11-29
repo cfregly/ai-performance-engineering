@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Iterable, Optional
 
 from core.benchmark.cuda_binary_benchmark import ARCH_SUFFIX, detect_supported_arch
+from core.utils.cooperative_subprocess import normalize_subprocess_returncode
 
 
 def run_cuda_demo(
@@ -14,7 +15,7 @@ def run_cuda_demo(
     binary_name: str,
     extra_args: Optional[Iterable[str]] = None,
 ) -> int:
-    """Build and run a CUDA demo binary in the given chapter directory."""
+    """Build and run a CUDA demo binary and return its shell exit status."""
     arch = detect_supported_arch()
     suffix = ARCH_SUFFIX[arch]
     target = f"{binary_name}{suffix}"
@@ -22,7 +23,7 @@ def run_cuda_demo(
     build_cmd = ["make", f"ARCH={arch}", target]
     result = subprocess.run(build_cmd, cwd=chapter_dir)
     if result.returncode != 0:
-        return result.returncode
+        return normalize_subprocess_returncode(result.returncode)
 
     exec_path = chapter_dir / target
     if not exec_path.exists():
@@ -32,4 +33,4 @@ def run_cuda_demo(
     if extra_args:
         run_cmd.extend(list(extra_args))
     completed = subprocess.run(run_cmd, cwd=chapter_dir)
-    return completed.returncode
+    return normalize_subprocess_returncode(completed.returncode)

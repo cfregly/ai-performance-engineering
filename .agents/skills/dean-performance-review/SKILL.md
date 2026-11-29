@@ -267,6 +267,8 @@ Signal the child directly in a separate control. Retain its native negative
 status and check that the wrapper and its receipt report the same shell exit.
 Check the same exit convention through a registered tool and demo. Keep the
 raw code available to callers of the subprocess API.
+For a native demo, exercise signals to the build tool and to the binary
+separately.
 At the suite entry point, verify that a deadline preserves completed results
 and leaves later targets unstarted. Exercise forced worker exit and check the
 coordinator's restoration of application clocks and persistence by GPU UUID.

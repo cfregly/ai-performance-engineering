@@ -723,8 +723,9 @@ ENTRIES["README.md"] = Entry(
         Use Ctrl-C to stop an active `aisp tools` or `aisp demos` command and let
         its child clean up. On POSIX terminals, Ctrl-\\ requests cleanup with
         SIGTERM and the launcher exits with status 131. Ctrl-Z suspends the
-        launcher while the child session continues. If the child terminates
-        from a signal, the launcher exits with 128 plus the signal number."""
+        launcher while the child session continues. If the launcher receives
+        no signal and the child terminates from one, the launcher exits with
+        128 plus that signal number."""
     ),
     summary=dedent(
         """\
