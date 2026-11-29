@@ -2660,15 +2660,15 @@ if TYPER_AVAILABLE:
         auto_resume: bool = Option(
             True,
             "--auto-resume/--no-auto-resume",
-            help="Launch a detached watcher that auto-resumes stale or aborted e2e runs using the stored contract.",
+            help="Resume eligible interrupted E2E runs using the stored contract.",
         ),
         max_auto_resumes: int = Option(
             3,
             "--max-auto-resumes",
-            help="Maximum detached auto-resume attempts before the watcher gives up.",
+            help="Maximum automatic resume attempts.",
         ),
         watch_poll_interval_seconds: int = Option(
-            15, "--watch-poll-interval-seconds", help="Detached watcher poll interval in seconds."
+            15, "--watch-poll-interval-seconds", help="Watcher polling interval in seconds."
         ),
         resume: bool = Option(
             False,
