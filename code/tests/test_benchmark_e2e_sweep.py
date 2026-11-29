@@ -20,6 +20,7 @@ import pytest
 import mcp.mcp_server as mcp_server
 from core.api import handlers
 from core.benchmark import bench_commands, e2e_sweep
+from core.utils.cooperative_subprocess import CooperativeProcessInterrupted
 
 TEST_GIT_COMMIT = "a" * 40
 
@@ -144,6 +145,104 @@ def test_owned_e2e_completion_defers_signals_during_watcher_cleanup(
     assert observed["sigterm_handler"] is not previous_sigterm
     assert observed["persisted_run_state_during_cleanup"] == "completed"
     assert signal.getsignal(signal.SIGTERM) is previous_sigterm
+
+
+def test_completed_run_keeps_outcome_when_watcher_receipt_write_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_minimal_e2e_runtime(monkeypatch, tmp_path)
+    run_id = "completion-watcher-receipt-error"
+    watcher_pid = 23456
+    monkeypatch.setenv(
+        e2e_sweep._E2E_WATCHER_SUPERVISED_ENV,
+        e2e_sweep._E2E_WATCHER_OWNER_PROCESS_GROUP,
+    )
+    monkeypatch.setenv(e2e_sweep._E2E_WATCHER_OWNER_TOKEN_ENV, "completion-error-token")
+    monkeypatch.setattr(
+        e2e_sweep,
+        "watch_benchmark_e2e_sweep_run",
+        lambda **_kwargs: {
+            "success": True,
+            "watcher_pid": watcher_pid,
+            "owner_process_group": True,
+        },
+    )
+    monkeypatch.setattr(e2e_sweep.os, "kill", lambda _pid, _signum: None)
+    monkeypatch.setattr(e2e_sweep.os, "waitpid", lambda pid, _options: (pid, 0))
+    saved_outcome: dict[str, object] = {}
+
+    def _fail_watcher_receipt(*_args, **_kwargs) -> None:
+        saved_outcome.update(
+            json.loads(
+                (e2e_sweep.e2e_run_dir(run_id, tmp_path) / "summary.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+        )
+        raise OSError("watcher status receipt failed")
+
+    monkeypatch.setattr(
+        e2e_sweep,
+        "_write_watcher_status",
+        _fail_watcher_receipt,
+    )
+
+    result = e2e_sweep.run_benchmark_e2e_sweep(
+        run_id=run_id,
+        run_tier1=False,
+        run_full_sweep=False,
+        run_cluster=False,
+        run_fabric=False,
+        auto_resume=True,
+    )
+
+    assert result["run_state"] == "completed"
+    assert result["overall_status"] == saved_outcome["overall_status"]
+    assert result["success"] is saved_outcome["success"]
+    assert "watcher status receipt failed" in result["error"]
+    persisted = json.loads(
+        (e2e_sweep.e2e_run_dir(run_id, tmp_path) / "summary.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert persisted["run_state"] == "completed"
+    assert "watcher status receipt failed" in persisted["error"]
+
+
+def test_initial_completed_state_write_failure_remains_visible(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_minimal_e2e_runtime(monkeypatch, tmp_path)
+    real_write_json = e2e_sweep._write_json
+    failed = False
+
+    def _fail_first_completed_checkpoint(path: Path, payload: dict[str, object]) -> None:
+        nonlocal failed
+        if (
+            not failed
+            and path.name == "checkpoint.json"
+            and payload.get("run_state") == "completed"
+        ):
+            failed = True
+            raise OSError("initial completed state write failed")
+        real_write_json(path, payload)
+
+    monkeypatch.setattr(e2e_sweep, "_write_json", _fail_first_completed_checkpoint)
+
+    result = e2e_sweep.run_benchmark_e2e_sweep(
+        run_id="initial-completion-write-error",
+        run_tier1=False,
+        run_full_sweep=False,
+        run_cluster=False,
+        run_fabric=False,
+        auto_resume=False,
+    )
+
+    assert result["run_state"] == "aborted"
+    assert result["success"] is False
+    assert result["error"] == "initial completed state write failed"
 
 
 @pytest.mark.parametrize(
@@ -285,6 +384,64 @@ def test_nested_keyboard_interrupt_records_sigint_and_stops_owned_watcher(
     assert result["watcher"]["cancellation"]["signal"] == "SIGINT"
 
 
+@pytest.mark.parametrize(
+    "signum",
+    [signal.SIGTERM, signal.SIGHUP],
+    ids=["sigterm", "sighup"],
+)
+def test_nested_cooperative_interrupt_preserves_received_signal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    signum: signal.Signals,
+) -> None:
+    _patch_minimal_e2e_runtime(monkeypatch, tmp_path)
+    run_id = f"nested-cooperative-{signum.name.lower()}"
+    watcher_pid = 23456
+    monkeypatch.setenv(
+        e2e_sweep._E2E_WATCHER_SUPERVISED_ENV,
+        e2e_sweep._E2E_WATCHER_OWNER_PROCESS_GROUP,
+    )
+    monkeypatch.setenv(e2e_sweep._E2E_WATCHER_OWNER_TOKEN_ENV, "nested-signal-token")
+    monkeypatch.setattr(
+        e2e_sweep,
+        "watch_benchmark_e2e_sweep_run",
+        lambda **_kwargs: {
+            "success": True,
+            "watcher_pid": watcher_pid,
+            "owner_process_group": True,
+        },
+    )
+    monkeypatch.setattr(e2e_sweep.os, "kill", lambda _pid, _signum: None)
+    monkeypatch.setattr(e2e_sweep.os, "waitpid", lambda pid, _options: (pid, 0))
+
+    def _raise_nested_signal(**_kwargs):
+        raise CooperativeProcessInterrupted(
+            {
+                "cancellation": {
+                    "signal": signum.name,
+                    "received_signal": signum.name,
+                    "status": "cleanup_completed",
+                }
+            }
+        )
+
+    monkeypatch.setattr(e2e_sweep, "_invoke_run_tier1_suite", _raise_nested_signal)
+
+    result = e2e_sweep.run_benchmark_e2e_sweep(
+        run_id=run_id,
+        run_tier1=True,
+        run_full_sweep=False,
+        run_cluster=False,
+        run_fabric=False,
+        auto_resume=True,
+    )
+
+    assert result["run_state"] == "aborted"
+    assert result["crash"]["signal"] == signum.name
+    assert result["watcher"]["watch_state"] == "owner_cancelled"
+    assert result["watcher"]["cancellation"]["signal"] == signum.name
+
+
 @pytest.mark.parametrize("cleanup_kind", ["cancellation", "terminal"])
 def test_owned_e2e_watcher_cleanup_signals_before_waiting(
     tmp_path: Path,
@@ -379,6 +536,62 @@ def test_owned_e2e_terminal_cleanup_preserves_watcher_terminal_state(
     persisted = json.loads(status_path.read_text(encoding="utf-8"))
     assert persisted["watch_state"] == watch_state
     assert persisted["ownership_cleanup"]["cleanup_status"] == "completed"
+
+
+@pytest.mark.parametrize(
+    "watch_state",
+    ["completed", "failed", "exhausted", "resume_blocked", "operator_aborted"],
+)
+def test_non_parent_cancellation_preserves_finished_watcher_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    watch_state: str,
+) -> None:
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    status_path = e2e_sweep.e2e_watcher_status_path(run_dir)
+    status_path.write_text(
+        json.dumps(
+            {
+                "run_id": "finished-watcher-state",
+                "watcher_pid": 23456,
+                "owner_process_group": True,
+                "watch_state": watch_state,
+                "ownership_cleanup": {"cleanup_status": "completed"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        e2e_sweep.os,
+        "kill",
+        lambda *_args: pytest.fail("finished watcher was signalled"),
+    )
+    monkeypatch.setattr(
+        e2e_sweep.os,
+        "waitpid",
+        lambda *_args: pytest.fail("non-child watcher was passed to waitpid"),
+    )
+
+    receipt = e2e_sweep._record_owned_watcher_cancellation(
+        run_id="finished-watcher-state",
+        run_dir=run_dir,
+        watcher_info={"watcher_pid": 23456, "owner_process_group": True},
+        signal_name="SIGTERM",
+        terminate_watcher=False,
+    )
+
+    assert receipt is not None
+    persisted = json.loads(status_path.read_text(encoding="utf-8"))
+    assert persisted["watch_state"] == watch_state
+    assert persisted["cancellation"]["signal"] == "SIGTERM"
+    assert persisted["cancellation"]["cleanup_status"] == "completed"
+    events = [
+        json.loads(line)
+        for line in (run_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert events[-1]["event"] == "watcher_owner_cancellation_recorded"
 
 
 def test_owned_e2e_cli_preserves_completed_watcher_cancellation(
@@ -7440,6 +7653,75 @@ def test_watcher_keeps_auto_resume_for_recoverable_failure(monkeypatch, tmp_path
     assert calls[0]["command"] == ["python", "resume-e2e"]
     assert calls[0]["cwd"] == str(tmp_path)
     assert calls[0]["env"][e2e_sweep._E2E_WATCHER_SUPERVISED_ENV] == "1"
+
+
+def test_detached_watcher_resumes_standalone_sighup_abort(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    run_id = "e2e_watch_detached_sighup"
+    run_dir = e2e_sweep.e2e_run_dir(run_id, tmp_path)
+    run_dir.mkdir(parents=True)
+    aborted = {
+        "run_id": run_id,
+        "run_state": "aborted",
+        "overall_status": "aborted",
+        "resume_available": True,
+        "crash": {"type": "_E2EAbort", "signal": "SIGHUP"},
+    }
+    (run_dir / "checkpoint.json").write_text(json.dumps(aborted), encoding="utf-8")
+    (run_dir / "summary.json").write_text(json.dumps(aborted), encoding="utf-8")
+    (run_dir / "events.jsonl").write_text("", encoding="utf-8")
+    resumed_path = tmp_path / "detached-resume.json"
+    resume_script = """
+import json
+import os
+import sys
+from pathlib import Path
+
+Path(sys.argv[1]).write_text(
+    json.dumps({"supervision": os.environ.get("AISP_E2E_WATCHER_SUPERVISED")}),
+    encoding="utf-8",
+)
+"""
+    snapshots = iter(
+        [
+            {
+                "success": False,
+                "run_id": run_id,
+                "inferred_state": "aborted_resume_available",
+                "resume_available": True,
+                "actions": {
+                    "resume_command": [sys.executable, "-c", resume_script, str(resumed_path)]
+                },
+            },
+            {
+                "success": True,
+                "run_id": run_id,
+                "inferred_state": "completed",
+                "overall_status": "succeeded",
+                "resume_available": False,
+                "actions": {},
+            },
+        ]
+    )
+    monkeypatch.delenv(e2e_sweep._E2E_WATCHER_SUPERVISED_ENV, raising=False)
+    monkeypatch.setattr(
+        e2e_sweep,
+        "inspect_benchmark_e2e_sweep_run",
+        lambda **_kwargs: next(snapshots),
+    )
+
+    result = e2e_sweep.watch_benchmark_e2e_sweep_foreground(
+        run_id=run_id,
+        repo_root=tmp_path,
+        poll_interval_seconds=1,
+        max_auto_resumes=1,
+    )
+
+    assert result["success"] is True
+    assert result["auto_resume_count"] == 1
+    assert json.loads(resumed_path.read_text(encoding="utf-8")) == {"supervision": "1"}
 
 
 def test_benchmark_e2e_status_handler_and_tool(monkeypatch) -> None:

@@ -39,7 +39,10 @@ from core.discovery import (
 from core.harness.progress import ProgressEvent, ProgressRecorder
 from core.harness.validity_checks import detect_execution_environment
 from core.harness.validity_profile import normalize_validity_profile
-from core.utils.cooperative_subprocess import defer_process_signals
+from core.utils.cooperative_subprocess import (
+    CooperativeProcessInterrupted,
+    defer_process_signals,
+)
 
 _STAGE_PROGRESS_POLL_SECONDS = 2.0
 _STATE_HEARTBEAT_SECONDS = 60.0
@@ -4113,6 +4116,10 @@ def watch_benchmark_e2e_sweep_foreground(
     events_path = run_dir / "events.jsonl"
     auto_resume_count = 0
     last_action: Optional[Dict[str, Any]] = None
+    owner_process_group = (
+        os.environ.get(_E2E_WATCHER_SUPERVISED_ENV)
+        == _E2E_WATCHER_OWNER_PROCESS_GROUP
+    )
 
     def _persisted_operator_abort_signal() -> Optional[str]:
         for filename in ("checkpoint.json", "summary.json"):
@@ -4194,7 +4201,7 @@ def watch_benchmark_e2e_sweep_foreground(
 
         if inferred_state in {"running_stale", "aborted_resume_available"}:
             operator_signal = _persisted_operator_abort_signal()
-            if operator_signal:
+            if operator_signal and owner_process_group:
                 watch_state = "operator_aborted"
                 last_action = {
                     "timestamp": _utc_now(),
@@ -4471,7 +4478,7 @@ def _record_owned_watcher_cancellation(
     signal_name: str,
     terminate_watcher: bool = True,
 ) -> Optional[Dict[str, Any]]:
-    """Stop and reap an owner-group watcher, then persist its cancellation receipt."""
+    """Persist owner cancellation, stopping and reaping the watcher when requested."""
     if not watcher_info or not watcher_info.get("owner_process_group"):
         return None
     watcher_pid = watcher_info.get("watcher_pid")
@@ -4501,20 +4508,33 @@ def _record_owned_watcher_cancellation(
         "completed_at": _utc_now(),
     }
     status = dict(_read_json_if_exists(status_path) or {})
+    terminal_state = status.get("watch_state") in {
+        "completed",
+        "failed",
+        "exhausted",
+        "resume_blocked",
+        "operator_aborted",
+    }
     status.update(
         {
             "run_id": run_id,
             "timestamp": _utc_now(),
             "watcher_pid": watcher_pid,
-            "watch_state": "owner_cancelled",
             "owner_process_group": True,
             "cancellation": receipt,
         }
     )
+    terminal_state_preserved = not terminate_watcher and terminal_state
+    if not terminal_state_preserved:
+        status["watch_state"] = "owner_cancelled"
     _write_watcher_status(status_path, status)
     _append_event(
         run_dir / "events.jsonl",
-        "watcher_owner_cancelled",
+        (
+            "watcher_owner_cancellation_recorded"
+            if terminal_state_preserved
+            else "watcher_owner_cancelled"
+        ),
         run_id=run_id,
         watcher_pid=watcher_pid,
         **receipt,
@@ -7145,11 +7165,14 @@ def run_benchmark_e2e_sweep(
             )
             run_finished_event_emitted = True
             _persist_state()
-            _record_owned_watcher_terminal_cleanup(
-                run_id=resolved_run_id,
-                run_dir=run_dir,
-                watcher_info=owned_watcher_info,
-            )
+            try:
+                _record_owned_watcher_terminal_cleanup(
+                    run_id=resolved_run_id,
+                    run_dir=run_dir,
+                    watcher_info=owned_watcher_info,
+                )
+            except OSError as exc:
+                error = f"Watcher cleanup receipt failed after completed run: {exc}"
             completed_result = attach_benchmark_e2e_status_hints(
                 _persist_state(), resolved_run_id
             )
@@ -7159,6 +7182,10 @@ def run_benchmark_e2e_sweep(
             raise
         error = str(exc)
         signal_name = str(abort_signal.get("signal") or "").strip()
+        if not signal_name and isinstance(exc, CooperativeProcessInterrupted):
+            cancellation = exc.result.get("cancellation")
+            if isinstance(cancellation, dict):
+                signal_name = str(cancellation.get("received_signal") or "").strip()
         if not signal_name and isinstance(exc, KeyboardInterrupt):
             signal_name = "SIGINT"
         crash = {
