@@ -260,8 +260,9 @@ Record any surviving process that belongs to the launch, including through a
 nested launcher. Keep the actual launcher exit code with the custody failure.
 Close stderr while a descendant is still running. Verify the group drains
 before device state is restored and the final receipt identifies the survivor.
-Emit a warning during restore and compare the wrapper's process exit code
-with its receipt. Verify that healthy logging streams still show the warning.
+Compare process exit with the receipt after a restore warning and after an
+uncaught lock or restore error. Verify that open streams show the warning
+and traceback.
 At the suite entry point, verify that a deadline preserves completed results
 and leaves later targets unstarted. Exercise forced worker exit and check the
 coordinator's restoration of application clocks and persistence by GPU UUID.
@@ -284,7 +285,8 @@ that the group drains and the job returns the final run receipt.
 Block the watcher receipt write after cleanup. Verify the run result and the
 original signal survive in both the CLI and the owning job, with the write
 error visible. Turn off detached recovery in tests that only check the abort
-receipt.
+receipt. Check the job status for a successful first run as well as recovery
+after a retry.
 
 For a training pipeline, verify forward outputs and backward gradients from
 each measured schedule. Use an independent serial reference with the same loss

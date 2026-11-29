@@ -40,6 +40,7 @@ from cluster.scripts.process_group_custody import (
     ClockSignalOwner,
     drain_owned_process_group,
     finalize_clock_custody_streams,
+    run_clock_custody_entrypoint,
 )
 
 
@@ -269,6 +270,10 @@ def main() -> int:
         finalize_clock_custody_streams()
 
 
+def _executable_main() -> int:
+    return run_clock_custody_entrypoint(main)
+
+
 def _main() -> int:
     if "--" not in sys.argv:
         print("Usage: nccl_lock_wrapper.py -- <command...>", file=sys.stderr)
@@ -307,4 +312,4 @@ def _main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(_executable_main())

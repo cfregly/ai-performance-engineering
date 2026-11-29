@@ -186,6 +186,58 @@ sys.argv = [wrapper_name, *sys.argv[2:]]
 raise SystemExit(wrapper.main())
 """
 
+_FIXTURE_SYNCHRONIZED_WRAPPER_ERROR_OWNER = r"""
+from contextlib import contextmanager
+from importlib import import_module
+import json
+import os
+import socket
+import sys
+
+wrapper_name, error_phase, address, invocation = sys.argv[1:5]
+
+
+def synchronize_error():
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.connect(address)
+        connection.sendall(b"ready\n")
+        if connection.recv(1) != b"g":
+            raise AssertionError("error fixture was not released")
+
+
+@contextmanager
+def lock_with_error(*args, **kwargs):
+    if error_phase == "pre_lock":
+        synchronize_error()
+        raise RuntimeError("clock acquisition failed")
+    yield 1.0, 1.0
+    synchronize_error()
+    raise RuntimeError("clock restore failed")
+
+
+wrapper = import_module(wrapper_name)
+wrapper.lock_gpu_clocks = lock_with_error
+wrapper._resolve_physical_device_index = lambda _device: 0
+wrapper._app_clock_snapshot = lambda _device: {}
+if hasattr(wrapper, "torch"):
+    wrapper.torch.cuda.is_available = lambda: True
+    wrapper.torch.cuda.device_count = lambda: 1
+else:
+    wrapper.resolve_local_rank = lambda **_: 0
+sys.argv = [wrapper_name, *sys.argv[5:]]
+
+if invocation == "api":
+    try:
+        wrapper.main()
+    except RuntimeError as error:
+        print(f"DIRECT_API_ERROR {json.dumps({'error': str(error)})}")
+        raise SystemExit(0)
+    raise AssertionError("direct wrapper API did not raise the clock error")
+
+entrypoint = getattr(wrapper, "_executable_main", wrapper.main)
+raise SystemExit(entrypoint())
+"""
+
 _FIXTURE_BEFORE_COMMAND_OWNER = r"""
 from contextlib import contextmanager
 from importlib import import_module
@@ -501,6 +553,77 @@ def _clock_command_result(log: str) -> dict:
     result_lines = [line[len(prefix):] for line in log.splitlines() if line.startswith(prefix)]
     assert len(result_lines) == 1
     return json.loads(result_lines[0])
+
+
+def _run_synchronized_wrapper_error(
+    tmp_path: Path,
+    *,
+    wrapper: str,
+    error_phase: str,
+    invocation: str,
+    close_stderr: bool,
+) -> tuple[int, str, dict]:
+    metadata = tmp_path / f"{wrapper}-{error_phase}-{invocation}.json"
+    wrapper_options = (
+        ["--lock-meta-out", str(metadata)] if wrapper == "lock_and_run" else []
+    )
+    with (
+        tempfile.TemporaryDirectory(prefix="aisp-clock-error-", dir="/tmp") as scratch,
+        socket.socket(socket.AF_UNIX) as error_ready,
+        (tmp_path / f"{wrapper}-{error_phase}-{invocation}.log").open(
+            "w+", encoding="utf-8"
+        ) as log,
+    ):
+        address = str(Path(scratch) / "ready")
+        error_ready.bind(address)
+        error_ready.listen(1)
+        process = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                _FIXTURE_SYNCHRONIZED_WRAPPER_ERROR_OWNER,
+                f"cluster.scripts.{wrapper}",
+                error_phase,
+                address,
+                invocation,
+                *wrapper_options,
+                "--",
+                sys.executable,
+                "-c",
+                "raise SystemExit(0)",
+            ],
+            stdout=log,
+            stderr=subprocess.PIPE if close_stderr else log,
+            start_new_session=True,
+            env={
+                **os.environ,
+                "CUDA_VISIBLE_DEVICES": "",
+                "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+                "RAMP_GPU_CLOCKS": "0",
+            },
+        )
+        try:
+            connection, _ = error_ready.accept()
+            with connection, connection.makefile("r") as ready:
+                assert ready.readline() == "ready\n"
+                if close_stderr:
+                    assert process.stderr is not None
+                    process.stderr.close()
+                connection.sendall(b"g")
+            returncode = process.wait()
+            log.seek(0)
+            output = log.read()
+        finally:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+
+    receipt = (
+        json.loads(metadata.read_text())
+        if wrapper == "lock_and_run"
+        else _clock_command_result(output)
+    )
+    return returncode, output, receipt
 
 
 def _clock_entrypoint_command(
@@ -1379,6 +1502,104 @@ def test_wrapper_restore_error_keeps_error_outcome_after_recorded_signal(
     assert receipt["process_returncode"] == 0
     assert receipt["returncode"] == 1
     assert receipt["cancellation"]["received_signal"] == signal.SIGTERM.name
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires UNIX sockets")
+@pytest.mark.parametrize("wrapper", ["lock_and_run", "nccl_lock_wrapper"])
+@pytest.mark.parametrize(
+    ("error_phase", "expected_error", "expected_process_returncode"),
+    [
+        ("pre_lock", "clock acquisition failed", None),
+        ("restore", "clock restore failed", 0),
+    ],
+)
+def test_closed_stderr_cannot_replace_uncaught_wrapper_error_status(
+    tmp_path: Path,
+    wrapper: str,
+    error_phase: str,
+    expected_error: str,
+    expected_process_returncode: int | None,
+) -> None:
+    returncode, _output, receipt = _run_synchronized_wrapper_error(
+        tmp_path,
+        wrapper=wrapper,
+        error_phase=error_phase,
+        invocation="executable",
+        close_stderr=True,
+    )
+
+    assert receipt["outcome"] == "error"
+    assert receipt["error"] == expected_error
+    assert receipt["process_returncode"] == expected_process_returncode
+    assert receipt["returncode"] == 1
+    assert returncode == receipt["returncode"], {
+        "process_returncode": returncode,
+        "receipt": receipt,
+    }
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires UNIX sockets")
+@pytest.mark.parametrize("wrapper", ["lock_and_run", "nccl_lock_wrapper"])
+@pytest.mark.parametrize(
+    ("error_phase", "expected_error"),
+    [
+        ("pre_lock", "clock acquisition failed"),
+        ("restore", "clock restore failed"),
+    ],
+)
+def test_wrapper_executable_keeps_healthy_exception_diagnostic(
+    tmp_path: Path,
+    wrapper: str,
+    error_phase: str,
+    expected_error: str,
+) -> None:
+    returncode, output, receipt = _run_synchronized_wrapper_error(
+        tmp_path,
+        wrapper=wrapper,
+        error_phase=error_phase,
+        invocation="executable",
+        close_stderr=False,
+    )
+
+    assert returncode == 1
+    assert "Traceback (most recent call last):" in output
+    assert f"RuntimeError: {expected_error}" in output
+    assert receipt["outcome"] == "error"
+    assert receipt["returncode"] == 1
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires UNIX sockets")
+@pytest.mark.parametrize("wrapper", ["lock_and_run", "nccl_lock_wrapper"])
+@pytest.mark.parametrize(
+    ("error_phase", "expected_error"),
+    [
+        ("pre_lock", "clock acquisition failed"),
+        ("restore", "clock restore failed"),
+    ],
+)
+def test_wrapper_direct_api_still_raises_clock_error(
+    tmp_path: Path,
+    wrapper: str,
+    error_phase: str,
+    expected_error: str,
+) -> None:
+    returncode, output, receipt = _run_synchronized_wrapper_error(
+        tmp_path,
+        wrapper=wrapper,
+        error_phase=error_phase,
+        invocation="api",
+        close_stderr=False,
+    )
+
+    assert returncode == 0
+    direct_api_lines = [
+        line.removeprefix("DIRECT_API_ERROR ")
+        for line in output.splitlines()
+        if line.startswith("DIRECT_API_ERROR ")
+    ]
+    assert direct_api_lines == [json.dumps({"error": expected_error})]
+    assert receipt["outcome"] == "error"
+    assert receipt["returncode"] == 1
 
 
 def test_process_group_drain_retains_confirmed_survivors(

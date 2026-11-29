@@ -6,7 +6,8 @@ import os
 import signal
 import sys
 import time
-from typing import Any
+import traceback
+from typing import Any, Callable
 
 from core.harness.benchmark_harness import (
     _live_process_group_members,
@@ -41,6 +42,19 @@ def finalize_clock_custody_streams() -> None:
             stream.flush()
         except (AttributeError, OSError, ValueError):
             pass
+
+
+def run_clock_custody_entrypoint(main: Callable[[], int]) -> int:
+    """Render an uncaught wrapper error before returning its receipt status."""
+    try:
+        return main()
+    except Exception:
+        try:
+            traceback.print_exc()
+        except (OSError, ValueError):
+            pass
+        finalize_clock_custody_streams()
+        return 1
 
 
 class ClockSignalOwner:

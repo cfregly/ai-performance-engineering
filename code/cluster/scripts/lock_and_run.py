@@ -46,6 +46,7 @@ from .process_group_custody import (
     ClockSignalOwner,
     drain_owned_process_group,
     finalize_clock_custody_streams,
+    run_clock_custody_entrypoint,
 )
 
 
@@ -112,6 +113,10 @@ def main() -> int:
         return _run()
     finally:
         finalize_clock_custody_streams()
+
+
+def _executable_main() -> int:
+    return run_clock_custody_entrypoint(main)
 
 
 def _run() -> int:
@@ -337,4 +342,4 @@ def _run() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(_executable_main())
