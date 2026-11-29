@@ -79,7 +79,7 @@ signal.pause()
 
 @pytest.mark.skipif(os.name != "posix", reason="requires UNIX sockets and process-group signals")
 @pytest.mark.parametrize("wrapper", ["lock_and_run", "nccl_lock_wrapper"])
-@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP])
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT])
 def test_clock_wrapper_reaps_the_command_before_restoring(
     tmp_path: Path, wrapper: str, signum: signal.Signals,
 ) -> None:
@@ -123,7 +123,7 @@ def test_clock_wrapper_reaps_the_command_before_restoring(
             assert state.read_text() == "restored"
             assert child_receipt.exists(), "The wrapper restored clocks before the command's cleanup"
             assert json.loads(child_receipt.read_text()) == {
-                "signum": signum,
+                "signum": signal.SIGTERM if signum == signal.SIGQUIT else signum,
                 "clocks_when_child_exited": "locked",
             }
             with pytest.raises(ProcessLookupError):
@@ -140,3 +140,22 @@ def test_clock_wrapper_reaps_the_command_before_restoring(
             if child_pid is not None:
                 with contextlib.suppress(ProcessLookupError):
                     os.kill(child_pid, signal.SIGKILL)
+
+
+def test_gemv_eval_keeps_the_score_fd_and_both_command_streams(tmp_path: Path) -> None:
+    from labs.nvfp4_gemv.local_eval import _run_official_eval
+
+    (tmp_path / "eval.py").write_text(
+        "import os, sys\n"
+        "assert sys.argv[1:] == ['leaderboard', 'benchmarks.txt']\n"
+        "assert os.environ['POPCORN_SEED'] == '7'\n"
+        "print('x' * 262144, flush=True)\n"
+        "print('diagnostic', file=sys.stderr, flush=True)\n"
+        "os.write(int(os.environ['POPCORN_FD']), b'score-ready')\n",
+        encoding="utf-8",
+    )
+
+    code, log = _run_official_eval(work_dir=tmp_path, seed=7)
+
+    assert code == 0
+    assert log == "score-ready\n[eval.stdout]\n" + ("x" * 262144) + "\n\n[eval.stderr]\ndiagnostic\n"

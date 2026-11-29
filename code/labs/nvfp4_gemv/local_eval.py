@@ -27,16 +27,22 @@ import math
 import os
 import re
 import shutil
-import subprocess
+import signal
 import sys
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 import torch
 
 from core.harness.benchmark_harness import lock_gpu_clocks
+from core.utils.cooperative_subprocess import (
+    PROCESS_QUIT_SIGNALS,
+    PROCESS_TERMINATION_SIGNALS,
+    CooperativeProcessInterrupted,
+    run_cooperative_process,
+)
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -156,37 +162,37 @@ def _parse_log(log_text: str) -> dict[str, Any]:
     }
 
 
+def _read_eval_log(log_file: TextIO, result: dict[str, Any]) -> str:
+    log_file.seek(0)
+    log = log_file.read()
+    for stream in ("stdout", "stderr"):
+        if result[stream]:
+            log += f"\n[eval.{stream}]\n{result[stream]}"
+    return log
+
+
 def _run_official_eval(
     *,
     work_dir: Path,
     seed: int | None,
 ) -> tuple[int, str]:
-    read_fd, write_fd = os.pipe()
-    env = os.environ.copy()
-    env["POPCORN_FD"] = str(write_fd)
-    if seed is not None:
-        env["POPCORN_SEED"] = str(int(seed))
-
     cmd = [sys.executable, "eval.py", "leaderboard", "benchmarks.txt"]
-    proc = subprocess.Popen(
-        cmd,
-        cwd=str(work_dir),
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        pass_fds=(write_fd,),
-    )
-    os.close(write_fd)
-    with os.fdopen(read_fd, "r", encoding="utf-8", errors="replace") as f:
-        popcorn_log = f.read()
-    stdout, stderr = proc.communicate()
-
-    if stdout:
-        popcorn_log = popcorn_log + "\n[eval.stdout]\n" + stdout
-    if stderr:
-        popcorn_log = popcorn_log + "\n[eval.stderr]\n" + stderr
-    return proc.returncode, popcorn_log
+    with tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace") as log_file:
+        env = os.environ.copy()
+        env["POPCORN_FD"] = str(log_file.fileno())
+        if seed is not None:
+            env["POPCORN_SEED"] = str(int(seed))
+        try:
+            completed = run_cooperative_process(
+                cmd, cwd=work_dir, env=env, pass_fds=(log_file.fileno(),),
+                cancellation_signal=None,
+                signal_forward_map={signum: signal.SIGTERM for signum in PROCESS_QUIT_SIGNALS},
+                interrupt_signals=(signal.SIGINT, *PROCESS_TERMINATION_SIGNALS, *PROCESS_QUIT_SIGNALS),
+            )
+        except CooperativeProcessInterrupted as interrupted:
+            interrupted.result["evaluation_log"] = _read_eval_log(log_file, interrupted.result)
+            raise
+        return int(completed["returncode"]), _read_eval_log(log_file, completed)
 
 
 def main() -> int:
@@ -287,4 +293,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except CooperativeProcessInterrupted as interrupted:
+        sys.stderr.write(interrupted.result["evaluation_log"])
+        raise SystemExit(128 + signal.Signals[interrupted.result["cancellation"]["received_signal"]]) from None

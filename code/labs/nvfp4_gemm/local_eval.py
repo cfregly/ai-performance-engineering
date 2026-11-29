@@ -10,13 +10,21 @@ import argparse
 import json
 import math
 import re
+import signal
 import subprocess
+import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 from core.harness.benchmark_harness import lock_gpu_clocks
+from core.utils.cooperative_subprocess import (
+    PROCESS_QUIT_SIGNALS,
+    PROCESS_TERMINATION_SIGNALS,
+    CooperativeProcessInterrupted,
+    run_cooperative_process,
+)
 
 LAB_DIR = Path(__file__).resolve().parent
 
@@ -41,13 +49,21 @@ def _null_ctx():
 
 
 def _run(cmd: list[str], *, cwd: Path, timeout_seconds: int) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
+    completed = run_cooperative_process(
         cmd,
         cwd=cwd,
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=timeout_seconds,
+        timeout_seconds=timeout_seconds,
+        cancellation_signal=None,
+        deadline_signal=signal.SIGKILL,
+        signal_forward_map={signum: signal.SIGTERM for signum in PROCESS_QUIT_SIGNALS},
+        interrupt_signals=(signal.SIGINT, *PROCESS_TERMINATION_SIGNALS, *PROCESS_QUIT_SIGNALS),
+    )
+    if completed["timeout_hit"]:
+        raise subprocess.TimeoutExpired(
+            cmd, timeout_seconds, output=completed["stdout"], stderr=completed["stderr"],
+        )
+    return subprocess.CompletedProcess(
+        cmd, completed["returncode"], completed["stdout"], completed["stderr"],
     )
 
 
@@ -267,4 +283,9 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except CooperativeProcessInterrupted as interrupted:
+        sys.stdout.write(interrupted.result["stdout"])
+        sys.stderr.write(interrupted.result["stderr"])
+        raise SystemExit(128 + signal.Signals[interrupted.result["cancellation"]["received_signal"]]) from None

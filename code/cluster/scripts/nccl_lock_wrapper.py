@@ -27,6 +27,7 @@ from core.harness.benchmark_harness import (  # type: ignore
 )
 from core.utils.logger import setup_logging, get_logger
 from core.utils.cooperative_subprocess import (
+    PROCESS_QUIT_SIGNALS,
     PROCESS_TERMINATION_SIGNALS,
     CooperativeProcessInterrupted,
     run_cooperative_process,
@@ -112,7 +113,8 @@ def _run_rank(cmd: list[str], *, world_rank: int, local_rank: int, ramp_requeste
             try:
                 completed = run_cooperative_process(
                     cmd, capture_output=False, cancellation_signal=None,
-                    interrupt_signals=(signal.SIGINT, *PROCESS_TERMINATION_SIGNALS),
+                    signal_forward_map={signum: signal.SIGTERM for signum in PROCESS_QUIT_SIGNALS},
+                    interrupt_signals=(signal.SIGINT, *PROCESS_TERMINATION_SIGNALS, *PROCESS_QUIT_SIGNALS),
                 )
             finally:
                 restore_started = time.monotonic()

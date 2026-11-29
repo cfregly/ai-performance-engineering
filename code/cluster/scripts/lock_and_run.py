@@ -34,6 +34,7 @@ if __package__ in {None, ""}:
 
 from core.harness.benchmark_harness import lock_gpu_clocks, _resolve_physical_device_index  # type: ignore
 from core.utils.cooperative_subprocess import (
+    PROCESS_QUIT_SIGNALS,
     PROCESS_TERMINATION_SIGNALS,
     CooperativeProcessInterrupted,
     run_cooperative_process,
@@ -180,7 +181,8 @@ def main() -> int:
             try:
                 completed = run_cooperative_process(
                     cmd, env=env, capture_output=False, cancellation_signal=None,
-                    interrupt_signals=(signal.SIGINT, *PROCESS_TERMINATION_SIGNALS),
+                    signal_forward_map={signum: signal.SIGTERM for signum in PROCESS_QUIT_SIGNALS},
+                    interrupt_signals=(signal.SIGINT, *PROCESS_TERMINATION_SIGNALS, *PROCESS_QUIT_SIGNALS),
                 )
             except CooperativeProcessInterrupted as interrupted:
                 run_meta["process_returncode"] = interrupted.result["returncode"]
