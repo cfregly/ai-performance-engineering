@@ -11,7 +11,7 @@ gradient server and lock-free accumulator are prototypes. Their CLI modes are
 held until they verify that every rank consumes the correct peer gradients.
 
 Hardware Requirements:
-- >=2 NVIDIA Blackwell B200 GPUs (NVLink 5.0 @ 1800 GB/s per pair)
+- At least two NVIDIA Blackwell B200 GPUs with the required peer transport
 - CUDA 13.0+, PyTorch 2.10+
 - torch.distributed.nn.SymmetricMemory support
 
@@ -28,11 +28,8 @@ NCCL baseline does not depend on it.
 
 Educational Notes:
 ------------------
-Why Symmetric Memory for Training?
-- Traditional NCCL AllReduce has ~10-50μs base latency for small messages
-- Symmetric memory enables direct GPU-GPU access with <1μs latency
-- Critical for models where gradient sync dominates (small models, pipeline stages)
-- Best for fine-grained communication patterns (per-layer sync, async aggregation)
+Symmetric memory supports direct peer access. The optimizer demo uses it
+to exchange parameters and verifies those values after the update.
 
 When to Use:
 - Small to medium models (< 10B parameters) where gradient sync latency matters
@@ -272,7 +269,7 @@ class AsyncGradientServer:
     1. Batch N: forward() -> backward() -> async_put()
     2. Batch N-1: collect() | optimizer.step() (runs concurrently with step 1)
     
-    This provides up to 2x speedup for gradient-sync-bound training.
+    The schedule is a prototype. Peer delivery and overlap need verification.
     """
 
     def __init__(self, parameters: List[nn.Parameter], world_size: int):
@@ -405,15 +402,9 @@ class LockFreeGradientAccumulator:
     Lock-free gradient accumulation using timestamp-based versioning.
     
     Traditional accumulation uses locks or barriers, which can cause contention.
-    This pattern uses optimistic concurrency control with version numbers.
-    
-    Algorithm:
-    1. Each rank maintains a local version counter
-    2. Write gradient + version atomically via symmetric memory
-    3. Reader checks versions and waits only if needed
-    4. No global locks or barriers required
-    
-    Performance: ~10x faster than barrier-based accumulation for small gradients
+    Each rank maintains a local buffer and a version counter. The reader
+    attempts to inspect peer versions before reading their buffers.
+    Cross-rank ordering and buffer lifetime still need verification.
     """
 
     def __init__(self, param_numel: int, world_size: int, device: torch.device):
