@@ -1434,8 +1434,15 @@ ENTRIES["ch03"] = chapter_entry(
                 python -m ch03.compare
                 python -m cli.aisp bench list-targets --chapter ch03
                 python -m cli.aisp bench run --targets ch03 --profile minimal
+                python -m ch03.power_perf_watt_tool --iterations 50 --warmup 10
                 python -m ch03.power_tuning_tool --power-limits 300,350 --iterations 5 --warmup 1
-                ```"""
+                ```
+
+                The power tools finish input allocation and warmup before measurement. The selected
+                GPU's NVML cumulative energy covers the timed GEMMs. NVML power samples remain available
+                for diagnostics. If the cumulative counter is unavailable or invalid, the tools keep
+                throughput and withhold perf-per-watt. The sweep reports the requested power cap.
+                Confirm that the workload reached the cap before attributing a timing change to it."""
             ),
         ),
     ],
@@ -1462,7 +1469,7 @@ ENTRIES["ch03"] = chapter_entry(
     ],
     validation=[
         "`python -m ch03.mig_mps_tool --device 0` reports the active MIG/MPS state before you change host-level scheduling policy.",
-        "`python -m ch03.power_tuning_tool --power-limits 300,350 --iterations 5 --warmup 1` produces a short perf-per-watt sweep with the harness clock-lock path.",
+        "`python -m ch03.power_tuning_tool --power-limits 300,350 --iterations 5 --warmup 1` uses the harness clock lock and reports perf-per-watt when the measured energy window is valid.",
         "`python -m ch03.compare` keeps the chapter baseline/optimized tuning pairs runnable through the shared harness.",
     ],
     notes=[
@@ -1948,7 +1955,7 @@ ENTRIES["ch07"] = chapter_entry(
     ],
     contents=[
         ("`baseline_copy_scalar.cu`, `baseline_copy_uncoalesced.cu`, `baseline_copy_uncoalesced.py`, `optimized_copy_uncoalesced_coalesced.cu`, `optimized_copy_scalar_vectorized.cu`, `optimized_copy_scalar_vectorized_sm100`", "Copy kernels highlighting coalescing, vector width, and warp-level efficiency."),
-        ("`baseline_hbm_copy.cu`, `baseline_hbm_peak.cu`, `optimized_hbm_copy.cu`, `optimized_hbm_peak.cu`, `baseline_hbm_copy.py`, `optimized_hbm_copy.py`", "HBM peak-bandwidth probes with CUDA and Python harnesses."),
+        ("`baseline_hbm_copy.cu`, `baseline_hbm_peak.cu`, `optimized_hbm_copy.cu`, `optimized_hbm_peak.cu`, `baseline_hbm_copy.py`, `optimized_hbm_copy.py`", "HBM peak-bandwidth probes with CUDA and Python harnesses. The native peak pair warms each copy kernel before the timed 512 MiB samples."),
         ("`baseline_async_prefetch.cu`, `optimized_async_prefetch.cu`, `baseline_tma_copy.cu`, `optimized_tma_copy.cu`, `baseline_tma_copy.py`, `optimized_tma_copy.py`, `async_prefetch_2d_demo.cu`, `baseline_tma_bulk_tensor_2d.{py,cu}`, `optimized_tma_bulk_tensor_2d.{py,cu}`", "Async copy demos plus the separate descriptor-backed TMA benchmark used for the chapter's canonical tensor-map evidence."),
         ("`baseline_matmul.cu`, `baseline_matmul.py`, `optimized_matmul_tiled.py`, `optimized_matmul_tiled.cu`", "Matmul implementations to contrast naive global-memory access with shared-memory tiling and warp-level reuse."),
         ("`baseline_lookup.cu`, `baseline_lookup.py`, `optimized_lookup.cu`, `lookup_pytorch.py`", "Cache-sensitive lookup workloads demonstrating how to reorganize tables for better locality."),
@@ -3097,7 +3104,14 @@ ENTRIES["ch16"] = chapter_entry(
                 partitioned model. Its `--tensor-parallel-gpus` flag assigns whole layers to
                 devices. The JSON records the requested and resolved attention and FP8 paths.
                 The native `weight-only` mode stores E4M3 weights and quantizes activations for
-                each GEMM. The GEMM returns BF16 before conversion to the model dtype."""
+                each GEMM. The GEMM returns BF16 before conversion to the model dtype.
+
+                Run `python -m scripts.precision_power_sweep --device cuda:0` for cross-precision energy
+                measurements on the workload GPU. Model creation, warmup, compilation, control timing,
+                numerical validation, and cleanup stay outside the energy window. Compiled runs pair
+                compiled tokens with compiled energy. With `--skip-compile`, the script measures the
+                eager window. If NVML cumulative energy is unavailable or invalid, the results retain
+                throughput and withhold tokens per joule and cost."""
             ),
         ),
         MarkdownSection(

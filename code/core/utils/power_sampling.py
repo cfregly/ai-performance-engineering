@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import threading
 import time
@@ -20,8 +21,6 @@ except ImportError:  # pragma: no cover - optional for CPU-only callers
     pynvml = None  # type: ignore
 
 _NVML_INITIALIZED = False
-MIN_SAMPLED_ENERGY_DURATION_S = 2.0
-MIN_SAMPLED_ENERGY_INTERVALS = 20
 _WorkResult = TypeVar("_WorkResult")
 
 
@@ -384,11 +383,6 @@ class PowerSampler:
             sampled_energy += 0.5 * (totals[idx - 1] + totals[idx]) * dt
 
         sample_intervals = len(self.samples) - 1
-        sample_contract_met = (
-            duration >= MIN_SAMPLED_ENERGY_DURATION_S
-            and sample_intervals >= MIN_SAMPLED_ENERGY_INTERVALS
-        )
-
         per_device_stats: List[Dict[str, object]] = []
         per_device_series = list(zip(*[sample[1] for sample in self.samples]))
         cumulative_energy = 0.0
@@ -481,21 +475,8 @@ class PowerSampler:
             attributed_avg_watts = float(cumulative_avg_watts)
             if attributed_energy <= 0:
                 invalid_reasons.append("NVML cumulative energy did not advance")
-        elif sample_contract_met:
-            energy_source = "sampled_power_trapezoid"
-            attributed_energy = float(sampled_energy)
-            attributed_duration = float(duration)
-            attributed_avg_watts = attributed_energy / attributed_duration
-            if attributed_energy <= 0:
-                invalid_reasons.append("sampled energy is not positive")
         else:
-            unsupported = "; ".join(cumulative_reasons) or "no sampled GPU"
-            invalid_reasons.append(
-                f"{unsupported}. Sampling fallback requires at least "
-                f"{MIN_SAMPLED_ENERGY_DURATION_S:.1f} s and "
-                f"{MIN_SAMPLED_ENERGY_INTERVALS} observed intervals, but saw "
-                f"{duration:.6f} s and {sample_intervals} intervals"
-            )
+            invalid_reasons.append("; ".join(cumulative_reasons) or "no NVML cumulative energy reading")
 
         measurement_valid = not invalid_reasons and attributed_energy is not None
         if measurement_valid and attributed_avg_watts is not None:
@@ -510,7 +491,7 @@ class PowerSampler:
             attributed_duration = float(duration)
             energy_source = "unqualified_power_samples"
 
-        publish_sample_extrema = sample_contract_met or not require_valid_energy
+        publish_sample_extrema = not require_valid_energy
         for entry in per_device_stats:
             device_energy = entry["energy_joules"]
             device_duration = entry["energy_duration_s"]
@@ -539,7 +520,6 @@ class PowerSampler:
             "sample_count": len(self.samples),
             "sample_intervals": sample_intervals,
             "sample_duration_s": float(duration),
-            "sample_contract_met": sample_contract_met,
             "sampled_avg_watts": float(sum(totals) / len(totals)),
             "sampled_max_watts": float(max(totals)),
             "sampled_min_watts": float(min(totals)),
@@ -572,13 +552,17 @@ def measure_powered_work(
         result = work()
     except BaseException:
         elapsed_s = time.perf_counter() - started_at
-        sampler.stop(
-            work_elapsed_s=elapsed_s,
-            work_units=None,
-            work_unit=work_unit,
-            completed=False,
-            require_valid_energy=True,
-        )
+        with defer_process_signals():
+            try:
+                sampler.stop(
+                    work_elapsed_s=elapsed_s,
+                    work_units=None,
+                    work_unit=work_unit,
+                    completed=False,
+                    require_valid_energy=True,
+                )
+            except Exception:
+                logging.getLogger(__name__).warning("Failed to close the interrupted energy window", exc_info=True)
         raise
     elapsed_s = time.perf_counter() - started_at
     metrics = sampler.stop(

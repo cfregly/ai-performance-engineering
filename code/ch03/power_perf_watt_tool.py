@@ -116,7 +116,7 @@ def main() -> None:
         "--sample-interval",
         type=float,
         default=0.1,
-        help="Power sample interval for peak diagnostics and the energy fallback.",
+        help="Interval for diagnostic NVML power samples.",
     )
     parser.add_argument(
         "--power-limit-watts",

@@ -365,7 +365,7 @@ def parse_args() -> argparse.Namespace:
         "--sample-interval",
         type=float,
         default=0.2,
-        help="NVML sample interval for peak diagnostics and energy fallback (default: 0.2).",
+        help="Interval for diagnostic NVML power samples (default: 0.2 s).",
     )
     parser.add_argument(
         "--electricity-cost",

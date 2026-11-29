@@ -49,6 +49,8 @@ int main() {
     const int block_size = 256;
     const int grid_size = static_cast<int>((n + block_size - 1) / block_size);
     const int launch_blocks = grid_size > 4096 ? 4096 : grid_size;
+    baseline_copy<<<launch_blocks, block_size>>>(d_src, d_dst, n);
+    CUDA_CHECK(cudaDeviceSynchronize());
     if (aisp_capture::enabled()) {
         CUDA_CHECK(cudaMemset(d_dst, 0xff, target_bytes));
     }

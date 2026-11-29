@@ -110,34 +110,34 @@ def test_short_window_withholds_unsupported_sampled_energy(monkeypatch) -> None:
     assert metrics["energy_joules"] is None
     assert metrics["avg_watts"] is None
     assert metrics["max_watts"] is None
-    assert metrics["sample_contract_met"] is False
-    assert "at least 2.0 s and 20 observed intervals" in metrics["measurement_reason"]
+    assert "NVML cumulative energy is not supported" in metrics["measurement_reason"]
 
 
-def test_sampling_fallback_requires_and_accepts_the_full_contract(monkeypatch) -> None:
+def test_power_samples_remain_diagnostic_even_with_a_long_window(monkeypatch) -> None:
     nvml = FakeNvml(energy_supported=False)
     monkeypatch.setattr(power_sampling, "pynvml", nvml)
 
     with power_sampling.PowerSampler([0], interval=0.1) as sampler:
         sampler.samples = [
             (index * 0.1, [100.0], 100.0)
-            for index in range(power_sampling.MIN_SAMPLED_ENERGY_INTERVALS + 1)
+            for index in range(41)
         ]
         sampler._sample_monotonic_s = [sample[0] for sample in sampler.samples]
         sampler._energy_start = sampler._read_total_energy()
         sampler._energy_end = sampler._read_total_energy()
         metrics = sampler._build_metrics(
-            work_elapsed_s=2.0,
+            work_elapsed_s=4.0,
             work_units=10.0,
             work_unit="operation",
             completed=True,
             require_valid_energy=True,
         )
 
-    assert metrics["sample_contract_met"] is True
-    assert metrics["measurement_valid"] is True
-    assert metrics["energy_source"] == "sampled_power_trapezoid"
-    assert metrics["energy_joules"] == pytest.approx(200.0)
+    assert metrics["sample_intervals"] == 40
+    assert metrics["sampled_avg_watts"] == 100.0
+    assert metrics["measurement_valid"] is False
+    assert metrics["energy_source"] is None
+    assert metrics["energy_joules"] is None
 
 
 class RecordingSampler:
@@ -229,7 +229,7 @@ def test_perf_watt_withholds_efficiency_for_an_invalid_energy_window(monkeypatch
     sampler = RecordingSampler(
         metrics={
             "measurement_valid": False,
-            "measurement_reason": "cumulative energy unavailable and sample window too short",
+            "measurement_reason": "cumulative energy unavailable",
             "energy_joules": None,
             "avg_watts": None,
         }
@@ -453,3 +453,19 @@ def test_precision_efficiency_uses_measured_tokens_over_measured_energy(monkeypa
 def test_precision_default_selects_only_the_workload_gpu() -> None:
     assert precision_power_sweep.parse_gpu_list(None, default_index=1) == [1]
     assert precision_power_sweep.parse_gpu_list("1", default_index=0) == [1]
+
+
+def test_failed_energy_read_during_cleanup_preserves_the_work_interrupt(monkeypatch, caplog):
+    sampler = RecordingSampler()
+
+    def interrupt():
+        raise KeyboardInterrupt
+
+    def fail_close(**kwargs):
+        assert kwargs["completed"] is False
+        raise RuntimeError("energy counter disappeared")
+
+    monkeypatch.setattr(sampler, "stop", fail_close)
+    with pytest.raises(KeyboardInterrupt):
+        power_sampling.measure_powered_work(sampler, interrupt, work_units=10.0, work_unit="token")
+    assert "energy counter disappeared" in caplog.text

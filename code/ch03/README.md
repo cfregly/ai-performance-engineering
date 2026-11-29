@@ -53,13 +53,11 @@ python -m ch03.power_perf_watt_tool --iterations 50 --warmup 10
 python -m ch03.power_tuning_tool --power-limits 300,350 --iterations 5 --warmup 1
 ```
 
-The power tools allocate inputs and finish warmup before opening the measured
-window. They use the selected GPU's NVML cumulative-energy counter around only
-the timed GEMMs. If that counter is unavailable, they publish efficiency only
-when the fallback contains at least 2 seconds and 20 observed sample intervals.
-Short unsupported windows still report throughput, but withhold perf-per-watt.
-The command reports the requested cap only. NVML setter success does not prove
-that the workload reached the boundary or was throttled by it.
+The power tools finish input allocation and warmup before measurement. The selected
+GPU's NVML cumulative energy covers the timed GEMMs. NVML power samples remain available
+for diagnostics. If the cumulative counter is unavailable or invalid, the tools keep
+throughput and withhold perf-per-watt. The sweep reports the requested power cap.
+Confirm that the workload reached the cap before attributing a timing change to it.
 
 ## Learning Goals
 
@@ -96,7 +94,7 @@ python -m cli.aisp bench run --targets ch03 --profile minimal
 
 ## Validation Checklist
 - `python -m ch03.mig_mps_tool --device 0` reports the active MIG/MPS state before you change host-level scheduling policy.
-- `python -m ch03.power_tuning_tool --power-limits 300,350 --iterations 5 --warmup 1` uses the harness clock-lock path and reports perf-per-watt only when the measured energy window is valid.
+- `python -m ch03.power_tuning_tool --power-limits 300,350 --iterations 5 --warmup 1` uses the harness clock lock and reports perf-per-watt when the measured energy window is valid.
 - `python -m ch03.compare` keeps the chapter baseline/optimized tuning pairs runnable through the shared harness.
 
 ## Notes
