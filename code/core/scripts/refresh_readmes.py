@@ -1459,7 +1459,11 @@ ENTRIES["ch03"] = chapter_entry(
                 tool matches receipts to arms by their stable observed configured and enforced limits,
                 regardless of flag order. Multiple receipts require one exact match for every arm.
                 A single receipt remains accepted for compatibility and is reused across the sweep,
-                but only an arm whose measured conditions match that receipt can qualify its energy.
+                so independently valid throughput and diagnostic energy remain visible. A requested-cap
+                perf-per-watt comparison additionally requires `matched` calibration conditions for the
+                controlled UUID. Legacy, unavailable, incomplete or mismatched condition evidence keeps
+                that cap comparison unavailable. The uncapped tool can still report independently valid
+                diagnostic energy and perf-per-watt from a readable legacy receipt.
                 NVIDIA documents total energy as cumulative millijoules since the driver loaded, but the
                 [NVML energy query](https://docs.nvidia.com/deploy/nvml-api/latest/api/group__nvmlDeviceQueries.html)
                 does not define its update cadence. The separate power query may return a one-second

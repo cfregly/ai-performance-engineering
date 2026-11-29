@@ -1650,6 +1650,38 @@ def power_cap_comparison_reason(
                     f"measurement {boundary} {limit_kind} limit "
                     f"{float(value):.1f} W did not match requested {requested:.1f} W"
                 )
+    controlled_uuid = receipt.get("device_uuid")
+    if not isinstance(controlled_uuid, str) or not controlled_uuid:
+        return "the controlled device UUID was unavailable"
+    per_device = power.get("per_device")
+    entries = per_device if isinstance(per_device, list) else []
+    condition_entry = next(
+        (
+            entry
+            for entry in entries
+            if isinstance(entry, dict) and entry.get("device_uuid") == controlled_uuid
+        ),
+        None,
+    )
+    if condition_entry is None:
+        return (
+            "calibration condition qualification for the controlled UUID "
+            f"{controlled_uuid} was unavailable"
+        )
+    condition_status = condition_entry.get(
+        "energy_counter_condition_qualification_status"
+    )
+    if condition_status != "matched":
+        reason = (
+            f"calibration conditions for the controlled UUID {controlled_uuid} are "
+            f"{condition_status or 'unavailable'}"
+        )
+        condition_detail = condition_entry.get(
+            "energy_counter_condition_qualification_reason"
+        )
+        if condition_detail:
+            reason += f": {condition_detail}"
+        return reason
     if power.get("power_cap_observation_supported") is not True:
         return "NVML clock event observation was unavailable or incomplete"
     if power.get("software_power_cap_event_observed") is not True:

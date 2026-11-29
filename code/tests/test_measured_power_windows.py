@@ -835,6 +835,8 @@ def test_perf_watt_withholds_cap_comparison_until_the_cap_is_observed(
                     "energy_counter_update_period_s": 0.01,
                     "energy_counter_periods_covered": 100.0,
                     "required_energy_window_s": 0.2,
+                    "energy_counter_condition_qualification_status": "matched",
+                    "energy_counter_condition_qualification_reason": None,
                 }
             ],
         }
@@ -963,6 +965,7 @@ def test_perf_watt_withholds_requested_cap_attribution_when_enforced_differs(
 
 def test_cap_comparison_accepts_an_observed_nvml_power_cap_event() -> None:
     receipt = {
+        "device_uuid": GPU_UUIDS[0],
         "requested_limit_watts": 300.0,
         "configured_limit_watts": 300.0,
         "enforced_limit_watts": 300.0,
@@ -975,6 +978,20 @@ def test_cap_comparison_accepts_an_observed_nvml_power_cap_event() -> None:
     power = {
         "power_cap_observation_supported": True,
         "software_power_cap_event_observed": True,
+        "per_device": [
+            {
+                "device_uuid": GPU_UUIDS[1],
+                "energy_counter_condition_qualification_status": "mismatch",
+                "energy_counter_condition_qualification_reason": (
+                    "unrelated device conditions did not match"
+                ),
+            },
+            {
+                "device_uuid": GPU_UUIDS[0],
+                "energy_counter_condition_qualification_status": "matched",
+                "energy_counter_condition_qualification_reason": None,
+            },
+        ],
     }
 
     assert power_sampling.power_cap_comparison_reason(receipt, power) is None
@@ -987,6 +1004,46 @@ def test_cap_comparison_accepts_an_observed_nvml_power_cap_event() -> None:
         "Measured stop configured power limit: 300.0 W",
         "Measured stop enforced power limit: 300.0 W",
     ]
+
+
+def test_cap_comparison_rejects_legacy_conditions_for_the_controlled_uuid() -> None:
+    receipt = {
+        "device_uuid": GPU_UUIDS[0],
+        "requested_limit_watts": 300.0,
+        "configured_limit_watts": 300.0,
+        "enforced_limit_watts": 300.0,
+        "configured_matches_requested": True,
+        "measurement_start_configured_limit_watts": 300.0,
+        "measurement_start_enforced_limit_watts": 300.0,
+        "measurement_stop_configured_limit_watts": 300.0,
+        "measurement_stop_enforced_limit_watts": 300.0,
+    }
+    power = {
+        "power_cap_observation_supported": True,
+        "software_power_cap_event_observed": True,
+        "per_device": [
+            {
+                "device_uuid": GPU_UUIDS[1],
+                "energy_counter_condition_qualification_status": "matched",
+                "energy_counter_condition_qualification_reason": None,
+            },
+            {
+                "device_uuid": GPU_UUIDS[0],
+                "energy_counter_condition_qualification_status": (
+                    "legacy_unavailable"
+                ),
+                "energy_counter_condition_qualification_reason": (
+                    "the legacy receipt does not record device conditions"
+                ),
+            },
+        ],
+    }
+
+    reason = power_sampling.power_cap_comparison_reason(receipt, power)
+
+    assert GPU_UUIDS[0] in reason
+    assert "legacy_unavailable" in reason
+    assert "legacy receipt" in reason
 
 
 @pytest.mark.parametrize(

@@ -207,31 +207,36 @@ def _set_cli(monkeypatch, tool, *extra):
     )
 
 
-def _write_cap_calibration(path: Path, power_limit_watts: float) -> None:
-    limit_state = {
-        "configured_power_limit_watts": {
-            "status": "observed",
-            "value": power_limit_watts,
-            "source": "nvmlDeviceGetPowerManagementLimit",
-        },
-        "enforced_power_limit_watts": {
-            "status": "observed",
-            "value": power_limit_watts,
-            "source": "nvmlDeviceGetEnforcedPowerLimit",
-        },
+def _write_cap_calibration(
+    path: Path,
+    power_limit_watts: float | None,
+) -> None:
+    payload = {
+        "schema_version": 1,
+        "device_uuid": GPU_UUIDS[1],
+        "counter_samples": [
+            {"monotonic_s": 0.0, "energy_millijoules": 1_000},
+            {"monotonic_s": 1e-9, "energy_millijoules": 2_000},
+            {"monotonic_s": 2e-9, "energy_millijoules": 3_000},
+            {"monotonic_s": 1.0, "energy_millijoules": 3_000},
+        ],
+        "maximum_boundary_time_fraction": 0.5,
     }
-    path.write_text(
-        json.dumps(
+    if power_limit_watts is not None:
+        limit_state = {
+            "configured_power_limit_watts": {
+                "status": "observed",
+                "value": power_limit_watts,
+                "source": "nvmlDeviceGetPowerManagementLimit",
+            },
+            "enforced_power_limit_watts": {
+                "status": "observed",
+                "value": power_limit_watts,
+                "source": "nvmlDeviceGetEnforcedPowerLimit",
+            },
+        }
+        payload.update(
             {
-                "schema_version": 1,
-                "device_uuid": GPU_UUIDS[1],
-                "counter_samples": [
-                    {"monotonic_s": 0.0, "energy_millijoules": 1_000},
-                    {"monotonic_s": 1e-9, "energy_millijoules": 2_000},
-                    {"monotonic_s": 2e-9, "energy_millijoules": 3_000},
-                    {"monotonic_s": 1.0, "energy_millijoules": 3_000},
-                ],
-                "maximum_boundary_time_fraction": 0.5,
                 "capture_metadata": {
                     "nvml_driver_version": "CPU-only cap selection driver",
                     "stop_reason": "operator_keyboard_interrupt",
@@ -242,7 +247,9 @@ def _write_cap_calibration(path: Path, power_limit_watts: float) -> None:
                     "closing": limit_state,
                 },
             }
-        ),
+        )
+    path.write_text(
+        json.dumps(payload),
         encoding="utf-8",
     )
 
@@ -379,6 +386,71 @@ def test_multi_cap_sweep_preserves_single_receipt_invocation(
     assert output.count("Perf/Watt:") == 1
     assert "does not match calibration 300.0 W" in output
     _assert_restored(fake_cuda, 300_000, 350_000, one_nvml_reference=False)
+
+
+def test_legacy_receipt_withholds_requested_cap_comparison_on_every_arm(
+    fake_cuda,
+    monkeypatch,
+    tmp_path: Path,
+    capsys,
+) -> None:
+    legacy_calibration = tmp_path / "legacy-calibration.json"
+    _write_cap_calibration(legacy_calibration, None)
+    _set_cli(
+        monkeypatch,
+        "power_tuning_tool",
+        "--power-limits",
+        "300,350",
+        "--sample-interval",
+        "0.000001",
+        "--iterations",
+        "100",
+        "--energy-counter-calibration",
+        str(legacy_calibration),
+    )
+
+    assert power_tuning_tool.main() == 0
+
+    output = capsys.readouterr().out
+    assert output.count("Throughput:") == 2
+    assert output.count("Energy:") == 2
+    assert output.count("Calibration condition qualification: legacy_unavailable") == 2
+    assert output.count("Power-cap comparison: unavailable") == 2
+    assert GPU_UUIDS[1] in output
+    assert "are legacy_unavailable" in output
+    assert "Perf/Watt:" not in output
+    _assert_restored(fake_cuda, 300_000, 350_000, one_nvml_reference=False)
+
+
+def test_uncapped_perf_watt_preserves_legacy_diagnostic_energy(
+    fake_cuda,
+    monkeypatch,
+    tmp_path: Path,
+    capsys,
+) -> None:
+    legacy_calibration = tmp_path / "legacy-calibration.json"
+    _write_cap_calibration(legacy_calibration, None)
+    _set_cli(
+        monkeypatch,
+        "power_perf_watt_tool",
+        "--sample-interval",
+        "0.000001",
+        "--iterations",
+        "100",
+        "--energy-counter-calibration",
+        str(legacy_calibration),
+    )
+
+    assert power_perf_watt_tool.main() == 0
+
+    output = capsys.readouterr().out
+    assert "Throughput:" in output
+    assert "Energy:" in output
+    assert "Calibration condition qualification: legacy_unavailable" in output
+    assert "Power-cap comparison:" not in output
+    assert "Perf/Watt:" in output
+    assert not [event for event in fake_cuda.events if event[0] == "set_limit"]
+    assert fake_cuda.sessions == 0
 
 
 def test_multi_cap_receipts_require_one_exact_condition_match_per_arm(
