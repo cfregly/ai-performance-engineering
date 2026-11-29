@@ -80,6 +80,34 @@ def _resolve_profile_device(benchmark):
     return torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
+def _borrow_profile_clock_lock(device, config):
+    if device.type != "cuda" or not config.lock_gpu_clocks:
+        return nullcontext()
+    from os import environ
+    from core.harness.torchrun_runtime_provenance import (
+        COORDINATOR_LOCKED_GPU_UUIDS_ENV,
+        observe_torchrun_device,
+        parse_coordinator_locked_gpu_uuids,
+    )
+
+    if environ.get("AISP_BORROW_GPU_CLOCKS") != "1":
+        raise RuntimeError("Profiler requested a GPU clock lock without a coordinator")
+    ordinal = device.index if device.index is not None else torch.cuda.current_device()
+    owner_uuids = parse_coordinator_locked_gpu_uuids(
+        environ.get(COORDINATOR_LOCKED_GPU_UUIDS_ENV), required=False,
+    )
+    if owner_uuids:
+        observed = observe_torchrun_device(torch.device("cuda", ordinal))
+        if observed is None or observed.uuid not in owner_uuids:
+            raise RuntimeError("Profiler clock lock is outside the coordinator GPU UUID roster")
+    return lock_gpu_clocks(
+        device=ordinal,
+        sm_clock_mhz=config.gpu_sm_clock_mhz,
+        mem_clock_mhz=config.gpu_mem_clock_mhz,
+        borrow_only=True,
+    )
+
+
 def _run_profile_iteration(
     benchmark,
     *,
@@ -235,19 +263,7 @@ def _run_profile() -> None:
         profiling_iterations={profiling_iterations!r},
     )
     benchmark._config = ReadOnlyBenchmarkConfigView.from_config(_profiling_config)
-    lock_ctx = (
-        lock_gpu_clocks(
-            device=_profile_device.index or 0,
-            sm_clock_mhz=getattr(_profiling_config, "gpu_sm_clock_mhz", None),
-            mem_clock_mhz=getattr(_profiling_config, "gpu_mem_clock_mhz", None),
-        )
-        if (
-            getattr(_profiling_config, "lock_gpu_clocks", False)
-            and _profile_device.type == "cuda"
-        )
-        else nullcontext()
-    )
-    with lock_ctx:
+    with _borrow_profile_clock_lock(_profile_device, _profiling_config):
         # Best-effort clock ramp before capture.
         if _profile_device.type == "cuda":
             try:
@@ -334,10 +350,8 @@ def _run_profile() -> None:
                 benchmark.teardown()
             except Exception as exc:
                 print(f"[profile_warning] Benchmark teardown failed after nsys capture: {{exc}}", file=sys.stderr)
-            import os as _os
-            _os._exit(0)
-        import os as _os
-        _os._exit(0)
+    import os as _os
+    _os._exit(0)
 
 
 if __name__ == "__main__":
@@ -418,19 +432,7 @@ def _run_profile() -> None:
         gpu_mem_clock_mhz={gpu_mem_clock_mhz!r},
     )
     benchmark._config = ReadOnlyBenchmarkConfigView.from_config(_profiling_config)
-    lock_ctx = (
-        lock_gpu_clocks(
-            device=_profile_device.index or 0,
-            sm_clock_mhz=getattr(_profiling_config, "gpu_sm_clock_mhz", None),
-            mem_clock_mhz=getattr(_profiling_config, "gpu_mem_clock_mhz", None),
-        )
-        if (
-            getattr(_profiling_config, "lock_gpu_clocks", False)
-            and _profile_device.type == "cuda"
-        )
-        else nullcontext()
-    )
-    with lock_ctx:
+    with _borrow_profile_clock_lock(_profile_device, _profiling_config):
         if _profile_device.type == "cuda":
             try:
                 ramp_gpu_clocks(device=_profile_device.index or 0)
@@ -470,10 +472,8 @@ def _run_profile() -> None:
                 benchmark.teardown()
             except Exception as exc:
                 print(f"[profile_warning] Benchmark teardown failed after ncu capture: {{exc}}", file=sys.stderr)
-            import os as _os
-            _os._exit(0)
-        import os as _os
-        _os._exit(0)
+    import os as _os
+    _os._exit(0)
 
 
 if __name__ == "__main__":
@@ -544,20 +544,7 @@ def _run_profile() -> None:
     )
     benchmark._config = ReadOnlyBenchmarkConfigView.from_config(profiling_config)
 
-    lock_ctx = (
-        lock_gpu_clocks(
-            device=_profile_device.index or 0,
-            sm_clock_mhz=getattr(profiling_config, "gpu_sm_clock_mhz", None),
-            mem_clock_mhz=getattr(profiling_config, "gpu_mem_clock_mhz", None),
-        )
-        if (
-            getattr(profiling_config, "lock_gpu_clocks", False)
-            and _profile_device.type == "cuda"
-        )
-        else nullcontext()
-    )
-
-    with lock_ctx:
+    with _borrow_profile_clock_lock(_profile_device, profiling_config):
         if _profile_device.type == "cuda":
             ramp_gpu_clocks(device=_profile_device.index or 0)
         benchmark.setup()

@@ -158,7 +158,8 @@ int main() {
     const auto heuristicStatus = cublasLtMatmulAlgoGetHeuristic(ltHandle, matmulDesc, layoutA, layoutB, layoutC, layoutC,
                                                    preference, kRequestedAlgos, heuristicResults, &returnedResults);
     if (const int result = aisp::check_rank_zero_heuristic(heuristicStatus, returnedResults, heuristicResults[0],
-                                                         "FP8 batched GEMM", compute_major >= 10); result != 0) {
+                                                         "FP8 batched GEMM",
+                                                         aisp::datacenter_blackwell_requires_cublaslt_algorithm(compute_major)); result != 0) {
         return result;
     }
 

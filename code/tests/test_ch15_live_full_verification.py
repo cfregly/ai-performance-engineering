@@ -9,6 +9,7 @@ import torch
 
 from ch15.baseline_kv_cache_nvlink_pool import BaselineKVCacheLocalOnlyBenchmark
 from ch15.baseline_moe_overlap import BaselineMoeOverlapBenchmark
+from ch15.baseline_moe_routing_topology_aware import BaselineMoERoutingTopologyAwareBenchmark
 from ch15.baseline_wide_ep import BaselineWideEPBenchmark
 from ch15.moe_comm_exchange_benchmarks import MoeCommExchangeBenchmark
 from ch15.moe_overlap_local_route_common import MoeOverlapLocalRouteBenchmark
@@ -18,11 +19,14 @@ from ch15.moe_routing_benchmark_common import (
 )
 from ch15.optimized_kv_cache_nvlink_pool import OptimizedKVCacheNvlinkPoolBenchmark
 from ch15.optimized_moe_overlap_shared_expert import OptimizedMoeOverlapSharedExpertBenchmark
+from ch15.optimized_moe_routing_topology_aware import OptimizedMoERoutingTopologyAwareBenchmark
 from ch15.optimized_wide_ep import OptimizedWideEPBenchmark
 from ch15.prefill_decode_disagg_common import (
     PrefillDecodeDisaggBenchmark,
     PrefillDecodeDisaggConfig,
 )
+from core.benchmark.verification import hash_verification_inputs
+from core.benchmark.verified_comparison import require_matching_python_inputs
 
 
 def _base_moe_payload(benchmark) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -204,3 +208,31 @@ def test_topology_routes_use_one_expert_microbatch_shape_and_same_full_output() 
     torch.testing.assert_close(outputs[0], tokens * 2)
     torch.testing.assert_close(outputs[1], tokens * 2)
     torch.testing.assert_close(outputs[0], outputs[1])
+
+
+def test_routing_policies_bind_the_same_workload_and_verify_the_live_routes() -> None:
+    baseline = BaselineMoERoutingTopologyAwareBenchmark()
+    optimized = OptimizedMoERoutingTopologyAwareBenchmark()
+    for benchmark in (baseline, optimized):
+        benchmark.device = torch.device("cpu")
+        benchmark.batch, benchmark.seq = 4, 8
+        benchmark.num_experts, benchmark.local_experts = 8, 2
+        benchmark.hidden_size, benchmark.ffn_size = 16, 32
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(42)
+            benchmark._prepare_workload()
+        benchmark.benchmark_fn()
+        benchmark.capture_verification_payload()
+        benchmark._verification_input_hashes = hash_verification_inputs(benchmark.get_verify_inputs())
+
+    matched = require_matching_python_inputs(baseline, optimized)
+    assert set(matched["input_hashes"]) >= {"tokens", "token_ids", "expert_is_local"}
+    assert any(key.startswith("expert.") for key in matched["input_hashes"])
+    assert torch.unique(baseline.expert_ids).numel() == 8
+    assert torch.unique(optimized.expert_ids).numel() == 2
+    torch.testing.assert_close(optimized.get_verify_output(), baseline.get_verify_output(), rtol=0, atol=0)
+
+    optimized._expert_ids_flat.zero_()
+    optimized.benchmark_fn()
+    with pytest.raises(RuntimeError, match="Measured expert assignments"):
+        optimized.capture_verification_payload()

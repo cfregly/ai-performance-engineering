@@ -258,7 +258,8 @@ int main() {
         ltHandle, matmulDesc, layoutA, layoutB, layoutC, layoutC,
         preference, kRequestedAlgos, heuristicResults, &returnedResults);
     if (const int result = aisp::check_rank_zero_heuristic(heuristicStatus, returnedResults, heuristicResults[0],
-                                                         "NVFP4 batched GEMM", /*algorithm_required=*/true); result != 0) {
+                                                         "NVFP4 batched GEMM",
+                                                         aisp::datacenter_blackwell_requires_cublaslt_algorithm(prop.major)); result != 0) {
         return result;
     }
 

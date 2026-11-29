@@ -38,6 +38,19 @@ from labs.flashattention4.flashattention4_common import (
 )
 
 
+def test_flash_backend_value_is_accepted_by_pytorch_kernel_options(monkeypatch) -> None:
+    from torch.nn.attention.flex_attention import _apply_kernel_options
+
+    query = torch.zeros(1, 1, 4, 8)
+    monkeypatch.setattr(flash_common, "_device_is_blackwell", lambda _device: True)
+    providers = flash_common.get_flashattention4_candidate_kernel_options(
+        FlashAttention4Config(), device=query.device,
+    )
+    options = _apply_kernel_options(query, query, query, False, providers["flash_backend"])
+    assert options["BACKEND"] == "FLASH"
+    assert options["FLOAT32_PRECISION"] == "'ieee'"
+
+
 def test_dense_attention_mask_for_windowed_mode_is_causal_and_bounded() -> None:
     _DENSE_MASK_POSITION_CACHE.clear()
     mask = build_dense_attention_mask(

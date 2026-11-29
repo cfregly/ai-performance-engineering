@@ -121,12 +121,11 @@ def fp8_autocast(enabled: bool = True, *, recipe: Optional["DelayedScaling"] = N
         recipe = _default_recipe()
     assert te is not None  # mypy guard
     try:
-        with te.fp8_autocast(enabled=True, fp8_recipe=recipe):
-            yield
+        context = te.fp8_autocast(enabled=True, fp8_recipe=recipe)
     except TypeError:
-        # Older TE releases expect `recipe`; fall back for compatibility.
-        with te.fp8_autocast(enabled=True, recipe=recipe):
-            yield
+        context = te.fp8_autocast(enabled=True, recipe=recipe)
+    with context:
+        yield
 
 
 def convert_linear_layers(
@@ -150,9 +149,10 @@ def convert_linear_layers(
     for name, child in list(module.named_children()):
         if isinstance(child, nn.Linear):
             device = child.weight.device
-            if skip_if_cpu and device.type != "cuda":
-                # TE only supports CUDA devices; silently skip CPU layers.
-                continue
+            if device.type != "cuda":
+                if skip_if_cpu:
+                    continue
+                raise TransformerEngineUnavailable(f"Transformer Engine requires CUDA for linear layer {name!r}")
             te_linear = te.Linear(
                 child.in_features,
                 child.out_features,

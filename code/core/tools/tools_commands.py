@@ -128,7 +128,7 @@ TOOLS: Dict[str, ToolSpec] = {
     "dump-hw": ToolSpec(
         name="dump-hw",
         script_path=REPO_ROOT / "scripts" / "utilities" / "dump_hardware_capabilities.py",
-        description="Dump hardware capability JSON.",
+        description="Print a formatted hardware capability report.",
     ),
     "probe-hw": ToolSpec(
         name="probe-hw",
@@ -199,7 +199,7 @@ TOOLS: Dict[str, ToolSpec] = {
     "kv-cache-math": ToolSpec(
         name="kv-cache-math",
         script_path=REPO_ROOT / "ch15" / "kv_cache_management_math.py",
-        description="Run the math-only KV-cache attention tool (chapter utility).",
+        description="Time BF16 CUDA attention with PyTorch's math SDPA backend.",
     ),
     "fp8-perchannel-bench": ToolSpec(
         name="fp8-perchannel-bench",
@@ -214,7 +214,11 @@ TOOLS: Dict[str, ToolSpec] = {
     "dtensor-mesh": ToolSpec(
         name="dtensor-mesh",
         script_path=REPO_ROOT / "ch13" / "dtensor_mesh_tool.py",
-        description="Run the DTensor mesh setup utility (chapter tool; not a benchmark pair).",
+        description=(
+            "Run a one- or two-GPU CUDA DTensor mesh under torchrun. "
+            "Example: python -m torch.distributed.run --standalone --nproc-per-node 2 "
+            "--local-addr 127.0.0.1 -m cli.aisp tools dtensor-mesh"
+        ),
     ),
     "nvfp4-trtllm": ToolSpec(
         name="nvfp4-trtllm",

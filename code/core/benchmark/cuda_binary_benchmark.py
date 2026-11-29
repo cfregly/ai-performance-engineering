@@ -122,6 +122,9 @@ def _run_subprocess_capture(
                 output=stdout,
                 stderr=stderr,
             ) from exc
+        except BaseException:
+            _terminate_process_group(process, process.pid, grace_seconds=2.0)
+            raise
         stdout_file.seek(0)
         stderr_file.seek(0)
         stdout = stdout_file.read().decode("utf-8", errors="replace")

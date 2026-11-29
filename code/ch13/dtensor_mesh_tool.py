@@ -3,9 +3,8 @@
 DTensor meshes contain process ranks, so this tool must run under ``torchrun``
 even for a one-GPU smoke test. For a two-GPU run from the ``code/`` directory::
 
-    python -m torch.distributed.run --nproc_per_node 2 --nnodes 1 \
-      --rdzv_backend static --rdzv_endpoint 127.0.0.1:29403 \
-      -m ch13.dtensor_mesh_tool
+    python -m torch.distributed.run --standalone --nproc-per-node 2 \
+      --local-addr 127.0.0.1 -m cli.aisp tools dtensor-mesh
 """
 
 from __future__ import annotations
@@ -23,9 +22,8 @@ from core.profiling.nvtx_helper import get_nvtx_enabled, nvtx_range  # noqa: E40
 
 _TORCHRUN_ENV_KEYS = ("RANK", "WORLD_SIZE", "LOCAL_RANK")
 _TORCHRUN_EXAMPLE = (
-    "python -m torch.distributed.run --nproc_per_node 2 --nnodes 1 "
-    "--rdzv_backend static --rdzv_endpoint 127.0.0.1:29403 "
-    "-m ch13.dtensor_mesh_tool"
+    "python -m torch.distributed.run --standalone --nproc-per-node 2 "
+    "--local-addr 127.0.0.1 -m cli.aisp tools dtensor-mesh"
 )
 
 
@@ -170,7 +168,9 @@ def get_benchmark() -> BaseBenchmark:
 def main() -> None:
     """Run the chapter tool through the shared standalone benchmark helper."""
     if not torch.cuda.is_available():
-        raise RuntimeError("CUDA required for ch13 DTensor mesh tool")
+        raise RuntimeError(
+            f"SKIPPED: CUDA required for ch13 DTensor mesh tool. On a CUDA host run {_TORCHRUN_EXAMPLE}"
+        )
     _resolve_torchrun_context()
 
     from core.harness.benchmark_harness import benchmark_main

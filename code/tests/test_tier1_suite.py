@@ -850,6 +850,10 @@ def _run_llama_speedup_recheck(
     recheck_status: str | None,
     recheck_speedup: float = 2.55,
     recheck_hardware: str = "b200",
+    initial_timed_out: bool = False,
+    recheck_timed_out: bool = False,
+    suite_deadline_at: float | None = None,
+    executions: list[dict] | None = None,
 ) -> dict[str, object]:
     suite = load_tier1_suite()
     baseline_json = tmp_path / "baseline.json"
@@ -887,6 +891,11 @@ def _run_llama_speedup_recheck(
     recheck_json.write_text(json.dumps(recheck_payload, indent=2), encoding="utf-8")
 
     baseline_summary = build_tier1_suite_summary(baseline_json, suite, run_id="tier1_old")
+    if initial_timed_out:
+        current_payload = json.loads(current_json.read_text())
+        current_payload["status"] = "timed_out"
+        current_payload["suite_timeout"] = {"seconds": 14400}
+        current_json.write_text(json.dumps(current_payload))
     current_summary = build_tier1_suite_summary(current_json, suite, run_id="tier1_new")
     comparison = compare_suite_summaries(current_summary, baseline_summary)
 
@@ -899,8 +908,11 @@ def _run_llama_speedup_recheck(
 
     def _fake_execute_benchmarks(**kwargs):
         assert kwargs["targets"] == ["labs/real_world_models:llama_3_1_8b"]
+        if executions is not None:
+            executions.append(kwargs)
         return {
             "run_id": "tier1_new__recheck__llama_3_1_8b",
+            **({"status": "timed_out"} if recheck_timed_out else {}),
             "output_json": str(recheck_result_path),
             "manifest_path": str(recheck_manifest_path),
             "output_markdown": str(recheck_markdown_path),
@@ -916,6 +928,7 @@ def _run_llama_speedup_recheck(
         suite_run_dir=tmp_path / "suite_run",
         bench_root=None,
         execution_run_id="tier1_new",
+        suite_deadline_at=suite_deadline_at,
         profile_type="minimal",
         output_format="both",
         suite_timeout=14400,
@@ -960,6 +973,35 @@ def _run_llama_speedup_recheck(
         use_llm_cache=True,
         llm_explain=False,
     )
+
+
+@pytest.mark.parametrize("phase", ["initial_execution", "before_recheck", "recheck"])
+def test_timeout_cannot_launch_later_rechecks_or_suppress_regression(
+    tmp_path: Path, monkeypatch, phase: str,
+) -> None:
+    import time
+
+    executions = []
+    deadline = time.monotonic() + 14400 if phase == "recheck" else 0.0
+    compared = _run_llama_speedup_recheck(
+        tmp_path, monkeypatch, recheck_status="succeeded", executions=executions,
+        initial_timed_out=phase == "initial_execution", recheck_timed_out=phase == "recheck",
+        suite_deadline_at=deadline,
+    )
+    assert compared["status"] == "timed_out"
+    assert compared["deadline_phase"] == phase
+    assert compared["regressions"]
+    assert compared["suppressed_regressions"] == []
+    if phase == "recheck":
+        (execution,) = executions
+        assert execution["suite_deadline_at"] == deadline
+        (recheck,) = compared["rechecks"]
+        assert recheck["recheck_summary"]["status"] == "succeeded"
+        assert recheck["status"] == "timed_out"
+        assert recheck["confirmed_regression"] is True
+    else:
+        assert executions == []
+        assert compared["rechecks"] == []
 
 
 def test_confirm_speedup_regressions_suppresses_unconfirmed_noise(
@@ -1182,6 +1224,8 @@ def test_run_tier1_rejects_preexisting_suppressed_anchor(
         ("fresh", None, False, False),
         ("matched", "b200", True, False),
         ("matched", None, False, False),
+        ("timed_out", "b200", False, False),
+        ("recheck_timed_out", "b200", False, False),
         ("different", "b200", False, False),
         ("earlier", "b200", True, False),
     ],
@@ -1195,6 +1239,7 @@ def test_run_tier1_retains_evidence_and_gates_anchor_on_cohort(
     current_result = tmp_path / "current_results.json"
     _write_result_payload(
         current_result, block_scaling_speedup=1.6, flash_speedup=12.0, hardware_key=current_hardware,
+        llama_speedup=2.20 if prior_cohort == "recheck_timed_out" else 2.49,
     )
     source_commit = "a" * 40
     manifest = tmp_path / "manifest.json"
@@ -1208,6 +1253,7 @@ def test_run_tier1_retains_evidence_and_gates_anchor_on_cohort(
         _write_result_payload(
             prior_result, block_scaling_speedup=1.6, flash_speedup=12.0,
             hardware_key="h100" if prior_cohort == "different" else "b200",
+            llama_speedup=2.49,
         )
         prior = build_tier1_suite_summary(prior_result, suite, run_id="tier1_prior", manifest_path=manifest)
         if prior_cohort == "earlier":
@@ -1233,13 +1279,22 @@ def test_run_tier1_retains_evidence_and_gates_anchor_on_cohort(
                 "baseline_acceptance": "clean",
             }],
         }))
-    monkeypatch.setattr(bench_commands, "_execute_benchmarks", lambda **_: {
-        "run_id": "tier1_current",
-        "output_json": str(current_result),
-        "manifest_path": str(manifest),
-        "output_markdown": str(report),
-        "total_failed": 0,
-    })
+    executions = []
+
+    def execute(**options):
+        executions.append(options)
+        recheck = options["run_id"] != "tier1_current"
+        timed_out = recheck or prior_cohort == "timed_out"
+        return {
+            "run_id": options["run_id"],
+            "output_json": str(prior_result if recheck else current_result),
+            "manifest_path": str(manifest),
+            "output_markdown": str(report),
+            "total_failed": int(timed_out),
+            **({"status": "timed_out"} if timed_out else {}),
+        }
+
+    monkeypatch.setattr(bench_commands, "_execute_benchmarks", execute)
     result = run_tier1_suite(
         history_root=history_root, bench_root=tmp_path, artifacts_dir=str(tmp_path / "artifacts"),
         run_id="tier1_current",
@@ -1249,9 +1304,21 @@ def test_run_tier1_retains_evidence_and_gates_anchor_on_cohort(
     assert result["baseline_eligible"] is eligible
     comparison = result["comparison"]
     assert comparison["baseline_run_id"] == (
-        "tier1_prior" if prior_cohort in {"matched", "different"} else None
+        "tier1_prior" if prior_cohort in {"matched", "different", "timed_out", "recheck_timed_out"} else None
     )
-    assert not comparison["regressions"]
+    if prior_cohort == "recheck_timed_out":
+        first, recheck = executions
+        assert recheck["suite_deadline_at"] == first["suite_deadline_at"]
+        assert comparison["regressions"]
+        assert not comparison["suppressed_regressions"]
+        assert result["status"] == "timed_out"
+        assert "Tier-1 suite deadline elapsed (recheck)." in result["regression_summary_path"].read_text()
+    else:
+        assert len(executions) == 1
+        assert not comparison["regressions"]
+    if prior_cohort == "timed_out":
+        assert result["status"] == result["summary"]["status"] == "timed_out"
+        assert "Tier-1 suite deadline elapsed (initial execution)." in result["regression_summary_path"].read_text()
     if prior_cohort in {"matched", "different"}:
         unlike = prior_cohort == "different" or current_hardware is None
         assert bool(comparison["incomparable_targets"]) is unlike

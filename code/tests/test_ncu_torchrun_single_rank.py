@@ -19,6 +19,7 @@ import socket
 import subprocess
 import sys
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
@@ -1132,7 +1133,8 @@ def test_gated_entrypoint_runs_nine_fresh_paired_generations_without_overlap(
 
 @pytest.mark.parametrize("target_local_rank", (0, 1))
 def test_rank_single_capture_runs_one_target_and_one_unprofiled_peer_to_strict_receipt(
-    tmp_path: Path, target_local_rank: int, isolated_marker_scan: None
+    tmp_path: Path, target_local_rank: int, isolated_marker_scan: None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     if not _proc_cleanup_supported():
         pytest.skip("rank-single native import requires supported process cleanup")
@@ -1174,6 +1176,7 @@ def test_rank_single_capture_runs_one_target_and_one_unprofiled_peer_to_strict_r
         report_import_timeout_seconds=30,
     )
 
+    monkeypatch.setattr(capture_module, "_capture_clock_scope", lambda _env: nullcontext())
     result = run_capture(plan, environment=_capture_environment(repo))
     receipt = json.loads(result.receipt_path.read_text(encoding="utf-8"))
     peer_rank = 1 - target_local_rank

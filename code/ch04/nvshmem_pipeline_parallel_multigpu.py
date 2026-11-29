@@ -492,6 +492,23 @@ class PipelineStageModule(nn.Module):
         return x
 
 
+def _capture_stage_parameter_gradients(stage: nn.Module) -> torch.Tensor:
+    """Copy one schedule's complete local parameter-gradient vector."""
+    gradients: list[torch.Tensor] = []
+    for name, parameter in stage.named_parameters():
+        if parameter.grad is None:
+            raise RuntimeError(f"Pipeline stage parameter {name!r} has no measured gradient")
+        gradients.append(parameter.grad.detach())
+    if not gradients:
+        raise RuntimeError("Pipeline stage has no parameter gradients to verify")
+    return torch.nn.utils.parameters_to_vector(gradients).clone()
+
+
+def _pipeline_loss(output: torch.Tensor) -> torch.Tensor:
+    """Use a deterministic nonzero gradient through the terminal LayerNorm."""
+    return output[..., 0].sum()
+
+
 # ============================================================================
 # Pipeline Schedule: 1F1B (One-Forward-One-Backward)
 # ============================================================================
@@ -683,7 +700,7 @@ class NVSHMEMPipelineEngine:
             input_data = input_batches[mb_id] if input_batches and self.stage_id == 0 else None
             output = self.forward_microbatch(mb_id, input_data)
             if output is not None:
-                loss = output.sum()
+                loss = _pipeline_loss(output)
                 self._loss_buffer[loss_count].copy_(loss.detach())
                 loss_count += 1
 
@@ -695,7 +712,7 @@ class NVSHMEMPipelineEngine:
             input_data = input_batches[mb_id] if input_batches and self.stage_id == 0 else None
             output = self.forward_microbatch(mb_id, input_data)
             if output is not None:
-                loss = output.sum()
+                loss = _pipeline_loss(output)
                 self._loss_buffer[loss_count].copy_(loss.detach())
                 loss_count += 1
 
@@ -839,19 +856,42 @@ def _gather_pipeline_verification(
     stage: PipelineStageModule,
     measured_input_schedules: list[list[torch.Tensor]] | None,
     measured_output_schedules: list[list[torch.Tensor]] | None,
+    measured_parameter_gradients: list[torch.Tensor],
     hidden_dim: int,
     microbatch_size: int,
     seq_len: int,
     num_microbatches: int,
     measured_schedules: int,
     device: torch.device,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
-    """Build the serial full-pipeline oracle outside the measured range."""
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]:
+    """Build full forward and backward serial-autograd evidence outside timing."""
     local_parameters = torch.nn.utils.parameters_to_vector(
         [parameter.detach() for parameter in stage.parameters()]
     )
     stage_parameters = [torch.empty_like(local_parameters) for _ in range(world_size)]
     dist.all_gather(stage_parameters, local_parameters)
+    pipeline_stage_parameters = torch.stack(stage_parameters)
+
+    if len(measured_parameter_gradients) != measured_schedules:
+        raise RuntimeError(
+            "Pipeline did not preserve every measured schedule's parameter gradients"
+        )
+    local_parameter_gradients = torch.stack(
+        [gradient.detach() for gradient in measured_parameter_gradients]
+    )
+    expected_gradient_shape = (measured_schedules, local_parameters.numel())
+    if tuple(local_parameter_gradients.shape) != expected_gradient_shape:
+        raise RuntimeError(
+            "Pipeline measured parameter-gradient shape does not match the stage"
+        )
+    gathered_parameter_gradients = [
+        torch.empty_like(local_parameter_gradients) for _ in range(world_size)
+    ]
+    dist.all_gather(gathered_parameter_gradients, local_parameter_gradients)
+    actual_parameter_gradients = torch.stack(
+        gathered_parameter_gradients,
+        dim=1,
+    )
 
     full_input_shape = (
         measured_schedules,
@@ -894,28 +934,81 @@ def _gather_pipeline_verification(
             )
         ):
             raise RuntimeError("Pipeline last rank did not preserve every measured output")
-        actual_output = torch.stack(
+        actual_forward_output = torch.stack(
             [
                 torch.stack([tensor.detach() for tensor in outputs])
                 for outputs in measured_output_schedules
             ]
         )
     else:
-        actual_output = torch.empty_like(pipeline_inputs)
-    dist.broadcast(actual_output, src=world_size - 1)
+        actual_forward_output = torch.empty_like(pipeline_inputs)
+    dist.broadcast(actual_forward_output, src=world_size - 1)
 
-    with torch.no_grad():
-        reference_output = pipeline_inputs.clone()
-        for parameters in stage_parameters:
-            reference_stage = PipelineStageModule(hidden_dim).to(
-                device=device,
-                dtype=torch.float16,
+    reference_stages: list[PipelineStageModule] = []
+    for parameters in stage_parameters:
+        reference_stage = PipelineStageModule(hidden_dim).to(
+            device=device,
+            dtype=torch.float16,
+        )
+        torch.nn.utils.vector_to_parameters(
+            parameters.detach().clone(),
+            reference_stage.parameters(),
+        )
+        reference_stages.append(reference_stage)
+
+    reference_forward_schedules: list[torch.Tensor] = []
+    reference_gradient_schedules: list[torch.Tensor] = []
+    for schedule_inputs in pipeline_inputs:
+        for reference_stage in reference_stages:
+            reference_stage.zero_grad(set_to_none=True)
+        reference_microbatch_outputs: list[torch.Tensor] = []
+        for microbatch_input in schedule_inputs:
+            reference_microbatch_output = microbatch_input
+            for reference_stage in reference_stages:
+                reference_microbatch_output = reference_stage(
+                    reference_microbatch_output
+                )
+            _pipeline_loss(reference_microbatch_output).backward()
+            reference_microbatch_outputs.append(
+                reference_microbatch_output.detach()
             )
-            torch.nn.utils.vector_to_parameters(parameters, reference_stage.parameters())
-            reference_output = reference_stage(reference_output)
+        reference_forward_schedules.append(
+            torch.stack(reference_microbatch_outputs)
+        )
+        reference_gradient_schedules.append(
+            torch.stack(
+                [
+                    _capture_stage_parameter_gradients(reference_stage)
+                    for reference_stage in reference_stages
+                ]
+            )
+        )
+
+    reference_forward_output = torch.stack(reference_forward_schedules)
+    reference_parameter_gradients = torch.stack(reference_gradient_schedules)
+    actual_output = torch.cat(
+        (
+            actual_forward_output.reshape(measured_schedules, -1),
+            actual_parameter_gradients.reshape(measured_schedules, -1),
+        ),
+        dim=1,
+    )
+    reference_output = torch.cat(
+        (
+            reference_forward_output.reshape(measured_schedules, -1),
+            reference_parameter_gradients.reshape(measured_schedules, -1),
+        ),
+        dim=1,
+    )
 
     parameter_count = int(local_parameters.numel()) * world_size
-    return pipeline_inputs, actual_output, reference_output, parameter_count
+    return (
+        pipeline_inputs,
+        pipeline_stage_parameters,
+        actual_output,
+        reference_output,
+        parameter_count,
+    )
 
 
 def _warm_pipeline_engine(
@@ -944,6 +1037,7 @@ class _PipelineScheduleRuns:
     last_input_batches: list[torch.Tensor] | None
     measured_input_schedules: list[list[torch.Tensor]] | None
     measured_output_schedules: list[list[torch.Tensor]] | None
+    measured_parameter_gradients: list[torch.Tensor]
 
 
 def _synchronize_pipeline_device(device: torch.device) -> None:
@@ -997,6 +1091,7 @@ def _run_warmed_pipeline_schedules(
     measured_input_schedules = [] if rank == 0 else None
     measured_output_schedules = [] if rank == world_size - 1 else None
     all_losses: list[float] = []
+    measured_parameter_gradients: list[torch.Tensor] = []
     measured_elapsed_s = 0.0
     last_input_batches: list[torch.Tensor] | None = None
     for measured_index in range(measured_schedules):
@@ -1010,6 +1105,7 @@ def _run_warmed_pipeline_schedules(
             dtype=dtype,
             base_seed=_PIPELINE_INPUT_SEED + warmup_schedules + measured_index,
         )
+        backward_receives_before = engine.backward_transfer._completed_receives
         _synchronize_pipeline_device(device)
         start_time = time.perf_counter()
         with selected_nvtx_range():
@@ -1017,6 +1113,21 @@ def _run_warmed_pipeline_schedules(
             engine.finish_transfers()
         _synchronize_pipeline_device(device)
         measured_elapsed_s += time.perf_counter() - start_time
+
+        expected_backward_receives = (
+            0 if rank == world_size - 1 else num_microbatches
+        )
+        actual_backward_receives = (
+            engine.backward_transfer._completed_receives - backward_receives_before
+        )
+        if actual_backward_receives != expected_backward_receives:
+            raise RuntimeError(
+                f"Pipeline rank {rank} completed {actual_backward_receives} of "
+                f"{expected_backward_receives} backward receives"
+            )
+        measured_parameter_gradients.append(
+            _capture_stage_parameter_gradients(stage)
+        )
 
         all_losses.extend(losses)
         last_input_batches = input_batches
@@ -1037,6 +1148,7 @@ def _run_warmed_pipeline_schedules(
         last_input_batches=last_input_batches,
         measured_input_schedules=measured_input_schedules,
         measured_output_schedules=measured_output_schedules,
+        measured_parameter_gradients=measured_parameter_gradients,
     )
 
 
@@ -1098,20 +1210,25 @@ def demo_1f1b_pipeline(
     )
 
     engine.record_measured_rank_device(schedules.last_input_batches)
-    pipeline_inputs, actual_output, reference_output, parameter_count = (
-        _gather_pipeline_verification(
-            rank=rank,
-            world_size=world_size,
-            stage=stage,
-            measured_input_schedules=schedules.measured_input_schedules,
-            measured_output_schedules=schedules.measured_output_schedules,
-            hidden_dim=hidden_dim,
-            microbatch_size=microbatch_size,
-            seq_len=seq_len,
-            num_microbatches=num_microbatches,
-            measured_schedules=measured_schedules,
-            device=device,
-        )
+    (
+        pipeline_inputs,
+        pipeline_stage_parameters,
+        actual_output,
+        reference_output,
+        parameter_count,
+    ) = _gather_pipeline_verification(
+        rank=rank,
+        world_size=world_size,
+        stage=stage,
+        measured_input_schedules=schedules.measured_input_schedules,
+        measured_output_schedules=schedules.measured_output_schedules,
+        measured_parameter_gradients=schedules.measured_parameter_gradients,
+        hidden_dim=hidden_dim,
+        microbatch_size=microbatch_size,
+        seq_len=seq_len,
+        num_microbatches=num_microbatches,
+        measured_schedules=measured_schedules,
+        device=device,
     )
 
     if rank == 0:
@@ -1146,8 +1263,14 @@ def demo_1f1b_pipeline(
             "measured_schedules": measured_schedules,
             "input_seed_base": _PIPELINE_INPUT_SEED,
             "transport": transport,
+            "verification_dtype": "float16",
+            "verification_loss": "output[...,0].sum",
+            "verification_output": "forward-and-stage-parameter-gradients",
         },
-        verify_inputs={"pipeline_inputs": pipeline_inputs},
+        verify_inputs={
+            "pipeline_inputs": pipeline_inputs,
+            "pipeline_stage_parameters": pipeline_stage_parameters,
+        },
         verify_output=actual_output,
         reference_output=reference_output,
         batch_size=batch_size,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta
 import json
 import signal
 from pathlib import Path
@@ -9,6 +10,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
+from core.analysis.performance_analyzer import load_benchmark_data
 from core.benchmark import bench_commands
 from core.benchmark.e2e_sweep import _benchmark_stage_details_from_output, _E2EAbort
 from core.harness import run_benchmarks as run_benchmarks_module
@@ -48,7 +50,10 @@ def test_suite_deadline_stops_remaining_targets_and_retains_partial_results(
         assert chapter_dir.name == "ch01"
         deadline_checkpoint.planned_examples = ["done", "slow", "pending"]
         deadline_checkpoint.results.append({"example": "done", "status": "succeeded"})
-        deadline_checkpoint.active_example = "slow"
+        deadline_checkpoint.active_result = {
+            "example": "slow", "type": "cuda", "baseline_file": "baseline_slow.py",
+            "torchrun_attempt": {"requested_local_world_size": 2, "requested_nodes": "1"},
+        }
         signal.pause()  # The configured one-shot alarm must unwind the real suite.
         raise AssertionError("The suite deadline did not interrupt the active chapter")
 
@@ -84,11 +89,80 @@ def test_suite_deadline_stops_remaining_targets_and_retains_partial_results(
     assert payload["suite_timeout"]["not_run"] == [
         {"chapter": "ch01", "examples": ["pending"]}, {"chapter": "ch02", "examples": ["later"]},
     ]
-    assert payload["results"][0]["benchmarks"] == [{"example": "done", "status": "succeeded"}]
+    completed, interrupted = payload["results"][0]["benchmarks"]
+    assert completed == {"example": "done", "status": "succeeded"}
+    assert interrupted["example"] == "slow"
+    assert interrupted["status"] == "failed_suite_timeout"
+    assert interrupted["type"] == "cuda"
+    assert interrupted["torchrun_attempt"]["requested_local_world_size"] == 2
+    assert interrupted["hardware_key"] is None
+    assert datetime.fromisoformat(payload["timestamp"]).utcoffset() == timedelta(0)
+    assert datetime.fromisoformat(interrupted["attempt_timestamp"]).utcoffset() == timedelta(0)
+    triage = load_benchmark_data(data_file=root / "results/benchmark_test_results.json")
+    assert triage["incomplete_runs"][0]["suite_timeout"] == payload["suite_timeout"]
+    (diagnostic,) = triage["unattributed_failures"]
+    assert diagnostic["status"] == "failed_suite_timeout"
+    assert diagnostic["requested_world_size"] == 2
     events = [json.loads(line) for line in (root / "logs/benchmark_events.jsonl").read_text().splitlines()]
     assert [(event["event_type"], event.get("status")) for event in events if event["event_type"] == "run_end"] == [
         ("run_end", "timed_out")
     ]
+
+
+@pytest.mark.parametrize("mode", ["ctrl_c", "sigterm", "e2e_abort"])
+def test_suite_interrupt_retains_completed_rows_and_original_signal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    bench_root = tmp_path / "bench"
+    _write_pair(bench_root / "ch01", "slow")
+    _write_pair(bench_root / "ch02", "later")
+    _prepare_cuda_hidden_control(monkeypatch)
+    original_handler = signal.getsignal(signal.SIGTERM)
+
+    def abort_e2e(signum, _frame):
+        raise _E2EAbort(f"received {signal.Signals(signum).name}")
+
+    def run_chapter(*, chapter_dir, deadline_checkpoint, **_kwargs):
+        assert chapter_dir.name == "ch01"
+        deadline_checkpoint.results.append({"example": "done", "status": "succeeded"})
+        deadline_checkpoint.active_result = {"example": "slow", "type": "python"}
+        signal.raise_signal(signal.SIGINT if mode == "ctrl_c" else signal.SIGTERM)
+        pytest.fail("Suite continued after its cancellation signal")
+
+    monkeypatch.setattr(bench_commands, "test_chapter", run_chapter)
+    expected = {"ctrl_c": KeyboardInterrupt, "sigterm": SystemExit, "e2e_abort": _E2EAbort}[mode]
+    if mode == "sigterm":
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    elif mode == "e2e_abort":
+        signal.signal(signal.SIGTERM, abort_e2e)
+    try:
+        with pytest.raises(expected) as stopped:
+            bench_commands._execute_benchmarks(
+                targets=["ch01:slow", "ch02:later"], bench_root=bench_root,
+                profile_type="none", output_format="json", suite_timeout=0,
+                validity_profile="portable", artifacts_dir=str(tmp_path / "artifacts"),
+                run_id="cancelled",
+            )
+        if mode == "sigterm":
+            assert stopped.value.code == 128 + signal.SIGTERM
+            assert signal.getsignal(signal.SIGTERM) == signal.SIG_DFL
+        if mode == "e2e_abort":
+            assert str(stopped.value) == "received SIGTERM"
+            assert signal.getsignal(signal.SIGTERM) == abort_e2e
+    finally:
+        signal.signal(signal.SIGTERM, original_handler)
+
+    source = tmp_path / "artifacts/cancelled/results/benchmark_test_results.json"
+    payload = json.loads(source.read_text())
+    assert payload["status"] == "interrupted"
+    completed, interrupted = payload["results"][0]["benchmarks"]
+    assert completed["example"] == "done"
+    assert interrupted["status"] == "failed_interrupted"
+    assert interrupted["example"] == "slow"
+    assert payload["suite_interruption"]["not_run"] == [{"chapter": "ch02", "examples": ["later"]}]
+    triage = load_benchmark_data(data_file=source)
+    assert triage["incomplete_runs"][0]["status"] == "interrupted"
+    assert triage["unattributed_failures"][0]["status"] == "failed_interrupted"
 
 
 def test_portable_run_start_reports_effective_clock_control_disabled(

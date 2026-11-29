@@ -354,3 +354,43 @@ def test_borrowed_clock_drift_fails_without_claiming_restoration_ownership(
     assert control.application_clocks == (1400, 3996)
     assert control.persistence_enabled
     assert control.commands == []
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX signals and process groups")
+def test_profiler_coordinator_restores_clock_state_when_real_child_is_killed(
+    tmp_path, monkeypatch, gpu_control_plane,
+) -> None:
+    from core.harness import run_benchmarks
+
+    monkeypatch.setattr(benchmark_harness.torch.cuda, "device_count", lambda: 1)
+    config = benchmark_harness.BenchmarkConfig(
+        device="cuda:0", validity_profile="strict", lock_gpu_clocks=True,
+        gpu_sm_clock_mhz=1500, gpu_mem_clock_mhz=3996,
+    )
+    env = os.environ.copy()
+    with run_benchmarks._profile_clock_scope(env, config, None):
+        assert gpu_control_plane.application_clocks == (1500, 3996)
+        assert gpu_control_plane.persistence_enabled
+        result = run_benchmarks._run_profile_subprocess(
+            command=[
+                sys.executable, "-c",
+                "import os, signal, sys; "
+                "print(os.environ['AISP_BORROW_GPU_CLOCKS'], flush=True); "
+                "print('profiler ready', file=sys.stderr, flush=True); "
+                "os.kill(os.getpid(), signal.SIGKILL)",
+            ],
+            cwd=tmp_path,
+            env=env,
+            timeout_seconds=None,
+            log_base=tmp_path / "profile",
+            terminate_reason="owned profile fixture",
+            capture_output=True,
+            timeout_collect_error_message="unexpected timeout",
+            wait_error_message="unexpected wait error",
+        )
+        assert result.process.returncode == -signal.SIGKILL
+        assert result.stdout_log.read_text().strip() == "1"
+        assert result.stderr_log.read_text().strip() == "profiler ready"
+        assert gpu_control_plane.application_clocks == (1500, 3996)
+    assert gpu_control_plane.application_clocks == (1965, 3996)
+    assert not gpu_control_plane.persistence_enabled

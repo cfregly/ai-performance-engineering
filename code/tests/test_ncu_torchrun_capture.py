@@ -21,7 +21,7 @@ import socket
 import subprocess
 import sys
 import time
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -2509,6 +2509,7 @@ def test_kernel_window_launch_failure_receipt_keeps_partial_claims_false(
         raise OSError("synthetic launch refusal")
 
     monkeypatch.setattr(ncu_capture, "_preflight", lambda _plan, _env: {})
+    monkeypatch.setattr(ncu_capture, "_capture_clock_scope", lambda _env: nullcontext())
     monkeypatch.setattr(ncu_capture, "_proc_cleanup_supported", lambda: False)
     monkeypatch.setattr(ncu_capture.subprocess, "Popen", refuse_launch)
 
@@ -3125,6 +3126,16 @@ def test_marker_cleanup_drains_detached_child_that_ignores_sigterm(tmp_path: Pat
                 os.kill(child_pid, signal.SIGKILL)
 
 
+_CPU_CAPTURE_CONTROL = [
+    sys.executable,
+    "-c",
+    "from contextlib import nullcontext; "
+    "from core.profiling import ncu_torchrun_capture as capture; "
+    "capture._capture_clock_scope = lambda env: nullcontext(); "
+    "raise SystemExit(capture.main())",
+]
+
+
 def test_cli_records_real_control_plane_subprocess_receipts(tmp_path: Path) -> None:
     repo, target, source = _make_git_repo(tmp_path)
     fake_ncu = _make_fake_ncu(tmp_path / "ncu")
@@ -3133,9 +3144,7 @@ def test_cli_records_real_control_plane_subprocess_receipts(tmp_path: Path) -> N
     tcp_port = _free_port()
     command = _torchrun_command(target, interpreter=str(fake_python))
     cli = [
-        sys.executable,
-        "-m",
-        "core.profiling.ncu_torchrun_capture",
+        *_CPU_CAPTURE_CONTROL,
         "--label",
         "control-plane-test",
         "--repo-root",
@@ -3200,9 +3209,7 @@ def test_application_cli_retains_repeated_post_main_receipts_and_one_report(
     output = tmp_path / "capture"
     command = _torchrun_command(target)
     cli = [
-        sys.executable,
-        "-m",
-        "core.profiling.ncu_torchrun_capture",
+        *_CPU_CAPTURE_CONTROL,
         "--label",
         "application-control-plane-test",
         "--repo-root",
@@ -3276,9 +3283,7 @@ def test_range_replay_cli_propagates_exact_argv_and_receipt(tmp_path: Path) -> N
     tcp_port = _free_port()
     command = _torchrun_command(target, interpreter=str(fake_python))
     cli = [
-        sys.executable,
-        "-m",
-        "core.profiling.ncu_torchrun_capture",
+        *_CPU_CAPTURE_CONTROL,
         "--label",
         "range-replay-control-plane-test",
         "--repo-root",
@@ -3337,9 +3342,7 @@ def test_zero_return_with_reports_and_forced_cleanup_is_not_success(tmp_path: Pa
     )
     output = tmp_path / "capture"
     cli = [
-        sys.executable,
-        "-m",
-        "core.profiling.ncu_torchrun_capture",
+        *_CPU_CAPTURE_CONTROL,
         "--label",
         "forced-cleanup-test",
         "--repo-root",

@@ -500,7 +500,10 @@ def test_profile_nsys_timeout_accepts_late_finalized_report(tmp_path: Path, monk
         def communicate(self, timeout=None):
             if not self._timed_out:
                 self._timed_out = True
-                raise subprocess.TimeoutExpired(cmd="nsys", timeout=timeout, output="", stderr="")
+                raise subprocess.TimeoutExpired(
+                    cmd="nsys", timeout=timeout,
+                    output=b"capture began\n", stderr=b"profiler warning\n",
+                )
             return ("", "")
 
     monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: _FakeProcess())
@@ -509,8 +512,8 @@ def test_profile_nsys_timeout_accepts_late_finalized_report(tmp_path: Path, monk
         "_finalize_timed_out_nsys",
         lambda process, grace_seconds: {
             "completed": False,
-            "stdout": "",
-            "stderr": "",
+            "stdout": "capture began\ncapture closed\n",
+            "stderr": "profiler warning\n",
             "signals": [],
             "defunct_launcher_detected": False,
         },
@@ -532,6 +535,8 @@ def test_profile_nsys_timeout_accepts_late_finalized_report(tmp_path: Path, monk
     assert result.exists()
     assert automation.last_error is None
     assert automation.last_run["output"] == str(result)
+    assert result.with_suffix(".stdout.log").read_text() == "capture began\ncapture closed\n"
+    assert result.with_suffix(".stderr.log").read_text() == "profiler warning\n"
 
 
 def test_profile_nsys_nonzero_exit_with_usable_report_is_failure(tmp_path: Path, monkeypatch):

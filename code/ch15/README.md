@@ -82,13 +82,19 @@ before deregistering and freeing it. Allocator, algorithm, transport, and topolo
 requirements still apply. A successful registration does not guarantee zero-copy
 execution. Short-lived request buffers may be simpler to leave unregistered.
 
+The topology-aware MoE routing pair uses the same tokens, shared expert weights,
+dispatch implementation, and fixed GEMM row size in both arms. It compares
+uniform assignments with assignments to local expert slots on one GPU. This
+models the dispatch cost of those assignments. The exchange benchmarks exercise
+the inter-GPU transfers separately.
+
 ## Directory Layout
 | Path | Description |
 | --- | --- |
 | `baseline_inference_monolithic.py`, `optimized_inference_monolithic.py` | Single-box inference loops that establish the baseline before disaggregation. |
 | `disaggregated_inference_multigpu.py` | Disaggregated inference demo that layers speculative decoding on top of prefill/decode pools. |
 | `baseline_single_gpu_kv_handoff.py`, `optimized_single_gpu_kv_handoff.py`, `baseline_disaggregated_inference_multigpu.py`, `optimized_disaggregated_inference_multigpu.py`, `baseline_prefill_decode_disagg.py`, `optimized_prefill_decode_disagg.py`, `baseline_prefill_decode_disagg_multigpu.py`, `optimized_prefill_decode_disagg_multigpu.py`, `disaggregated_inference_single_common.py` | Disaggregated pipelines modeling remote prefills, decode overlap, and NVLink pooling (multi-GPU), plus a supplementary single-GPU KV-handoff comparison pair. |
-| `baseline_kv_cache_management.py`, `optimized_kv_cache_management.py`, `kv_cache_management_math.py`, `baseline_kv_cache_nvlink_pool.py`, `optimized_kv_cache_nvlink_pool.py`, `baseline_kv_cache_nvlink_pool_multigpu.py`, `optimized_kv_cache_nvlink_pool_multigpu.py` | KV-cache orchestration utilities with local-only, math-only, and NVLink-pooled variants. |
+| `baseline_kv_cache_management.py`, `optimized_kv_cache_management.py`, `kv_cache_management_math.py`, `baseline_kv_cache_nvlink_pool.py`, `optimized_kv_cache_nvlink_pool.py`, `baseline_kv_cache_nvlink_pool_multigpu.py`, `optimized_kv_cache_nvlink_pool_multigpu.py` | KV-cache orchestration with local and NVLink-pooled variants and a standalone CUDA math SDPA tool. |
 | `baseline_continuous_batching.py`, `optimized_continuous_batching.py` | Single-GPU continuous batching scheduler for TTFT-aware queueing. |
 | `baseline_continuous_batching_multigpu.py`, `optimized_continuous_batching_multigpu.py` | Multi-GPU continuous batching scheduler for scaled queueing throughput. |
 | `baseline_greedy_sampler.py`, `optimized_greedy_sampler.py`, `greedy_sampler_common.py` | Greedy decode sampler comparison showing that positive-temperature argmax can skip full-vocab softmax materialization. |

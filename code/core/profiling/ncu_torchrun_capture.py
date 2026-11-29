@@ -39,6 +39,7 @@ from core.benchmark.run_manifest import (
     require_runtime_provenance_parity,
 )
 from core.harness.torchrun_runtime_provenance import (
+    COORDINATOR_LOCKED_GPU_UUIDS_ENV,
     TORCHRUN_RUNTIME_PROVENANCE_PREFIX,
     TorchrunRuntimeProvenanceError,
     parse_torchrun_runtime_provenance_stdout,
@@ -59,6 +60,7 @@ from core.profiling.ncu_torchrun_single_rank import (
     validate_peer_dispatch_artifact,
 )
 from core.profiling.profiler_config import MINIMAL_METRICS
+from core.utils.cooperative_subprocess import defer_process_signals, unwind_on_process_termination
 
 CAPTURE_RECEIPT_SCHEMA = "aisp.ncu-torchrun-capture.v1"
 APPLICATION_CAPTURE_RECEIPT_SCHEMA = "aisp.ncu-torchrun-application-capture.v1"
@@ -3018,38 +3020,41 @@ def _run_application_capture(
 
     try:
         with plan.combined_path.open("wb") as combined:
-            process = subprocess.Popen(
-                plan.launch_argv,
-                cwd=plan.repo_root / "code",
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=combined,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
-            receipt["process_id"] = process.pid
+            with defer_process_signals():
+                process = subprocess.Popen(
+                    plan.launch_argv,
+                    cwd=plan.repo_root / "code",
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=combined,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+                receipt["process_id"] = process.pid
             _write_json(plan.receipt_path, receipt)
             try:
                 process.wait(timeout=plan.timeout_seconds)
             except subprocess.TimeoutExpired:
                 timed_out = True
-            cleanup = _cleanup_capture_processes(
-                process,
-                capture_marker,
-                preexisting_identities=preexisting_identities,
-            )
+            with defer_process_signals():
+                cleanup = _cleanup_capture_processes(
+                    process,
+                    capture_marker,
+                    preexisting_identities=preexisting_identities,
+                )
     except BaseException as exc:
         if process is not None and cleanup is None:
-            cleanup = _cleanup_capture_processes(
-                process,
-                capture_marker,
-                preexisting_identities=preexisting_identities,
-            )
+            with defer_process_signals():
+                cleanup = _cleanup_capture_processes(
+                    process,
+                    capture_marker,
+                    preexisting_identities=preexisting_identities,
+                )
         cleanup = cleanup or _CleanupResult(
             "not-started", True, True, True, (), (), (), (), ()
         )
         receipt.update(
-            status="LAUNCH_FAILED",
+            status="LAUNCH_FAILED" if isinstance(exc, Exception) else "CANCELLED",
             error=f"{type(exc).__name__}: {exc}",
             timed_out=timed_out,
             cleanup=cleanup.receipt(),
@@ -3276,6 +3281,20 @@ def _single_rank_running_receipt(
     return receipt
 
 
+def _capture_clock_scope(env: dict[str, str]):
+    from core.harness.benchmark_harness import _subprocess_clock_scope
+
+    sm_clock = env.get("AISP_GPU_SM_CLOCK_MHZ")
+    mem_clock = env.get("AISP_GPU_MEM_CLOCK_MHZ")
+    return _subprocess_clock_scope(
+        env,
+        range(WORLD_SIZE),
+        sm_clock_mhz=int(sm_clock) if sm_clock else None,
+        mem_clock_mhz=int(mem_clock) if mem_clock else None,
+    )
+
+
+@unwind_on_process_termination()
 def run_capture(
     plan: NcuTorchrunCapturePlan, *, environment: Mapping[str, str] | None = None
 ) -> NcuTorchrunCaptureResult:
@@ -3283,6 +3302,30 @@ def run_capture(
 
     env = dict(os.environ if environment is None else environment)
     preflight = _preflight(plan, env)
+    result = None
+    try:
+        with _capture_clock_scope(env):
+            clock_env = preflight.setdefault("clock_env", {})
+            for name in ("AISP_BORROW_GPU_CLOCKS", COORDINATOR_LOCKED_GPU_UUIDS_ENV):
+                clock_env[name] = env.get(name)
+            result = _run_clock_owned_capture(plan, env, preflight)
+    except BaseException as exc:
+        if result is not None:
+            try:
+                receipt = json.loads(result.receipt_path.read_text(encoding="utf-8"))
+                receipt["capture_status_before_clock_release"] = receipt["status"]
+                receipt["status"] = "CLOCK_RELEASE_FAILED" if isinstance(exc, Exception) else "CANCELLED"
+                receipt["clock_release_error"] = f"{type(exc).__name__}: {exc}"
+                _write_json(result.receipt_path, receipt)
+            except (OSError, ValueError) as receipt_error:
+                exc.add_note(f"Could not update the capture receipt after clock release: {receipt_error}")
+        raise
+    return result
+
+
+def _run_clock_owned_capture(
+    plan: NcuTorchrunCapturePlan, env: dict[str, str], preflight: dict[str, Any]
+) -> NcuTorchrunCaptureResult:
     if plan.replay_mode == "application" and plan.application_topology == "parent":
         return _run_application_capture(plan, env=env, preflight=preflight)
     plan.output_dir.mkdir(parents=True, exist_ok=False)
@@ -3450,35 +3493,42 @@ def run_capture(
     )
     start_ns, process = time.time_ns(), None
     timed_out = False
+    cleanup = None
     try:
         with plan.stdout_path.open("wb") as stdout, plan.stderr_path.open("wb") as stderr:
-            process = subprocess.Popen(
-                plan.launch_argv,
-                cwd=plan.repo_root / "code",
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=stdout,
-                stderr=stderr,
-                start_new_session=True,
-            )
-            receipt["process_id"] = process.pid
+            with defer_process_signals():
+                process = subprocess.Popen(
+                    plan.launch_argv,
+                    cwd=plan.repo_root / "code",
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=stdout,
+                    stderr=stderr,
+                    start_new_session=True,
+                )
+                receipt["process_id"] = process.pid
             _write_json(plan.receipt_path, receipt)
             try:
                 process.wait(timeout=plan.timeout_seconds)
             except subprocess.TimeoutExpired:
                 timed_out = True
-    except BaseException as exc:
-        cleanup = (
-            _cleanup_capture_processes(
+        with defer_process_signals():
+            cleanup = _cleanup_capture_processes(
                 process,
                 capture_marker,
                 preexisting_identities=preexisting_identities,
             )
-            if process
-            else _CleanupResult("not-started", True, True, True, (), (), (), (), ())
-        )
+    except BaseException as exc:
+        if process is not None and cleanup is None:
+            with defer_process_signals():
+                cleanup = _cleanup_capture_processes(
+                    process,
+                    capture_marker,
+                    preexisting_identities=preexisting_identities,
+                )
+        cleanup = cleanup or _CleanupResult("not-started", True, True, True, (), (), (), (), ())
         receipt.update(
-            status="LAUNCH_FAILED",
+            status="LAUNCH_FAILED" if isinstance(exc, Exception) else "CANCELLED",
             error=f"{type(exc).__name__}: {exc}",
             timed_out=timed_out,
             cleanup=cleanup.receipt(),
@@ -3486,12 +3536,7 @@ def run_capture(
         )
         _write_json(plan.receipt_path, receipt)
         raise
-    assert process is not None
-    cleanup = _cleanup_capture_processes(
-        process,
-        capture_marker,
-        preexisting_identities=preexisting_identities,
-    )
+    assert process is not None and cleanup is not None
     configuration_errors = (
         _single_rank_configuration_errors(plan, receipt)
         if plan.is_rank_single_application

@@ -426,18 +426,19 @@ def _is_unattributed_attempt(row: dict, *, qualified: bool) -> bool:
     return qualified or _is_failed_status(row.get("reported_status", row.get("status")))
 
 
-def _same_intended_workload(left: dict, right: dict) -> bool:
-    def facts(row: dict) -> tuple[Optional[int], Optional[int], Optional[str]]:
-        world_size = row.get("requested_world_size")
-        if world_size is None:
-            world_size = row.get("measured_world_size")
-        local_world_size = row.get("requested_local_world_size")
-        requested_nodes = row.get("requested_nodes")
-        nodes = str(requested_nodes).strip() if requested_nodes is not None else None
-        return world_size, local_world_size, nodes
+def _intended_workload(row: dict) -> tuple[Optional[int], Optional[int], Optional[str]]:
+    world_size = row.get("requested_world_size")
+    if world_size is None:
+        world_size = row.get("measured_world_size")
+    local_world_size = row.get("requested_local_world_size")
+    requested_nodes = row.get("requested_nodes")
+    nodes = str(requested_nodes).strip() if requested_nodes is not None else None
+    return world_size, local_world_size, nodes
 
-    left_world, left_local, left_nodes = facts(left)
-    right_world, right_local, right_nodes = facts(right)
+
+def _same_intended_workload(left: dict, right: dict) -> bool:
+    left_world, left_local, left_nodes = _intended_workload(left)
+    right_world, right_local, right_nodes = _intended_workload(right)
     if (left_world is None) != (right_world is None):
         return False
     if left_world is not None and left_world != right_world:
@@ -467,18 +468,22 @@ def _attributed_outcome_detail(row: dict) -> dict:
     }
 
 
-def _source_timestamp(data: dict, path: Path) -> tuple[float, str]:
-    timestamp = data.get("timestamp")
-    if timestamp is None or timestamp == "":
+def _source_timestamp(data: dict, path: Path, *, attempt: bool = False) -> tuple[float, str]:
+    field = "attempt_timestamp" if attempt else "timestamp"
+    timestamp = data.get(field)
+    if not attempt and (timestamp is None or timestamp == ""):
         modified = path.stat().st_mtime
         return modified, datetime.fromtimestamp(modified).isoformat()
     if not isinstance(timestamp, str):
-        raise ValueError(f"Invalid timestamp in benchmark results {path}")
+        raise ValueError(f"Invalid {field} in benchmark results {path}")
     try:
         iso_timestamp = f"{timestamp[:-1]}+00:00" if timestamp.endswith("Z") else timestamp
-        return datetime.fromisoformat(iso_timestamp).timestamp(), timestamp
+        parsed = datetime.fromisoformat(iso_timestamp)
+        if attempt and parsed.utcoffset() is None:
+            raise ValueError("A benchmark attempt timestamp requires a UTC offset")
+        return parsed.timestamp(), timestamp
     except ValueError as exc:
-        raise ValueError(f"Invalid timestamp in benchmark results {path}: {timestamp!r}") from exc
+        raise ValueError(f"Invalid {field} in benchmark results {path}: {timestamp!r}") from exc
 
 
 def _object(value: Any) -> dict:
@@ -495,6 +500,45 @@ def _recorded_hardware_key(value: Any) -> Optional[str]:
         return None
     key = _slugify(value).removeprefix("nvidia_")
     return key if key and key not in {"unknown", "unavailable"} else None
+
+
+def _recorded_hardware_inventory(value: Any) -> Optional[dict]:
+    """Retain visible hardware evidence without attributing it to the measured target."""
+    inventory = _object(value)
+    count = inventory.get("visible_cuda_device_count")
+    models = inventory.get("visible_cuda_models")
+    if type(count) is not int or count < 0 or not isinstance(models, list) or len(models) != count:
+        return None
+    return {
+        "visible_cuda_device_count": count,
+        "visible_cuda_models": [model if _recorded_hardware_key(model) is not None else None for model in models],
+    }
+
+
+def _unattributed_attempt_scope(row: dict) -> tuple:
+    inventory = row.get("hardware_inventory")
+    models = None if inventory is None else tuple(sorted(
+        _recorded_hardware_key(model) or "" for model in inventory["visible_cuda_models"]
+    ))
+    return (*_intended_workload(row), models)
+
+
+def _inventory_allows_outcome(attempt: dict, attributed: dict) -> bool:
+    inventory = attempt.get("hardware_inventory")
+    if inventory is None:
+        return True
+    hardware_key = attributed["hardware_key"]
+    models = inventory["visible_cuda_models"]
+    if hardware_key == "cpu":
+        return not models
+    count, separator, model = hardware_key.partition("x_")
+    if not separator or not count.isdigit():
+        count, model = "1", hardware_key
+    device_count = int(count)
+    local_size = attempt.get("requested_local_world_size") or attributed.get("requested_local_world_size")
+    required = min(local_size, device_count) if local_size is not None else device_count
+    possible = sum(value is None or _recorded_hardware_key(value) == model for value in models)
+    return possible >= required
 
 
 def _run_start_profile(source: Path, run_dir: Path, run_id: Optional[str]) -> Optional[str]:
@@ -674,6 +718,7 @@ def _newer_unattributed_attempt(row: dict) -> dict:
         "requested_nodes",
         "requested_world_size",
         "measured_world_size",
+        "hardware_inventory",
     )
     return {
         "status": row.get("reported_status", row.get("status", "unknown")),
@@ -709,6 +754,44 @@ def _unattributed_attempt_detail(
     return detail
 
 
+def benchmark_triage_fields(data: dict) -> dict:
+    """Expose the same attempt history and incomplete runs across reporting entry points."""
+    def format_attempt(attempt: dict, detail_field: str) -> dict:
+        return {
+            "benchmark": attempt["benchmark"],
+            "hardware_key": None,
+            "hardware_label": "hardware unknown",
+            "validity_profile": attempt.get("validity_profile"),
+            "recency": attempt.get("recency", "current"),
+            detail_field: {
+                key: value for key, value in attempt.items()
+                if key not in {"benchmark", "chapter", "name", "type", "validity_profile", "recency"}
+            },
+        }
+
+    current = data.get("unattributed_attempts", [])
+    newer = data.get("newer_unattributed_attempts", [])
+    return {
+        "unattributed_attempts": current,
+        "hardware_unknown_attempts": [format_attempt(row, "hardware_unknown_attempt") for row in current],
+        "newer_unattributed_attempts": [format_attempt(row, "newer_unattributed_attempt") for row in newer],
+        "unattributed_attempt_history": data.get("unattributed_attempt_history", []),
+        "unattributed_history": [
+            {
+                "benchmark": f"{row['chapter']}:{row['name']}",
+                **_newer_unattributed_attempt(row),
+                **{
+                    key: row[key] for key in ("validity_profile", "recorded_hardware_key")
+                    if row.get(key) is not None
+                },
+            }
+            for row in data.get("unattributed_history", [])
+        ],
+        "unattributed_failures": data.get("unattributed_failures", []),
+        "incomplete_runs": data.get("incomplete_runs", []),
+    }
+
+
 def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[List[Path]] = None) -> dict:
     """Select current results by cohort and retain measurement history and diagnostics."""
     if data_file is not None:
@@ -725,20 +808,31 @@ def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[
 
     selected: Dict[tuple, tuple[float, dict]] = {}
     latest_rejected: Dict[tuple, tuple[float, dict]] = {}
-    latest_unattributed: Dict[tuple, tuple[float, dict]] = {}
     unattributed_attempt_events: Dict[tuple, List[tuple[float, dict]]] = defaultdict(list)
     attributed_events: Dict[tuple, List[tuple[float, dict]]] = defaultdict(list)
     unattributed_outcomes = []
     diagnostics = []
+    incomplete_runs = []
     ingest_errors: List[dict] = []
     latest = (float("-inf"), "")
     for path in dict.fromkeys(paths):
         try:
             data = read_benchmark_json(path)
             timestamp = _source_timestamp(data, path)
+            hardware_inventory = _recorded_hardware_inventory(data.get("hardware_inventory"))
             run_id = data.get("run_id")
             if run_id is not None and (not isinstance(run_id, str) or not run_id.strip()):
                 raise ValueError(f"Invalid run_id in benchmark results {path}")
+            status = data.get("status")
+            if status in ("timed_out", "interrupted"):
+                receipt_key = "suite_timeout" if status == "timed_out" else "suite_interruption"
+                incomplete_runs.append({
+                    "run_id": run_id,
+                    "source_file": str(path),
+                    "source_timestamp": timestamp[1],
+                    "status": status,
+                    receipt_key: _object(data.get(receipt_key)),
+                })
             run_dir = path.parent.parent if path.parent.name == "results" else path.parent
             manifests = _recorded_baseline_manifests(data, run_dir, run_id)
             run_start_profile = _run_start_profile(path, run_dir, run_id)
@@ -746,8 +840,11 @@ def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[
                 data, path, errors=ingest_errors if data_file is None else None
             ):
                 try:
+                    attempt_timestamp = (
+                        _source_timestamp(bench, path, attempt=True) if "attempt_timestamp" in bench else timestamp
+                    )
                     row = _normalize_benchmark(
-                        chapter, bench, source=path, run_id=run_id, timestamp=timestamp[1]
+                        chapter, bench, source=path, run_id=run_id, timestamp=attempt_timestamp[1]
                     )
                 except ValueError as exc:
                     if data_file is not None:
@@ -806,9 +903,11 @@ def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[
                         row["type"],
                         validity_profile,
                     )
-                    attributed_events[event_key].append((timestamp[0], row))
+                    attributed_events[event_key].append((attempt_timestamp[0], row))
                 if hardware_key is None or validity_profile is None:
                     row["evidence_scope"] = "unattributed_history"
+                    if hardware_inventory is not None:
+                        row["hardware_inventory"] = hardware_inventory
                     if isinstance(attribution_error, str) and attribution_error:
                         row["hardware_attribution_error"] = attribution_error
                     if qualified:
@@ -823,10 +922,7 @@ def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[
                         target_key = (
                             row["chapter"], row["name"], row["type"], validity_profile,
                         )
-                        unattributed_attempt_events[target_key].append((timestamp[0], row))
-                        previous_attempt = latest_unattributed.get(target_key)
-                        if previous_attempt is None or timestamp[0] >= previous_attempt[0]:
-                            latest_unattributed[target_key] = (timestamp[0], row)
+                        unattributed_attempt_events[target_key].append((attempt_timestamp[0], row))
                     continue
                 key = (row["chapter"], row["name"], row["type"], hardware_key, validity_profile)
                 if qualified:
@@ -835,8 +931,8 @@ def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[
                     diagnostics.append(row)
                     destination = latest_rejected
                 previous = destination.get(key)
-                if previous is None or timestamp[0] >= previous[0]:
-                    destination[key] = (timestamp[0], row)
+                if previous is None or attempt_timestamp[0] >= previous[0]:
+                    destination[key] = (attempt_timestamp[0], row)
         except (OSError, ValueError) as exc:
             if data_file is not None:
                 raise
@@ -860,7 +956,12 @@ def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[
             })
 
     unattributed_attempt_history = []
-    current_unattributed_rows: Dict[tuple, tuple[float, dict]] = {}
+    current_unattributed_rows: Dict[tuple, List[tuple[float, dict]]] = defaultdict(list)
+    current_attempt_details: Dict[int, dict] = {}
+
+    def event_order(event: tuple[float, dict]) -> tuple:
+        return (event[0], str(event[1].get("run_id") or ""), str(event[1].get("source_file") or ""))
+
     for target_key, attempt_events in sorted(
         unattributed_attempt_events.items(),
         key=lambda item: (
@@ -870,83 +971,73 @@ def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[
             item[0][3] or "",
         ),
     ):
-        attempt_timestamp, attempt_row = latest_unattributed[target_key]
-        newer_attributed = [
-            event
-            for event in attributed_events.get(target_key, [])
-            if event[0] > attempt_timestamp
-            and _same_intended_workload(attempt_row, event[1])
-        ]
-        if newer_attributed:
-            _, superseding_row = max(
-                newer_attributed,
-                key=lambda event: (
-                    event[0],
-                    str(event[1].get("hardware_key") or ""),
-                    str(event[1].get("run_id") or ""),
-                ),
-            )
-            detail = _unattributed_attempt_detail(
-                attempt_row,
-                recency="superseded",
-                superseded_by=_attributed_outcome_detail(superseding_row),
-                superseded_reason="newer_attributed_outcome",
-            )
-        else:
-            detail = _unattributed_attempt_detail(attempt_row, recency="current")
-            current_unattributed_rows[target_key] = (attempt_timestamp, attempt_row)
-        for _, historical_row in sorted(
-            attempt_events,
-            key=lambda event: (
-                event[0],
-                str(event[1].get("run_id") or ""),
-                str(event[1].get("source_file") or ""),
-            ),
-        ):
-            if historical_row is attempt_row:
-                unattributed_attempt_history.append(detail)
-            else:
-                unattributed_attempt_history.append(
-                    _unattributed_attempt_detail(
-                        historical_row,
-                        recency="superseded",
-                        superseded_by=_newer_unattributed_attempt(attempt_row),
-                        superseded_reason="newer_hardware_unknown_attempt",
-                    )
+        ordered_attempts = sorted(attempt_events, key=event_order)
+        latest_by_scope = {
+            _unattributed_attempt_scope(row): row for _, row in ordered_attempts
+        }
+        for attempt_timestamp, attempt_row in ordered_attempts:
+            latest_attempt = latest_by_scope[_unattributed_attempt_scope(attempt_row)]
+            if latest_attempt is not attempt_row:
+                detail = _unattributed_attempt_detail(
+                    attempt_row,
+                    recency="superseded",
+                    superseded_by=_newer_unattributed_attempt(latest_attempt),
+                    superseded_reason="newer_hardware_unknown_attempt",
                 )
+            else:
+                superseding = max(
+                    (
+                        event for event in attributed_events.get(target_key, [])
+                        if event[0] > attempt_timestamp
+                        and _same_intended_workload(attempt_row, event[1])
+                        and _inventory_allows_outcome(attempt_row, event[1])
+                    ),
+                    key=event_order,
+                    default=None,
+                )
+                if superseding is not None:
+                    detail = _unattributed_attempt_detail(
+                        attempt_row,
+                        recency="superseded",
+                        superseded_by=_attributed_outcome_detail(superseding[1]),
+                        superseded_reason="newer_attributed_outcome",
+                    )
+                else:
+                    detail = _unattributed_attempt_detail(attempt_row, recency="current")
+                    current_unattributed_rows[target_key].append((attempt_timestamp, attempt_row))
+                    current_attempt_details[id(attempt_row)] = {
+                        key: value for key, value in detail.items() if key != "recency"
+                    }
+            unattributed_attempt_history.append(detail)
 
-    attached_unattributed_keys = set()
+    attached_unattributed_rows = set()
     for key, (qualified_timestamp, qualified) in selected.items():
+        if latest_outcomes.get(key) is not qualified:
+            continue
         target_key = (key[0], key[1], key[2], key[4])
-        attempt = current_unattributed_rows.get(target_key)
-        if (
-            attempt is not None
-            and attempt[0] > qualified_timestamp
-            and _same_intended_workload(attempt[1], qualified)
-            and latest_outcomes.get(key) is qualified
-        ):
-            attached_unattributed_keys.add(target_key)
+        attempt = max(
+            (
+                event for event in current_unattributed_rows.get(target_key, [])
+                if event[0] > qualified_timestamp
+                and _same_intended_workload(event[1], qualified)
+                and _inventory_allows_outcome(event[1], qualified)
+            ),
+            key=event_order,
+            default=None,
+        )
+        if attempt is not None:
+            attached_unattributed_rows.add(id(attempt[1]))
             latest_outcomes[key] = {
                 **qualified,
                 "newer_unattributed_attempt": _newer_unattributed_attempt(attempt[1]),
             }
 
     current_outcomes = list(latest_outcomes.values())
-    unattributed_attempts = [
-        {key: value for key, value in attempt.items() if key != "recency"}
-        for attempt in unattributed_attempt_history
-        if attempt["recency"] == "current"
-    ]
+    unattributed_attempts = list(current_attempt_details.values())
     newer_unattributed_attempts = [
         attempt
-        for attempt in unattributed_attempts
-        if (
-            attempt["chapter"],
-            attempt["name"],
-            attempt["type"],
-            attempt.get("validity_profile"),
-        )
-        in attached_unattributed_keys
+        for identity, attempt in current_attempt_details.items()
+        if identity in attached_unattributed_rows
     ]
     unattributed_failures = [
         attempt
@@ -987,6 +1078,7 @@ def load_benchmark_data(data_file: Optional[Path] = None, bench_roots: Optional[
         "newer_unattributed_attempts": newer_unattributed_attempts,
         "unattributed_attempt_history": unattributed_attempt_history,
         "unattributed_failures": unattributed_failures,
+        "incomplete_runs": incomplete_runs,
         "ingest_errors": ingest_errors,
         "aggregated": True,
         "source_count": len(benchmarks),

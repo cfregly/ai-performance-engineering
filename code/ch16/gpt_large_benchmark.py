@@ -14,7 +14,7 @@ Highlights
 - Configurable warmup/iteration counts to balance accuracy vs. runtime
 - Optional JSON logging for reproducible performance reports
 - Graceful handling of OOM conditions (recorded instead of crashing)
-- Optional tensor-parallel partitioning across multiple GPUs to reduce per-device
+- Optional layer partitioning across multiple GPUs to reduce per-device
   memory pressure
 
 Example:
@@ -94,7 +94,7 @@ class GPTConfig:
 
 
 class FP8Linear(nn.Module):
-    """Weight-only FP8 linear layer with per-output scaling."""
+    """Store FP8 weights and quantize activations for each GEMM."""
 
     def __init__(
         self,
@@ -220,17 +220,7 @@ class MultiheadAttentionBackend(nn.Module):
         self._block_mask_cache = {}
 
     def _effective_backend(self, x: torch.Tensor) -> str:
-        backend = self.backend
-        if backend == "auto":
-            if (
-                flex_attention is not None
-                and x.device.type == "cuda"
-                and self.head_dim % 16 == 0
-            ):
-                backend = "flex"
-            else:
-                backend = "sdpa"
-        return backend
+        return _resolve_attention_backend(self.backend, x.device, self.head_dim, self.attention_window)
 
     def _window_mask_fn(self, _b, _h, q_idx, kv_idx):
         window = self.attention_window
@@ -354,7 +344,7 @@ class GPTModel(nn.Module):
             )
         elif fp8_mode == "transformer-engine":
             try:
-                converted = convert_linear_layers_to_te(self, params_dtype=dtype)
+                converted = convert_linear_layers_to_te(self, params_dtype=dtype, skip_if_cpu=False)
             except TransformerEngineUnavailable as exc:
                 raise RuntimeError(transformer_engine_warning()) from exc
             self.register_buffer(
@@ -483,6 +473,30 @@ def benchmark_model(
     }, output
 
 
+def _resolve_attention_backend(
+    requested: str, device: torch.device, head_dim: int, window: Optional[int]
+) -> str:
+    resolved = requested
+    if requested == "auto":
+        use_flex = flex_attention is not None and device.type == "cuda" and head_dim % 16 == 0
+        resolved = "flex" if use_flex else "sdpa"
+    if window is not None and (window <= 0 or resolved != "flex"):
+        raise ValueError("A positive attention window requires the FlexAttention backend")
+    return resolved
+
+
+def _resolve_fp8_mode(requested: str, device: torch.device) -> str:
+    if requested == "auto":
+        if device.type != "cuda":
+            return "none"
+        return "transformer-engine" if transformer_engine_available() else "weight-only"
+    if requested == "transformer-engine" and not transformer_engine_available():
+        raise RuntimeError(transformer_engine_warning())
+    if requested in {"transformer-engine", "weight-only"} and device.type != "cuda":
+        raise RuntimeError(f"FP8 mode {requested!r} requires CUDA")
+    return requested
+
+
 def run_workload(
     config: GPTConfig,
     workload: Workload,
@@ -513,23 +527,23 @@ def run_workload(
     ) / 1e9
     notes.append(f"Activation footprint ~ {activation_mem_gb:.2f} GB")
 
-    notes.append(f"Tensor-parallel GPUs: {len(devices)}")
-
-    resolved_fp8_mode = fp8_mode
-    if fp8_mode == "auto":
-        if transformer_engine_available():
-            resolved_fp8_mode = "transformer-engine"
-        else:
-            resolved_fp8_mode = "weight-only"
-            notes.append(transformer_engine_warning())
+    notes.append(f"Layer partitions: {len(devices)}")
+    resolved_fp8_mode = _resolve_fp8_mode(fp8_mode, devices[0])
+    resolved_attention = _resolve_attention_backend(
+        config.attention_backend, devices[0], config.d_model // config.n_heads, config.attention_window
+    )
 
     precision_ctx_factory: Callable[[], contextlib.AbstractContextManager] = contextlib.nullcontext
     if resolved_fp8_mode == "transformer-engine":
         recipe = make_delayed_scaling_recipe()
         precision_ctx_factory = lambda: te_fp8_autocast(enabled=True, recipe=recipe)
+    elif resolved_fp8_mode == "weight-only":
+        notes.append(
+            f"E4M3 weights and activations, BF16 GEMM output converted to {str(dtype).removeprefix('torch.')}"
+        )
 
     notes.append(f"Precision mode: {resolved_fp8_mode}")
-    notes.append(f"Attention backend: {config.attention_backend}")
+    notes.append(f"Attention backend: {resolved_attention}")
 
     model = GPTModel(config, devices=devices, dtype=dtype, fp8_mode=resolved_fp8_mode).eval()
     for dev in devices:
@@ -598,7 +612,7 @@ def run_workload(
         config=workload.description,
         batch=workload.batch,
         seq_len=workload.seq_len,
-        attention_backend=config.attention_backend,
+        attention_backend=resolved_attention,
         precision_mode=resolved_fp8_mode,
         eager_ms=eager_ms,
         eager_tps=eager_tps,
@@ -617,7 +631,7 @@ def validate_multi_gpu_equivalence(
     devices: List[torch.device],
     dtype: torch.dtype,
 ) -> Optional[float]:
-    """Sanity-check outputs between 1 GPU and tensor-parallel configuration."""
+    """Check the full logits from single-device and layer-partitioned models."""
     if len(devices) < 2:
         return None
 
@@ -669,7 +683,13 @@ def validate_multi_gpu_equivalence(
     with torch.inference_mode():
         ref = base_model(inputs)
         out = multi_model(inputs)
-    diff = scalar_tensor_to_float(torch.max(torch.abs(ref.to(devices[0]) - out.to(devices[0]))))
+    ref = ref.to(devices[0], dtype=torch.float32)
+    out = out.to(devices[0], dtype=torch.float32)
+    if not bool(torch.isfinite(ref).all() & torch.isfinite(out).all()):
+        raise RuntimeError("Layer-partition validation produced nonfinite logits")
+    diff = scalar_tensor_to_float((ref - out).abs().max())
+    if diff >= 1e-3:
+        raise RuntimeError(f"Layer-partition logits differ by {diff:.3e}. Required max error is below 1e-3.")
 
     del base_model
     del multi_model
@@ -761,7 +781,7 @@ def parse_args() -> argparse.Namespace:
         "--fp8-mode",
         choices=["none", "weight-only", "transformer-engine", "auto"],
         default="auto",
-        help="Select the FP8 execution mode.",
+        help="Auto uses Transformer Engine or native FP8 on CUDA and disables FP8 on CPU.",
     )
     parser.add_argument(
         "--attention-backend",
@@ -778,7 +798,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--validate-multi-gpu",
         action="store_true",
-        help="Run a quick numerical equivalence check across tensor-parallel GPUs.",
+        help="Check BF16 or FP16 logits across the requested layer partitions before measuring.",
     )
     parser.add_argument(
         "--output-json",
@@ -792,6 +812,8 @@ def main() -> None:
     args = parse_args()
     if args.device == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA device requested but not available.")
+    if args.tensor_parallel_gpus < 1:
+        raise ValueError("--tensor-parallel-gpus must be positive")
 
     dtype = torch.float16 if args.dtype == "float16" else torch.bfloat16
     fp8_mode = args.fp8_mode
@@ -799,8 +821,6 @@ def main() -> None:
         if args.fp8_mode != "weight-only":
             print("[info] --fp8-weights flag detected; forcing fp8-mode=weight-only for compatibility.")
         fp8_mode = "weight-only"
-    if fp8_mode == "transformer-engine" and not transformer_engine_available():
-        raise SystemExit(transformer_engine_warning())
     if args.tensor_parallel_gpus > 1 and args.device != "cuda":
         raise ValueError("tensor-parallel-gpus > 1 is only supported with CUDA devices.")
     if args.device == "cuda":
@@ -814,6 +834,10 @@ def main() -> None:
     else:
         devices = [torch.device(args.device)]
 
+    resolved_fp8_mode = _resolve_fp8_mode(fp8_mode, devices[0])
+    if args.validate_multi_gpu and len(devices) < 2:
+        raise ValueError("--validate-multi-gpu requires at least two GPUs")
+
     if devices[0].type == "cuda":
         torch.backends.cuda.enable_flash_sdp(True)
         torch.backends.cudnn.benchmark = True
@@ -822,6 +846,9 @@ def main() -> None:
     config = GPTConfig()
     config.attention_backend = args.attention_backend
     config.attention_window = args.attention_window
+    resolved_attention = _resolve_attention_backend(
+        config.attention_backend, devices[0], config.d_model // config.n_heads, config.attention_window
+    )
     config.max_seq_len = max(config.max_seq_len, 16384)
     total_params = count_parameters(config)
     param_gb = total_params * torch.finfo(dtype).bits / 8 / 1e9
@@ -841,11 +868,13 @@ def main() -> None:
     print(f"Parameters: {total_params / 1e9:.2f}B (~{param_gb:.2f} GB in {args.dtype})")
     print(f"Warmup: {args.warmup}  Iters: {args.iters}  Compile mode: {args.compile_mode}")
     device_summary = ", ".join(str(dev) for dev in devices)
-    print(f"Devices: {device_summary}  Tensor-parallel GPUs: {len(devices)}")
+    print(f"Devices: {device_summary}  Layer partitions: {len(devices)}")
     print(f"Dtype: {args.dtype}")
     window_msg = f"{config.attention_window} tokens" if config.attention_window else "full context"
-    print(f"Attention backend: {config.attention_backend} (window={window_msg})")
+    print(f"Requested attention backend: {config.attention_backend} (window={window_msg})")
     print(f"Requested FP8 mode: {fp8_mode}")
+    print(f"Resolved FP8 mode: {resolved_fp8_mode}")
+    print(f"Resolved attention backend: {resolved_attention}")
     if fp8_mode in {"transformer-engine", "auto"}:
         if transformer_engine_available():
             print("Transformer Engine: available")
@@ -855,13 +884,10 @@ def main() -> None:
         print("torch.compile: disabled")
     print("=" * 96)
 
-    if args.validate_multi_gpu and len(devices) > 1:
-        try:
-            diff = validate_multi_gpu_equivalence(config, devices, dtype)
-            if diff is not None:
-                print(f"Multi-GPU validation (max |Δ|): {diff:.3e}")
-        except RuntimeError as exc:
-            print(f"Multi-GPU validation failed: {exc}")
+    partition_validation_error = None
+    if args.validate_multi_gpu:
+        partition_validation_error = validate_multi_gpu_equivalence(config, devices, dtype)
+        print(f"Layer-partition validation in {args.dtype} (max |Δ|): {partition_validation_error:.3e}")
 
     results: List[BenchmarkResult] = []
     failed_workload = False
@@ -877,7 +903,7 @@ def main() -> None:
                 iters=args.iters,
                 compile_mode=args.compile_mode,
                 skip_compile=args.skip_compile,
-                fp8_mode=fp8_mode,
+                fp8_mode=resolved_fp8_mode,
             )
         except (RuntimeError, ValueError) as exc:
             print(f"Failed: {exc}")
@@ -897,10 +923,14 @@ def main() -> None:
             "warmup": args.warmup,
             "iters": args.iters,
             "compile_mode": None if args.skip_compile else args.compile_mode,
-            "fp8_mode": fp8_mode,
-            "attention_backend": config.attention_backend,
+            "requested_fp8_mode": fp8_mode,
+            "fp8_mode": resolved_fp8_mode,
+            "requested_attention_backend": config.attention_backend,
+            "attention_backend": resolved_attention,
             "attention_window": config.attention_window,
             "tensor_parallel_gpus": len(devices),
+            "layer_partition_gpus": len(devices),
+            "layer_partition_validation_max_error": partition_validation_error,
             "parameters_billion": total_params / 1e9,
             "param_memory_gb": param_gb,
             "results": [asdict(result) for result in results],

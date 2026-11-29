@@ -1,4 +1,4 @@
-"""Optimized NVSHMEM training patterns with NCCL 2.28 tuning; skips on <2 GPUs."""
+"""Optimized NVSHMEM training patterns; skips on <2 GPUs."""
 
 from __future__ import annotations
 
@@ -7,12 +7,6 @@ from typing import Optional
 
 import torch
 
-from ch04.nccl_blackwell_config import (
-    configure_nccl_for_blackwell,
-    configure_nccl_for_gb200_gb300,
-    configure_nccl_for_multigpu,
-    detect_b200_multigpu_topology,
-)
 from ch04.nvshmem_child_result import (
     NVSHMEM_CHILD_RESULT_CALLBACK,
     NVSHMEMChildResultMixin,
@@ -29,21 +23,6 @@ from core.harness.benchmark_harness import (
     TorchrunLaunchSpec,
 )
 from core.optimization.symmetric_memory_patch import symmetric_memory_available
-
-
-def _configure_blackwell_nccl() -> None:
-    try:
-        topo = detect_b200_multigpu_topology()
-    except Exception:
-        configure_nccl_for_blackwell(verbose=False)
-        return
-
-    if topo.get("has_grace_cpu"):
-        configure_nccl_for_gb200_gb300(verbose=False)
-    elif topo.get("num_gpus", 0) >= 2 and topo.get("is_b200_multigpu"):
-        configure_nccl_for_multigpu(num_gpus=topo.get("num_gpus", 2), verbose=False)
-    else:
-        configure_nccl_for_blackwell(verbose=False)
 
 
 class OptimizedNVSHMEMTrainingPatternsMultiGPU(
@@ -66,7 +45,6 @@ class OptimizedNVSHMEMTrainingPatternsMultiGPU(
             raise RuntimeError(
                 "SKIPPED: nvshmem_training_patterns requires NVSHMEM or SymmetricMemory support"
             )
-        _configure_blackwell_nccl()
         self._benchmark_ready = True
 
     def benchmark_fn(self) -> None:

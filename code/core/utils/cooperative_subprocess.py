@@ -59,7 +59,7 @@ def defer_process_signals():
         received.append((signum, frame))
 
     try:
-        for name in ("SIGINT", "SIGTERM", "SIGALRM"):
+        for name in ("SIGINT", "SIGTERM", "SIGHUP", "SIGALRM"):
             signum = getattr(signal, name, None)
             if signum is None:
                 continue

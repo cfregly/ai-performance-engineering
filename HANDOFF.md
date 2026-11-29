@@ -28,7 +28,8 @@ Run `20260816_autoresearch_b200_full_13de588b7` stopped with no remaining benchm
 
 The August 31 reconciliation took place while this campaign lacked B200 custody. It used no GPU, SSH, runner, profiler, sanitizer, or device probe.
 
-The final code source epoch is `3316e0efe985040745ffd926c5f76a6bd4436aff`; later mainline commits through the commit containing this handoff change CI, documentation, and retained evidence only. Current audit state:
+The August 31 audit used `3316e0efe985040745ffd926c5f76a6bd4436aff` as its code
+checkpoint. The following dispositions describe that checkpoint.
 
 - all 128 Wave 1 and 141 Wave 2 rows have source dispositions;
 - the 76-row Wave 1 local runtime matrix is 7 verified and 69 pending;
@@ -101,15 +102,30 @@ Commit `ec5af42d73257d6df68e8cabe70ff1076fdaf7c8` fixes the Chapter 4 NVTX inclu
 
 The next checkpoint removes that throughput bottleneck and closes two evidence gaps. It runs two independent compiler jobs at a time while keeping chapters and architectures sequential. It changes the compare set from 652 to 648 compile and link commands by excluding four PyTorch extension translation units, restoring the Chapter 10 Blackwell standalone program, and restoring both omitted Chapter 11 driver programs. A source-based contract now requires every standalone CUDA source with a real `main` to appear in the dry build. Every chapter compare loop stops after any architecture failure. Clean targets cover every configured architecture, so a repeated compare cannot accept a stale binary. The workflow also skips unused submodules, combines package installation, and checks the emitted `sm_100a` and `sm_103a` codes.
 
-All active root actions now use their Node 24 compatible version 7 releases. The dual workflow runs automatically only on pushes to `main` or `develop` and on pull requests targeting those branches. This avoids duplicate direct feature-branch builds.
+At this checkpoint, the root actions moved to their Node 24 compatible version
+7 releases. The dual workflow ran on pushes and pull requests targeting
+`main` and `develop`.
 
-Tier 1 now requires the fixed `["self-hosted","linux","x64","gpu","b200","node24-actions"]` labels. Apply `node24-actions` only after confirming runner version 2.327.1 or newer. Apply `b200` only after confirming that every visible GPU reports the exact name `NVIDIA B200` and has MIG disabled. The workflow checks both fields again before it records canonical history. It computes the run id before repository setup, uses Bash pipe failure handling for the benchmark command, and skips artifact upload when the benchmark step never starts. GitHub currently reports zero registered self-hosted runners for this repository. Tier 1 will remain queued until an eligible runner is registered and labeled. This fail-closed state is intentional. Register and attest the runner before operational signoff or any Tier 1 dispatch.
+### Tier 1 setup at the August 31 checkpoint
 
-The `tier1-canonical-acceptance` GitHub environment is configured with a required reviewer and a custom deployment policy that permits only `main`. The environment gate runs after the candidate evidence upload. The recorded requester identifies who started the dispatch, not who approved the environment deployment.
+GitHub reported zero self-hosted runners during this audit. The Tier 1 workflow
+required the `self-hosted`, `linux`, `x64`, `gpu`, `b200`, and `node24-actions`
+labels. Its recorded attestation requirements were runner version 2.327.1 or
+newer, the exact `NVIDIA B200` device name for every visible GPU, and MIG
+disabled. Candidate history and raw evidence had to upload before the
+`tier1-canonical-acceptance` environment reviewed promotion from `main`.
 
-After runner attestation, start canonical history with one manual `main` branch dispatch that sets `bootstrap_history` and `accept_history_anchor` to `true` and supplies a nonblank `acceptance_note`. The B200 job uploads candidate history and raw evidence first. The protected `tier1-canonical-acceptance` environment then gates post-benchmark promotion. Later runs leave `bootstrap_history` false. They restore cumulative history and verify the retained evidence for its latest eligible baseline before benchmark setup. Normal evidence publication and reviewed promotion share a short publication lock. Each publication restores the newest canonical state after the benchmark has finished, so a long producer cannot replace a newer reviewed anchor with stale history. Each concurrency group retains at most 100 pending jobs, and GitHub does not guarantee strict dispatch order. A failed, skipped, incomplete, or target-deleting run remains recorded but cannot replace the accepted anchor. Normal publication also keeps a confirmed regression ineligible. A confirmed regression may replace the anchor only through the protected `accept_history_anchor` path with a requester, public override reason, exact Actions workflow run URL, immutable evidence, and environment approval. The accepted entry records the public note as the override reason. A regression cleared only by a recheck remains rejected. Candidate, evidence, and history artifacts have 90 day retention. Restore fails closed on archive integrity, incomplete discovery, and workflow, branch, commit, repository, or digest provenance mismatch. Structural fallback is limited to packages from a workflow run that GitHub proves did not succeed.
+The recorded bootstrap path used a manual main-branch dispatch with
+`bootstrap_history`, `accept_history_anchor`, and a public acceptance note.
+Subsequent publications restored and checked the latest eligible evidence
+under the publication lock. The archived policy kept failed, skipped,
+incomplete, and target-deleting runs outside the accepted history. It required
+reviewed evidence for a regression override, anchor renewal by 60 days, and
+audited recovery at the 90-day retention limit.
 
-Renew the accepted anchor before its evidence reaches 60 days old by running the same reviewed manual acceptance path with a new complete evidence-bound candidate. Normal restore stops at that boundary. If the old evidence reaches the 90 day hard expiry, use an audited bootstrap recovery instead of bypassing the provenance gate.
+For an active Tier 1 run, check the
+[Tier 1 suite guide](code/docs/tier1_benchmark_suite.md) and the
+[workflow on the selected revision](.github/workflows/tier1-nightly.yml).
 
 ## Completed validation
 

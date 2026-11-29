@@ -19,8 +19,7 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional, Any, Sequence
 
-from core.harness.suite_deadline import SuiteDeadlineExceeded
-from core.utils.cooperative_subprocess import defer_process_signals
+from core.utils.cooperative_subprocess import defer_process_signals, unwind_on_process_termination
 from core.utils.logger import get_logger
 from core.profiling.profiler_config import (
     MINIMAL_METRICS,
@@ -29,6 +28,13 @@ from core.profiling.profiler_config import (
 )
 
 logger = get_logger(__name__)
+
+
+def _retain_cumulative_stream(current: str, captured: str | bytes | None) -> str:
+    if isinstance(captured, bytes):
+        captured = captured.decode("utf-8", errors="replace")
+    # Repeated communicate calls return the full captured prefix.
+    return captured if captured is not None and len(captured) >= len(current) else current
 
 
 class NsightAutomation:
@@ -337,6 +343,7 @@ class NsightAutomation:
             or "could not find `transformer-engine` pypi package.".lower() in text
         )
     
+    @unwind_on_process_termination()
     def profile_nsys(
         self,
         command: List[str],
@@ -493,7 +500,54 @@ class NsightAutomation:
                 result_stdout, result_stderr = process.communicate(
                     timeout=timeout_seconds if timeout_seconds and timeout_seconds > 0 else None,
                 )
-            except (KeyboardInterrupt, SuiteDeadlineExceeded):
+            except subprocess.TimeoutExpired as exc:
+                with defer_process_signals():
+                    finalize = self._finalize_timed_out_nsys(
+                        process,
+                        grace_seconds=finalize_grace_seconds,
+                    )
+                result_stdout = _retain_cumulative_stream(finalize.get("stdout", ""), exc.stdout)
+                result_stderr = _retain_cumulative_stream(finalize.get("stderr", ""), exc.stderr)
+                self.last_run.update(
+                    {
+                        "timeout_hit": True,
+                        "stdout": result_stdout,
+                        "stderr": result_stderr,
+                        "graceful_finalize_attempted": True,
+                        "graceful_finalize_completed": bool(finalize.get("completed")),
+                        "finalize_signals": finalize.get("signals", []),
+                        "descendant_cleanup_errors": finalize.get("descendant_cleanup_errors", []),
+                        "defunct_launcher_detected": bool(finalize.get("defunct_launcher_detected")),
+                        "returncode": process.returncode,
+                    }
+                )
+                report_ready = False
+                if finalize.get("descendant_cleanup_errors"):
+                    self.last_error = "Nsight Systems timed out and left unresolved descendant cleanup"
+                    self._write_interrupted_nsys_logs(output_path)
+                    return None
+                if bool(finalize.get("completed")) and output_path.exists():
+                    report_ready = True
+                elif self._wait_for_output_artifact(
+                    output_path,
+                    settle_seconds=min(max(float(finalize_grace_seconds), 5.0), 30.0),
+                ):
+                    report_ready = True
+                if report_ready:
+                    logger.warning(
+                        "Nsight Systems timed out but produced a usable report during finalization."
+                    )
+                    self.last_run["output"] = str(output_path)
+                    self.last_error = None
+                    self._write_interrupted_nsys_logs(output_path)
+                    return output_path
+                self.last_error = f"Nsight Systems timed out after {timeout_seconds}s"
+                if finalize.get("defunct_launcher_detected"):
+                    self.last_error += " (defunct nsys-launcher detected during finalization)"
+                logger.error(self.last_error)
+                self._write_interrupted_nsys_logs(output_path)
+                return None
+            except BaseException:
                 if process is not None:
                     with defer_process_signals():
                         finalize = self._finalize_timed_out_nsys(
@@ -510,55 +564,11 @@ class NsightAutomation:
                                 "graceful_finalize_attempted": True,
                                 "graceful_finalize_completed": bool(finalize.get("completed")),
                                 "finalize_signals": finalize.get("signals", []),
+                                "descendant_cleanup_errors": finalize.get("descendant_cleanup_errors", []),
                             }
                         )
-                        output_path.with_suffix(".stdout.log").write_text(self.last_run["stdout"])
-                        output_path.with_suffix(".stderr.log").write_text(self.last_run["stderr"])
-                        output_path.with_suffix(".command.json").write_text(
-                            json.dumps(self.last_run, indent=2)
-                        )
+                        self._write_interrupted_nsys_logs(output_path)
                 raise
-            except subprocess.TimeoutExpired as exc:
-                partial_stdout = str(exc.stdout or "")
-                partial_stderr = str(exc.stderr or "")
-                finalize = self._finalize_timed_out_nsys(
-                    process,
-                    grace_seconds=finalize_grace_seconds,
-                )
-                result_stdout = partial_stdout + str(finalize.get("stdout", ""))
-                result_stderr = partial_stderr + str(finalize.get("stderr", ""))
-                self.last_run.update(
-                    {
-                        "timeout_hit": True,
-                        "stdout": result_stdout,
-                        "stderr": result_stderr,
-                        "graceful_finalize_attempted": True,
-                        "graceful_finalize_completed": bool(finalize.get("completed")),
-                        "finalize_signals": finalize.get("signals", []),
-                        "defunct_launcher_detected": bool(finalize.get("defunct_launcher_detected")),
-                        "returncode": process.returncode,
-                    }
-                )
-                report_ready = False
-                if bool(finalize.get("completed")) and output_path.exists():
-                    report_ready = True
-                elif self._wait_for_output_artifact(
-                    output_path,
-                    settle_seconds=min(max(float(finalize_grace_seconds), 5.0), 30.0),
-                ):
-                    report_ready = True
-                if report_ready:
-                    logger.warning(
-                        "Nsight Systems timed out but produced a usable report during finalization."
-                    )
-                    self.last_run["output"] = str(output_path)
-                    self.last_error = None
-                    return output_path
-                self.last_error = f"Nsight Systems timed out after {timeout_seconds}s"
-                if finalize.get("defunct_launcher_detected"):
-                    self.last_error += " (defunct nsys-launcher detected during finalization)"
-                logger.error(self.last_error)
-                return None
             result = subprocess.CompletedProcess(
                 args=nsys_cmd,
                 returncode=process.returncode,
@@ -706,8 +716,23 @@ class NsightAutomation:
                 return True
         return False
 
+    def _write_interrupted_nsys_logs(self, output_path: Path) -> None:
+        for stream in ("stdout", "stderr"):
+            output_path.with_suffix(f".{stream}.log").write_text(self.last_run[stream], encoding="utf-8")
+        output_path.with_suffix(".command.json").write_text(
+            json.dumps(self.last_run, indent=2), encoding="utf-8",
+        )
+
     def _finalize_timed_out_nsys(self, process: subprocess.Popen, grace_seconds: float) -> Dict[str, Any]:
         """Attempt to gracefully finalize NSYS output after timeout."""
+        from core.harness.benchmark_harness import (
+            _snapshot_descendant_processes,
+            _terminate_snapshotted_descendants,
+        )
+
+        descendants, descendant_cleanup_errors = _snapshot_descendant_processes(
+            process.pid, owner_label="Nsight Systems",
+        )
         signals_sent: List[str] = []
         stdout_accum = ""
         stderr_accum = ""
@@ -728,12 +753,12 @@ class NsightAutomation:
 
         try:
             stdout_chunk, stderr_chunk = process.communicate(timeout=max(1.0, grace_seconds))
-            stdout_accum += stdout_chunk or ""
-            stderr_accum += stderr_chunk or ""
+            stdout_accum = _retain_cumulative_stream(stdout_accum, stdout_chunk)
+            stderr_accum = _retain_cumulative_stream(stderr_accum, stderr_chunk)
             completed = True
         except subprocess.TimeoutExpired as exc:
-            stdout_accum += str(exc.stdout or "")
-            stderr_accum += str(exc.stderr or "")
+            stdout_accum = _retain_cumulative_stream(stdout_accum, exc.stdout)
+            stderr_accum = _retain_cumulative_stream(stderr_accum, exc.stderr)
 
         if not completed:
             try:
@@ -746,12 +771,12 @@ class NsightAutomation:
                 )
             try:
                 stdout_chunk, stderr_chunk = process.communicate(timeout=5)
-                stdout_accum += stdout_chunk or ""
-                stderr_accum += stderr_chunk or ""
+                stdout_accum = _retain_cumulative_stream(stdout_accum, stdout_chunk)
+                stderr_accum = _retain_cumulative_stream(stderr_accum, stderr_chunk)
                 completed = True
             except subprocess.TimeoutExpired as exc:
-                stdout_accum += str(exc.stdout or "")
-                stderr_accum += str(exc.stderr or "")
+                stdout_accum = _retain_cumulative_stream(stdout_accum, exc.stdout)
+                stderr_accum = _retain_cumulative_stream(stderr_accum, exc.stderr)
 
         if not completed:
             try:
@@ -764,21 +789,32 @@ class NsightAutomation:
                 )
             try:
                 stdout_chunk, stderr_chunk = process.communicate(timeout=2)
-                stdout_accum += stdout_chunk or ""
-                stderr_accum += stderr_chunk or ""
+                stdout_accum = _retain_cumulative_stream(stdout_accum, stdout_chunk)
+                stderr_accum = _retain_cumulative_stream(stderr_accum, stderr_chunk)
             except Exception as exc:
+                if isinstance(exc, subprocess.TimeoutExpired):
+                    stdout_accum = _retain_cumulative_stream(stdout_accum, exc.stdout)
+                    stderr_accum = _retain_cumulative_stream(stderr_accum, exc.stderr)
                 _record_finalize_warning(
                     "Nsight Systems finalization failed while collecting trailing profiler output after SIGKILL",
                     exc,
                 )
 
+        descendant_cleanup_errors.extend(
+            _terminate_snapshotted_descendants(
+                descendants, grace_seconds=2.0, owner_label="Nsight Systems",
+            )
+        )
+        for error in descendant_cleanup_errors:
+            cleanup_warnings.append(self._record_runtime_warning(error))
         defunct_detected = self._detect_nsys_defunct_launcher(process.pid)
         return {
-            "completed": completed,
+            "completed": completed and not descendant_cleanup_errors,
             "stdout": stdout_accum,
             "stderr": stderr_accum,
             "signals": signals_sent,
             "defunct_launcher_detected": defunct_detected,
+            "descendant_cleanup_errors": descendant_cleanup_errors,
             "warnings": cleanup_warnings,
         }
     

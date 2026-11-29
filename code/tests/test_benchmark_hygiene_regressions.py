@@ -9064,31 +9064,32 @@ def test_ch20_captures_complete_measured_forwards() -> None:
         assert "self.output = None" in teardown_section
 
 
-def test_ch14_graph_break_captures_both_measured_branches(monkeypatch) -> None:
+@pytest.mark.parametrize("optimized", [False, True], ids=["baseline", "optimized"])
+def test_ch14_graph_break_captures_both_measured_branches(monkeypatch, optimized) -> None:
     from ch14.baseline_graph_break_control_flow import BaselineGraphBreakControlFlowBenchmark
     from ch14.optimized_graph_break_control_flow import OptimizedGraphBreakControlFlowBenchmark
 
     monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: False)
-    for benchmark_type in (BaselineGraphBreakControlFlowBenchmark, OptimizedGraphBreakControlFlowBenchmark):
-        benchmark = benchmark_type()
-        benchmark.batch_size = 4
-        benchmark.a = torch.arange(12, dtype=torch.float32).reshape(4, 3)
-        benchmark.b_pos = torch.ones_like(benchmark.a)
-        benchmark.b_neg = -benchmark.b_pos
-        calls = []
+    benchmark_type = OptimizedGraphBreakControlFlowBenchmark if optimized else BaselineGraphBreakControlFlowBenchmark
+    benchmark = benchmark_type()
+    benchmark.batch_size = 4
+    benchmark.a = torch.arange(12, dtype=torch.float32).reshape(4, 3)
+    benchmark.b_pos = torch.ones_like(benchmark.a)
+    benchmark.b_neg = -benchmark.b_pos
+    calls = []
 
-        def forward(a, b):
-            calls.append(b)
-            return a + b
+    def forward(a, b):
+        calls.append(b)
+        return a + b
 
-        benchmark.compiled_model = forward
-        benchmark.benchmark_fn()
-        benchmark.capture_verification_payload()
+    benchmark.compiled_model = forward
+    benchmark.benchmark_fn()
+    benchmark.capture_verification_payload()
 
-        assert len(calls) == 2
-        assert calls[0] is benchmark.b_pos and calls[1] is benchmark.b_neg
-        expected = torch.stack((benchmark.a + benchmark.b_pos, benchmark.a + benchmark.b_neg))
-        torch.testing.assert_close(benchmark.get_verify_output(), expected, rtol=0, atol=0)
+    assert len(calls) == 2
+    assert calls[0] is benchmark.b_pos and calls[1] is benchmark.b_neg
+    expected = torch.stack((benchmark.a + benchmark.b_pos, benchmark.a + benchmark.b_neg))
+    torch.testing.assert_close(benchmark.get_verify_output(), expected, rtol=0, atol=0)
 
 
 def test_ch20_integrated_and_pipeline_cache_nvtx_enablement() -> None:
@@ -9862,7 +9863,8 @@ def test_ch18_metric_wrappers_defer_output_tensors_outside_hot_loop() -> None:
 
         assert "torch.tensor(" not in benchmark_section
         if relative.endswith(("baseline_cudagraph_bucketing.py", "optimized_cudagraph_bucketing.py")):
-            assert "runner.run(self._traffic.tolist())" in benchmark_section
+            assert "runner.run(self._traffic_rows)" in benchmark_section
+            assert ".tolist()" not in benchmark_section
             assert ".stats.observed_requests" in capture_section
             assert '"batch_sizes": self._traffic[:, 0]' in capture_section
             assert '"sequence_lengths": self._traffic[:, 1]' in capture_section
@@ -9902,6 +9904,42 @@ def test_ch18_metric_wrappers_defer_output_tensors_outside_hot_loop() -> None:
             assert "get_config()" not in benchmark_section
             assert "get_nvtx_enabled(" not in benchmark_section
             assert "enable=self._enable_nvtx" in benchmark_section
+
+
+@pytest.mark.parametrize("variant", ["baseline", "optimized"])
+def test_ch18_cudagraph_bucketing_refreshes_prepared_traffic_for_jitter(
+    variant: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from core.benchmark.verify_runner import VerifyConfig, VerifyRunner
+
+    benchmark = importlib.import_module(f"ch18.{variant}_cudagraph_bucketing").get_benchmark()
+    benchmark.apply_target_overrides(["--no-vllm-bins"])
+    benchmark.setup()
+
+    def reject_timed_conversion(_tensor):
+        raise AssertionError("Traffic must be prepared before the simulator runs")
+
+    with monkeypatch.context() as timed:
+        timed.setattr(torch.Tensor, "tolist", reject_timed_conversion)
+        benchmark.benchmark_fn()
+    benchmark.capture_verification_payload()
+    original = benchmark.get_verify_output()
+    inputs = benchmark.get_verify_inputs()
+    expected_requests = torch.stack((inputs["batch_sizes"], inputs["sequence_lengths"]), dim=1)
+    torch.testing.assert_close(original[:, :2], expected_requests, rtol=0, atol=0)
+
+    signature = benchmark.get_input_signature()
+    # Target the actual input rows instead of the shape of the output table.
+    signature.shapes.pop("output")
+    signature.dtypes.pop("output")
+    passed, reason = VerifyRunner()._run_jitter_check(benchmark, signature, VerifyConfig())
+    assert passed and reason is None, reason
+    assert not torch.equal(benchmark.get_verify_output()[:, :2], expected_requests)
+
+    # The verifier restores the tensor and refreshes the prepared rows afterward.
+    benchmark.benchmark_fn()
+    benchmark.capture_verification_payload()
+    torch.testing.assert_close(benchmark.get_verify_output(), original, rtol=0, atol=0)
 
 
 def test_ch18_cudagraph_bucketing_static_inputs_avoid_zero_fill() -> None:
@@ -16638,7 +16676,7 @@ def test_ch16_gpt_large_benchmark_uses_inference_mode() -> None:
     assert "for _ in range(warmup):\n        with ctx_factory():" not in benchmark_function
     assert "for _ in range(iters):\n        with ctx_factory():" not in benchmark_function
     assert "from core.benchmark.utils import scalar_tensor_to_float" in source
-    assert "scalar_tensor_to_float(torch.max(torch.abs(ref.to(devices[0]) - out.to(devices[0]))))" in source
+    assert "scalar_tensor_to_float((ref - out).abs().max())" in validation_function
     assert "torch.max(torch.abs(ref.to(devices[0]) - out.to(devices[0]))).item()" not in source
 
 

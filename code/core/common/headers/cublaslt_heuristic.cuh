@@ -5,6 +5,10 @@
 
 namespace aisp {
 
+constexpr bool datacenter_blackwell_requires_cublaslt_algorithm(int compute_major) {
+    return compute_major == 10;
+}
+
 inline int check_rank_zero_heuristic(
     cublasStatus_t status, int count, const cublasLtMatmulHeuristicResult_t& result,
     const char* name, bool algorithm_required

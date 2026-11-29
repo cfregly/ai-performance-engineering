@@ -530,6 +530,18 @@ receipt and verifies the complete mesh or received history with an independent
 Python reference. It retains fresh JSON, logs, and float32 output. This CLI lab
 does not add an MCP diagnostic-tool allowlist entry.
 
+The CLI's `kv-cache-math` tool times BF16 attention on CUDA with PyTorch's
+math SDPA backend. Run `aisp tools kv-cache-math` on a CUDA host.
+
+The CLI's `dtensor-mesh` tool needs one torchrun worker per CUDA device. From
+the `code/` directory, run the two-GPU example below. Use
+`--nproc-per-node 1` for a one-GPU mesh.
+
+```bash
+python -m torch.distributed.run --standalone --nproc-per-node 2 \
+  --local-addr 127.0.0.1 -m cli.aisp tools dtensor-mesh
+```
+
 ## Operator trace replay
 
 `aisp tools trace-replay` captures complete operator input tensors, validates

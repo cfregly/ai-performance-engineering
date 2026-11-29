@@ -14,6 +14,7 @@ import time
 import warnings
 from contextlib import suppress
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -51,9 +52,11 @@ from core.analysis.optimization_opportunities import (
 from core.analysis.performance_analyzer import (
     PerformanceAnalyzer,
     load_benchmark_data as load_benchmark_results,
+    benchmark_triage_fields,
 )
 from core.harness.suite_deadline import SuiteDeadlineAlarm, SuiteDeadlineExceeded
 from core.plugins.loader import load_plugin_apps
+from core.utils.cooperative_subprocess import defer_process_signals, unwind_on_process_termination
 from core.utils.python_entrypoints import load_module_from_path
 from core.utils.warning_filters import (
     suppress_known_cuda_capability_warnings,
@@ -333,8 +336,13 @@ def _parse_target_extra_args(entries: Optional[List[str]]) -> Dict[str, List[str
     return parse_target_extra_args(entries)
 
 
-def _apply_suite_timeout(seconds: Optional[int]):
+def _apply_suite_timeout(seconds: Optional[int], *, deadline_at: Optional[float] = None):
     """Install a scoped SIGALRM timeout and return a restore callback."""
+    delay = float(seconds or 0)
+    if seconds and seconds > 0 and deadline_at is not None:
+        delay = deadline_at - time.monotonic()
+        if delay <= 0:
+            raise SuiteDeadlineExceeded(seconds)
     sigalrm = getattr(signal, "SIGALRM", None)
     if sigalrm is None:
         return lambda: None
@@ -385,9 +393,9 @@ def _apply_suite_timeout(seconds: Optional[int]):
 
     signal.signal(sigalrm, SuiteDeadlineAlarm(seconds))
     if use_itimer:
-        signal.setitimer(signal.ITIMER_REAL, float(seconds), 0.0)
+        signal.setitimer(signal.ITIMER_REAL, delay, 0.0)
     else:
-        signal.alarm(int(seconds))
+        signal.alarm(max(1, int(delay)))
     return _restore
 
 
@@ -795,6 +803,7 @@ def _run_test_chapter_with_failure_boundary(
 
 
 @restore_cuda_visible_devices_after_call
+@unwind_on_process_termination()
 def _execute_benchmarks(
     targets: Optional[List[str]] = None,
     bench_root: Optional[Path] = None,
@@ -850,8 +859,11 @@ def _execute_benchmarks(
     llm_explain: bool = False,
     exit_on_failure: bool = True,
     enforce_external_assets: Optional[bool] = None,
+    suite_deadline_at: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Execute selected benchmarks with optional profiling."""
+    from core.benchmark.e2e_sweep import _E2EAbort
+
     validity_profile = _validate_validity_profile(validity_profile)
     portable_mode = validity_profile == "portable"
     allow_virtualization = portable_mode
@@ -1137,17 +1149,19 @@ def _execute_benchmarks(
     active_unit = None
     restore_suite_timeout = lambda: None
 
-    def _write_results(*, deadline: Optional[Dict[str, Any]] = None) -> None:
+    def _write_results(**receipt: Any) -> None:
         payload = {
             "run_id": artifact_manager.run_id,
-            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "timestamp": datetime.now(timezone.utc).isoformat(),
             **run_environment,
             "results": all_results,
+            **receipt,
         }
-        if deadline is not None:
-            payload.update(status="timed_out", suite_timeout=deadline)
-        with output_json.open("w", encoding="utf-8") as stream:
-            json.dump(payload, stream, indent=2)
+        staged = output_json.with_suffix(".json.tmp")
+        with defer_process_signals():
+            with staged.open("w", encoding="utf-8") as stream:
+                json.dump(payload, stream, indent=2)
+            staged.replace(output_json)
 
     def _save_manifest() -> Optional[str]:
         manifests = [manifest for result in all_results for manifest in result.get("manifests", [])]
@@ -1158,7 +1172,7 @@ def _execute_benchmarks(
                 {
                     "run_id": artifact_manager.run_id,
                     "git": run_git_info,
-                    "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
                     "manifests": manifests,
                 },
                 stream,
@@ -1184,7 +1198,7 @@ def _execute_benchmarks(
         return max(summary_failed, derived_failed)
 
     try:
-        restore_suite_timeout = _apply_suite_timeout(suite_timeout)
+        restore_suite_timeout = _apply_suite_timeout(suite_timeout, deadline_at=suite_deadline_at)
         progress_recorder = ProgressRecorder(
             run_id=artifact_manager.run_id,
             progress_path=artifact_manager.progress_dir / "run_progress.json",
@@ -1525,6 +1539,9 @@ def _execute_benchmarks(
         heartbeat_thread.start()
 
         def _record_result(result: Dict[str, Any]) -> None:
+            timestamp = datetime.now(timezone.utc).isoformat()
+            for row in result.get("benchmarks", []):
+                row.setdefault("attempt_timestamp", timestamp)
             all_results.append(result)
             if output_format in ["json", "both"]:
                 _write_results()
@@ -1707,73 +1724,98 @@ def _execute_benchmarks(
                 for issue in issues
             ]
         return execution_result
-    except SuiteDeadlineExceeded as exc:
-        heartbeat_stop.set()
-        next_unit = len(all_results)
-        deadline: Dict[str, Any] = {
-            "seconds": exc.seconds,
-            "error": str(exc),
-            "interrupted": None,
-            "not_run": [],
-        }
-        if active_unit is not None and active_unit[0] == next_unit:
-            active_checkpoint = active_unit[1]
-            path, requested = execution_units[next_unit]
-            chapter = chapter_slug(path, active_bench_root, bench_root=active_bench_root)
-            finished = active_checkpoint.finished_examples | {row["example"] for row in active_checkpoint.results}
-            example = active_checkpoint.active_example
-            if example in finished:
-                example = None
-            deadline["interrupted"] = {"chapter": chapter, "example": example}
-            pending = [
-                name for name in active_checkpoint.planned_examples or requested or []
-                if name not in finished and name != example
-            ]
-            if pending:
-                deadline["not_run"].append({"chapter": chapter, "examples": pending})
-            rows = active_checkpoint.results
-            if rows or active_checkpoint.manifests:
-                statuses = [str(row.get("status") or "unknown") for row in rows]
-                all_results.append({
-                    "chapter": chapter,
-                    "status": "interrupted_suite_timeout",
-                    "benchmarks": rows,
-                    "manifests": active_checkpoint.manifests,
-                    "summary": {
-                        "total_benchmarks": len(rows),
-                        "successful": statuses.count("succeeded"),
-                        "failed": sum(status == "failed" or status.startswith("failed_") for status in statuses),
-                        "total_skipped": statuses.count("skipped"),
-                    },
-                })
-            next_unit += 1
-        deadline["not_run"].extend(
-            {"chapter": chapter_slug(path, active_bench_root, bench_root=active_bench_root), "examples": examples or []}
-            for path, examples in execution_units[next_unit:]
-        )
-        _write_results(deadline=deadline)
-        manifest_path = _save_manifest()
-        output_markdown = None
-        if output_format in ["markdown", "both"]:
-            generate_markdown_report(all_results, output_md, bench_root=active_bench_root)
-            with output_md.open("a", encoding="utf-8") as stream:
-                stream.write(f"\n## Suite timed out\n\n{exc}. The JSON receipt lists the remaining targets.\n")
-            output_markdown = str(output_md)
-        if progress_recorder is not None:
-            progress_recorder.emit(ProgressEvent(
-                phase="run", phase_index=2, total_phases=2,
-                step="timed_out", step_detail=str(exc),
-            ))
-        logger.error("%s. Partial results saved to %s", exc, output_json)
-        total_failed = 1 + sum(_failed_count(result.get("summary", {})) for result in all_results)
-        total_successful = sum(result.get("summary", {}).get("successful", 0) for result in all_results)
-        total_skipped = sum(result.get("summary", {}).get("total_skipped", 0) for result in all_results)
-        emit_event(
-            event_logger, logger, "run_end", status="timed_out", suite_timeout=deadline,
-            total_chapters=len(all_results), total_failed=total_failed,
-            total_successful=total_successful, total_skipped=total_skipped,
-            output_json=str(output_json), output_markdown=output_markdown,
-        )
+    except (SuiteDeadlineExceeded, KeyboardInterrupt, SystemExit, _E2EAbort) as exc:
+        if isinstance(exc, SystemExit) and exc.code != 128 + signal.SIGTERM:
+            raise
+
+        with defer_process_signals():
+            heartbeat_stop.set()
+            timed_out = isinstance(exc, SuiteDeadlineExceeded)
+            status = "timed_out" if timed_out else "interrupted"
+            error = str(exc) or type(exc).__name__
+            if isinstance(exc, SystemExit):
+                error = "received SIGTERM"
+            pending_receipt: Dict[str, Any] = {"error": error, "interrupted": None, "not_run": []}
+            if timed_out:
+                pending_receipt["seconds"] = exc.seconds
+            next_unit = len(all_results)
+            interrupted_row_written = False
+            if active_unit is not None and active_unit[0] == next_unit:
+                active_checkpoint = active_unit[1]
+                path, requested = execution_units[next_unit]
+                chapter = chapter_slug(path, active_bench_root, bench_root=active_bench_root)
+                rows = list(active_checkpoint.results)
+                finished = active_checkpoint.finished_examples | {row["example"] for row in rows}
+                active = active_checkpoint.active_result
+                example = active["example"] if active is not None else None
+                if example in finished:
+                    example = None
+                pending_receipt["interrupted"] = {"chapter": chapter, "example": example}
+                pending = [
+                    name for name in active_checkpoint.planned_examples or requested or []
+                    if name not in finished and name != example
+                ]
+                if pending:
+                    pending_receipt["not_run"].append({"chapter": chapter, "examples": pending})
+                if example is not None:
+                    rows.append({
+                        **{key: active[key] for key in ("example", "type", "baseline_file", "torchrun_attempt") if key in active},
+                        "status": "failed_suite_timeout" if timed_out else "failed_interrupted",
+                        "error": error,
+                        "validity_profile": validity_profile,
+                        "hardware_key": None,
+                        "optimizations": [],
+                        "attempt_timestamp": datetime.now(timezone.utc).isoformat(),
+                    })
+                    interrupted_row_written = True
+                if rows or active_checkpoint.manifests:
+                    statuses = [str(row.get("status") or "unknown") for row in rows]
+                    all_results.append({
+                        "chapter": chapter,
+                        "status": "interrupted_suite_timeout" if timed_out else "interrupted",
+                        "benchmarks": rows,
+                        "manifests": active_checkpoint.manifests,
+                        "summary": {
+                            "total_benchmarks": len(rows),
+                            "successful": statuses.count("succeeded"),
+                            "failed": sum(status == "failed" or status.startswith("failed_") for status in statuses),
+                            "total_skipped": sum(status.startswith("skipped") for status in statuses),
+                        },
+                    })
+                next_unit += 1
+            pending_receipt["not_run"].extend(
+                {"chapter": chapter_slug(path, active_bench_root, bench_root=active_bench_root), "examples": examples or []}
+                for path, examples in execution_units[next_unit:]
+            )
+            receipt = {"suite_timeout" if timed_out else "suite_interruption": pending_receipt}
+            _write_results(status=status, **receipt)
+            manifest_path = _save_manifest()
+            output_markdown = None
+            if output_format in ["markdown", "both"]:
+                generate_markdown_report(all_results, output_md, bench_root=active_bench_root)
+                with output_md.open("a", encoding="utf-8") as stream:
+                    title = "Suite timed out" if timed_out else "Suite interrupted"
+                    stream.write(f"\n## {title}\n\n{error}. The JSON receipt lists the remaining targets.\n")
+                output_markdown = str(output_md)
+            if progress_recorder is not None:
+                progress_recorder.emit(ProgressEvent(
+                    phase="run", phase_index=2, total_phases=2,
+                    step=status, step_detail=error,
+                ))
+            logger.error("%s. Partial results saved to %s", error, output_json)
+            total_failed = int(not interrupted_row_written) + sum(
+                _failed_count(result.get("summary", {})) for result in all_results
+            )
+            total_successful = sum(result.get("summary", {}).get("successful", 0) for result in all_results)
+            total_skipped = sum(result.get("summary", {}).get("total_skipped", 0) for result in all_results)
+            emit_event(
+                event_logger, logger, "run_end", status=status, **receipt,
+                total_chapters=len(all_results), total_failed=total_failed,
+                total_successful=total_successful, total_skipped=total_skipped,
+                output_json=str(output_json), output_markdown=output_markdown,
+            )
+        if not timed_out:
+            raise
         if exit_on_failure:
             sys.exit(1)
         return {
@@ -1783,9 +1825,9 @@ def _execute_benchmarks(
             "output_markdown": output_markdown,
             "manifest_path": manifest_path,
             "bench_root": str(active_bench_root),
-            "status": "timed_out",
-            "suite_timeout": deadline,
-            "error": str(exc),
+            "status": status,
+            **receipt,
+            "error": error,
             "total_failed": total_failed,
             "total_successful": total_successful,
             "total_skipped": total_skipped,
@@ -2370,6 +2412,7 @@ if TYPER_AVAILABLE:
             json.dumps(
                 {
                     "run_id": result["execution"]["run_id"],
+                    **({"status": result["status"]} if "status" in result else {}),
                     "summary_path": _portable_history_output(result["summary_path"]),
                     "regression_summary_path": _portable_history_output(
                         result["regression_summary_path"]
@@ -3976,20 +4019,6 @@ if TYPER_AVAILABLE:
                 result["newer_unattributed_attempt"] = bench["newer_unattributed_attempt"]
             return result
 
-        def format_unattributed_attempt(attempt: dict) -> dict:
-            nested = {
-                key: value
-                for key, value in attempt.items()
-                if key not in {"benchmark", "chapter", "name", "type", "validity_profile"}
-            }
-            return {
-                "benchmark": attempt["benchmark"],
-                "hardware_key": None,
-                "hardware_label": "hardware unknown",
-                "validity_profile": attempt.get("validity_profile"),
-                "newer_unattributed_attempt": nested,
-            }
-
         result = {
             "summary": {
                 "total": total,
@@ -4003,6 +4032,8 @@ if TYPER_AVAILABLE:
                 "aggregate_scope": summary.get("aggregate_scope", "all_attributed_cohorts"),
                 "by_cohort": summary.get("by_cohort", []),
                 "unattributed_history_count": summary.get("unattributed_history_count", 0),
+                "unattributed_attempt_count": summary.get("unattributed_attempt_count", len(unattributed_attempts)),
+                "unattributed_superseded_attempt_count": summary.get("unattributed_superseded_attempt_count", 0),
                 "unattributed_failure_count": len(unattributed_failures),
                 "unattributed_status_counts": summary.get("unattributed_status_counts", {}),
             },
@@ -4012,10 +4043,7 @@ if TYPER_AVAILABLE:
             "ingest_errors": data.get("ingest_errors", []),
             "recommendations": recommendations,
             "deep_dive_runs": [],
-            "newer_unattributed_attempts": [
-                format_unattributed_attempt(attempt) for attempt in unattributed_attempts
-            ],
-            "unattributed_failures": unattributed_failures,
+            **benchmark_triage_fields(data),
         }
 
         if auto_deep_dive and regressions:
@@ -4105,6 +4133,10 @@ if TYPER_AVAILABLE:
         )
         if s["unattributed_history_count"]:
             typer.echo(f"   History without hardware and validity attribution: {s['unattributed_history_count']}")
+        for run in result["incomplete_runs"]:
+            status = run["status"].replace("_", " ")
+            source = run["run_id"] or run["source_file"]
+            typer.echo(f"   Incomplete run {source} ({status})")
         if benchmarks:
             for cohort in s["by_cohort"]:
                 if cohort["qualified"]:
@@ -4145,7 +4177,7 @@ if TYPER_AVAILABLE:
                     typer.echo(f"     Attribution error: {attempt['hardware_attribution_error']}")
 
         def print_unattributed_attempt(row: dict) -> None:
-            attempt = row["newer_unattributed_attempt"]
+            attempt = row["hardware_unknown_attempt"]
             profile = row.get("validity_profile") or "validity unknown"
             source = attempt.get("run_id") or attempt.get("source_file") or "unknown source"
             typer.echo(
@@ -4164,12 +4196,12 @@ if TYPER_AVAILABLE:
             if attempt.get("hardware_attribution_error"):
                 typer.echo(f"     Attribution error: {attempt['hardware_attribution_error']}")
 
-        if result["newer_unattributed_attempts"]:
+        if result["hardware_unknown_attempts"]:
             typer.echo(
                 f"\n⚠️  CURRENT HARDWARE-UNKNOWN ATTEMPTS "
-                f"({len(result['newer_unattributed_attempts'])} found):"
+                f"({len(result['hardware_unknown_attempts'])} found):"
             )
-            for row in result["newer_unattributed_attempts"]:
+            for row in result["hardware_unknown_attempts"]:
                 print_unattributed_attempt(row)
 
         if result["regressions"]:

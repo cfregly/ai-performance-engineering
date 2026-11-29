@@ -21,7 +21,7 @@ import csv
 import shlex
 import re
 from typing import Dict, List, Any, Mapping, Optional, Set, Tuple, Iterator, Sequence
-from datetime import datetime
+from datetime import datetime, timezone
 from collections import defaultdict
 import statistics
 import math
@@ -71,6 +71,8 @@ from core.harness.benchmark_harness import (
     TorchrunLaunchSpec,
     _benchmark_config_receipt,
     _lookup_target_extra_args,
+    _subprocess_clock_scope,
+    _terminate_torchrun,
     resolve_torchrun_nproc_per_node,
 )
 from core.harness.validity_profile import (
@@ -81,9 +83,9 @@ from core.harness.validity_profile import (
 )
 from core.harness.validity_checks import detect_execution_environment, _collect_process_lineage_pids
 from core.harness.progress import ProgressEvent, ProgressRecorder
-from core.harness.suite_deadline import SuiteDeadlineExceeded
+from core.harness.torchrun_runtime_provenance import COORDINATOR_LOCKED_GPU_UUIDS_ENV
 from core.harness.triton_cache_utils import reset_triton_runtime_cache
-from core.utils.cooperative_subprocess import defer_process_signals
+from core.utils.cooperative_subprocess import defer_process_signals, unwind_on_process_termination
 from core.benchmark.defaults import BenchmarkDefaults, set_defaults, get_defaults
 from core.benchmark.informational_benchmarks import INFORMATIONAL_BENCHMARKS, is_informational_example
 from core.benchmark.run_manifest import TorchrunHardwareAttribution, get_gpu_state
@@ -526,6 +528,7 @@ def _append_benchmark_result(
     """Attach normalized failure metadata before persisting a benchmark row."""
     _attach_failure_metadata(result_entry)
     _bind_comparison_hardware(result_entry)
+    result_entry["attempt_timestamp"] = datetime.now(timezone.utc).isoformat()
     benchmark_results.append(result_entry)
 
 
@@ -2714,8 +2717,8 @@ def _retry_nsys_in_clean_helper(
         result_path = Path(result_handle.name)
     helper_env = build_repo_python_env(repo_root, base_env=os.environ.copy())
     try:
-        proc = subprocess.run(
-            [
+        capture = _run_profile_subprocess(
+            command=[
                 sys.executable,
                 "-m",
                 "core.profiling.nsys_capture_helper",
@@ -2734,43 +2737,39 @@ def _retry_nsys_in_clean_helper(
                 "--result",
                 str(result_path),
             ],
-            cwd=str(repo_root),
+            cwd=repo_root,
             env=helper_env,
+            timeout_seconds=(float(timeout) if timeout and timeout > 0 else 120.0) + 60.0,
+            log_base=output_dir / f"{output_name}__clean_helper",
+            terminate_reason=f"{output_name}:nsys-clean-helper",
             capture_output=True,
-            text=True,
-            timeout=(float(timeout) if timeout and timeout > 0 else 120.0) + 60.0,
-            check=False,
+            timeout_collect_error_message="Timed-out Nsight Systems helper could not collect output",
+            wait_error_message="Nsight Systems helper wait failed",
         )
-        if proc.returncode != 0 and LOGGER_AVAILABLE:
+        stdout = _read_profile_log_text(capture.stdout_log).strip()
+        stderr = _read_profile_log_text(capture.stderr_log).strip()
+        if capture.process.returncode != 0 and LOGGER_AVAILABLE:
             logger.warning(
-                "  Clean helper NSYS retry exited with code %s. stdout=%s stderr=%s",
-                proc.returncode,
-                (proc.stdout or "").strip()[-400:],
-                (proc.stderr or "").strip()[-400:],
+                "  Clean helper NSYS retry exited with code %s. See %s and %s",
+                capture.process.returncode, capture.stdout_log, capture.stderr_log,
             )
-        if not result_path.exists():
+        if capture.timed_out or capture.failure_warning or not result_path.stat().st_size:
             helper_detail = _normalize_failure_detail(
-                " | ".join(
-                    part
-                    for part in ((proc.stderr or "").strip(), (proc.stdout or "").strip())
-                    if part and str(part).strip()
-                )
+                " | ".join(part for part in (capture.failure_warning, stderr, stdout) if part)
             )
-            _set_profile_failure_detail("nsys", helper_detail)
+            _set_profile_failure_detail(
+                "nsys", helper_detail or "Nsight Systems helper did not complete successfully"
+            )
             return None
         result_payload = json.loads(result_path.read_text(encoding="utf-8"))
         report = result_payload.get("report")
         failure_detail = _normalize_failure_detail(result_payload.get("last_error"))
         if not failure_detail:
-            failure_detail = _normalize_failure_detail(
-                " | ".join(
-                    part
-                    for part in ((proc.stderr or "").strip(), (proc.stdout or "").strip())
-                    if part and str(part).strip()
-                )
+            failure_detail = _normalize_failure_detail(" | ".join(part for part in (stderr, stdout) if part))
+        if capture.process.returncode != 0 or not report:
+            _set_profile_failure_detail(
+                "nsys", failure_detail or "Nsight Systems helper did not produce a usable report"
             )
-        if not report:
-            _set_profile_failure_detail("nsys", failure_detail)
             return None
         report_path = Path(report)
         if report_path.exists():
@@ -3111,6 +3110,60 @@ def _apply_profile_env_overrides(
     return merged
 
 
+@contextmanager
+def _profile_clock_scope(
+    env: Dict[str, str],
+    config: Optional[BenchmarkConfig],
+    benchmark: Optional[Any],
+    *,
+    distributed: bool = False,
+) -> Iterator[None]:
+    env.pop("AISP_BORROW_GPU_CLOCKS", None)
+    env.pop(COORDINATOR_LOCKED_GPU_UUIDS_ENV, None)
+    validity = config.validity if config is not None else None
+    if validity is None or validity.validity_profile != "strict" or not validity.lock_gpu_clocks:
+        env.pop("AISP_LOCK_GPU_CLOCKS", None)
+        yield
+        return
+
+    configured_device = getattr(config, "device", None) or getattr(benchmark, "device", None)
+    device = torch.device(configured_device or ("cuda" if torch.cuda.is_available() else "cpu"))
+    if device.type != "cuda":
+        env.pop("AISP_LOCK_GPU_CLOCKS", None)
+        yield
+        return
+
+    visible = env.get("CUDA_VISIBLE_DEVICES")
+    visible_count = torch.cuda.device_count() if visible is None else sum(
+        bool(token.strip()) for token in visible.split(",")
+    )
+    if distributed:
+        count = int(getattr(config, "nproc_per_node", None) or visible_count)
+        ordinals: Sequence[int] = range(count)
+    elif getattr(config, "multi_gpu_required", False) or getattr(benchmark, "multi_gpu_required", False):
+        ordinals = range(visible_count)
+    else:
+        ordinals = [device.index if device.index is not None else 0]
+    if not ordinals:
+        raise RuntimeError("No CUDA devices available for profiler clock locking")
+    env["AISP_LOCK_GPU_CLOCKS"] = "1"
+    for key, target in (
+        ("AISP_GPU_SM_CLOCK_MHZ", validity.gpu_sm_clock_mhz),
+        ("AISP_GPU_MEM_CLOCK_MHZ", validity.gpu_mem_clock_mhz),
+    ):
+        if target is None:
+            env.pop(key, None)
+        else:
+            env[key] = str(target)
+    with _subprocess_clock_scope(
+        env,
+        ordinals,
+        sm_clock_mhz=validity.gpu_sm_clock_mhz,
+        mem_clock_mhz=validity.gpu_mem_clock_mhz,
+    ):
+        yield
+
+
 def _profile_bench_dir(profile_root: Path, chapter_id: str) -> Path:
     safe_chapter = slugify(str(chapter_id).replace("/", "_").replace("\\", "_"))
     return profile_root / "bench" / safe_chapter
@@ -3147,6 +3200,7 @@ def _resolve_profile_output_dir(output_dir: Path | str) -> Path:
     return Path(output_dir).resolve()
 
 
+@unwind_on_process_termination()
 def profile_python_benchmark(
     benchmark: Any,  # Benchmark instance
     benchmark_path: Path,
@@ -3266,6 +3320,9 @@ def profile_python_benchmark(
                 )
             profile_preset, full_timeline = _resolve_nsys_profile_mode(bench_config)
             trace_forks = _command_uses_external_torchrun(target_command)
+            stack.enter_context(
+                _profile_clock_scope(env, bench_config, benchmark, distributed=trace_forks)
+            )
             wait_mode = "all" if trace_forks else "primary"
             timeout = timing_view.timeout_for("nsys") if timing_view else None
             timeout = timeout or 120
@@ -3377,6 +3434,7 @@ def _resolve_nsys_profile_mode(config: Optional[BenchmarkConfig]) -> tuple[str, 
     return profile_preset, profile_preset == "full"
 
 
+@unwind_on_process_termination()
 def profile_cuda_executable(
     executable: Path,
     chapter_dir: Path,
@@ -3408,101 +3466,84 @@ def profile_cuda_executable(
     exec_name = output_stem or executable.stem
     
     try:
-        from core.profiling.nsight_automation import NsightAutomation
+        with ExitStack() as stack:
+            from core.profiling.nsight_automation import NsightAutomation
 
-        automation = NsightAutomation(output_dir)
-        target_env = _apply_profile_env_overrides(
-            _harden_profile_env(
-                None,
-                repo_root=Path(__file__).resolve().parents[2],
-                chapter_dir=chapter_dir,
-            ),
-            config=config,
-            benchmark=benchmark,
-        )
-
-        def _run_nsys_capture() -> Optional[Path]:
-            report = automation.profile_nsys(
-                command=[str(executable)],
-                output_name=f"{exec_name}__{variant}",
-                trace_cuda=True,
-                trace_nvtx=True,
-                trace_osrt=True,
-                full_timeline=False,
-                trace_forks=False,
-                preset="light",
-                timeout_seconds=float(timeout_seconds) if timeout_seconds and timeout_seconds > 0 else 120.0,
-                wait_mode="primary",
-                finalize_grace_seconds=20.0,
-                force_lineinfo=True,
-                extra_env=target_env,
-                sanitize_python_startup=True,
+            automation = NsightAutomation(output_dir)
+            target_env = _apply_profile_env_overrides(
+                _harden_profile_env(
+                    None,
+                    repo_root=Path(__file__).resolve().parents[2],
+                    chapter_dir=chapter_dir,
+                ),
+                config=config,
+                benchmark=benchmark,
             )
-            if report and Path(report).exists():
-                return Path(report)
-            return None
+            stack.enter_context(_profile_clock_scope(target_env, config, benchmark))
 
-        nsys_report = _run_nsys_capture()
-        missing_artifact = _is_missing_nsys_artifact_error(getattr(automation, "last_error", None))
-        if nsys_report is None and missing_artifact:
-            if LOGGER_AVAILABLE:
-                logger.warning(
-                    "  Retrying Nsight Systems capture once for %s (%s) after Nsight exited successfully but did not materialize a report artifact on the direct CUDA executable capture path.",
-                    exec_name,
-                    variant,
+            def _run_nsys_capture() -> Optional[Path]:
+                report = automation.profile_nsys(
+                    command=[str(executable)],
+                    output_name=f"{exec_name}__{variant}",
+                    trace_cuda=True,
+                    trace_nvtx=True,
+                    trace_osrt=True,
+                    full_timeline=False,
+                    trace_forks=False,
+                    preset="light",
+                    timeout_seconds=float(timeout_seconds) if timeout_seconds and timeout_seconds > 0 else 120.0,
+                    wait_mode="primary",
+                    finalize_grace_seconds=20.0,
+                    force_lineinfo=True,
+                    extra_env=target_env,
+                    sanitize_python_startup=True,
                 )
-            time.sleep(1.0)
+                if report and Path(report).exists():
+                    return Path(report)
+                return None
+
             nsys_report = _run_nsys_capture()
-            if nsys_report is None:
+            missing_artifact = _is_missing_nsys_artifact_error(getattr(automation, "last_error", None))
+            if nsys_report is None and missing_artifact:
                 if LOGGER_AVAILABLE:
                     logger.warning(
-                        "  Retrying Nsight Systems capture from a clean helper process for %s (%s) after repeated missing artifacts on the direct CUDA executable capture path.",
+                        "  Retrying Nsight Systems capture once for %s (%s) after Nsight exited successfully but did not materialize a report artifact on the direct CUDA executable capture path.",
                         exec_name,
                         variant,
                     )
-                nsys_report = _retry_nsys_in_clean_helper(
-                    output_dir=output_dir,
-                    output_name=f"{exec_name}__{variant}",
-                    target_command=[str(executable)],
-                    trace_forks=False,
-                    profile_preset="light",
-                    full_timeline=False,
-                    timeout=float(timeout_seconds) if timeout_seconds and timeout_seconds > 0 else 120.0,
-                    wait_mode="primary",
-                    env=target_env,
-                )
-        if nsys_report and Path(nsys_report).exists():
-            _set_profile_failure_detail("nsys", None)
-            return Path(nsys_report)
-        _set_profile_failure_detail("nsys", getattr(automation, "last_error", None))
-        return None
-    except (subprocess.TimeoutExpired, Exception) as exc:
+                time.sleep(1.0)
+                nsys_report = _run_nsys_capture()
+                if nsys_report is None:
+                    if LOGGER_AVAILABLE:
+                        logger.warning(
+                            "  Retrying Nsight Systems capture from a clean helper process for %s (%s) after repeated missing artifacts on the direct CUDA executable capture path.",
+                            exec_name,
+                            variant,
+                        )
+                    nsys_report = _retry_nsys_in_clean_helper(
+                        output_dir=output_dir,
+                        output_name=f"{exec_name}__{variant}",
+                        target_command=[str(executable)],
+                        trace_forks=False,
+                        profile_preset="light",
+                        full_timeline=False,
+                        timeout=float(timeout_seconds) if timeout_seconds and timeout_seconds > 0 else 120.0,
+                        wait_mode="primary",
+                        env=target_env,
+                    )
+            if nsys_report and Path(nsys_report).exists():
+                _set_profile_failure_detail("nsys", None)
+                return Path(nsys_report)
+            _set_profile_failure_detail("nsys", getattr(automation, "last_error", None))
+            return None
+    except Exception as exc:
         _set_profile_failure_detail("nsys", str(exc))
         return None
 
 
 def _terminate_process_group(process: subprocess.Popen, reason: str, timeout_seconds: Optional[float] = None) -> None:
-    """Best-effort kill of a process group (and children) started with start_new_session."""
-    cleanup_errors: List[str] = []
-    try:
-        pgid = os.getpgid(process.pid)
-        os.killpg(pgid, signal.SIGTERM)
-        try:
-            process.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            os.killpg(pgid, signal.SIGKILL)
-            process.wait(timeout=2)
-    except (ProcessLookupError, OSError, AttributeError) as exc:
-        cleanup_errors.append(f"process-group cleanup unavailable: {exc}")
-        try:
-            process.terminate()
-            process.wait(timeout=2)
-        except Exception as terminate_exc:
-            cleanup_errors.append(f"process.terminate() fallback failed: {terminate_exc}")
-            try:
-                process.kill()
-            except Exception as kill_exc:
-                cleanup_errors.append(f"process.kill() fallback failed: {kill_exc}")
+    """Reap the profiler and its ranks, including ranks in their own sessions."""
+    cleanup_errors = _terminate_torchrun(process, grace_seconds=2.0)
     if LOGGER_AVAILABLE:
         if timeout_seconds is not None:
             logger.warning("  NCU profiling timed out after %.1fs (%s); killed process group", timeout_seconds, reason)
@@ -3606,6 +3647,7 @@ class _ProfileSubprocessResult:
     failure_warning: Optional[str]
 
 
+@unwind_on_process_termination()
 def _run_profile_subprocess(
     *,
     command: List[str],
@@ -3645,7 +3687,24 @@ def _run_profile_subprocess(
             stdout_text, stderr_text = process.communicate(timeout=timeout_seconds)
         else:
             process.wait(timeout=timeout_seconds)
-    except (KeyboardInterrupt, SuiteDeadlineExceeded):
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        with defer_process_signals():
+            _terminate_process_group(process, terminate_reason, timeout_seconds=timeout_seconds)
+            try:
+                if capture_output:
+                    stdout_text, stderr_text = process.communicate(timeout=2)
+                else:
+                    process.wait(timeout=2)
+            except (subprocess.SubprocessError, OSError, ValueError) as exc:
+                failure_warning = f"{timeout_collect_error_message}: {exc}"
+    except (subprocess.SubprocessError, OSError, ValueError) as exc:
+        if process is None:
+            raise
+        failure_warning = f"{wait_error_message}: {exc}"
+        with defer_process_signals():
+            _terminate_process_group(process, terminate_reason)
+    except BaseException:
         interrupted = True
         if process is not None:
             with defer_process_signals():
@@ -3658,21 +3717,6 @@ def _run_profile_subprocess(
                 except (subprocess.SubprocessError, OSError, ValueError) as exc:
                     failure_warning = f"Cancelled profiler could not collect trailing output: {exc}"
         raise
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        _terminate_process_group(process, terminate_reason, timeout_seconds=timeout_seconds)
-        try:
-            if capture_output:
-                stdout_text, stderr_text = process.communicate(timeout=2)
-            else:
-                process.wait(timeout=2)
-        except (subprocess.SubprocessError, OSError, ValueError) as exc:
-            failure_warning = f"{timeout_collect_error_message}: {exc}"
-    except (subprocess.SubprocessError, OSError, ValueError) as exc:
-        if process is None:
-            raise
-        failure_warning = f"{wait_error_message}: {exc}"
-        _terminate_process_group(process, terminate_reason)
 
     finally:
         if capture_output:
@@ -4362,6 +4406,7 @@ def _portable_ncu_capture(capture: Dict[str, Any], repo_root: Path) -> Dict[str,
     return portable
 
 
+@unwind_on_process_termination()
 def profile_python_benchmark_ncu(
     benchmark: Any,  # Benchmark instance
     benchmark_path: Path,
@@ -4500,14 +4545,6 @@ def profile_python_benchmark_ncu(
                     config=config,
                     benchmark=benchmark,
                 )
-                if validity_view.lock_gpu_clocks:
-                    from core.harness.benchmark_harness import lock_gpu_clocks
-
-                    stack.enter_context(lock_gpu_clocks(
-                        device=torch.cuda.current_device(),
-                        sm_clock_mhz=gpu_sm_clock_mhz,
-                        mem_clock_mhz=gpu_mem_clock_mhz,
-                    ))
             else:
                 if ncu_filter_disabled:
                     detail = (
@@ -4573,6 +4610,12 @@ def profile_python_benchmark_ncu(
             ncu_env_overrides = getattr(benchmark, "ncu_env_overrides", None)
             if ncu_env_overrides:
                 env.update({str(key): str(value) for key, value in ncu_env_overrides.items()})
+            stack.enter_context(
+                _profile_clock_scope(
+                    env, config, benchmark,
+                    distributed=_command_uses_external_torchrun(target_command),
+                )
+            )
             ncu_command.insert(1, "--force-overwrite")
             replay_modes = _ncu_command_option_values(ncu_command, "--replay-mode")
             app_range_contract: Optional[Tuple[str, List[str]]] = None
@@ -4726,6 +4769,7 @@ def _apply_preferred_ncu_profile_overrides(config: BenchmarkConfig, benchmark: A
     return replace(config, **replacements)
 
 
+@unwind_on_process_termination()
 def profile_cuda_executable_ncu(
     executable: Path,
     chapter_dir: Path,
@@ -4822,19 +4866,20 @@ def profile_cuda_executable_ncu(
         for attempt in range(1, _NCU_DRIVER_RESOURCE_RETRY_ATTEMPTS + 1):
             ncu_output = _attempt_output(attempt)
             ncu_command[ncu_command.index("-o") + 1] = str(ncu_output.with_suffix(""))
-            run_result = _run_profile_subprocess(
-                command=ncu_command,
-                cwd=chapter_dir,
-                env=env,
-                timeout_seconds=float(ncu_timeout_seconds),
-                log_base=log_base.with_name(f"{log_base.name}_attempt{attempt}"),
-                terminate_reason=f"{exec_name}__{variant}",
-                capture_output=True,
-                timeout_collect_error_message=(
-                    f"Timed-out NCU profiling for executable {exec_name} ({variant}) could not collect trailing stdout/stderr"
-                ),
-                wait_error_message=f"NCU profiling communicate failed for executable {exec_name} ({variant})",
-            )
+            with _profile_clock_scope(env, config, benchmark):
+                run_result = _run_profile_subprocess(
+                    command=ncu_command,
+                    cwd=chapter_dir,
+                    env=env,
+                    timeout_seconds=float(ncu_timeout_seconds),
+                    log_base=log_base.with_name(f"{log_base.name}_attempt{attempt}"),
+                    terminate_reason=f"{exec_name}__{variant}",
+                    capture_output=True,
+                    timeout_collect_error_message=(
+                        f"Timed-out NCU profiling for executable {exec_name} ({variant}) could not collect trailing stdout/stderr"
+                    ),
+                    wait_error_message=f"NCU profiling communicate failed for executable {exec_name} ({variant})",
+                )
             if run_result.failure_warning:
                 _append_profile_warning(run_result.stderr_log, run_result.failure_warning)
                 _set_profile_failure_detail(
@@ -4926,6 +4971,7 @@ def _torch_profiler_not_applicable_reason(benchmark: Any) -> Optional[str]:
     return None
 
 
+@unwind_on_process_termination()
 def profile_python_benchmark_torch(
     benchmark: Any,  # Benchmark instance
     benchmark_path: Path,
@@ -5018,6 +5064,9 @@ def profile_python_benchmark_torch(
                 )
             )
 
+        stack.enter_context(
+            _profile_clock_scope(env, config, benchmark, distributed=_command_uses_external_torchrun(cmd))
+        )
         run_result = _run_profile_subprocess(
             command=cmd,
             cwd=chapter_dir,
@@ -5705,7 +5754,7 @@ class ChapterDeadlineCheckpoint:
     manifests: List[Dict[str, Any]] = field(default_factory=list)
     planned_examples: List[str] = field(default_factory=list)
     finished_examples: Set[str] = field(default_factory=set)
-    active_example: Optional[str] = None
+    active_result: Optional[Dict[str, Any]] = None
 
 
 def _test_chapter_impl(
@@ -6411,11 +6460,27 @@ def _test_chapter_impl(
 
         # Process Python benchmarks
         for baseline_path, optimized_paths, example_name in python_pairs:
+            example_type = "cuda" if _is_cuda_wrapper(baseline_path) else "python"
+            result_entry = {
+                'example': example_name,
+                'type': example_type,
+                'baseline_file': baseline_path.name,
+                'baseline_time_ms': None,
+                'baseline_throughput': None,
+                'baseline_memory_mb': None,  # Peak memory for baseline
+                'baseline_profiler_statuses': {},
+                'optimizations': [],
+                'best_speedup': None,
+                'best_memory_savings_pct': 0.0,  # Memory reduction percentage
+                'optimization_goal': 'speed',  # Primary goal: speed, memory, throughput
+                'minimum_required_speedup': None,
+                'status': 'failed_error',
+                'error': None,
+            }
             if deadline_checkpoint is not None:
-                deadline_checkpoint.active_example = example_name
+                deadline_checkpoint.active_result = result_entry
             logger.info(f"\n  Example: {example_name}")
             logger.info(f"    Baseline: {baseline_path.name}")
-            example_type = "cuda" if _is_cuda_wrapper(baseline_path) else "python"
             emit_event(
                 event_logger,
                 logger,
@@ -6449,22 +6514,6 @@ def _test_chapter_impl(
                 repo_root=repo_root,
             )
         
-            result_entry = {
-                'example': example_name,
-                'type': example_type,
-                'baseline_file': baseline_path.name,
-                'baseline_time_ms': None,
-                'baseline_throughput': None,
-                'baseline_memory_mb': None,  # Peak memory for baseline
-                'baseline_profiler_statuses': {},
-                'optimizations': [],
-                'best_speedup': None,
-                'best_memory_savings_pct': 0.0,  # Memory reduction percentage
-                'optimization_goal': 'speed',  # Primary goal: speed, memory, throughput
-                'minimum_required_speedup': None,
-                'status': 'failed_error',
-                'error': None,
-            }
             example_key = expectation_example_key(example_name, example_type)
 
             baseline_signature = None

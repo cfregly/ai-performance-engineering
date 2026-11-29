@@ -10,6 +10,7 @@ from typing import Any, Callable, Dict, Iterable, Iterator, List, Literal, Optio
 import torch
 
 from core.profiling.gpu_telemetry import normalize_gpu_uuid, resolve_nvml_device_handle
+from core.utils.cooperative_subprocess import defer_process_signals
 
 try:
     import pynvml  # type: ignore
@@ -153,16 +154,17 @@ class PowerSampler:
             yield set_limit
         finally:
             if mutation_attempted:
-                try:
-                    self._stop_worker()
-                finally:
-                    pynvml.nvmlDeviceSetPowerManagementLimit(handle, int(original_limit))
-                    restored = pynvml.nvmlDeviceGetPowerManagementLimit(handle)
-                    if restored != original_limit:
-                        raise RuntimeError(
-                            f"GPU {gpu_index} power limit restoration failed: "
-                            f"expected {original_limit} mW, observed {restored} mW."
-                        )
+                with defer_process_signals():
+                    try:
+                        self._stop_worker()
+                    finally:
+                        pynvml.nvmlDeviceSetPowerManagementLimit(handle, int(original_limit))
+                        restored = pynvml.nvmlDeviceGetPowerManagementLimit(handle)
+                        if restored != original_limit:
+                            raise RuntimeError(
+                                f"GPU {gpu_index} power limit restoration failed: "
+                                f"expected {original_limit} mW, observed {restored} mW."
+                            )
 
     def start(self) -> None:
         if self._closed:

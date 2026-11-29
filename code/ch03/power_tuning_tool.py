@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 import argparse
+import math
 import time
 from typing import Iterable
 
 import torch
 
 from core.harness.benchmark_harness import lock_gpu_clocks, ramp_gpu_clocks
+from core.utils.cooperative_subprocess import unwind_on_process_termination
 from core.utils.power_sampling import PowerSampler
 
 
@@ -39,17 +41,12 @@ def _parse_power_limits(csv: str) -> Iterable[float]:
 def _run_gemm(
     *,
     device: torch.device,
-    m: int,
-    n: int,
-    k: int,
-    dtype: torch.dtype,
+    a: torch.Tensor,
+    b: torch.Tensor,
     iterations: int,
     warmup: int,
     sampler: PowerSampler,
-) -> tuple[float, dict]:
-    a = torch.randn(m, k, device=device, dtype=dtype)
-    b = torch.randn(k, n, device=device, dtype=dtype)
-
+) -> tuple[float, dict, torch.Tensor]:
     for _ in range(warmup):
         _ = torch.matmul(a, b)
     torch.cuda.synchronize(device)
@@ -57,11 +54,11 @@ def _run_gemm(
     sampler.start()
     start = time.perf_counter()
     for _ in range(iterations):
-        _ = torch.matmul(a, b)
+        output = torch.matmul(a, b)
     torch.cuda.synchronize(device)
     elapsed_s = time.perf_counter() - start
     power = sampler.stop()
-    return elapsed_s, power
+    return elapsed_s, power, output
 
 
 def main() -> None:
@@ -91,6 +88,8 @@ def main() -> None:
 
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA required for power tuning sweeps.")
+    if min(args.m, args.n, args.k, args.iterations) <= 0 or args.warmup < 0:
+        raise ValueError("GEMM dimensions and iterations must be positive, and warmup must be nonnegative")
 
     device = torch.device(f"cuda:{args.device}")
     torch.cuda.set_device(device)
@@ -99,6 +98,9 @@ def main() -> None:
 
     dtype = _parse_dtype(args.dtype)
     limits = list(_parse_power_limits(args.power_limits))
+    a = torch.randn(args.m, args.k, device=device, dtype=dtype)
+    b = torch.randn(args.k, args.n, device=device, dtype=dtype)
+    reference_output = None
 
     print("Power tuning sweep")
     print(f"  Device: cuda:{args.device}")
@@ -106,6 +108,7 @@ def main() -> None:
     print(f"  Limits: {', '.join(f'{l:.1f}W' for l in limits)}")
 
     with (
+        unwind_on_process_termination(),
         PowerSampler([args.device], interval=args.sample_interval, index_kind="logical") as sampler,
         lock_gpu_clocks(device=args.device, sm_clock_mhz=args.sm_clock_mhz, mem_clock_mhz=args.mem_clock_mhz),
         sampler.control_power_limit(args.device) as set_power_limit,
@@ -113,20 +116,26 @@ def main() -> None:
         ramp_gpu_clocks(device=args.device)
         for limit in limits:
             set_power_limit(limit)
-            elapsed_s, power = _run_gemm(
+            elapsed_s, power, output = _run_gemm(
                 device=device,
-                m=args.m,
-                n=args.n,
-                k=args.k,
-                dtype=dtype,
+                a=a,
+                b=b,
                 iterations=args.iterations,
                 warmup=args.warmup,
                 sampler=sampler,
             )
+            if not bool(torch.isfinite(output).all()):
+                raise RuntimeError(f"Measured GEMM produced nonfinite output at {limit:.1f} W")
+            if reference_output is None:
+                reference_output = output
+            elif not torch.equal(output, reference_output):
+                raise RuntimeError(f"Measured GEMM output changed at {limit:.1f} W")
             flops_per_iter = 2.0 * args.m * args.n * args.k
             total_flops = flops_per_iter * args.iterations
-            tflops = (total_flops / elapsed_s) / 1e12
             avg_power = float(power["avg_watts"])
+            if not math.isfinite(avg_power) or avg_power <= 0 or elapsed_s <= 0:
+                raise RuntimeError(f"Power measurement at {limit:.1f} W is missing or invalid")
+            tflops = (total_flops / elapsed_s) / 1e12
             perf_per_watt = (total_flops / elapsed_s) / avg_power
 
             print("-")

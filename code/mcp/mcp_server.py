@@ -5849,6 +5849,7 @@ def tool_benchmark_triage(params: Dict[str, Any]) -> Dict[str, Any]:
         PerformanceAnalyzer,
         is_qualified_benchmark,
         load_benchmark_data,
+        benchmark_triage_fields,
     )
 
     include_context, context_level = extract_context_opts(params)
@@ -5904,7 +5905,6 @@ def tool_benchmark_triage(params: Dict[str, Any]) -> Dict[str, Any]:
     summary = data.get("summary", {})
     unattributed_history = data.get("unattributed_history", [])
     unattributed_attempts = data.get("unattributed_attempts", [])
-    newer_unattributed_attempts = data.get("newer_unattributed_attempts", [])
     unattributed_attempt_history = data.get("unattributed_attempt_history", [])
     unattributed_failures = data.get("unattributed_failures", [])
     latest_diagnostics = [row for row in latest if not is_qualified_benchmark(row)]
@@ -6050,50 +6050,6 @@ def tool_benchmark_triage(params: Dict[str, Any]) -> Dict[str, Any]:
             result["newer_unattributed_attempt"] = row["newer_unattributed_attempt"]
         return result
 
-    def format_unattributed_attempt(attempt: dict, *, detail_field: str) -> dict:
-        nested = {
-            key: value
-            for key, value in attempt.items()
-            if key not in {
-                "benchmark",
-                "chapter",
-                "name",
-                "type",
-                "validity_profile",
-                "recency",
-            }
-        }
-        return {
-            "benchmark": attempt["benchmark"],
-            "hardware_key": None,
-            "hardware_label": "hardware unknown",
-            "validity_profile": attempt.get("validity_profile"),
-            "recency": attempt.get("recency", "current"),
-            detail_field: nested,
-        }
-
-    def format_unattributed_history(row: dict) -> dict:
-        fields = (
-            "run_id",
-            "source_file",
-            "source_timestamp",
-            "error",
-            "hardware_attribution_error",
-            "history_reason",
-            "recorded_hardware_key",
-            "validity_profile",
-            "requested_local_world_size",
-            "requested_nodes",
-            "requested_world_size",
-            "measured_world_size",
-        )
-        return {
-            "benchmark": f"{row.get('chapter')}:{row.get('name')}",
-            "status": row.get("reported_status", row.get("status", "unknown")),
-            "hardware_label": "hardware unknown",
-            **{field: row[field] for field in fields if row.get(field) is not None},
-        }
-
     result = {
         "success": True,
         "data_file": str(data_path) if data_path is not None else None,
@@ -6125,25 +6081,7 @@ def tool_benchmark_triage(params: Dict[str, Any]) -> Dict[str, Any]:
         "regressions": [format_comparison(row) for row in regressions],
         "improvements": [format_comparison(row) for row in improvements],
         "top_issues": [],
-        "hardware_unknown_attempts": [
-            format_unattributed_attempt(
-                attempt,
-                detail_field="hardware_unknown_attempt",
-            )
-            for attempt in unattributed_attempts
-        ],
-        "newer_unattributed_attempts": [
-            format_unattributed_attempt(
-                attempt,
-                detail_field="newer_unattributed_attempt",
-            )
-            for attempt in newer_unattributed_attempts
-        ],
-        "unattributed_attempt_history": unattributed_attempt_history,
-        "unattributed_history": [
-            format_unattributed_history(row) for row in unattributed_history
-        ],
-        "unattributed_failures": unattributed_failures,
+        **benchmark_triage_fields(data),
         "recommended_tools": recommended_tools,
         "optimization_plan": optimization_plan,
         "next_steps_summary": (

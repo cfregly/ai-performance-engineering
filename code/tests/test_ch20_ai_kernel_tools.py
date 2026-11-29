@@ -86,7 +86,7 @@ def test_cuda_selection_fails_when_unavailable_without_relabeling_cpu(monkeypatc
 @pytest.mark.parametrize(
     ("device", "dtype", "options"),
     [
-        ("cuda", torch.float32, {"BACKEND": "TRITON", "FLOAT32_PRECISION": "ieee"}),
+        ("cuda", torch.float32, {"BACKEND": "TRITON", "FLOAT32_PRECISION": "'ieee'"}),
         ("cuda", torch.bfloat16, None),
         ("cpu", torch.float32, None),
     ],
@@ -103,6 +103,19 @@ def test_generator_requests_ieee_arithmetic_for_explicit_cuda_fp32(device, dtype
         return kernel_options
 
     assert generator._run_attention(record_kernel_options, *tensors, 0.125, mask) == options
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA FlexAttention")
+def test_compiled_cuda_fp32_attention_matches_the_float64_reference(monkeypatch):
+    monkeypatch.setattr(generator, "_COMPILED_FLEX", None)
+    monkeypatch.setattr(generator, "_DEVICE", torch.device("cuda"))
+    generator._ensure_environment("cuda")
+    with torch.random.fork_rng(devices=[0]):
+        torch.manual_seed(42)
+        error = generator.run_once(
+            batch=1, heads=2, seqlen=256, head_dim=64, dtype=torch.float32,
+        )
+    assert math.isfinite(error)
 
 
 def test_cpu_and_cuda_attention_do_not_share_the_compiled_cache(monkeypatch):

@@ -32,7 +32,9 @@ def print_section(title: str):
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Dump GPU hardware capabilities.")
+    parser = argparse.ArgumentParser(
+        description="Print a formatted GPU hardware capability report."
+    )
     parser.add_argument(
         "--fast",
         action="store_true",
@@ -41,14 +43,14 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def dump_gpu_info():
+def dump_gpu_info() -> bool:
     """Dump GPU hardware information."""
     print_section("GPU Hardware")
     
     cap = detect_capabilities()
     if cap is None:
-        print("ERROR: CUDA not available")
-        return
+        print("UNAVAILABLE: CUDA not available")
+        return False
     
     print(format_capability_report(cap))
     print("")
@@ -59,15 +61,16 @@ def dump_gpu_info():
     print(f"Shared Memory per SM: {cap.max_shared_mem_per_sm / 1024:.1f} KB")
     l2_cache = f"{cap.l2_cache_kb:.1f} KB" if cap.l2_cache_kb else "Unknown"
     print(f"L2 Cache Size: {l2_cache}")
+    return False
 
 
-def dump_cuda_info():
+def dump_cuda_info() -> bool:
     """Dump CUDA version and toolkit information."""
     print_section("CUDA Toolkit")
     
     if not torch.cuda.is_available():
-        print("ERROR: CUDA not available")
-        return
+        print("UNAVAILABLE: CUDA not available")
+        return False
     
     print(f"PyTorch CUDA Version: {torch.version.cuda}")
     print(f"cuDNN Version: {torch.backends.cudnn.version() if torch.backends.cudnn.is_available() else 'N/A'}")
@@ -82,11 +85,20 @@ def dump_cuda_info():
             for line in result.stdout.split('\n')[:3]:
                 if line.strip():
                     print(f"  {line}")
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        print("WARNING: NVCC not found (CUDA extensions may not compile)")
+        else:
+            print(f"ERROR: NVCC version check exited with code {result.returncode}")
+            if result.stderr.strip():
+                print(f"   Error: {result.stderr.strip()}")
+            return True
+    except FileNotFoundError:
+        print("UNAVAILABLE: NVCC not found (CUDA extensions cannot be compiled)")
+    except subprocess.TimeoutExpired:
+        print("ERROR: NVCC version check did not complete")
+        return True
+    return False
 
 
-def dump_cutlass_info():
+def dump_cutlass_info() -> bool:
     """Dump CUTLASS backend information."""
     print_section("CUTLASS Backend")
     
@@ -94,8 +106,8 @@ def dump_cutlass_info():
         import cutlass
         print(f"[OK] CUTLASS module found: {cutlass.__file__}")
     except ImportError:
-        print("ERROR: CUTLASS module not found")
-        return
+        print("UNAVAILABLE: CUTLASS module not found")
+        return False
     
     try:
         version = importlib_metadata.version("nvidia-cutlass-dsl")
@@ -124,10 +136,12 @@ def dump_cutlass_info():
             else:
                 print(f"  cutlass_dir: Not configured")
     except Exception as e:
-        print(f"WARNING: Could not check torch.compile CUTLASS config: {e}")
+        print(f"ERROR: Could not check torch.compile CUTLASS config: {e}")
+        return True
+    return False
 
 
-def dump_triton_info():
+def dump_triton_info() -> bool:
     """Dump Triton compiler information."""
     print_section("Triton Compiler")
     
@@ -135,8 +149,12 @@ def dump_triton_info():
         import triton
         print(f"[OK] Triton version: {triton.__version__}")
     except ImportError:
-        print("ERROR: Triton not available")
-        return
+        print("UNAVAILABLE: Triton not available")
+        return False
+
+    if not torch.cuda.is_available():
+        print("UNAVAILABLE: CUDA not available for Triton architecture detection")
+        return False
     
     # Check for SM architecture patching
     try:
@@ -151,20 +169,22 @@ def dump_triton_info():
         else:
             print("WARNING: Triton SM architecture patching: DISABLED")
     except Exception as e:
-        print(f"WARNING: Could not check arch_config: {e}")
+        print(f"ERROR: Could not check arch_config: {e}")
+        return True
+    return False
 
 
-def dump_cuda_extensions_info(run_check: bool):
+def dump_cuda_extensions_info(run_check: bool) -> bool:
     """Dump CUDA extension compilation support."""
     print_section("CUDA Extensions")
     
     if not run_check:
         print("SKIPPED: CUDA extension build check disabled (--fast).")
-        return
+        return False
     
     if not torch.cuda.is_available():
-        print("ERROR: CUDA not available - extensions cannot be compiled")
-        return
+        print("UNAVAILABLE: CUDA not available, so extensions cannot be compiled")
+        return False
     
     print("Testing CUDA extension compilation support...")
     
@@ -177,21 +197,24 @@ def dump_cuda_extensions_info(run_check: bool):
         except Exception as e:
             print(f"ERROR: graph_bandwidth extension: Compilation failed")
             print(f"   Error: {e}")
+            return True
     except ImportError as e:
-        print(f"WARNING: Could not import extension loader: {e}")
+        print(f"ERROR: Could not import extension loader: {e}")
+        return True
+    return False
 
 
-def dump_torch_compile_info(run_check: bool):
+def dump_torch_compile_info(run_check: bool) -> bool:
     """Dump torch.compile capabilities."""
     print_section("torch.compile Support")
     
     if not run_check:
         print("SKIPPED: torch.compile quick check disabled (--fast).")
-        return
+        return False
     
     if not torch.cuda.is_available():
-        print("ERROR: CUDA not available - torch.compile requires GPU")
-        return
+        print("UNAVAILABLE: CUDA not available for the torch.compile GPU check")
+        return False
     
     print(f"PyTorch Version: {torch.__version__}")
     
@@ -211,6 +234,8 @@ def dump_torch_compile_info(run_check: bool):
     except Exception as e:
         print(f"ERROR: torch.compile: Failed")
         print(f"   Error: {e}")
+        return True
+    return False
 
 
 def dump_summary():
@@ -221,7 +246,7 @@ def dump_summary():
     capabilities = []
     
     if cap is None:
-        capabilities.append("ERROR: CUDA not available")
+        capabilities.append("UNAVAILABLE: CUDA not available")
     else:
         capabilities.append(f"[OK] GPU: {cap.device_name} ({cap.compute_capability})")
         if cap.tma_ready:
@@ -241,19 +266,19 @@ def dump_summary():
         import cutlass
         capabilities.append("[OK] CUTLASS Backend Available")
     except ImportError:
-        capabilities.append("ERROR: CUTLASS Backend Not Available")
+        capabilities.append("UNAVAILABLE: CUTLASS backend not available")
     
     try:
         import triton
         capabilities.append(f"[OK] Triton Compiler (v{triton.__version__})")
     except ImportError:
-        capabilities.append("ERROR: Triton Compiler Not Available")
+        capabilities.append("UNAVAILABLE: Triton compiler not available")
     
     for cap in capabilities:
         print(cap)
 
 
-def main() -> None:
+def main() -> int:
     """Main function to dump all hardware capabilities."""
     args = parse_args()
     
@@ -261,18 +286,21 @@ def main() -> None:
     print("  Hardware Capabilities Report")
     print("=" * 80)
     
-    dump_gpu_info()
-    dump_cuda_info()
-    dump_cutlass_info()
-    dump_triton_info()
-    dump_cuda_extensions_info(run_check=not args.fast)
-    dump_torch_compile_info(run_check=not args.fast)
+    errors = [
+        dump_gpu_info(),
+        dump_cuda_info(),
+        dump_cutlass_info(),
+        dump_triton_info(),
+        dump_cuda_extensions_info(run_check=not args.fast),
+        dump_torch_compile_info(run_check=not args.fast),
+    ]
     dump_summary()
     
     print("\n" + "=" * 80)
     print("  End of Hardware Capabilities Report")
     print("=" * 80 + "\n")
+    return 1 if any(errors) else 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

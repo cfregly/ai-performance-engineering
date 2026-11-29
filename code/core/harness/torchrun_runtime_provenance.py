@@ -43,6 +43,7 @@ from core.utils.power_sampling import resolve_full_cuda_nvml_device
 
 TORCHRUN_RUNTIME_PROVENANCE_SCHEMA = "aisp.torchrun-runtime-provenance.v1"
 TORCHRUN_RUNTIME_PROVENANCE_PREFIX = "__AISP_TORCHRUN_RUNTIME_PROVENANCE_V1__="
+COORDINATOR_LOCKED_GPU_UUIDS_ENV = "AISP_COORDINATOR_LOCKED_GPU_UUIDS"
 
 _FRAME_KEYS = frozenset({"s", "r", "lr", "ws", "lws", "p", "i", "n", "h", "d"})
 _SHA256_HEX_LENGTH = 64
@@ -67,6 +68,7 @@ class TorchrunRuntimeProvenanceParseResult:
     rank_by_local_rank: dict[int, int]
     world_size: int
     target: RuntimeParityTarget
+    coordinator_locked_gpu_uuids: tuple[str, ...]
 
     @property
     def primary_snapshot(self) -> RuntimeProvenance:
@@ -120,6 +122,40 @@ class TorchrunRuntimeProvenanceParseResult:
 
 def _is_full_gpu_uuid(value: str | None) -> bool:
     return bool(value and _GPU_UUID.fullmatch(value) and value != "GPU-00000000-0000-0000-0000-000000000000")
+
+
+def parse_coordinator_locked_gpu_uuids(
+    value: str | None,
+    *,
+    required: bool,
+) -> tuple[str, ...]:
+    """Parse the coordinator's ordered full-GPU UUID lock roster."""
+    if value is None or value == "":
+        if required:
+            raise TorchrunRuntimeProvenanceError(
+                "Clock-locked torchrun workers require the coordinator GPU UUID roster"
+            )
+        return ()
+    try:
+        decoded = json.loads(value)
+    except json.JSONDecodeError as exc:
+        raise TorchrunRuntimeProvenanceError(
+            "Coordinator GPU UUID roster is not valid JSON"
+        ) from exc
+    if not isinstance(decoded, list) or not decoded:
+        raise TorchrunRuntimeProvenanceError(
+            "Coordinator GPU UUID roster must be a nonempty JSON list"
+        )
+    uuids = tuple(decoded)
+    if any(not isinstance(uuid, str) or not _is_full_gpu_uuid(uuid) for uuid in uuids):
+        raise TorchrunRuntimeProvenanceError(
+            "Coordinator GPU UUID roster contains an invalid full-GPU UUID"
+        )
+    if len(set(uuids)) != len(uuids):
+        raise TorchrunRuntimeProvenanceError(
+            "Coordinator GPU UUID roster contains duplicates"
+        )
+    return uuids
 
 
 def observe_torchrun_device(device: torch.device) -> TorchrunMeasuredDevice | None:
@@ -514,6 +550,7 @@ def parse_torchrun_runtime_provenance_stdout(
     expected_local_ranks: Collection[int],
     target: RuntimeParityTarget,
     require_clock_lock: bool = False,
+    expected_clock_lock_uuids: Collection[str] | None = None,
 ) -> TorchrunRuntimeProvenanceParseResult:
     """Reassemble and validate opted-in worker receipts from captured stdout.
 
@@ -532,6 +569,20 @@ def parse_torchrun_runtime_provenance_stdout(
     if len(set(expected_sequence)) != len(expected_sequence):
         raise ValueError("expected_local_ranks contains duplicates")
     expected = set(expected_sequence)
+    coordinator_roster_provided = expected_clock_lock_uuids is not None
+    coordinator_lock_uuids = tuple(expected_clock_lock_uuids or ())
+    if any(
+        not isinstance(uuid, str) or not _is_full_gpu_uuid(uuid)
+        for uuid in coordinator_lock_uuids
+    ):
+        raise ValueError("expected_clock_lock_uuids contains an invalid full-GPU UUID")
+    if len(set(coordinator_lock_uuids)) != len(coordinator_lock_uuids):
+        raise ValueError("expected_clock_lock_uuids contains duplicates")
+    if require_clock_lock and coordinator_roster_provided and not coordinator_lock_uuids:
+        raise TorchrunRuntimeProvenanceError(
+            "Clock-locked torchrun provenance requires the coordinator GPU UUID roster"
+        )
+    coordinator_lock_uuid_set = set(coordinator_lock_uuids)
 
     clean_parts: list[str] = []
     frame_groups: dict[int, tuple[_FrameMetadata, list[str]]] = {}
@@ -664,6 +715,7 @@ def parse_torchrun_runtime_provenance_stdout(
     snapshots = {local_rank: records[local_rank][1] for local_rank in sorted(records)}
     _require_rank_runtime_consistency(snapshots, target=target)
     if require_clock_lock or any(snapshot.torchrun_clock_lock_device for snapshot in snapshots.values()):
+        observed_lock_uuids: set[str] = set()
         for local_rank, snapshot in snapshots.items():
             locked_device = snapshot.torchrun_clock_lock_device
             if (
@@ -673,11 +725,25 @@ def parse_torchrun_runtime_provenance_stdout(
                 raise TorchrunRuntimeProvenanceError(
                     f"Torchrun rank {local_rank} has no valid device receipt for its clock lock"
                 )
+            assert locked_device.uuid is not None
+            observed_lock_uuids.add(locked_device.uuid)
+            if coordinator_lock_uuid_set and locked_device.uuid not in coordinator_lock_uuid_set:
+                raise TorchrunRuntimeProvenanceError(
+                    f"Torchrun rank {local_rank} locked a GPU outside the coordinator roster"
+                )
             measured_device = snapshot.torchrun_measured_device
-            if measured_device is not None and measured_device.device_type == "cuda" and measured_device != locked_device:
+            if (
+                measured_device is not None
+                and measured_device.device_type == "cuda"
+                and measured_device != locked_device
+            ):
                 raise TorchrunRuntimeProvenanceError(
                     f"Torchrun rank {local_rank} measured device does not match its clock lock device"
                 )
+        if coordinator_lock_uuid_set and observed_lock_uuids != coordinator_lock_uuid_set:
+            raise TorchrunRuntimeProvenanceError(
+                "Torchrun rank clock-lock UUIDs do not match the coordinator roster"
+            )
     return TorchrunRuntimeProvenanceParseResult(
         raw_stdout=raw_stdout,
         clean_stdout="".join(clean_parts),
@@ -690,16 +756,19 @@ def parse_torchrun_runtime_provenance_stdout(
         },
         world_size=next(iter(declared_world_sizes)),
         target=target,
+        coordinator_locked_gpu_uuids=coordinator_lock_uuids,
     )
 
 
 __all__ = [
     "TORCHRUN_RUNTIME_PROVENANCE_PREFIX",
     "TORCHRUN_RUNTIME_PROVENANCE_SCHEMA",
+    "COORDINATOR_LOCKED_GPU_UUIDS_ENV",
     "TorchrunRuntimeProvenanceError",
     "TorchrunRuntimeProvenanceParseResult",
     "emit_torchrun_runtime_provenance",
     "observe_torchrun_device",
+    "parse_coordinator_locked_gpu_uuids",
     "format_torchrun_runtime_provenance_frames",
     "parse_torchrun_runtime_provenance_stdout",
 ]

@@ -10,6 +10,7 @@ import time
 import torch
 
 from core.benchmark.utils import scalar_tensor_to_float
+from core.utils.compile_utils import FLEX_ATTENTION_IEEE_PRECISION
 from core.verification.kernel_correctness.manual_verifier import get_dtype_tolerances
 
 try:
@@ -146,7 +147,7 @@ def _attention_case(*, batch, heads, seqlen, head_dim, dtype, causal=True):
 
 def _run_attention(attention, q, k, v, scale, block_mask):
     kernel_options = (
-        {"BACKEND": "TRITON", "FLOAT32_PRECISION": "ieee"}
+        {"BACKEND": "TRITON", "FLOAT32_PRECISION": FLEX_ATTENTION_IEEE_PRECISION}
         if q.device.type == "cuda" and q.dtype == torch.float32
         else None
     )

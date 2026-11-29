@@ -8,6 +8,7 @@ import math
 import os
 import re
 import statistics
+import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
@@ -265,6 +266,8 @@ def _optional_finite_metric(value: Any, *, label: str) -> Optional[float]:
 
 
 def _summary_is_complete(summary: Dict[str, Any]) -> bool:
+    if summary.get("status") in ("timed_out", "interrupted"):
+        return False
     counts = summary.get("summary")
     if not isinstance(counts, dict):
         return False
@@ -370,6 +373,7 @@ def _tier1_run_accepted(
         and summary.get("source_git_dirty") is False
         and not list(history_warnings)
         and not comparison.get("incomparable_targets")
+        and comparison.get("status") != "timed_out"
         and (
             accept_comparison
             or (not comparison.get("regressions") and not comparison.get("missing_targets"))
@@ -476,11 +480,15 @@ def _confirm_speedup_regressions(
     llm_patch_retries: int,
     use_llm_cache: bool,
     llm_explain: bool,
+    suite_deadline_at: Optional[float] = None,
 ) -> Dict[str, Any]:
     from core.analysis.regressions import compare_suite_summaries
     from core.benchmark.bench_commands import _execute_benchmarks
 
-    if previous_summary is None:
+    if current_summary.get("status") == "timed_out":
+        comparison["status"] = "timed_out"
+        comparison["deadline_phase"] = "initial_execution"
+    if previous_summary is None or comparison.get("status") == "timed_out":
         comparison["rechecks"] = []
         comparison["suppressed_regressions"] = []
         return comparison
@@ -491,7 +499,7 @@ def _confirm_speedup_regressions(
     rechecks: List[Dict[str, Any]] = []
     target_map = suite.by_target()
 
-    for regression in regressions:
+    for regression_index, regression in enumerate(regressions):
         if regression.get("reason") not in {"optimized_latency", "speedup"}:
             confirmed.append(regression)
             continue
@@ -501,6 +509,12 @@ def _confirm_speedup_regressions(
             confirmed.append(regression)
             continue
 
+        if suite_deadline_at is not None and time.monotonic() >= suite_deadline_at:
+            comparison["status"] = "timed_out"
+            comparison["deadline_phase"] = "before_recheck"
+            confirmed.extend(regressions[regression_index:])
+            break
+
         recheck_run_id = f"{execution_run_id}__recheck__{_sanitize_component(target.key)}"
         recheck_execution = _execute_benchmarks(
             targets=[target.target],
@@ -508,6 +522,7 @@ def _confirm_speedup_regressions(
             output_format=output_format,
             profile_type=profile_type,
             suite_timeout=suite_timeout,
+            suite_deadline_at=suite_deadline_at,
             timeout_multiplier=timeout_multiplier,
             validity_profile=validity_profile,
             allow_portable_expectations_update=allow_portable_expectations_update,
@@ -564,6 +579,10 @@ def _confirm_speedup_regressions(
             else None,
         )
         recheck_target = recheck_summary["targets"][0]
+        recheck_timed_out = (
+            recheck_execution.get("status") == "timed_out"
+            or recheck_summary.get("status") == "timed_out"
+        )
         recheck_comparison = compare_suite_summaries(recheck_summary, previous_summary)
         recheck_regressions = [
             row
@@ -597,9 +616,14 @@ def _confirm_speedup_regressions(
             "recheck_incomparable": recheck_incomparable,
             "recheck_metrics_valid": recheck_metrics_valid,
             "confirmed_regression": (
-                not recheck_succeeded or not recheck_metrics_valid or recheck_incomparable or bool(recheck_regressions)
+                recheck_timed_out or not recheck_succeeded or not recheck_metrics_valid
+                or recheck_incomparable or bool(recheck_regressions)
             ),
         }
+        if recheck_timed_out:
+            recheck_record["status"] = "timed_out"
+            comparison["status"] = "timed_out"
+            comparison["deadline_phase"] = "recheck"
         rechecks.append(recheck_record)
 
         if recheck_record["confirmed_regression"]:
@@ -614,6 +638,9 @@ def _confirm_speedup_regressions(
                     "recheck_optimized_time_ms": recheck_target.get("best_optimized_time_ms"),
                 }
             )
+        if recheck_timed_out:
+            confirmed.extend(regressions[regression_index + 1:])
+            break
 
     comparison["regressions"] = confirmed
     comparison["suppressed_regressions"] = suppressed
@@ -728,6 +755,8 @@ def build_tier1_suite_summary(
         "description": suite.description,
         "run_id": run_id,
         "generated_at": payload.get("timestamp"),
+        **({"status": payload["status"]} if payload.get("status") in ("timed_out", "interrupted") else {}),
+        **{key: payload[key] for key in ("suite_timeout", "suite_interruption") if key in payload},
         "source_result_json": _portable_evidence_path(result_json_path, run_id=run_id),
         "source_manifest_json": _portable_evidence_path(manifest_path, run_id=run_id),
         "source_markdown_report": _portable_evidence_path(report_path, run_id=run_id),
@@ -850,12 +879,14 @@ def run_tier1_suite(
             raise ValueError(
                 f"Refusing to overwrite existing Tier-1 evidence run {validated_run_id!r}"
             )
+    suite_deadline_at = time.monotonic() + suite_timeout if suite_timeout and suite_timeout > 0 else None
     execution = _execute_benchmarks(
         targets=suite.target_strings(),
         bench_root=bench_root,
         output_format=output_format or suite.default_output_format,
         profile_type=profile_type or suite.default_profile,
         suite_timeout=suite_timeout,
+        suite_deadline_at=suite_deadline_at,
         timeout_multiplier=timeout_multiplier,
         validity_profile=validity_profile,
         allow_portable_expectations_update=allow_portable_expectations_update,
@@ -921,6 +952,8 @@ def run_tier1_suite(
         else None,
         evidence_artifact_name=os.environ.get("AISP_TIER1_EVIDENCE_ARTIFACT_NAME"),
     )
+    if execution.get("status") == "timed_out":
+        summary["status"] = "timed_out"
     summary_path = suite_run_dir / "summary.json"
     summary_path.write_text(
         json.dumps(summary, indent=2, allow_nan=False),
@@ -1131,6 +1164,7 @@ def run_tier1_suite(
         profile_type=profile_type or suite.default_profile,
         output_format=output_format or suite.default_output_format,
         suite_timeout=suite_timeout,
+        suite_deadline_at=suite_deadline_at,
         timeout_multiplier=timeout_multiplier,
         validity_profile=validity_profile,
         allow_portable_expectations_update=allow_portable_expectations_update,
@@ -1172,6 +1206,9 @@ def run_tier1_suite(
         use_llm_cache=use_llm_cache,
         llm_explain=llm_explain,
     )
+    if comparison.get("status") == "timed_out":
+        phase = comparison["deadline_phase"].replace("_", " ")
+        comparison.setdefault("warnings", []).append(f"Tier-1 suite deadline elapsed ({phase}).")
     regression_summary_path.write_text(
         render_regression_summary(summary, previous_summary, comparison),
         encoding="utf-8",
@@ -1254,6 +1291,7 @@ def run_tier1_suite(
     return {
         "suite": suite,
         "execution": execution,
+        **({"status": "timed_out"} if comparison.get("status") == "timed_out" else {}),
         "summary": summary,
         "summary_path": summary_path,
         "regression_summary_path": regression_summary_path,

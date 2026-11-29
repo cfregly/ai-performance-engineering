@@ -23,6 +23,8 @@ def _write_result(
     run_id: str,
     timestamp: str,
     benchmarks: list[dict],
+    visible_cuda_models: list[str | None] | None = None,
+    run_status: dict | None = None,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
@@ -30,6 +32,14 @@ def _write_result(
             {
                 "run_id": run_id,
                 "timestamp": timestamp,
+                **(run_status or {}),
+                **(
+                    {"hardware_inventory": {
+                        "visible_cuda_device_count": len(visible_cuda_models),
+                        "visible_cuda_models": visible_cuda_models,
+                    }}
+                    if visible_cuda_models is not None else {}
+                ),
                 "results": [{"chapter": "ch01", "benchmarks": benchmarks}],
             }
         ),
@@ -56,7 +66,7 @@ def _qualified_result(hardware_key: str) -> dict:
     }
 
 
-def _unattributed_failure() -> dict:
+def _unattributed_failure(*, local_world_size: int = 2, nodes: str = "1") -> dict:
     return {
         "example": "gemm",
         "status": "failed_error",
@@ -65,13 +75,13 @@ def _unattributed_failure() -> dict:
         "error": "Worker exited before publishing rank receipts",
         "hardware_attribution_error": "No measured rank device receipts were retained",
         "torchrun_attempt": {
-            "requested_local_world_size": 2,
-            "requested_nodes": "1",
+            "requested_local_world_size": local_world_size,
+            "requested_nodes": nodes,
         },
     }
 
 
-def _torchrun_receipt(*, reverse: bool = False) -> dict:
+def _torchrun_receipt(*, reverse: bool = False, model: str = "b200") -> dict:
     uuids = [
         "GPU-00000000-0000-0000-0000-000000000001",
         "GPU-00000000-0000-0000-0000-000000000002",
@@ -79,13 +89,13 @@ def _torchrun_receipt(*, reverse: bool = False) -> dict:
     if reverse:
         uuids.reverse()
     return {
-        "hardware_key": "2x_b200",
+        "hardware_key": f"2x_{model}",
         "world_size": 2,
         "devices_by_rank": {
             str(rank): {
                 "device_type": "cuda",
                 "ordinal": rank,
-                "model": "NVIDIA B200",
+                "model": f"NVIDIA {model.upper()}",
                 "uuid": uuid,
             }
             for rank, uuid in enumerate(uuids)
@@ -93,9 +103,9 @@ def _torchrun_receipt(*, reverse: bool = False) -> dict:
     }
 
 
-def _qualified_torchrun_result() -> dict:
-    receipt = _torchrun_receipt()
-    result = _qualified_result("2x_b200")
+def _qualified_torchrun_result(model: str = "b200") -> dict:
+    receipt = _torchrun_receipt(model=model)
+    result = _qualified_result(f"2x_{model}")
     result["torchrun_attempt"] = {
         "requested_local_world_size": 2,
         "requested_nodes": "1",
@@ -143,8 +153,8 @@ def test_one_unattributed_failure_is_counted_and_detailed_without_a_cohort(
     assert cli_payload["summary"]["failed"] == 0
     assert cli_payload["summary"]["unattributed_failure_count"] == 1
     assert cli_payload["unattributed_failures"] == [failure]
-    assert len(cli_payload["newer_unattributed_attempts"]) == 1
-    assert cli_payload["newer_unattributed_attempts"][0]["hardware_label"] == (
+    assert cli_payload["newer_unattributed_attempts"] == []
+    assert cli_payload["hardware_unknown_attempts"][0]["hardware_label"] == (
         "hardware unknown"
     )
 
@@ -185,6 +195,22 @@ def test_one_unattributed_failure_is_counted_and_detailed_without_a_cohort(
     assert api_overview["status_counts"]["hardware_unknown_failed"] == 1
     assert mcp_overview["status_counts"]["hardware_unknown_failed"] == 1
     assert mcp_overview["unattributed_failures"] == [failure]
+    _assert_unattributed_report_parity(cli_payload, mcp_payload, api_overview, mcp_overview)
+
+
+def _assert_unattributed_report_parity(first: dict, *other_payloads: dict) -> None:
+    for field in (
+        "unattributed_attempts", "hardware_unknown_attempts", "newer_unattributed_attempts",
+        "unattributed_attempt_history", "unattributed_history", "unattributed_failures",
+    ):
+        for payload in other_payloads:
+            assert payload[field] == first[field], field
+    for field in (
+        "unattributed_history_count", "unattributed_attempt_count",
+        "unattributed_superseded_attempt_count", "unattributed_failure_count", "unattributed_status_counts",
+    ):
+        for payload in other_payloads:
+            assert payload["summary"][field] == first["summary"][field], field
 
 
 def test_one_newer_failure_is_not_duplicated_across_two_qualified_cohorts(
@@ -248,6 +274,114 @@ def test_one_newer_failure_is_not_duplicated_across_two_qualified_cohorts(
     assert mcp_payload["newer_unattributed_attempts"][0]["hardware_label"] == (
         "hardware unknown"
     )
+    _assert_unattributed_report_parity(cli_payload, mcp_payload)
+
+
+def test_newer_unknown_and_attributed_attempts_leave_different_world_size_current(tmp_path: Path) -> None:
+    for hour, (run_id, row) in enumerate((
+        ("four-ranks-failed", _unattributed_failure(local_world_size=4)),
+        ("two-ranks-failed", _unattributed_failure()),
+        ("two-ranks-measured", _qualified_torchrun_result()),
+    ), start=10):
+        _write_result(
+            tmp_path / "artifacts" / run_id / "benchmark_test_results.json",
+            run_id=run_id, timestamp=f"2026-11-28T{hour}:00:00Z", benchmarks=[row],
+        )
+
+    data = load_benchmark_data(bench_roots=[tmp_path])
+    (current,) = data["unattributed_failures"]
+    assert current["run_id"] == "four-ranks-failed"
+    assert current["requested_world_size"] == 4
+    assert data["newer_unattributed_attempts"] == []
+    history = {row["run_id"]: row for row in data["unattributed_attempt_history"]}
+    assert history["four-ranks-failed"]["recency"] == "current"
+    assert history["two-ranks-failed"]["superseded_by"]["run_id"] == "two-ranks-measured"
+
+
+def test_inventory_limits_unknown_attempt_supersession_and_attachment_across_surfaces(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    for hour, (run_id, row, models) in enumerate((
+        ("earlier-h100", _qualified_torchrun_result("h100"), None),
+        ("h100-failed", _unattributed_failure(), ["NVIDIA H100"] * 2),
+        ("b200-failed", _unattributed_failure(), ["NVIDIA B200"] * 2),
+        ("later-b200", _qualified_torchrun_result(), None),
+    ), start=10):
+        _write_result(
+            tmp_path / "artifacts" / run_id / "benchmark_test_results.json",
+            run_id=run_id, timestamp=f"2026-11-28T{hour}:00:00Z", benchmarks=[row],
+            visible_cuda_models=models,
+        )
+    data = load_benchmark_data(bench_roots=[tmp_path])
+    (current,) = data["unattributed_failures"]
+    assert current["run_id"] == "h100-failed"
+    assert current["hardware_inventory"]["visible_cuda_models"] == ["NVIDIA H100"] * 2
+    assert current["hardware_label"] == "hardware unknown"
+    (newer,) = data["newer_unattributed_attempts"]
+    assert newer == current
+    by_cohort = {row["hardware_key"]: row for row in data["benchmarks"]}
+    assert by_cohort["2x_h100"]["newer_unattributed_attempt"]["run_id"] == "h100-failed"
+    assert "newer_unattributed_attempt" not in by_cohort["2x_b200"]
+    history = {row["run_id"]: row for row in data["unattributed_attempt_history"]}
+    assert history["b200-failed"]["superseded_by"]["run_id"] == "later-b200"
+
+    monkeypatch.setattr(performance_analyzer, "get_bench_roots", lambda **_kwargs: [tmp_path])
+    monkeypatch.setattr(engine_module, "_get_handler", lambda: PerfCore(bench_root=tmp_path))
+    cli = CliRunner().invoke(bench_commands.app, ["triage", "--json"])
+    assert cli.exit_code == 0, cli.output
+    _assert_unattributed_report_parity(
+        json.loads(cli.stdout),
+        mcp_server.tool_benchmark_triage({}),
+        handlers.benchmark_overview({}),
+        mcp_server.tool_benchmark_overview({}),
+    )
+
+    _write_result(
+        tmp_path / "artifacts/later-h100/benchmark_test_results.json",
+        run_id="later-h100", timestamp="2026-11-28T14:00:00Z",
+        benchmarks=[_qualified_torchrun_result("h100")],
+    )
+    resolved = load_benchmark_data(bench_roots=[tmp_path])
+    assert resolved["unattributed_failures"] == []
+    history = {row["run_id"]: row for row in resolved["unattributed_attempt_history"]}
+    assert history["h100-failed"]["superseded_by"]["run_id"] == "later-h100"
+
+
+def test_attempt_recency_uses_zoned_completion_and_reports_incomplete_runs(tmp_path: Path, monkeypatch) -> None:
+    timeout = {"seconds": 60, "interrupted": None, "not_run": [{"chapter": "ch02", "examples": ["next"]}]}
+    _write_result(
+        tmp_path / "artifacts/first/benchmark_test_results.json",
+        run_id="first", timestamp="2026-11-28T19:00:00+00:00",
+        benchmarks=[{
+            **_unattributed_failure(),
+            "attempt_timestamp": "2026-11-28T12:00:00-05:00",
+        }],
+        run_status={"status": "timed_out", "suite_timeout": timeout},
+    )
+    _write_result(
+        tmp_path / "artifacts/second/benchmark_test_results.json",
+        run_id="second", timestamp="2026-11-28T18:00:00+00:00",
+        benchmarks=[_qualified_torchrun_result()],
+    )
+    data = load_benchmark_data(bench_roots=[tmp_path])
+    assert data["unattributed_failures"] == []
+    (attempt,) = data["unattributed_attempt_history"]
+    assert attempt["source_timestamp"] == "2026-11-28T12:00:00-05:00"
+    assert attempt["superseded_by"]["source_timestamp"] == "2026-11-28T18:00:00+00:00"
+    (run,) = data["incomplete_runs"]
+    assert run["status"] == "timed_out"
+    assert run["suite_timeout"] == timeout
+
+    monkeypatch.setattr(performance_analyzer, "get_bench_roots", lambda **_kwargs: [tmp_path])
+    monkeypatch.setattr(engine_module, "_get_handler", lambda: PerfCore(bench_root=tmp_path))
+    cli = CliRunner().invoke(bench_commands.app, ["triage", "--json"])
+    assert cli.exit_code == 0, cli.output
+    for surface in (
+        json.loads(cli.stdout), handlers.benchmark_overview({}), mcp_server.tool_benchmark_triage({}),
+    ):
+        assert surface["incomplete_runs"] == [run]
+    cli_text = CliRunner().invoke(bench_commands.app, ["triage"])
+    assert "Incomplete run first (timed out)" in cli_text.output
 
 
 def test_only_current_same_workload_failure_reaches_headlines_and_mcp(

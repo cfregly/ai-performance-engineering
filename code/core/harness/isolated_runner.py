@@ -39,7 +39,7 @@ import time
 import traceback
 from contextlib import redirect_stdout
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Set
+from typing import Any, Dict, List, Optional
 
 from core.harness.triton_cache_utils import (
     get_triton_runtime_env_overrides,
@@ -161,90 +161,31 @@ def reset_cuda_state(device: Optional[str] = None) -> None:
     gc.collect()
 
 
-def _safe_read_text(path: Path) -> Optional[str]:
-    try:
-        return path.read_text(encoding="utf-8")
-    except Exception:
-        return None
-
-
-def _collect_descendant_pids(root_pid: int) -> List[int]:
-    parent_to_children: Dict[int, Set[int]] = {}
-    try:
-        proc_entries = list(Path("/proc").iterdir())
-    except Exception:
-        return []
-
-    for proc_dir in proc_entries:
-        if not proc_dir.name.isdigit():
-            continue
-        stat_text = _safe_read_text(proc_dir / "stat")
-        if not stat_text:
-            continue
-        rparen = stat_text.rfind(")")
-        if rparen < 0:
-            continue
-        tail = stat_text[rparen + 1 :].strip().split()
-        if len(tail) < 2:
-            continue
-        try:
-            pid = int(proc_dir.name)
-            ppid = int(tail[1])
-        except ValueError:
-            continue
-        parent_to_children.setdefault(ppid, set()).add(pid)
-
-    descendants: List[int] = []
-    stack: List[int] = [int(root_pid)]
-    seen: Set[int] = {int(root_pid)}
-    while stack:
-        parent = stack.pop()
-        for child in parent_to_children.get(parent, set()):
-            if child in seen:
-                continue
-            seen.add(child)
-            descendants.append(child)
-            stack.append(child)
-    descendants.sort()
-    return descendants
-
-
-def _signal_pids(pids: Iterable[int], sig: int) -> None:
-    for pid in pids:
-        try:
-            os.kill(int(pid), sig)
-        except ProcessLookupError:
-            continue
-        except PermissionError:
-            continue
-
-
-def _wait_for_exit(pids: Iterable[int], timeout_seconds: float) -> Set[int]:
-    pending: Set[int] = {int(pid) for pid in pids}
-    deadline = time.time() + max(timeout_seconds, 0.0)
-    while pending and time.time() < deadline:
-        exited: Set[int] = set()
-        for pid in pending:
-            if not Path(f"/proc/{pid}").exists():
-                exited.add(pid)
-        pending -= exited
-        if pending:
-            time.sleep(0.05)
-    return pending
-
-
 def _reap_descendant_processes(grace_seconds: float = 5.0) -> None:
-    """Aggressively reap child processes before exiting this isolated runner."""
-    root_pid = os.getpid()
-    descendants = _collect_descendant_pids(root_pid)
-    if not descendants:
-        return
+    """Reap descendants, including children that started a separate session."""
+    from core.harness.benchmark_harness import (
+        _snapshot_descendant_processes,
+        _terminate_snapshotted_descendants,
+    )
 
-    _signal_pids(descendants, signal.SIGTERM)
-    remaining = _wait_for_exit(descendants, timeout_seconds=grace_seconds)
-    if remaining:
-        _signal_pids(sorted(remaining), signal.SIGKILL)
-        _wait_for_exit(sorted(remaining), timeout_seconds=2.0)
+    descendants, errors = _snapshot_descendant_processes(
+        os.getpid(),
+        owner_label="isolated benchmark worker",
+    )
+    errors.extend(
+        _terminate_snapshotted_descendants(
+            descendants,
+            grace_seconds=grace_seconds,
+            owner_label="Isolated benchmark worker",
+        )
+    )
+    for error in errors:
+        _emit_runner_warning(error)
+
+
+def _raise_system_exit_for_termination(signum: int, _frame: Any) -> None:
+    """Turn SIGTERM into Python unwind so descendant cleanup always runs."""
+    raise SystemExit(128 + int(signum))
 
 
 def run_benchmark(input_data: Dict[str, Any]) -> Dict[str, Any]:
@@ -671,8 +612,11 @@ def _make_success_response(
 def main() -> None:
     """Main entry point - read JSON from stdin, run benchmark, write JSON to stdout."""
     input_data: Optional[Dict[str, Any]] = None
+    previous_sigterm = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGTERM, _raise_system_exit_for_termination)
     try:
         _apply_owner_markers_from_argv(sys.argv[1:])
+        os.environ["AISP_ISOLATED_BENCHMARK_WORKER"] = "1"
         # Read input JSON from stdin
         input_json = sys.stdin.read()
         input_data = json.loads(input_json)
@@ -691,6 +635,7 @@ def main() -> None:
             # The timed-out executor may still have a running thread. The parent
             # reaps this process group after the worker publishes its result.
             sys.stderr.flush()
+            _reap_descendant_processes()
             os._exit(0)
         
     except json.JSONDecodeError as e:
@@ -702,11 +647,16 @@ def main() -> None:
         print(json.dumps(error_result))
         sys.exit(1)
     finally:
-        if input_data is not None and input_data.get("progress_fd") is not None:
-            try:
-                os.close(int(input_data["progress_fd"]))
-            except OSError:
-                pass
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        try:
+            _reap_descendant_processes()
+            if input_data is not None and input_data.get("progress_fd") is not None:
+                try:
+                    os.close(int(input_data["progress_fd"]))
+                except OSError:
+                    pass
+        finally:
+            signal.signal(signal.SIGTERM, previous_sigterm)
 
 
 if __name__ == "__main__":

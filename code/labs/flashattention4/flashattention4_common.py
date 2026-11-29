@@ -23,7 +23,7 @@ import torch.nn.functional as F
 
 from core.benchmark.utils import scalar_tensor_to_float
 from core.benchmark.verification import verification_input_seed
-from core.utils.compile_utils import compile_callable
+from core.utils.compile_utils import FLEX_ATTENTION_IEEE_PRECISION, compile_callable
 
 try:
     from torch.nn.attention import SDPBackend, sdpa_kernel
@@ -53,7 +53,6 @@ SUPPORTED_MODES = (
     "alibi_windowed",
 )
 SUPPORTED_BACKENDS = ("auto", "flash", "tma", "flex")
-DEFAULT_FLASH_BACKEND_LITERAL = '"FLASH"'
 SUPPORTED_PROVIDERS = ("flash_backend", "flex_tma", "flex_compiled")
 BEST_AVAILABLE_PROVIDERS = ("cudnn_sdpa",) + SUPPORTED_PROVIDERS
 FLASHATTENTION4_PROVIDER_ORDER = BEST_AVAILABLE_PROVIDERS + ("eager_flex",)
@@ -714,7 +713,7 @@ def get_flashattention4_candidate_kernel_options(
     common_options = {
         "BLOCK_M": config.block_size,
         "BLOCK_N": config.block_size,
-        "FLOAT32_PRECISION": "'ieee'",
+        "FLOAT32_PRECISION": FLEX_ATTENTION_IEEE_PRECISION,
         "ROWS_GUARANTEED_SAFE": True,
     }
     providers: dict[str, dict[str, Any]] = {
@@ -732,7 +731,7 @@ def get_flashattention4_candidate_kernel_options(
     if _device_is_blackwell(device):
         providers["flash_backend"] = {
             **common_options,
-            "BACKEND": DEFAULT_FLASH_BACKEND_LITERAL,
+            "BACKEND": "FLASH",
             "USE_TMA": True,
         }
     return providers

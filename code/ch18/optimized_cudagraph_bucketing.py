@@ -370,6 +370,7 @@ class OptimizedCUDAGraphBucketingBenchmark(VerificationPayloadMixin, BaseBenchma
         self._graph_stats: Optional[Dict[str, int]] = None
         self._optimized_runner: Optional[OptimizedCUDAGraphBucketing] = None
         self._traffic: Optional[torch.Tensor] = None
+        self._traffic_rows: Optional[tuple[tuple[int, int], ...]] = None
         self.input_jitter_bounds = {"batch_sizes": (1, 17), "sequence_lengths": (64, 337)}
         self._verification_payload = None
         
@@ -396,6 +397,7 @@ class OptimizedCUDAGraphBucketingBenchmark(VerificationPayloadMixin, BaseBenchma
     def _refresh_payload_metadata(self) -> None:
         self._optimized_runner = None
         self._traffic = None
+        self._traffic_rows = None
 
     def _build_optimized_runner(self) -> OptimizedCUDAGraphBucketing:
         return OptimizedCUDAGraphBucketing(
@@ -415,6 +417,7 @@ class OptimizedCUDAGraphBucketingBenchmark(VerificationPayloadMixin, BaseBenchma
     def setup(self) -> None:
         self._optimized_runner = self._build_optimized_runner()
         self._traffic = benchmark_traffic()
+        self.refresh_verification_inputs()
         request_count = float(self._traffic.shape[0])
         tokens = float((self._traffic[:, 0] * self._traffic[:, 1]).sum())
         self._workload = WorkloadMetadata(
@@ -422,15 +425,20 @@ class OptimizedCUDAGraphBucketingBenchmark(VerificationPayloadMixin, BaseBenchma
             tokens_per_iteration=tokens,
         )
 
+    def refresh_verification_inputs(self) -> None:
+        if self._traffic is None:
+            raise RuntimeError("Graph simulator traffic is not initialized")
+        self._traffic_rows = tuple((batch, seqlen) for batch, seqlen in self._traffic.tolist())
+
     def benchmark_fn(self) -> None:
         # NOTE: Keep benchmark_fn() focused on the simulator path so timing
         # reflects bucketing/prewarm improvements vs baseline. Heavy compile
         # validation and GPU graph demos belong in standalone scripts, not the
         # timed harness hot path.
-        runner = self._optimized_simulator_runner()
-        if self._traffic is None:
+        if self._traffic_rows is None:
             raise RuntimeError("Graph simulator traffic is not initialized")
-        self._last_sim = runner.run(self._traffic.tolist())
+        runner = self._optimized_simulator_runner()
+        self._last_sim = runner.run(self._traffic_rows)
 
     def capture_verification_payload(self) -> None:
         if self._traffic is None or self._last_sim is None:

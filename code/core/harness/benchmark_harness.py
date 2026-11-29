@@ -298,37 +298,103 @@ def _terminate_process_group(
             )
 
 
-def _terminate_torchrun(process: subprocess.Popen, *, grace_seconds: float) -> list[str]:
-    """Retain owned rank identities before the elastic agent can exit."""
-    cleanup_errors = []
+def _snapshot_descendant_processes(
+    root_pid: int,
+    *,
+    owner_label: str,
+) -> tuple[list[psutil.Process], list[str]]:
+    """Retain recursive descendant identities before their parent can exit."""
+    errors: list[str] = []
     try:
-        descendants = psutil.Process(process.pid).children(recursive=True)
+        descendants = psutil.Process(int(root_pid)).children(recursive=True)
     except psutil.NoSuchProcess:
         descendants = []
     except psutil.AccessDenied:
         descendants = []
-        cleanup_errors.append(f"Could not inspect torchrun descendants of launcher PID {process.pid}")
+        errors.append(f"Could not inspect {owner_label} descendants of PID {root_pid}")
+    return descendants, errors
 
-    # The launcher forwards SIGTERM to the ranks, each in its own session.
-    # Preserve their identities so forced launcher exit cannot orphan a live rank.
-    _terminate_process_group(process, process.pid, grace_seconds=grace_seconds)
+
+def _terminate_snapshotted_descendants(
+    descendants: Sequence[psutil.Process],
+    *,
+    grace_seconds: float,
+    owner_label: str,
+) -> list[str]:
+    """Terminate previously observed descendants without trusting a reused PID."""
+    errors: list[str] = []
+    active: list[psutil.Process] = []
     for child in descendants:
+        try:
+            child.terminate()
+            active.append(child)
+        except psutil.NoSuchProcess:
+            continue
+        except psutil.AccessDenied:
+            errors.append(f"Could not terminate {owner_label} descendant PID {child.pid}")
+
+    _, remaining = psutil.wait_procs(active, timeout=max(float(grace_seconds), 0.0))
+    for child in remaining:
         try:
             child.kill()
         except psutil.NoSuchProcess:
             continue
         except psutil.AccessDenied:
-            cleanup_errors.append(f"Could not kill torchrun descendant PID {child.pid}")
+            errors.append(f"Could not kill {owner_label} descendant PID {child.pid}")
 
-    _, remaining = psutil.wait_procs(descendants, timeout=grace_seconds)
+    _, remaining = psutil.wait_procs(remaining, timeout=max(float(grace_seconds), 0.0))
     for child in remaining:
         try:
-            if child.status() != psutil.STATUS_ZOMBIE:
-                cleanup_errors.append(f"Torchrun descendant PID {child.pid} is still running after cleanup")
+            if child.is_running() and child.status() != psutil.STATUS_ZOMBIE:
+                errors.append(
+                    f"{owner_label} descendant PID {child.pid} is still running after cleanup"
+                )
         except psutil.NoSuchProcess:
             continue
         except psutil.AccessDenied:
-            cleanup_errors.append(f"Could not verify exit of torchrun descendant PID {child.pid}")
+            errors.append(f"Could not verify exit of {owner_label} descendant PID {child.pid}")
+    return errors
+
+
+def _terminate_torchrun(process: subprocess.Popen, *, grace_seconds: float) -> list[str]:
+    """Retain owned rank identities before the elastic agent can exit."""
+    descendants, cleanup_errors = _snapshot_descendant_processes(
+        process.pid,
+        owner_label="torchrun",
+    )
+
+    # The launcher forwards SIGTERM to the ranks, each in its own session.
+    # Preserve their identities so forced launcher exit cannot orphan a live rank.
+    _terminate_process_group(process, process.pid, grace_seconds=grace_seconds)
+    cleanup_errors.extend(
+        _terminate_snapshotted_descendants(
+            descendants,
+            grace_seconds=grace_seconds,
+            owner_label="Torchrun",
+        )
+    )
+    return cleanup_errors
+
+
+def _terminate_isolated_worker(
+    process: subprocess.Popen,
+    pgid: Optional[int],
+    *,
+    grace_seconds: float,
+) -> list[str]:
+    """Stop an isolated worker and descendants that created their own sessions."""
+    descendants, cleanup_errors = _snapshot_descendant_processes(
+        process.pid,
+        owner_label="isolated benchmark worker",
+    )
+    _terminate_process_group(process, pgid, grace_seconds=grace_seconds)
+    cleanup_errors.extend(
+        _terminate_snapshotted_descendants(
+            descendants,
+            grace_seconds=grace_seconds,
+            owner_label="Isolated benchmark worker",
+        )
+    )
     return cleanup_errors
 
 
@@ -874,8 +940,14 @@ def _subprocess_clock_scope(
     portable: bool = False,
 ):
     """Own each selected clock in the coordinator until the child has exited."""
+    from core.harness.torchrun_runtime_provenance import (
+        COORDINATOR_LOCKED_GPU_UUIDS_ENV,
+    )
+
     env.pop("AISP_BORROW_GPU_CLOCKS", None)
+    env.pop(COORDINATOR_LOCKED_GPU_UUIDS_ENV, None)
     clocks = ExitStack()
+    scope_error: BaseException | None = None
     try:
         try:
             parent_mask = os.environ.get("CUDA_VISIBLE_DEVICES")
@@ -908,11 +980,23 @@ def _subprocess_clock_scope(
 
             if any(index < 0 or index >= device_count for index in parent_ordinals):
                 raise RuntimeError("A clock-locked worker selected an unavailable CUDA ordinal")
-            for index in dict.fromkeys(parent_ordinals):
+            unique_parent_ordinals = list(dict.fromkeys(parent_ordinals))
+            locked_uuids: list[str] = []
+            for index in unique_parent_ordinals:
                 clocks.enter_context(lock_gpu_clocks(index, sm_clock_mhz, mem_clock_mhz))
+                uuid = normalize_gpu_uuid(
+                    getattr(torch.cuda.get_device_properties(index), "uuid", None)
+                )
+                if uuid is not None:
+                    locked_uuids.append(uuid)
+            if len(locked_uuids) == len(unique_parent_ordinals):
+                env[COORDINATOR_LOCKED_GPU_UUIDS_ENV] = json.dumps(
+                    locked_uuids,
+                    separators=(",", ":"),
+                )
         except (RuntimeError, ValueError) as exc:
             with defer_process_signals():
-                clocks.__exit__(*sys.exc_info())
+                clocks.close()
             if not portable:
                 raise
             _emit_harness_warning("Portable worker will run without locked clocks", exc=exc)
@@ -921,9 +1005,15 @@ def _subprocess_clock_scope(
 
         env["AISP_BORROW_GPU_CLOCKS"] = "1"
         yield True
+    except BaseException as exc:
+        scope_error = exc
+        raise
     finally:
         with defer_process_signals():
-            clocks.__exit__(*sys.exc_info())
+            if scope_error is None:
+                clocks.close()
+            else:
+                clocks.__exit__(type(scope_error), scope_error, scope_error.__traceback__)
 
 
 def _configure_quick_wins() -> None:
@@ -3128,6 +3218,40 @@ class BenchmarkHarness:
                 return tokens[0]
         return "0"
 
+    def _python_worker_clock_ordinals(
+        self,
+        benchmark: BaseBenchmark,
+        config: BenchmarkConfig,
+        env: Dict[str, str],
+        worker_device: torch.device,
+    ) -> list[int]:
+        """Return every child ordinal a Python-launched benchmark may use."""
+        if getattr(config, "single_gpu", False):
+            return [0]
+        required_world_size = getattr(config, "required_world_size", None)
+        if required_world_size is None:
+            required_world_size = getattr(benchmark, "required_world_size", None)
+        minimum_visible_gpus = getattr(config, "minimum_visible_gpus", None)
+        multi_gpu_declared = bool(
+            getattr(config, "multi_gpu_required", False)
+            or getattr(benchmark, "multi_gpu_required", False)
+            or (required_world_size is not None and int(required_world_size) > 1)
+            or (minimum_visible_gpus is not None and int(minimum_visible_gpus) > 1)
+        )
+        if not multi_gpu_declared:
+            return [worker_device.index if worker_device.index is not None else 0]
+
+        child_mask = env.get("CUDA_VISIBLE_DEVICES")
+        if child_mask is None:
+            visible_count = int(torch.cuda.device_count())
+        else:
+            visible_count = len(
+                [token for token in child_mask.split(",") if token.strip()]
+            )
+        if visible_count < 1:
+            raise RuntimeError("A multi-GPU Python worker has no visible CUDA devices")
+        return list(range(visible_count))
+
     def _resolve_world_size_requirement(
         self,
         benchmark: BaseBenchmark,
@@ -3395,7 +3519,11 @@ class BenchmarkHarness:
     def _benchmark_with_torchrun(self, benchmark: BaseBenchmark, config: BenchmarkConfig) -> PydanticBenchmarkResult:
         """Launch benchmark via torchrun for multi-GPU targets."""
         import inspect
-        from core.harness.torchrun_runtime_provenance import parse_torchrun_runtime_provenance_stdout
+        from core.harness.torchrun_runtime_provenance import (
+            COORDINATOR_LOCKED_GPU_UUIDS_ENV,
+            parse_coordinator_locked_gpu_uuids,
+            parse_torchrun_runtime_provenance_stdout,
+        )
         print("[harness] _benchmark_with_torchrun start", flush=True)
 
         def _filter_logs(lines: List[str], dedupe: bool = True) -> List[str]:
@@ -3732,6 +3860,13 @@ class BenchmarkHarness:
                     expected_local_ranks=range(int(nproc_per_node)),
                     target=self.device.type,
                     require_clock_lock=self.device.type == "cuda" and env.get("AISP_LOCK_GPU_CLOCKS") == "1",
+                    expected_clock_lock_uuids=parse_coordinator_locked_gpu_uuids(
+                        env.get(COORDINATOR_LOCKED_GPU_UUIDS_ENV),
+                        required=(
+                            self.device.type == "cuda"
+                            and env.get("AISP_LOCK_GPU_CLOCKS") == "1"
+                        ),
+                    ),
                 )
                 # Raw stdout was retained above; protocol records must not
                 # contaminate human logs, throughput parsing or callbacks.
@@ -3796,6 +3931,10 @@ class BenchmarkHarness:
             }
             result.execution_process_ids = dict(worker_runtime_receipts.execution_process_ids)
             result.torchrun_hardware = worker_runtime_receipts.measured_hardware()
+            if COORDINATOR_LOCKED_GPU_UUIDS_ENV in env:
+                result.runtime_env[COORDINATOR_LOCKED_GPU_UUIDS_ENV] = env[
+                    COORDINATOR_LOCKED_GPU_UUIDS_ENV
+                ]
         result.local_world_size = int(nproc_per_node)
         if reported_iteration_mean:
             # The worker emitted one aggregate mean. Do not invent percentiles
@@ -4039,6 +4178,24 @@ class BenchmarkHarness:
                 setattr(config, key, value)
         config._sync_execution_mode()
         config._sync_launch_via()
+        strict_profile = (
+            str(getattr(config, "validity_profile", "strict")).strip().lower()
+            == "strict"
+        )
+        if (
+            strict_profile
+            and not callable_wrapped
+            and _is_chapter_or_labs_benchmark(benchmark)
+            and config.launch_via == LaunchVia.PYTHON
+            and config.execution_mode == ExecutionMode.THREAD
+            and os.environ.get("AISP_ISOLATED_BENCHMARK_WORKER") != "1"
+        ):
+            config.set_execution_mode(ExecutionMode.SUBPROCESS)
+            if LOGGER_AVAILABLE:
+                logger.info(
+                    "Strict chapter and lab benchmarks use subprocess isolation so "
+                    "cancellation can stop owned native work."
+                )
         print(f"[harness] execution_mode={config.execution_mode} launch_via={config.launch_via}", flush=True)
         # The merge can select torchrun, which passes the values to the launched
         # script. With the launcher final, fail a target whose values would be ignored.
@@ -4502,6 +4659,9 @@ class BenchmarkHarness:
         import inspect
         import torch
         from core.benchmark.run_manifest import RuntimeProvenance
+        from core.harness.torchrun_runtime_provenance import (
+            COORDINATOR_LOCKED_GPU_UUIDS_ENV,
+        )
         
         errors: List[str] = []
         memory_peak_mb: Optional[float] = None
@@ -4662,6 +4822,7 @@ class BenchmarkHarness:
         progress_read_fd: Optional[int] = None
         progress_write_fd: Optional[int] = None
         child_streams = ExitStack()
+        propagating_error: BaseException | None = None
         
         try:
             import signal
@@ -4715,10 +4876,16 @@ class BenchmarkHarness:
                     input_data["device"] = "cuda:0"
             if self.device.type == "cuda" and getattr(config, "lock_gpu_clocks", False):
                 worker_device = torch.device(input_data["device"])
+                worker_clock_ordinals = self._python_worker_clock_ordinals(
+                    benchmark,
+                    config,
+                    env,
+                    worker_device,
+                )
                 portable_mode = str(getattr(config, "validity_profile", "strict")).strip().lower() == "portable"
                 locked = child_streams.enter_context(_subprocess_clock_scope(
                     env,
-                    [worker_device.index if worker_device.index is not None else 0],
+                    worker_clock_ordinals,
                     sm_clock_mhz=getattr(config, "gpu_sm_clock_mhz", None),
                     mem_clock_mhz=getattr(config, "gpu_mem_clock_mhz", None),
                     portable=portable_mode,
@@ -4785,11 +4952,23 @@ class BenchmarkHarness:
                         process.stdin.close()
                 except Exception as close_exc:
                     errors.append(f"Failed to close subprocess stdin after broken pipe: {close_exc}")
-                _terminate_process_group(process, child_pgid, grace_seconds=2.0)
+                errors.extend(
+                    _terminate_isolated_worker(
+                        process,
+                        child_pgid,
+                        grace_seconds=2.0,
+                    )
+                )
                 parent_timeout = None
             else:
                 if parent_timeout is not None:
-                    _terminate_process_group(process, child_pgid, grace_seconds=2.0)
+                    errors.extend(
+                        _terminate_isolated_worker(
+                            process,
+                            child_pgid,
+                            grace_seconds=2.0,
+                        )
+                    )
                     stdout, stderr = read_worker_output()
                     _maybe_write_subprocess_stderr(stderr, benchmark_name, config)
                     budget_detail = (
@@ -5056,10 +5235,17 @@ class BenchmarkHarness:
                     times_ms = cast(List[float], [])
                     child_timing = None
         
-        except (KeyboardInterrupt, SuiteDeadlineExceeded, SystemExit):
+        except (KeyboardInterrupt, SuiteDeadlineExceeded, SystemExit) as exc:
+            propagating_error = exc
             with defer_process_signals():
                 if process is not None:
-                    _terminate_process_group(process, child_pgid, grace_seconds=2.0)
+                    cleanup_errors = _terminate_isolated_worker(
+                        process,
+                        child_pgid,
+                        grace_seconds=2.0,
+                    )
+                    for cleanup_error in cleanup_errors:
+                        _emit_harness_warning(cleanup_error)
                     try:
                         stdout, stderr = read_worker_output()
                         _maybe_write_subprocess_stderr(stderr, benchmark_name, config)
@@ -5071,7 +5257,13 @@ class BenchmarkHarness:
             raise
         except Exception as e:
             if process is not None and process.poll() is None:
-                _terminate_process_group(process, child_pgid, grace_seconds=2.0)
+                errors.extend(
+                    _terminate_isolated_worker(
+                        process,
+                        child_pgid,
+                        grace_seconds=2.0,
+                    )
+                )
             error_msg = f"Subprocess execution failed: {str(e)}"
             errors.append(error_msg)
             if LOGGER_AVAILABLE:
@@ -5079,6 +5271,26 @@ class BenchmarkHarness:
                 logger.error(f"Error: {error_msg}")
             times_ms = cast(List[float], [])
             child_timing = None
+        except BaseException as exc:
+            propagating_error = exc
+            with defer_process_signals():
+                if process is not None:
+                    cleanup_errors = _terminate_isolated_worker(
+                        process,
+                        child_pgid,
+                        grace_seconds=2.0,
+                    )
+                    for cleanup_error in cleanup_errors:
+                        _emit_harness_warning(cleanup_error)
+                    try:
+                        stdout, stderr = read_worker_output()
+                        _maybe_write_subprocess_stderr(stderr, benchmark_name, config)
+                    except (subprocess.SubprocessError, OSError, ValueError) as output_exc:
+                        _emit_harness_warning(
+                            f"Cancelled benchmark worker {process.pid} could not retain trailing output",
+                            exc=output_exc,
+                        )
+            raise
         finally:
             if progress_write_fd is not None:
                 try:
@@ -5087,7 +5299,14 @@ class BenchmarkHarness:
                     pass
             try:
                 with defer_process_signals():
-                    child_streams.__exit__(*sys.exc_info())
+                    if propagating_error is None:
+                        child_streams.close()
+                    else:
+                        child_streams.__exit__(
+                            type(propagating_error),
+                            propagating_error,
+                            propagating_error.__traceback__,
+                        )
             finally:
                 try:
                     Path(verify_output_path).unlink(missing_ok=True)
@@ -5220,6 +5439,10 @@ class BenchmarkHarness:
             result.story_metadata = copy.deepcopy(child_story_metadata)
         if child_runtime_env is not None:
             result.runtime_env = child_runtime_env
+        if COORDINATOR_LOCKED_GPU_UUIDS_ENV in env:
+            result.runtime_env[COORDINATOR_LOCKED_GPU_UUIDS_ENV] = env[
+                COORDINATOR_LOCKED_GPU_UUIDS_ENV
+            ]
         if child_throughput_reported:
             # Setup runs only in the worker, so the parent object may describe a
             # different workload than the one that produced the measured timing.

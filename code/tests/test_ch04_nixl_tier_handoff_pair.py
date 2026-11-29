@@ -1,13 +1,17 @@
 from __future__ import annotations
 
-import inspect
+import json
 from pathlib import Path
+import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
 
 from ch04.baseline_nixl_tier_handoff import get_benchmark as get_baseline_benchmark
+from ch04.nixl_tier_handoff_tool import main as registered_tool
 from ch04.optimized_nixl_tier_handoff import get_benchmark as get_optimized_benchmark
+from labs.nccl_nixl_nvshmem import comm_stack_common, run_lab_nccl_nixl_nvshmem
 from labs.nccl_nixl_nvshmem.comm_stack_common import TierHandoffBenchmark
 from labs.nccl_nixl_nvshmem.run_lab_nccl_nixl_nvshmem import _measure
 
@@ -78,27 +82,131 @@ def test_ch04_nixl_tier_handoff_optimized_reuses_pack_buffer() -> None:
     assert "torch.cuda.synchronize(self.device)" not in benchmark_section
 
 
-def test_nccl_nixl_runner_measure_cuda_path_uses_single_event_bracket() -> None:
-    source = inspect.getsource(_measure)
-    cuda_section = source.split("if torch.cuda.is_available():", maxsplit=1)[1].split(
-        "sample_count = max(iterations, 1)",
-        maxsplit=1,
-    )[0]
+def test_nccl_nixl_runner_measure_cuda_path_uses_single_event_bracket(monkeypatch: pytest.MonkeyPatch) -> None:
+    device = torch.device("cuda:0")
+    calls = []
+    start = SimpleNamespace(
+        record=lambda stream: calls.append(("start", stream)),
+        elapsed_time=lambda end: 6.0,
+    )
+    end = SimpleNamespace(
+        record=lambda stream: calls.append(("end", stream)),
+        synchronize=lambda: calls.append("end_sync"),
+    )
+    events = iter((start, end))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda selected: calls.append(("sync", selected)))
+    monkeypatch.setattr(torch.cuda, "Event", lambda *, enable_timing: next(events))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda selected: selected)
+    benchmark = SimpleNamespace(device=device, benchmark_fn=lambda: calls.append("run"))
+    assert _measure(benchmark, warmup=1, iterations=3) == 2.0
+    assert calls == ["run", ("sync", device), ("start", device), "run", "run", "run", ("end", device), "end_sync"]
+    benchmark.device = torch.device("cpu")
+    with pytest.raises(RuntimeError, match="CUDA is required"):
+        _measure(benchmark, warmup=1, iterations=3)
+    assert calls.count("run") == 4
 
-    assert cuda_section.count("torch.cuda.synchronize()") == 1
-    assert cuda_section.count("current_stream = torch.cuda.current_stream()") == 1
-    assert cuda_section.count("start.record(current_stream)") == 1
-    assert cuda_section.count("end.record(current_stream)") == 1
-    assert "start.record()" not in cuda_section
-    assert "end.record()" not in cuda_section
-    assert cuda_section.count("end.synchronize()") == 1
-    assert "timings.append(start.elapsed_time(end))" not in cuda_section
-    assert "timings = []" not in source
-    assert "timings.append(" not in source
-    assert "sum(timings)" not in source
-    assert "sample_count = max(iterations, 1)" in source
-    assert "total_ms += (time.perf_counter() - t0) * 1000.0" in source
-    assert "return float(total_ms / sample_count)" in source
+
+@pytest.mark.parametrize(("gpu_count", "dependencies"), [(0, False), (1, True), (2, False), (2, True)])
+def test_registered_nixl_probe_reports_real_capability(
+    gpu_count: int, dependencies: bool, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: gpu_count > 0)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: gpu_count)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda ordinal: f"CUDA control {ordinal}")
+    monkeypatch.setattr(torch.distributed, "is_available", lambda: True)
+    monkeypatch.setattr(torch.distributed, "is_nccl_available", lambda: dependencies)
+    monkeypatch.setattr(comm_stack_common, "_repo_nccl_tests_binary", lambda: None)
+    monkeypatch.setattr(comm_stack_common, "shutil", SimpleNamespace(
+        which=lambda name: f"/fixture/{name}" if dependencies else None,
+    ))
+    monkeypatch.setattr(comm_stack_common, "importlib", SimpleNamespace(
+        util=SimpleNamespace(find_spec=lambda _name: object() if dependencies else None),
+    ))
+    monkeypatch.setattr(comm_stack_common, "symmetric_memory_available", lambda: dependencies)
+    monkeypatch.setattr(comm_stack_common, "_find_nvshmem_launcher", lambda: "/fixture/nvshmemrun" if dependencies else None)
+    monkeypatch.setattr(sys, "argv", ["ch04-nixl-tier-handoff", "--mode", "probe", "--json"])
+
+    assert registered_tool() == 0
+    probe = json.loads(capsys.readouterr().out)
+    assert probe["gpu_count"] == gpu_count
+    assert probe["cuda_available"] is (gpu_count > 0)
+    assert probe["gpu_name"] == ("CUDA control 0" if gpu_count else None)
+    assert probe["can_run_multi_gpu_nccl"] is (gpu_count == 2 and dependencies)
+    assert probe["can_run_nvshmem_one_sided"] is (gpu_count == 2 and dependencies)
+    recommendation = probe["recommended_local_path"]
+    blockers = " ".join(probe["blockers"])
+    if gpu_count == 0:
+        assert recommendation.startswith("Use a CUDA host")
+        assert "This host has 0 GPUs" in blockers
+    elif gpu_count == 1:
+        assert "CUDA device 0" in recommendation
+        assert "This host has 1 GPU" in blockers
+        assert "prerequisites for separate multi-GPU" not in recommendation
+    else:
+        assert "This host has 2 GPUs" in recommendation
+        assert "need at least two GPUs" not in blockers
+        if dependencies:
+            assert "multi-GPU NCCL and NVSHMEM validation" in recommendation
+        else:
+            assert "The PyTorch NCCL backend is unavailable" in blockers
+            assert "all_reduce_perf executable is unavailable" in blockers
+            assert "symmetric memory is unavailable" in blockers
+            assert "prerequisites for separate multi-GPU" not in recommendation
+    if not dependencies:
+        assert "NIXL Python bindings are not importable" in blockers
+        assert "NVSHMEM launcher is unavailable" in blockers
+
+
+@pytest.mark.parametrize("mode", ["compare", "sweep"])
+def test_registered_nixl_compare_and_sweep_reject_failed_outputs(
+    mode: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    def arm(output: float, validation_error: str | None) -> SimpleNamespace:
+        return SimpleNamespace(
+            output=torch.tensor([output]),
+            set_workload=lambda _: None,
+            setup=lambda: None,
+            teardown=lambda: None,
+            validate_result=lambda: validation_error,
+            get_custom_metrics=lambda: {},
+        )
+
+    runner = run_lab_nccl_nixl_nvshmem
+    timings = iter((2.0, 1.0))
+    monkeypatch.setattr(runner, "probe_communication_stack", lambda: {"gpu_count": 1})
+    monkeypatch.setattr(runner, "get_baseline_benchmark", lambda: arm(1.0, None))
+    monkeypatch.setattr(runner, "get_optimized_benchmark", lambda: arm(2.0, "Selected blocks changed"))
+    monkeypatch.setattr(runner, "_measure", lambda *_args, **_kwargs: next(timings))
+    monkeypatch.setattr(sys, "argv", [
+        "ch04-nixl-tier-handoff", "--mode", mode, "--no-lock-gpu-clocks", "--sweep-selected-blocks", "2", "--json",
+    ])
+
+    assert registered_tool() == 1
+    payload = json.loads(capsys.readouterr().out)
+    row = payload["rows"][0] if mode == "sweep" else payload
+    assert row["status"] == "failed_verification"
+    assert row["speedup"] is None
+    assert row["max_abs_diff"] == 1.0
+    assert row["comparison_error"] == "Measured outputs differ"
+    assert row["baseline_validation_error"] is None
+    assert row["optimized_validation_error"] == "Selected blocks changed"
+
+
+def test_nixl_tier_handoff_requires_the_measured_writable_buffer() -> None:
+    benchmark = TierHandoffBenchmark(optimized=False)
+    benchmark.src = torch.tensor([[1.0], [2.0]])
+    benchmark.selected_idx = torch.tensor([1])
+    benchmark._expected_buffer = torch.empty(1, 1)
+    benchmark._output_buffer = torch.tensor([[2.0]])
+    benchmark.output = benchmark._output_buffer.clone()
+    assert benchmark.validate_result() == "Output did not come from the measured handoff buffer"
+    benchmark.output = benchmark._output_buffer
+    assert benchmark.validate_result() is None
+    assert run_lab_nccl_nixl_nvshmem._compare_outputs(benchmark.output, benchmark.output.clone()) == (0.0, None)
+    assert run_lab_nccl_nixl_nvshmem._compare_outputs(benchmark.output, benchmark.output.view(1, 1)) == (
+        None, "Measured outputs share storage",
+    )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for ch04 nixl tier handoff benchmark")
@@ -113,6 +221,8 @@ def test_ch04_nixl_tier_handoff_pair_matches_selected_blocks() -> None:
         optimized.benchmark_fn()
         assert baseline.output is not None
         assert optimized.output is not None
+        assert baseline.validate_result() is None
+        assert optimized.validate_result() is None
         assert torch.equal(baseline.output, optimized.output)
     finally:
         baseline.teardown()

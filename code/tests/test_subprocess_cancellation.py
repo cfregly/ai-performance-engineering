@@ -11,6 +11,7 @@ import tempfile
 import textwrap
 from pathlib import Path
 
+import psutil
 import pytest
 
 CODE_ROOT = Path(__file__).resolve().parents[1]
@@ -20,6 +21,7 @@ import json
 import os
 import signal
 import socket
+import subprocess
 import sys
 
 connection = socket.socket(socket.AF_UNIX)
@@ -39,18 +41,36 @@ os.write(1, b"owned child ready\\n")
 os.write(2, b"owned child stderr ready\\n")
 if os.environ.get("AISP_CANCEL_TEST_PY_STDOUT"):
     print("owned child Python stdout ready", flush=True)
-connection.sendall(json.dumps({"pid": os.getpid(), "pgid": os.getpgrp()}).encode())
+detached_pid = None
+if os.environ.get("AISP_CANCEL_TEST_DETACHED"):
+    detached_pid = subprocess.Popen(
+        [sys.executable, "-c", "import signal; signal.pause()"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    ).pid
+connection.sendall(json.dumps({
+    "pid": os.getpid(), "pgid": os.getpgrp(), "detached_pid": detached_pid,
+}).encode())
 signal.pause()
 """
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX signals and process groups")
-@pytest.mark.parametrize("suite_deadline", (False, True))
+@pytest.mark.parametrize(
+    ("interrupt_signal", "e2e_abort", "expected_exit", "expected_message"),
+    [
+        (signal.SIGINT, False, 130, "cancellation"),
+        (signal.SIGALRM, False, 124, "suite deadline"),
+        (signal.SIGTERM, False, 143, "termination"),
+        (signal.SIGHUP, True, 129, "e2e abort"),
+    ],
+)
 @pytest.mark.parametrize(
     "owner", ["captured_profiler", "streamed_profiler", "nsys", "isolated"],
 )
 def test_process_interrupt_reaps_owned_child_and_retains_logs(
-    tmp_path: Path, owner: str, suite_deadline: bool,
+    tmp_path: Path, owner: str, interrupt_signal: int, e2e_abort: bool,
+    expected_exit: int, expected_message: str,
 ) -> None:
     child = tmp_path / "waiting_child.py"
     child.write_text(textwrap.dedent(WAITING_CHILD), encoding="utf-8")
@@ -58,6 +78,8 @@ def test_process_interrupt_reaps_owned_child_and_retains_logs(
     artifacts.mkdir()
     environment = os.environ.copy()
     environment["PYTHONPATH"] = str(CODE_ROOT)
+    if owner != "isolated" and e2e_abort:
+        environment["AISP_CANCEL_TEST_DETACHED"] = "1"
 
     if owner.endswith("profiler"):
         capture_output = owner == "captured_profiler"
@@ -135,10 +157,15 @@ harness._benchmark_with_subprocess(module.CancellationBenchmark(), config)
     worker.write_text(
         "import os, signal, sys\nfrom pathlib import Path\n"
         "from core.benchmark.bench_commands import _apply_suite_timeout\n"
+        "from core.benchmark.e2e_sweep import _E2EAbort\n"
         "from core.harness.suite_deadline import SuiteDeadlineExceeded\n"
         f"artifacts = Path({str(artifacts)!r})\n"
-        f"restore_alarm = _apply_suite_timeout(60 if {suite_deadline!r} else None)\n"
+        f"restore_alarm = _apply_suite_timeout({60 if interrupt_signal == signal.SIGALRM else None})\n"
         "signal.alarm(0)  # The test delivers its alarm once the child reports readiness.\n"
+        "def stop_e2e(signum, _frame):\n"
+        "    raise _E2EAbort(signal.Signals(signum).name)\n"
+        f"if {e2e_abort!r}:\n"
+        f"    signal.signal({int(interrupt_signal)}, stop_e2e)\n"
         "try:\n"
         + textwrap.indent(textwrap.dedent(invocation).strip(), "    ")
         + "\nexcept KeyboardInterrupt:\n"
@@ -147,6 +174,12 @@ harness._benchmark_with_subprocess(module.CancellationBenchmark(), config)
         "except SuiteDeadlineExceeded:\n"
         "    print('owner propagated suite deadline', flush=True)\n"
         "    raise SystemExit(124)\n"
+        "except SystemExit:\n"
+        "    print('owner propagated termination', flush=True)\n"
+        "    raise\n"
+        "except _E2EAbort:\n"
+        "    print('owner propagated e2e abort', flush=True)\n"
+        f"    raise SystemExit(128 + {int(interrupt_signal)})\n"
         "finally:\n"
         "    restore_alarm()\n"
         "raise AssertionError('owner did not propagate cancellation')\n",
@@ -166,18 +199,24 @@ harness._benchmark_with_subprocess(module.CancellationBenchmark(), config)
             )
             connection = None
             child_pid = None
+            detached = None
             try:
                 connection, _ = server.accept()
                 ready = json.loads(connection.recv(4096))
                 child_pid = ready["pid"]
+                if ready["detached_pid"] is not None:
+                    detached = psutil.Process(ready["detached_pid"])
+                    assert os.getpgid(detached.pid) == detached.pid
                 assert ready["pgid"] == child_pid
-                os.kill(process.pid, signal.SIGALRM if suite_deadline else signal.SIGINT)
+                os.kill(process.pid, interrupt_signal)
                 stdout, stderr = process.communicate()
 
-                assert process.returncode == (124 if suite_deadline else 130), stdout + stderr
-                assert f"owner propagated {'suite deadline' if suite_deadline else 'cancellation'}" in stdout
+                assert process.returncode == expected_exit, stdout + stderr
+                assert f"owner propagated {expected_message}" in stdout
                 with pytest.raises(ProcessLookupError):
                     os.kill(child_pid, 0)
+                if detached is not None:
+                    assert not detached.is_running() or detached.status() == psutil.STATUS_ZOMBIE
                 assert "owned child ready" in stdout_log.read_text()
                 assert "owned child stopped" in stdout_log.read_text()
                 assert "owned child stderr ready" in stderr_log.read_text()
@@ -191,6 +230,9 @@ harness._benchmark_with_subprocess(module.CancellationBenchmark(), config)
                     assert record.get("command") or record.get("cmd")
                 assert not list(artifacts.glob("*.nsys-rep"))
             finally:
+                if detached is not None:
+                    with contextlib.suppress(psutil.NoSuchProcess):
+                        detached.kill()
                 if child_pid is not None:
                     with contextlib.suppress(ProcessLookupError):
                         os.killpg(child_pid, signal.SIGTERM)

@@ -1150,7 +1150,8 @@ def test_profile_python_benchmark_clean_helper_preserves_api_capture_contract(
             )
             return None
 
-    def _fake_helper_run(args, **_kwargs):
+    def _fake_helper_run(command, *, log_base, **_kwargs):
+        args = command
         payload_path = Path(args[args.index("--payload") + 1])
         result_path = Path(args[args.index("--result") + 1])
         payload = json.loads(payload_path.read_text(encoding="utf-8"))
@@ -1163,14 +1164,20 @@ def test_profile_python_benchmark_clean_helper_preserves_api_capture_contract(
             json.dumps({"report": str(report_path), "last_error": None}),
             encoding="utf-8",
         )
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return SimpleNamespace(
+            process=SimpleNamespace(returncode=0),
+            stdout_log=log_base.with_suffix(".stdout.log"),
+            stderr_log=log_base.with_suffix(".stderr.log"),
+            timed_out=False,
+            failure_warning=None,
+        )
 
     automation = _Automation()
     with (
         patch.object(run_benchmarks, "check_nsys_available", return_value=True),
         patch("core.profiling.nsight_automation.NsightAutomation", return_value=automation),
         patch.object(run_benchmarks, "_validate_nsys_cuda_kernel_report", return_value=(True, None)),
-        patch.object(run_benchmarks.subprocess, "run", side_effect=_fake_helper_run),
+        patch.object(run_benchmarks, "_run_profile_subprocess", side_effect=_fake_helper_run),
         patch.object(run_benchmarks.time, "sleep", return_value=None),
     ):
         report = profile_python_benchmark(
@@ -1270,16 +1277,22 @@ def test_profile_python_benchmark_falls_back_to_clean_helper_retry(tmp_path: Pat
             )
             return None
 
-    def _fake_helper_run(args, **kwargs):
-        result_idx = args.index("--result") + 1
-        result_file = Path(args[result_idx])
+    def _fake_helper_run(command, *, log_base, **_kwargs):
+        result_idx = command.index("--result") + 1
+        result_file = Path(command[result_idx])
         report_path.parent.mkdir(parents=True, exist_ok=True)
         report_path.write_text("rep", encoding="utf-8")
         result_file.write_text(
             json.dumps({"report": str(report_path), "last_error": None}),
             encoding="utf-8",
         )
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return SimpleNamespace(
+            process=SimpleNamespace(returncode=0),
+            stdout_log=log_base.with_suffix(".stdout.log"),
+            stderr_log=log_base.with_suffix(".stderr.log"),
+            timed_out=False,
+            failure_warning=None,
+        )
 
     automation = _Automation(output_dir)
 
@@ -1287,7 +1300,7 @@ def test_profile_python_benchmark_falls_back_to_clean_helper_retry(tmp_path: Pat
         patch.object(run_benchmarks, "check_nsys_available", return_value=True),
         patch("core.profiling.nsight_automation.NsightAutomation", return_value=automation),
         patch.object(run_benchmarks, "_validate_nsys_cuda_kernel_report", return_value=(True, None)),
-        patch.object(run_benchmarks.subprocess, "run", side_effect=_fake_helper_run),
+        patch.object(run_benchmarks, "_run_profile_subprocess", side_effect=_fake_helper_run),
         patch.object(run_benchmarks.time, "sleep", return_value=None),
     ):
         report = profile_python_benchmark(
@@ -1476,7 +1489,7 @@ def test_retry_nsys_in_clean_helper_passes_owner_markers(tmp_path: Path, monkeyp
     monkeypatch.setenv("AISP_BENCHMARK_OWNER_PID", "31337")
     monkeypatch.setattr(run_benchmarks, "build_repo_python_env", lambda repo_root, base_env=None: dict(base_env or {}))
 
-    def _fake_subprocess_run(command, **kwargs):
+    def _fake_run_profile_subprocess(command, **kwargs):
         observed["command"] = list(command)
         observed["env"] = dict(kwargs["env"])
         result_arg = command[command.index("--result") + 1]
@@ -1484,9 +1497,15 @@ def test_retry_nsys_in_clean_helper_passes_owner_markers(tmp_path: Path, monkeyp
             json.dumps({"report": str(report_path), "last_error": None}),
             encoding="utf-8",
         )
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return SimpleNamespace(
+            process=SimpleNamespace(returncode=0),
+            stdout_log=tmp_path / "helper.stdout.log",
+            stderr_log=tmp_path / "helper.stderr.log",
+            timed_out=False,
+            failure_warning=None,
+        )
 
-    monkeypatch.setattr(run_benchmarks.subprocess, "run", _fake_subprocess_run)
+    monkeypatch.setattr(run_benchmarks, "_run_profile_subprocess", _fake_run_profile_subprocess)
 
     result = run_benchmarks._retry_nsys_in_clean_helper(
         output_dir=tmp_path / "profiles",

@@ -104,6 +104,7 @@ class BaselineCUDAGraphBucketingBenchmark(VerificationPayloadMixin, BaseBenchmar
         self.output: Optional[torch.Tensor] = None
         self._baseline_runner: Optional[BaselineCUDAGraphBucketing] = None
         self._traffic: Optional[torch.Tensor] = None
+        self._traffic_rows: Optional[tuple[tuple[int, int], ...]] = None
         self.input_jitter_bounds = {"batch_sizes": (1, 17), "sequence_lengths": (64, 337)}
         self._verification_payload = None
         self.register_workload_metadata(requests_per_iteration=1.0)
@@ -127,6 +128,7 @@ class BaselineCUDAGraphBucketingBenchmark(VerificationPayloadMixin, BaseBenchmar
     def _refresh_payload_metadata(self) -> None:
         self._baseline_runner = None
         self._traffic = None
+        self._traffic_rows = None
 
     def _build_baseline_runner(self) -> BaselineCUDAGraphBucketing:
         return BaselineCUDAGraphBucketing(
@@ -144,6 +146,7 @@ class BaselineCUDAGraphBucketingBenchmark(VerificationPayloadMixin, BaseBenchmar
     def setup(self) -> None:
         self._baseline_runner = self._build_baseline_runner()
         self._traffic = benchmark_traffic()
+        self.refresh_verification_inputs()
         request_count = float(self._traffic.shape[0])
         tokens = float((self._traffic[:, 0] * self._traffic[:, 1]).sum())
         self.register_workload_metadata(
@@ -151,11 +154,16 @@ class BaselineCUDAGraphBucketingBenchmark(VerificationPayloadMixin, BaseBenchmar
             tokens_per_iteration=tokens,
         )
 
-    def benchmark_fn(self) -> None:
-        runner = self._baseline_simulator_runner()
+    def refresh_verification_inputs(self) -> None:
         if self._traffic is None:
             raise RuntimeError("Graph simulator traffic is not initialized")
-        self._last = runner.run(self._traffic.tolist())
+        self._traffic_rows = tuple((batch, seqlen) for batch, seqlen in self._traffic.tolist())
+
+    def benchmark_fn(self) -> None:
+        if self._traffic_rows is None:
+            raise RuntimeError("Graph simulator traffic is not initialized")
+        runner = self._baseline_simulator_runner()
+        self._last = runner.run(self._traffic_rows)
 
     def capture_verification_payload(self) -> None:
         if self._traffic is None or self._last is None:

@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import argparse
+import math
 import time
 from contextlib import nullcontext
 
 import torch
 
+from core.utils.cooperative_subprocess import unwind_on_process_termination
 from core.utils.power_sampling import PowerSampler
 
 
@@ -26,6 +28,8 @@ def _parse_dtype(name: str) -> torch.dtype:
 def run(args: argparse.Namespace) -> None:
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA required for perf-per-watt estimation.")
+    if min(args.m, args.n, args.k, args.iterations) <= 0 or args.warmup < 0:
+        raise ValueError("GEMM dimensions and iterations must be positive, and warmup must be nonnegative")
 
     device = torch.device(f"cuda:{args.device}")
     torch.cuda.set_device(device)
@@ -36,7 +40,10 @@ def run(args: argparse.Namespace) -> None:
     a = torch.randn(args.m, args.k, device=device, dtype=dtype)
     b = torch.randn(args.k, args.n, device=device, dtype=dtype)
 
-    with PowerSampler([args.device], interval=args.sample_interval, index_kind="logical") as sampler:
+    with (
+        unwind_on_process_termination(),
+        PowerSampler([args.device], interval=args.sample_interval, index_kind="logical") as sampler,
+    ):
         cap = args.power_limit_watts
         cap_context = nullcontext() if cap is None else sampler.control_power_limit(args.device)
         with cap_context as set_power_limit:
@@ -49,15 +56,19 @@ def run(args: argparse.Namespace) -> None:
             sampler.start()
             start = time.perf_counter()
             for _ in range(args.iterations):
-                _ = torch.matmul(a, b)
+                output = torch.matmul(a, b)
             torch.cuda.synchronize(device)
             elapsed_s = time.perf_counter() - start
             power = sampler.stop()
 
+    if not bool(torch.isfinite(output).all()):
+        raise RuntimeError("Measured GEMM produced nonfinite output")
     flops_per_iter = 2.0 * args.m * args.n * args.k
     total_flops = flops_per_iter * args.iterations
-    tflops = (total_flops / elapsed_s) / 1e12
     avg_power = float(power["avg_watts"])
+    if not math.isfinite(avg_power) or avg_power <= 0 or elapsed_s <= 0:
+        raise RuntimeError("Power measurement is missing or invalid")
+    tflops = (total_flops / elapsed_s) / 1e12
     perf_per_watt = (total_flops / elapsed_s) / avg_power
 
     print("Perf-per-watt report")

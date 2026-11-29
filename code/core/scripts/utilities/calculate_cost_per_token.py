@@ -41,7 +41,7 @@ def calculate_cost_per_token(
     throughput_tokens_per_sec: float,
     electricity_cost_per_kwh: float,
     pue: float = 1.5,
-) -> Dict[str, float]:
+) -> Dict[str, object]:
     """Calculate cost per token and related metrics.
     
     Args:
@@ -78,7 +78,7 @@ def calculate_cost_per_token(
     cost_per_million_tokens = cost_per_token * 1_000_000
     
     # Tokens per dollar
-    tokens_per_dollar = 1.0 / cost_per_token if cost_per_token > 0 else 0
+    tokens_per_dollar = 1.0 / cost_per_token if cost_per_token > 0 else None
     
     # Energy per token (joules)
     energy_per_token = total_power_watts / throughput_tokens_per_sec
@@ -107,6 +107,11 @@ def generate_cost_report(
     
     if electricity_scenarios is None:
         electricity_scenarios = DEFAULT_ELECTRICITY_COST
+
+    def format_tokens_per_dollar(value: object) -> str:
+        if value is None:
+            return "unbounded by positive electricity cost"
+        return f"{float(value):,.0f}"
     
     lines = []
     lines.append("# Cost Per Token Analysis\n")
@@ -126,7 +131,10 @@ def generate_cost_report(
     lines.append(f"- **Electricity Rate**: ${metrics['electricity_cost_per_kwh']:.3f}/kWh\n")
     lines.append(f"- **Cost per Token**: ${metrics['cost_per_token_usd']:.8f}\n")
     lines.append(f"- **Cost per Million Tokens**: ${metrics['cost_per_million_tokens_usd']:.2f}\n")
-    lines.append(f"- **Tokens per Dollar**: {metrics['tokens_per_dollar']:,.0f}\n")
+    lines.append(
+        "- **Tokens per Dollar**: "
+        f"{format_tokens_per_dollar(metrics['tokens_per_dollar'])}\n"
+    )
     lines.append(f"- **Operating Cost**: ${metrics['cost_per_hour_usd']:.2f}/hour\n")
     lines.append("")
     
@@ -147,7 +155,7 @@ def generate_cost_report(
             f"${elec_cost:.3f} | "
             f"${scenario_metrics['cost_per_token_usd']:.8f} | "
             f"${scenario_metrics['cost_per_million_tokens_usd']:.2f} | "
-            f"{scenario_metrics['tokens_per_dollar']:,.0f} |\n"
+            f"{format_tokens_per_dollar(scenario_metrics['tokens_per_dollar'])} |\n"
         )
     
     lines.append("")
@@ -177,27 +185,37 @@ def generate_cost_report(
     
     lines.append("")
     
-    # Break-even analysis
-    lines.append("### Break-even Analysis\n")
+    lines.append("### Hardware Cost and Electricity Spending\n")
     lines.append("")
-    
-    # Example hardware costs
-    b200_cost = 40000  # Approximate cost of B200 GPU
+
     server_cost = 60000  # Full server cost estimate
-    
-    # Calculate tokens needed to break even (energy only)
-    tokens_to_break_even = server_cost / metrics['cost_per_token_usd']
-    
-    # Calculate time to break even at current throughput
-    hours_to_break_even = tokens_to_break_even / (metrics['throughput_tokens_per_sec'] * 3600)
-    days_to_break_even = hours_to_break_even / 24
-    
     lines.append(f"Assuming hardware cost: ${server_cost:,}\n")
-    lines.append(f"- **Tokens to break even** (energy only): {tokens_to_break_even:,.0f}\n")
-    lines.append(f"- **Time to break even** (at full utilization): {days_to_break_even:.1f} days\n")
+    cost_per_token = metrics['cost_per_token_usd']
+    if cost_per_token > 0:
+        tokens_to_hardware_cost_parity = server_cost / cost_per_token
+        hours_to_hardware_cost_parity = tokens_to_hardware_cost_parity / (
+            metrics['throughput_tokens_per_sec'] * 3600
+        )
+        days_to_hardware_cost_parity = hours_to_hardware_cost_parity / 24
+        lines.append(
+            "- **Tokens until cumulative electricity cost equals hardware cost**: "
+            f"{tokens_to_hardware_cost_parity:,.0f}\n"
+        )
+        lines.append(
+            "- **Time until cumulative electricity cost equals hardware cost** "
+            f"(at full utilization): {days_to_hardware_cost_parity:.1f} days\n"
+        )
+    else:
+        lines.append(
+            "- **Hardware-cost parity from electricity spending**: Not reached "
+            "because the selected electricity rate produces no positive electricity cost.\n"
+        )
     lines.append("")
-    lines.append("*Note: This is energy cost only. Real break-even includes hardware depreciation, cooling, maintenance, etc.*\n")
-    
+    lines.append(
+        "*This energy-only model compares cumulative electricity spending with the "
+        "example hardware purchase price.*\n"
+    )
+
     lines.append("")
     lines.append("## Optimization Recommendations\n")
     lines.append("")

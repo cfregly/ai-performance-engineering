@@ -157,7 +157,8 @@ int main() {
         heuristics,
         &returnedResults);
     if (const int result = aisp::check_rank_zero_heuristic(heuristicStatus, returnedResults, heuristics[0],
-                                                         "FP16 batched GEMM", compute_major >= 10); result != 0) {
+                                                         "FP16 batched GEMM",
+                                                         aisp::datacenter_blackwell_requires_cublaslt_algorithm(compute_major)); result != 0) {
         return result;
     }
 

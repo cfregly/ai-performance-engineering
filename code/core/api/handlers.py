@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from core.analysis.performance_analyzer import load_benchmark_data
+from core.analysis.performance_analyzer import load_benchmark_data, benchmark_triage_fields
 from core.engine import get_engine
 from core.jobs import JobStore
 
@@ -576,9 +576,7 @@ def benchmark_overview(_: Dict[str, Any]) -> Dict[str, Any]:
         "ingest_errors": data.get("ingest_errors", []),
         "summary": summary,
         "status_counts": status_counts,
-        "unattributed_attempts": data.get("unattributed_attempts", []),
-        "unattributed_attempt_history": data.get("unattributed_attempt_history", []),
-        "unattributed_failures": data.get("unattributed_failures", []),
+        **benchmark_triage_fields(data),
         "top_speedups": top_speedups,
         "chapter_stats": chapter_summary,
     }

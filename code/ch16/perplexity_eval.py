@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -26,6 +27,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("tokens", type=Path, help="Path to tokenized dataset (space-separated integers)")
     parser.add_argument("--seq-len", type=int, default=512, help="Context length for evaluation")
     parser.add_argument("--stride", type=int, default=256, help="Stride between evaluation windows")
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=0,
+        help="Seed for the demonstration model weights. Use the same seed across precision runs.",
+    )
     parser.add_argument("--dtype", choices=["float32", "float16", "bfloat16"], default="float16")
     parser.add_argument(
         "--fp8-mode",
@@ -46,6 +53,9 @@ def main() -> None:
         raise SystemExit("Token file too short for requested sequence length.")
 
     device = torch.device(args.device)
+    torch.manual_seed(args.seed)
+    if device.type == "cuda":
+        torch.cuda.manual_seed_all(args.seed)
     dtype_map = {
         "float32": torch.float32,
         "float16": torch.float16,
@@ -94,6 +104,18 @@ def main() -> None:
     avg_loss = float(total_loss / total_tokens)
     perplexity = math.exp(avg_loss)
     metrics = {
+        "dataset_path": str(args.tokens.resolve()),
+        "dataset_sha256": hashlib.sha256(args.tokens.read_bytes()).hexdigest(),
+        "input_token_count": len(tokens),
+        "seed": args.seed,
+        "workload": {
+            "model": "GPTModel",
+            "vocab_size": config.vocab_size,
+            "n_layers": config.n_layers,
+            "n_heads": config.n_heads,
+            "d_model": config.d_model,
+            "d_ff": config.d_ff,
+        },
         "perplexity": perplexity,
         "avg_loss": avg_loss,
         "tokens_evaluated": total_tokens,
@@ -105,6 +127,7 @@ def main() -> None:
     }
 
     print("=== Perplexity Evaluation ===")
+    print(f"Seed: {args.seed}")
     print(f"Tokens evaluated: {total_tokens}")
     print(f"Average loss: {avg_loss:.4f}")
     print(f"Perplexity: {perplexity:.3f}")

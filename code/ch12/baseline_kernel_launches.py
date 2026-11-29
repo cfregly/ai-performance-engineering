@@ -19,13 +19,11 @@ from core.harness.benchmark_harness import (  # noqa: E402
 
 
 def many_small_ops_regular(
-    x: torch.Tensor, iterations: int = 100, *, out: Optional[torch.Tensor] = None,
+    x: torch.Tensor, iterations: int = 100, *, out: torch.Tensor,
 ) -> torch.Tensor:
-    """Transform the input with three eager launches per step."""
+    """Transform the input with three eager launches per step into a reusable buffer."""
     if iterations <= 0:
         return x
-    if out is None:
-        out = torch.empty_like(x)
     for _ in range(iterations):
         torch.add(x, 1.0, out=out)
         out.clamp_min_(0.0)

@@ -4,12 +4,6 @@ from __future__ import annotations
 
 import torch
 
-from ch04.nccl_blackwell_config import (
-    configure_nccl_for_blackwell,
-    configure_nccl_for_gb200_gb300,
-    configure_nccl_for_multigpu,
-    detect_b200_multigpu_topology,
-)
 from ch04.nvshmem_child_result import (
     NVSHMEM_CHILD_RESULT_CALLBACK,
     NVSHMEMChildResultMixin,
@@ -27,22 +21,6 @@ from core.harness.benchmark_harness import (
     TorchrunLaunchSpec,
 )
 from core.optimization.symmetric_memory_patch import symmetric_memory_backend_supported
-
-
-def _configure_blackwell_nccl() -> dict[str, str]:
-    try:
-        topo = detect_b200_multigpu_topology()
-    except Exception:
-        return configure_nccl_for_blackwell(verbose=False)
-
-    if topo.get("has_grace_cpu"):
-        return configure_nccl_for_gb200_gb300(verbose=False)
-    if topo.get("num_gpus", 0) >= 2 and topo.get("is_b200_multigpu"):
-        return configure_nccl_for_multigpu(
-            num_gpus=topo.get("num_gpus", 2),
-            verbose=False,
-        )
-    return configure_nccl_for_blackwell(verbose=False)
 
 
 class OptimizedSymmetricMemoryMultiGPU(
@@ -69,7 +47,6 @@ class OptimizedSymmetricMemoryMultiGPU(
             raise RuntimeError(
                 "SKIPPED: symmetric_memory requires the CUDA symmetric-memory backend API"
             )
-        _configure_blackwell_nccl()
         self._benchmark_ready = True
 
     def benchmark_fn(self) -> None:
@@ -141,7 +118,7 @@ class OptimizedSymmetricMemoryMultiGPU(
                 "--iterations",
                 "400",
             ],
-            env={**result_env, **_configure_blackwell_nccl()},
+            env=result_env,
             multi_gpu_required=True,
             name="optimized_symmetric_memory_multigpu",
             result_callback=NVSHMEM_CHILD_RESULT_CALLBACK,

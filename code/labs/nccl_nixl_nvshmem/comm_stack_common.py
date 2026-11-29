@@ -114,7 +114,8 @@ def probe_communication_stack() -> dict[str, Any]:
     nccl_binary = shutil.which("all_reduce_perf")
     repo_nccl = _repo_nccl_tests_binary()
     effective_nccl = nccl_binary or (str(repo_nccl) if repo_nccl is not None else None)
-    gpu_count = torch.cuda.device_count() if torch.cuda.is_available() else 0
+    cuda_available = torch.cuda.is_available()
+    gpu_count = torch.cuda.device_count() if cuda_available else 0
     gpu_name = torch.cuda.get_device_name(0) if gpu_count else None
     dist_available = bool(torch.distributed.is_available())
     nccl_available = bool(dist_available and torch.distributed.is_nccl_available())
@@ -122,17 +123,44 @@ def probe_communication_stack() -> dict[str, Any]:
     nvshmem_import = importlib.util.find_spec("nvshmem") is not None
     nvshmem_launcher = _find_nvshmem_launcher()
     symm_mem = bool(symmetric_memory_available())
+    can_run_nccl = bool(nccl_available and gpu_count >= 2 and effective_nccl)
+    can_run_nvshmem = bool(symm_mem and gpu_count >= 2 and nvshmem_launcher)
 
     blockers: list[str] = []
+    device_label = f"{gpu_count} {'GPU' if gpu_count == 1 else 'GPUs'}"
     if gpu_count < 2:
-        blockers.append("NCCL and NVSHMEM data-path validation need >=2 GPUs; this host has 1 GPU.")
+        blockers.append(f"NCCL and NVSHMEM data-path validation need at least two GPUs. This host has {device_label}.")
+    else:
+        if not nccl_available:
+            blockers.append("The PyTorch NCCL backend is unavailable on this host.")
+        if effective_nccl is None:
+            blockers.append("The nccl-tests all_reduce_perf executable is unavailable on this host.")
+        if not symm_mem:
+            blockers.append("PyTorch symmetric memory is unavailable for NVSHMEM one-sided validation.")
     if not nixl_import:
         blockers.append("NIXL Python bindings are not importable on this host.")
     if nvshmem_launcher is None:
-        blockers.append("NVSHMEM launcher is unavailable; expected nvshmemrun, nvshmrun, or a versioned /usr/bin/nvshmem_*/nvshmrun path.")
+        blockers.append(
+            "NVSHMEM launcher is unavailable. Expected nvshmemrun, nvshmrun, "
+            "or a versioned /usr/bin/nvshmem_*/nvshmrun path."
+        )
+
+    if gpu_count == 0:
+        recommendation = "Use a CUDA host with at least one GPU for the tier_handoff benchmark pair or compare/sweep."
+    else:
+        recommendation = (
+            "Run the single-GPU tier_handoff benchmark pair or compare/sweep on CUDA device 0. "
+            f"This host has {device_label}."
+        )
+        available_checks = [
+            name for name, available in (("NCCL", can_run_nccl), ("NVSHMEM", can_run_nvshmem)) if available
+        ]
+        if available_checks:
+            checks = " and ".join(available_checks)
+            recommendation += f" This host also has the prerequisites for separate multi-GPU {checks} validation."
 
     return {
-        "cuda_available": bool(torch.cuda.is_available()),
+        "cuda_available": cuda_available,
         "gpu_count": gpu_count,
         "gpu_name": gpu_name,
         "torch_distributed_available": dist_available,
@@ -142,9 +170,9 @@ def probe_communication_stack() -> dict[str, Any]:
         "nvshmem_import_available": nvshmem_import,
         "nvshmem_launcher": nvshmem_launcher,
         "symmetric_memory_available": symm_mem,
-        "can_run_multi_gpu_nccl": bool(nccl_available and gpu_count >= 2 and effective_nccl),
-        "can_run_nvshmem_one_sided": bool(symm_mem and gpu_count >= 2 and nvshmem_launcher),
-        "recommended_local_path": "Use the tier_handoff benchmark pair and standalone compare/sweep runner on this 1-GPU host.",
+        "can_run_multi_gpu_nccl": can_run_nccl,
+        "can_run_nvshmem_one_sided": can_run_nvshmem,
+        "recommended_local_path": recommendation,
         "blockers": blockers,
     }
 
@@ -411,6 +439,8 @@ class TierHandoffBenchmark(VerificationPayloadMixin, BaseBenchmark):
     def validate_result(self) -> Optional[str]:
         if self.src is None or self.output is None or self.selected_idx is None or self._expected_buffer is None:
             return "Output not produced"
+        if self.output is not self._output_buffer:
+            return "Output did not come from the measured handoff buffer"
         torch.index_select(self.src, 0, self.selected_idx, out=self._expected_buffer)
         if self.output.shape != self._expected_buffer.shape:
             return "Unexpected output shape"

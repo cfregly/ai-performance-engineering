@@ -16,9 +16,9 @@ def test_plain_python_launch_reports_exact_torchrun_remedy() -> None:
         _resolve_torchrun_context({}, cuda_device_count=2)
 
     message = str(exc_info.value)
-    assert "--nproc_per_node 2" in message
-    assert "--rdzv_backend static" in message
-    assert "-m ch13.dtensor_mesh_tool" in message
+    assert "--nproc-per-node 2" in message
+    assert "--standalone --nproc-per-node" in message
+    assert "-m cli.aisp tools dtensor-mesh" in message
 
 
 @pytest.mark.parametrize(

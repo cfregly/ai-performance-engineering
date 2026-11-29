@@ -426,13 +426,9 @@ int main(int argc, char** argv) {
         if (speedup > 1.0f) {
             printf("  DSMEM is %.2fx FASTER\n", speedup);
         } else {
-            printf("  Standard is %.2fx faster (DSMEM requires cluster launch for full benefit)\n", 1.0f / speedup);
+            printf("  Standard is %.2fx faster in this run\n", 1.0f / speedup);
         }
     }
-    
-    printf("\nNote: Full DSMEM benefit requires:\n");
-    printf("  - cudaLaunchAttributeClusterDimension for cluster launch\n");
-    printf("  - SM 9.0+ (Hopper/Blackwell)\n");
     
     // Cleanup
     CUDA_CHECK(cudaEventDestroy(start));

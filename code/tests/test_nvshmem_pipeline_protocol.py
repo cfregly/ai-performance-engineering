@@ -35,7 +35,6 @@ from ch04.nvshmem_pipeline_result import (
 )
 from ch04.nvshmem_worker import (
     _configure_worker_environment,
-    _uses_blackwell_nccl_environment,
 )
 from core.harness.torchrun_runtime_provenance import collect_torchrun_measured_devices
 
@@ -109,12 +108,19 @@ def _gloo_pipeline_worker(rank: int, rendezvous_path: str, output_path: str) -> 
         with collect_torchrun_measured_devices(enabled=True) as devices:
             engine.record_measured_rank_device(schedules.last_input_batches)
             assert devices == {device}
-        inputs, actual, reference, parameter_count = _gather_pipeline_verification(
+        (
+            inputs,
+            stage_parameters,
+            actual,
+            reference,
+            parameter_count,
+        ) = _gather_pipeline_verification(
             rank=rank,
             world_size=2,
             stage=stage,
             measured_input_schedules=schedules.measured_input_schedules,
             measured_output_schedules=schedules.measured_output_schedules,
+            measured_parameter_gradients=schedules.measured_parameter_gradients,
             hidden_dim=hidden_dim,
             microbatch_size=microbatch_size,
             seq_len=seq_len,
@@ -161,6 +167,7 @@ def _gloo_pipeline_worker(rank: int, rendezvous_path: str, output_path: str) -> 
             torch.save(
                 {
                     "inputs": inputs,
+                    "stage_parameters": stage_parameters,
                     "actual": actual,
                     "reference": reference,
                     "parameter_count": parameter_count,
@@ -205,7 +212,22 @@ def test_real_two_rank_gloo_schedule_matches_full_serial_pipeline(tmp_path: Path
 
     payload = torch.load(output_path, map_location="cpu", weights_only=True)
     assert payload["inputs"].shape == (2, 4, 2, 3, 4)
+    assert payload["stage_parameters"].shape[0] == 2
     assert payload["actual"].shape == payload["reference"].shape
+    assert payload["actual"].shape[0] == 2
+    assert payload["actual"].ndim == 2
+    forward_values = payload["inputs"][0].numel()
+    gradient_values = payload["stage_parameters"].numel()
+    assert payload["actual"].shape[1] == forward_values + gradient_values
+    actual_gradients = payload["actual"][:, forward_values:]
+    reference_gradients = payload["reference"][:, forward_values:]
+    assert torch.all(torch.count_nonzero(reference_gradients, dim=1) > 0)
+    torch.testing.assert_close(
+        actual_gradients,
+        reference_gradients,
+        rtol=1e-3,
+        atol=1e-3,
+    )
     torch.testing.assert_close(payload["actual"], payload["reference"], rtol=1e-3, atol=1e-3)
     assert payload["parameter_count"] > 0
     assert "selected different" in payload["mismatch"]
@@ -231,42 +253,27 @@ def test_registered_pipeline_warms_before_building_and_timing_measured_inputs() 
     assert runner_source.count("engine.run_1f1b_schedule(input_batches)") == 1
 
 
-def test_pipeline_worker_applies_the_same_nccl_environment_to_both_arms() -> None:
-    assert _uses_blackwell_nccl_environment(workload="pipeline", variant="baseline")
-    assert _uses_blackwell_nccl_environment(workload="pipeline", variant="optimized")
-    assert not _uses_blackwell_nccl_environment(
-        workload="training-example",
-        variant="baseline",
-    )
-    assert _uses_blackwell_nccl_environment(
-        workload="training-example",
-        variant="optimized",
-    )
-
-
-def test_pipeline_worker_emits_the_same_configured_nccl_environment_for_both_arms(
+def test_pipeline_worker_logs_the_applied_nccl_environment(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     from ch04 import optimized_nvshmem_pipeline_parallel_multigpu as optimized_wrapper
 
-    calls: list[str] = []
-
     def configure() -> dict[str, str]:
-        calls.append("configured")
-        return {"NCCL_ALGO": "Tree,Ring", "NCCL_PROTO": "Simple"}
+        monkeypatch.setenv("NCCL_ALGO", "Tree,Ring")
+        monkeypatch.setenv("NCCL_PROTO", "Simple")
+        return {"NCCL_ALGO": "unused suggestion"}
 
+    monkeypatch.delenv("AISP_NVSHMEM_NCCL_POLICY", raising=False)
     monkeypatch.delenv("NCCL_ALGO", raising=False)
     monkeypatch.delenv("NCCL_PROTO", raising=False)
     monkeypatch.setattr(optimized_wrapper, "_configure_blackwell_nccl", configure)
-    _configure_worker_environment(workload="pipeline", variant="baseline")
-    baseline_line = capsys.readouterr().out
-    _configure_worker_environment(workload="pipeline", variant="optimized")
-    optimized_line = capsys.readouterr().out
+    _configure_worker_environment(workload="pipeline")
+    lines = capsys.readouterr().out
 
-    assert calls == ["configured", "configured"]
-    assert baseline_line == optimized_line
-    assert '"NCCL_ALGO": "Tree,Ring"' in baseline_line
+    assert '"NCCL_ALGO": "Tree,Ring"' in lines
+    assert '"NCCL_PROTO": "Simple"' in lines
+    assert "unused suggestion" not in lines
 
 
 def test_control_group_is_gloo_and_collectively_initialized_before_return(
@@ -520,6 +527,9 @@ def _configuration(transport: str) -> dict[str, int | str]:
         "measured_schedules": 1,
         "input_seed_base": 42,
         "transport": transport,
+        "verification_dtype": "float16",
+        "verification_loss": "output[...,0].sum",
+        "verification_output": "forward-and-stage-parameter-gradients",
     }
 
 
@@ -542,8 +552,9 @@ def test_pipeline_child_result_requires_fresh_full_rank_actual_outputs(
         NVSHMEM_PIPELINE_RESULT_LAUNCH_WALL_NS_ENV,
         str(launch_wall_ns),
     )
-    inputs = torch.arange(24, dtype=torch.float16).reshape(2, 2, 3, 2)
-    output = inputs + 1
+    inputs = torch.arange(24, dtype=torch.float16).reshape(1, 2, 2, 3, 2)
+    stage_parameters = torch.arange(20, dtype=torch.float16).reshape(2, 10)
+    output = torch.arange(44, dtype=torch.float16).reshape(1, 44)
     try:
         for rank in range(2):
             result = NVSHMEMPipelineWorkloadResult(
@@ -553,11 +564,14 @@ def test_pipeline_child_result_requires_fresh_full_rank_actual_outputs(
                 time_per_iter_ms=2.5,
                 transport="nccl",
                 configuration=configuration,
-                verify_inputs={"pipeline_inputs": inputs},
+                verify_inputs={
+                    "pipeline_inputs": inputs,
+                    "pipeline_stage_parameters": stage_parameters,
+                },
                 verify_output=output,
                 reference_output=output.clone(),
                 batch_size=4,
-                parameter_count=10,
+                parameter_count=20,
                 output_tolerance=(0.0, 0.0),
             )
             assert write_nvshmem_pipeline_child_result(result, variant="baseline")
@@ -647,4 +661,4 @@ def test_pipeline_wrappers_launch_explicit_transport_and_fresh_result_callback(
 
 
 def test_pipeline_result_schema_is_dedicated() -> None:
-    assert NVSHMEM_PIPELINE_RESULT_SCHEMA == "aisp.nvshmem.pipeline-result.v1"
+    assert NVSHMEM_PIPELINE_RESULT_SCHEMA == "aisp.nvshmem.pipeline-result.v2"

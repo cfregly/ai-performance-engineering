@@ -19,6 +19,9 @@ logger = logging.getLogger(__name__)
 
 _LEGACY_TF32_PATCHED = False
 
+# Inductor inserts this FlexAttention precision option into Triton source.
+FLEX_ATTENTION_IEEE_PRECISION = "'ieee'"
+
 
 @lru_cache(maxsize=1)
 def _configure_compiler_defaults() -> None:

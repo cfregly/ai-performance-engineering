@@ -8,8 +8,6 @@ are unavailable, so it is expected to be slower.
 from __future__ import annotations
 
 from typing import Optional
-from contextlib import nullcontext
-
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -24,13 +22,10 @@ from core.benchmark.verification_mixin import VerificationPayloadMixin
 
 
 def _math_sdp_context():
-    """Prefer the new sdpa_kernel API; fall back to no-op if unavailable."""
+    """Require the PyTorch math backend for this tool."""
     if sdpa_kernel is None or SDPBackend is None:
-        return nullcontext()
-    backend = getattr(SDPBackend, "MATH", None)
-    if backend is None:
-        return nullcontext()
-    return sdpa_kernel([backend])
+        raise RuntimeError("SKIPPED: KV-cache math tool requires PyTorch math SDPA control")
+    return sdpa_kernel([SDPBackend.MATH])
 
 
 class KVCacheManagementMathBenchmark(VerificationPayloadMixin, BaseBenchmark):
@@ -79,12 +74,6 @@ class KVCacheManagementMathBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._payload_parameter_count = 0
     
     def setup(self) -> None:
-        if torch.cuda.is_available():
-            torch.backends.cudnn.benchmark = True
-            torch.backends.cudnn.deterministic = False
-            torch.backends.cuda.enable_flash_sdp(False)
-            torch.backends.cuda.enable_mem_efficient_sdp(False)
-            torch.backends.cuda.enable_math_sdp(True)
         self.q_proj = nn.Linear(self.hidden_dim, self.hidden_dim, bias=False).to(self.device, dtype=torch.bfloat16)
         self.k_proj = nn.Linear(self.hidden_dim, self.hidden_dim, bias=False).to(self.device, dtype=torch.bfloat16)
         self.v_proj = nn.Linear(self.hidden_dim, self.hidden_dim, bias=False).to(self.device, dtype=torch.bfloat16)

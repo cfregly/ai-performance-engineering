@@ -107,6 +107,7 @@ class SharedExpertMoEBenchmarkBase(VerificationPayloadMixin, BaseBenchmark):
     route_mode = "uniform"
     dispatch_mode = "mask_scan"
     normalize_mask_scan_shape = False
+    compare_routing_policies = False
     nvtx_label = "moe"
 
     def __init__(self) -> None:
@@ -132,6 +133,7 @@ class SharedExpertMoEBenchmarkBase(VerificationPayloadMixin, BaseBenchmark):
         self.expert: Optional[nn.Module] = None
         self.inputs: Optional[torch.Tensor] = None
         self._flat_inputs: Optional[torch.Tensor] = None
+        self._token_ids: Optional[torch.Tensor] = None
         self.expert_ids: Optional[torch.Tensor] = None
         self._expert_ids_flat: Optional[torch.Tensor] = None
         self._active_dispatch_indices: Optional[list[torch.Tensor]] = None
@@ -152,17 +154,19 @@ class SharedExpertMoEBenchmarkBase(VerificationPayloadMixin, BaseBenchmark):
     def setup(self) -> None:
         if not torch.cuda.is_available():
             raise RuntimeError("SKIPPED: CUDA required for MoE routing benchmark")
+        self._prepare_workload()
+
+    def _prepare_workload(self) -> None:
         if self.local_experts <= 0 or self.local_experts > self.num_experts:
             raise ValueError("local_experts must be in [1, num_experts]")
-
 
         self.expert = ExpertMLP(self.hidden_size, self.ffn_size, device=self.device, dtype=self.dtype).eval()
         self._payload_parameter_count = sum(p.numel() for p in self.expert.parameters())
         self.inputs = torch.randn(self.batch, self.seq, self.hidden_size, device=self.device, dtype=self.dtype)
         self._flat_inputs = self.inputs.view(-1, self.hidden_size)
 
-        token_ids = torch.arange(self.batch * self.seq, device=self.device, dtype=torch.int64)
-        self.expert_ids = self._build_expert_ids(token_ids).view(self.batch, self.seq)
+        self._token_ids = torch.arange(self.batch * self.seq, device=self.device, dtype=torch.int64)
+        self.expert_ids = self._build_expert_ids(self._token_ids).view(self.batch, self.seq)
         self._expert_ids_flat = self.expert_ids.reshape(-1)
         expert_ids_flat = self._expert_ids_flat
         if self.dispatch_mode == "active_experts":
@@ -261,8 +265,27 @@ class SharedExpertMoEBenchmarkBase(VerificationPayloadMixin, BaseBenchmark):
             or self.expert_ids is None
         ):
             raise RuntimeError("setup() and benchmark_fn() must run before capture_verification_payload()")
+        inputs = {"tokens": self.inputs}
+        if self.compare_routing_policies:
+            if self._token_ids is None or self._expert_ids_flat is None or self.expert is None:
+                raise RuntimeError("Topology comparison is missing its live routing inputs")
+            expected_routes = self._build_expert_ids(self._token_ids)
+            if not torch.equal(self._expert_ids_flat, expected_routes):
+                raise RuntimeError(f"Measured expert assignments differ from the {self.route_mode} policy")
+            inputs.update(
+                token_ids=self._token_ids,
+                expert_is_local=(
+                    torch.arange(self.num_experts, device=self._token_ids.device) < self.local_experts
+                ),
+            )
+            inputs.update(
+                (f"expert.{name}", parameter.detach())
+                for name, parameter in self.expert.named_parameters()
+            )
+        else:
+            inputs["expert_ids"] = self.expert_ids
         self._set_verification_payload(
-            inputs={"tokens": self.inputs, "expert_ids": self.expert_ids},
+            inputs=inputs,
             output=self.output,
             batch_size=int(self.batch),
             parameter_count=self._payload_parameter_count,
@@ -279,6 +302,7 @@ class SharedExpertMoEBenchmarkBase(VerificationPayloadMixin, BaseBenchmark):
         self.expert = None
         self.inputs = None
         self._flat_inputs = None
+        self._token_ids = None
         self.expert_ids = None
         self._expert_ids_flat = None
         self._active_dispatch_indices = None

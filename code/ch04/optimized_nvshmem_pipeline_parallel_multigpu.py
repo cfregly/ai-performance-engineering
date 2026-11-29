@@ -194,6 +194,9 @@ class OptimizedNVSHMEMPipelineParallelMultiGPU(
             "measured_schedules": iterations,
             "input_seed_base": 42,
             "transport": transport,
+            "verification_dtype": "float16",
+            "verification_loss": "output[...,0].sum",
+            "verification_output": "forward-and-stage-parameter-gradients",
         }
 
 def get_benchmark() -> BaseBenchmark:

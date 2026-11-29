@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import signal
 import sys
 from types import SimpleNamespace
 
@@ -243,6 +244,48 @@ def test_tuning_sweep_keeps_target_through_power_and_clock_restore(
     assert nvml.persistence == {0: False, 1: False}
     lookup_events = {event for event in nvml.events if event[0] in {"uuid", "index"}}
     assert lookup_events == ({("uuid", GPU_UUIDS[1])} if use_uuid else {("index", 1)})
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_power_caps_use_identical_inputs_and_validate_measured_output(fake_cuda, monkeypatch, corrupt):
+    _set_cli(monkeypatch, "power_tuning_tool", "--power-limits", "300,350")
+    matmul = torch.matmul
+    operands = []
+
+    def measure(a, b):
+        operands.append((a, b))
+        output = matmul(a, b)
+        return output + 1 if corrupt and len(operands) == 2 else output
+
+    monkeypatch.setattr(torch, "matmul", measure)
+    if corrupt:
+        with pytest.raises(RuntimeError, match="Measured GEMM output changed"):
+            power_tuning_tool.main()
+    else:
+        power_tuning_tool.main()
+    assert len(operands) == 2
+    assert operands[0][0] is operands[1][0]
+    assert operands[0][1] is operands[1][1]
+    _assert_restored(fake_cuda, 300_000, 350_000, one_nvml_reference=False)
+
+
+def test_power_tool_restores_cap_on_real_sigterm(fake_cuda, monkeypatch):
+    _set_cli(monkeypatch, "power_perf_watt_tool", "--power-limit-watts", "300")
+
+    def stop_after_cap(*_args):
+        assert fake_cuda.limits[1] == 300_000
+        signal.raise_signal(signal.SIGTERM)
+        pytest.fail("SIGTERM did not unwind the tool")
+
+    monkeypatch.setattr(torch, "matmul", stop_after_cap)
+    old_handler = signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    try:
+        with pytest.raises(SystemExit) as observed:
+            power_perf_watt_tool.main()
+    finally:
+        signal.signal(signal.SIGTERM, old_handler)
+    assert observed.value.code == 128 + signal.SIGTERM
+    _assert_restored(fake_cuda, 300_000)
 
 
 def test_numeric_remapped_workload_fault_restores_before_nvml_shutdown(fake_cuda, monkeypatch):

@@ -12,6 +12,39 @@ from typing import Dict, List
 
 
 PERPLEXITY_EVAL_MODULE = "ch16.perplexity_eval"
+PRECISION_REQUESTS = {
+    "fp32": ("float32", "none"),
+    "fp16": ("float16", "none"),
+    "bf16": ("bfloat16", "none"),
+    "fp8": ("float16", "auto"),
+}
+
+
+class PrecisionEvaluationError(RuntimeError):
+    """A requested precision evaluation did not complete successfully."""
+
+
+def _build_perplexity_command(
+    dataset: Path,
+    dtype: str,
+    fp8_mode: str,
+    seq_len: int,
+    stride: int,
+    seed: int,
+    output_json: Path,
+) -> List[str]:
+    return [
+        sys.executable,
+        "-m",
+        PERPLEXITY_EVAL_MODULE,
+        str(dataset),
+        "--seq-len", str(seq_len),
+        "--stride", str(stride),
+        "--seed", str(seed),
+        "--dtype", dtype,
+        "--fp8-mode", fp8_mode,
+        "--output-json", str(output_json),
+    ]
 
 
 def run_perplexity_eval(
@@ -19,8 +52,9 @@ def run_perplexity_eval(
     dtype: str,
     fp8_mode: str = "none",
     seq_len: int = 512,
-    stride: int = 256
-) -> Dict[str, float]:
+    stride: int = 256,
+    seed: int = 0,
+) -> Dict[str, object]:
     """Run perplexity evaluation with specified precision.
     
     Returns metrics dict with perplexity, avg_loss, etc.
@@ -28,19 +62,18 @@ def run_perplexity_eval(
     
     with tempfile.NamedTemporaryFile(mode='w', suffix='.json', delete=False) as f:
         output_json = Path(f.name)
-    
+    output_json.unlink()
+
     try:
-        cmd = [
-            sys.executable,
-            "-m",
-            PERPLEXITY_EVAL_MODULE,
-            str(dataset),
-            "--seq-len", str(seq_len),
-            "--stride", str(stride),
-            "--dtype", dtype,
-            "--fp8-mode", fp8_mode,
-            "--output-json", str(output_json)
-        ]
+        cmd = _build_perplexity_command(
+            dataset,
+            dtype,
+            fp8_mode,
+            seq_len,
+            stride,
+            seed,
+            output_json,
+        )
         
         print(f"  Running evaluation: dtype={dtype}, fp8_mode={fp8_mode}")
         
@@ -48,28 +81,38 @@ def run_perplexity_eval(
             cmd,
             capture_output=True,
             text=True,
-            timeout=15  # 15 second timeout to prevent hangs
         )
-        
+
         if result.returncode != 0:
-            print(f"    Warning: Evaluation failed")
-            print(f"    stdout: {result.stdout}")
-            print(f"    stderr: {result.stderr}")
-            return {}
-        
+            details = [
+                f"Perplexity evaluation failed for dtype={dtype}, fp8_mode={fp8_mode}",
+                f"child exit code: {result.returncode}",
+            ]
+            if result.stdout.strip():
+                details.append(f"child stdout:\n{result.stdout.rstrip()}")
+            if result.stderr.strip():
+                details.append(f"child stderr:\n{result.stderr.rstrip()}")
+            raise PrecisionEvaluationError("\n".join(details))
+
         if not output_json.exists():
-            print(f"    Warning: Output file not created")
-            return {}
-        
-        metrics = json.loads(output_json.read_text())
+            raise PrecisionEvaluationError(
+                f"Perplexity evaluation for dtype={dtype}, fp8_mode={fp8_mode} "
+                "completed without writing its metrics file"
+            )
+
+        try:
+            metrics = json.loads(output_json.read_text())
+        except (OSError, json.JSONDecodeError) as exc:
+            raise PrecisionEvaluationError(
+                f"Perplexity evaluation for dtype={dtype}, fp8_mode={fp8_mode} "
+                f"wrote unreadable metrics: {exc}"
+            ) from exc
+        if not isinstance(metrics, dict):
+            raise PrecisionEvaluationError(
+                f"Perplexity evaluation for dtype={dtype}, fp8_mode={fp8_mode} "
+                "did not write a JSON object"
+            )
         return metrics
-    
-    except subprocess.TimeoutExpired:
-        print(f"    Warning: Evaluation timed out")
-        return {}
-    except Exception as e:
-        print(f"    Warning: Evaluation error: {e}")
-        return {}
     finally:
         if output_json.exists():
             output_json.unlink()
@@ -79,44 +122,79 @@ def compare_precisions(
     dataset: Path,
     precisions: List[str],
     seq_len: int = 512,
-    stride: int = 256
-) -> Dict[str, Dict[str, float]]:
+    stride: int = 256,
+    seed: int = 0,
+) -> Dict[str, Dict[str, object]]:
     """Compare perplexity across different precision modes."""
-    
-    results = {}
+
+    results: Dict[str, Dict[str, object]] = {}
+    comparison_receipt: Dict[str, object] | None = None
     
     for precision in precisions:
         print(f"\nEvaluating {precision}...")
         
-        # Map precision to dtype and fp8_mode
-        if precision == "fp32":
-            dtype = "float32"
-            fp8_mode = "none"
-        elif precision == "fp16":
-            dtype = "float16"
-            fp8_mode = "none"
-        elif precision == "bf16":
-            dtype = "bfloat16"
-            fp8_mode = "none"
-        elif precision == "fp8":
-            dtype = "float16"
-            fp8_mode = "auto"
-        else:
-            print(f"  Unknown precision: {precision}, skipping")
-            continue
+        try:
+            dtype, fp8_mode = PRECISION_REQUESTS[precision]
+        except KeyError as exc:
+            raise ValueError(f"Unknown precision: {precision}") from exc
         
-        metrics = run_perplexity_eval(dataset, dtype, fp8_mode, seq_len, stride)
+        metrics = run_perplexity_eval(dataset, dtype, fp8_mode, seq_len, stride, seed)
+
+        required_receipt = {
+            "dataset_path": metrics.get("dataset_path"),
+            "dataset_sha256": metrics.get("dataset_sha256"),
+            "input_token_count": metrics.get("input_token_count"),
+            "tokens_evaluated": metrics.get("tokens_evaluated"),
+            "sequence_length": metrics.get("sequence_length"),
+            "stride": metrics.get("stride"),
+            "seed": metrics.get("seed"),
+            "workload": metrics.get("workload"),
+        }
+        missing = [name for name, value in required_receipt.items() if value is None]
+        if missing:
+            raise PrecisionEvaluationError(
+                f"{precision} child receipt lacks required fields: {', '.join(missing)}"
+            )
+        if (
+            metrics.get("dtype") != dtype
+            or metrics.get("fp8_mode_requested") != fp8_mode
+            or metrics.get("fp8_mode_effective") is None
+        ):
+            raise PrecisionEvaluationError(
+                f"{precision} child receipt does not match its requested precision"
+            )
+        if required_receipt["seed"] != seed:
+            raise PrecisionEvaluationError(
+                f"{precision} child used seed {required_receipt['seed']!r}, expected {seed}"
+            )
+        if comparison_receipt is None:
+            comparison_receipt = required_receipt
+        elif required_receipt != comparison_receipt:
+            differences = [
+                name
+                for name in required_receipt
+                if required_receipt[name] != comparison_receipt[name]
+            ]
+            raise PrecisionEvaluationError(
+                f"{precision} child changed the comparison workload fields: "
+                + ", ".join(differences)
+            )
         
         if metrics:
             results[precision] = metrics
             print(f"  Perplexity: {metrics.get('perplexity', 'N/A'):.3f}")
             print(f"  Avg Loss: {metrics.get('avg_loss', 'N/A'):.4f}")
+            print(
+                "  Effective FP8 mode: "
+                f"{metrics.get('fp8_mode_effective', metrics.get('fp8_mode_requested', 'unknown'))}"
+            )
+            print(f"  Seed: {metrics['seed']}")
     
     return results
 
 
 def generate_comparison_report(
-    results: Dict[str, Dict[str, float]],
+    results: Dict[str, Dict[str, object]],
     dataset_name: str,
     output_path: Path
 ) -> None:
@@ -129,9 +207,13 @@ def generate_comparison_report(
     lines = []
     lines.append("# Precision Accuracy Comparison\n")
     lines.append(f"\n**Dataset**: `{dataset_name}`\n")
+    first_metrics = next(iter(results.values()))
+    lines.append(f"\n**Dataset SHA-256**: `{first_metrics.get('dataset_sha256', 'unknown')}`\n")
+    lines.append(f"\n**Seed**: `{first_metrics.get('seed', 'unknown')}`\n")
+    lines.append(f"\n**Input Token Count**: `{first_metrics.get('input_token_count', 'unknown')}`\n")
     lines.append(f"\n## Results\n")
-    lines.append("\n| Precision | Perplexity | Avg Loss | Tokens Evaluated |\n")
-    lines.append("|-----------|------------|----------|------------------|\n")
+    lines.append("\n| Precision | Effective FP8 Mode | Perplexity | Avg Loss | Tokens Evaluated |\n")
+    lines.append("|-----------|--------------------|------------|----------|------------------|\n")
     
     # Sort by precision (fp32 first as baseline)
     precision_order = ["fp32", "fp16", "bf16", "fp8"]
@@ -146,8 +228,15 @@ def generate_comparison_report(
         perplexity = metrics.get("perplexity", float('nan'))
         avg_loss = metrics.get("avg_loss", float('nan'))
         tokens = metrics.get("tokens_evaluated", 0)
-        
-        lines.append(f"| {precision.upper()} | {perplexity:.3f} | {avg_loss:.4f} | {tokens:,} |\n")
+        fp8_mode = metrics.get(
+            "fp8_mode_effective",
+            metrics.get("fp8_mode_requested", "unknown"),
+        )
+
+        lines.append(
+            f"| {precision.upper()} | {fp8_mode} | {perplexity:.3f} | "
+            f"{avg_loss:.4f} | {tokens:,} |\n"
+        )
     
     # Add analysis section
     lines.append("\n## Analysis\n")
@@ -211,6 +300,8 @@ def main():
                         help="Sequence length for evaluation")
     parser.add_argument("--stride", type=int, default=256,
                         help="Stride between evaluation windows")
+    parser.add_argument("--seed", type=int, default=0,
+                        help="Shared demonstration-model seed for every precision")
     parser.add_argument("--output", type=Path,
                         default=Path("precision_comparison.md"),
                         help="Output file for comparison report")
@@ -229,13 +320,19 @@ def main():
     print(f"Precisions: {', '.join(args.precisions)}")
     print(f"Sequence length: {args.seq_len}")
     print(f"Stride: {args.stride}")
+    print(f"Seed: {args.seed}")
     
-    results = compare_precisions(
-        args.dataset,
-        args.precisions,
-        args.seq_len,
-        args.stride
-    )
+    try:
+        results = compare_precisions(
+            args.dataset,
+            args.precisions,
+            args.seq_len,
+            args.stride,
+            args.seed,
+        )
+    except (OSError, PrecisionEvaluationError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     
     if not results:
         print("\nERROR: No results collected")

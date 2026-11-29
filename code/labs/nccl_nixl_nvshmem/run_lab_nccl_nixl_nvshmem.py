@@ -4,11 +4,11 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 import json
+import math
 from pathlib import Path
 import sys
-import time
 from typing import Any
 
 if __package__ in {None, ""}:
@@ -30,45 +30,77 @@ from labs.nccl_nixl_nvshmem.optimized_tier_handoff import get_benchmark as get_o
 
 
 def _measure(bench: Any, *, warmup: int, iterations: int) -> float:
+    device = bench.device
+    if device.type != "cuda" or not torch.cuda.is_available():
+        raise RuntimeError("SKIPPED: CUDA is required for tier handoff timing")
     for _ in range(max(warmup, 0)):
         bench.benchmark_fn()
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
-        start = torch.cuda.Event(enable_timing=True)
-        end = torch.cuda.Event(enable_timing=True)
-        current_stream = torch.cuda.current_stream()
-        start.record(current_stream)
-        for _ in range(max(iterations, 1)):
-            bench.benchmark_fn()
-        end.record(current_stream)
-        end.synchronize()
-        return float(start.elapsed_time(end) / max(iterations, 1))
-
+    torch.cuda.synchronize(device)
+    start = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+    current_stream = torch.cuda.current_stream(device)
     sample_count = max(iterations, 1)
-    total_ms = 0.0
+    start.record(current_stream)
     for _ in range(sample_count):
-        t0 = time.perf_counter()
         bench.benchmark_fn()
-        total_ms += (time.perf_counter() - t0) * 1000.0
-    return float(total_ms / sample_count)
+    end.record(current_stream)
+    end.synchronize()
+    return float(start.elapsed_time(end) / sample_count)
+
+
+def _compare_outputs(
+    baseline: torch.Tensor | None, optimized: torch.Tensor | None,
+) -> tuple[float | None, str | None]:
+    if baseline is None or optimized is None:
+        return None, "Both arms must produce a measured output"
+    if baseline.shape != optimized.shape or not baseline.numel():
+        return None, "Measured output shapes differ or are empty"
+    if baseline.device != optimized.device or baseline.dtype != optimized.dtype:
+        return None, "Measured output devices or dtypes differ"
+    if baseline.dtype != torch.float32:
+        return None, "Measured handoff outputs must have FP32 dtype"
+    if baseline.untyped_storage().data_ptr() == optimized.untyped_storage().data_ptr():
+        return None, "Measured outputs share storage"
+    if not torch.isfinite(baseline).all() or not torch.isfinite(optimized).all():
+        return None, "Measured output contains non-finite values"
+    diff = scalar_tensor_to_float((baseline - optimized).abs().max())
+    if not torch.equal(baseline, optimized):
+        return diff if math.isfinite(diff) else None, "Measured outputs differ"
+    return diff, None
 
 
 def _run_compare(workload: TierHandoffWorkload, *, warmup: int, iterations: int) -> dict[str, Any]:
     baseline = get_baseline_benchmark()
     optimized = get_optimized_benchmark()
-    baseline.set_workload(workload)
-    optimized.set_workload(workload)
-    baseline.setup()
-    optimized.setup()
-    try:
+    device = torch.device("cuda:0")
+    with ExitStack() as teardown:
+        for bench in (baseline, optimized):
+            bench.device = device
+            bench.set_workload(workload)
+            teardown.callback(bench.teardown)
+            bench.setup()
         baseline_ms = _measure(baseline, warmup=warmup, iterations=iterations)
         optimized_ms = _measure(optimized, warmup=warmup, iterations=iterations)
         baseline_error = baseline.validate_result()
         optimized_error = optimized.validate_result()
-        max_abs_diff = scalar_tensor_to_float(
-            (baseline.output - optimized.output).abs().max()
-        )
+        baseline_output, optimized_output = baseline.output, optimized.output
+        max_abs_diff, comparison_error = _compare_outputs(baseline_output, optimized_output)
+        if comparison_error is None and baseline_output is not None and baseline_output.device != device:
+            comparison_error = "Both measured outputs must reside on CUDA device 0"
+        valid_latency = all(math.isfinite(value) and value > 0 for value in (baseline_ms, optimized_ms))
+        ratio = baseline_ms / optimized_ms if valid_latency else None
+        speedup = None
+        if any(error is not None for error in (baseline_error, optimized_error, comparison_error)):
+            status = "failed_verification"
+        elif ratio is None or not math.isfinite(ratio) or ratio <= 0:
+            status = "failed_timing"
+            comparison_error = "CUDA event timings must produce a positive finite comparison"
+        else:
+            status = "succeeded"
+            speedup = ratio
         return {
+            "status": status,
+            "comparison_error": comparison_error,
             "workload": {
                 "total_blocks": workload.total_blocks,
                 "selected_blocks": workload.selected_blocks,
@@ -76,18 +108,15 @@ def _run_compare(workload: TierHandoffWorkload, *, warmup: int, iterations: int)
                 "inner_iterations": workload.inner_iterations,
                 "seed": workload.seed,
             },
-            "baseline_latency_ms": baseline_ms,
-            "optimized_latency_ms": optimized_ms,
-            "speedup": baseline_ms / optimized_ms if optimized_ms > 0 else float("inf"),
+            "baseline_latency_ms": baseline_ms if math.isfinite(baseline_ms) else None,
+            "optimized_latency_ms": optimized_ms if math.isfinite(optimized_ms) else None,
+            "speedup": speedup,
             "max_abs_diff": max_abs_diff,
             "baseline_metrics": baseline.get_custom_metrics(),
             "optimized_metrics": optimized.get_custom_metrics(),
             "baseline_validation_error": baseline_error,
             "optimized_validation_error": optimized_error,
         }
-    finally:
-        baseline.teardown()
-        optimized.teardown()
 
 
 def _run_sweep(
@@ -114,9 +143,14 @@ def _run_sweep(
                 "optimized_latency_ms": row["optimized_latency_ms"],
                 "speedup": row["speedup"],
                 "max_abs_diff": row["max_abs_diff"],
+                "status": row["status"],
+                "comparison_error": row["comparison_error"],
+                "baseline_validation_error": row["baseline_validation_error"],
+                "optimized_validation_error": row["optimized_validation_error"],
             }
         )
     return {
+        "status": "succeeded" if all(row["status"] == "succeeded" for row in rows) else "failed",
         "base_workload": {
             "total_blocks": workload.total_blocks,
             "block_kib": workload.block_kib,
@@ -161,6 +195,21 @@ def _render_probe_summary(probe: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _render_comparison_result(row: dict[str, Any]) -> str:
+    if row["status"] == "succeeded":
+        return f"speedup={row['speedup']:.3f}x max_abs_diff={row['max_abs_diff']:.8f}"
+    reasons = [
+        f"{label}: {row[key]}"
+        for label, key in (
+            ("Baseline validation", "baseline_validation_error"),
+            ("Optimized validation", "optimized_validation_error"),
+            ("Comparison", "comparison_error"),
+        )
+        if row[key] is not None
+    ]
+    return f"{row['status']}: " + " | ".join(reasons)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=("probe", "compare", "sweep"), default="probe")
@@ -199,6 +248,9 @@ def main() -> int:
     if args.mode == "probe":
         payload: dict[str, Any] = probe
     else:
+        if probe["gpu_count"] < 1:
+            print("SKIPPED: CUDA is required for tier handoff compare and sweep", file=sys.stderr)
+            return 1
         lock_ctx = (
             lock_gpu_clocks(device=0, sm_clock_mhz=args.sm_clock_mhz, mem_clock_mhz=args.mem_clock_mhz)
             if args.lock_gpu_clocks
@@ -228,33 +280,33 @@ def main() -> int:
     elif args.mode == "probe":
         print(_render_probe_summary(payload))
     elif args.mode == "compare":
-        print("NCCL/NIXL/NVSHMEM tier handoff direct compare")
+        print("Single-GPU CUDA tier handoff compare")
         print(
             f"shape=blocks{payload['workload']['total_blocks']} "
             f"selected{payload['workload']['selected_blocks']} "
             f"block_kib{payload['workload']['block_kib']} "
             f"inner{payload['workload']['inner_iterations']}"
         )
-        print(f"baseline:  {payload['baseline_latency_ms']:.6f} ms")
-        print(f"optimized: {payload['optimized_latency_ms']:.6f} ms")
-        print(f"speedup:   {payload['speedup']:.3f}x")
-        print(f"max_abs_diff: {payload['max_abs_diff']:.8f}")
+        for arm in ("baseline", "optimized"):
+            latency = payload[f"{arm}_latency_ms"]
+            print(f"{arm}: {latency:.6f} ms" if latency is not None else f"{arm}: timing unavailable")
+        print(_render_comparison_result(payload))
         if args.json_out is not None:
             print(f"wrote: {args.json_out}")
     else:
-        print("NCCL/NIXL/NVSHMEM tier handoff sweep")
+        print("Single-GPU CUDA tier handoff sweep")
         for row in payload["rows"]:
-            print(
-                f"selected_blocks={row['selected_blocks']:>4} "
-                f"baseline={row['baseline_latency_ms']:.6f} ms "
-                f"optimized={row['optimized_latency_ms']:.6f} ms "
-                f"speedup={row['speedup']:.3f}x "
-                f"max_abs_diff={row['max_abs_diff']:.8f}"
+            baseline_ms = row["baseline_latency_ms"]
+            optimized_ms = row["optimized_latency_ms"]
+            latencies = (
+                f" baseline={baseline_ms:.6f} ms optimized={optimized_ms:.6f} ms"
+                if baseline_ms is not None and optimized_ms is not None else ""
             )
+            print(f"selected_blocks={row['selected_blocks']:>4}{latencies} {_render_comparison_result(row)}")
         if args.json_out is not None:
             print(f"wrote: {args.json_out}")
 
-    return 0
+    return 0 if args.mode == "probe" or payload["status"] == "succeeded" else 1
 
 
 if __name__ == "__main__":

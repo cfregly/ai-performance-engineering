@@ -31,29 +31,34 @@ _WORKLOAD_MODULES = {
 }
 
 
-def _uses_blackwell_nccl_environment(*, workload: str, variant: str) -> bool:
-    """Apply the same NCCL controls to both pipeline comparison arms."""
-    return workload == "pipeline" or variant == "optimized"
+def _configure_worker_environment(*, workload: str) -> None:
+    """Resolve the NCCL launch settings before importing the workload."""
+    policy = os.environ.get("AISP_NVSHMEM_NCCL_POLICY", "tuned")
+    if policy not in {"tuned", "inherit"}:
+        raise ValueError("AISP_NVSHMEM_NCCL_POLICY must be 'tuned' or 'inherit'")
 
-
-def _configure_worker_environment(*, workload: str, variant: str) -> None:
-    if not _uses_blackwell_nccl_environment(workload=workload, variant=variant):
-        return
-    from ch04.optimized_nvshmem_pipeline_parallel_multigpu import (
-        _configure_blackwell_nccl,
-    )
-
-    configured = _configure_blackwell_nccl()
-    if workload == "pipeline":
-        resolved = {
-            name: os.environ.get(name, configured_value)
-            for name, configured_value in configured.items()
-        }
-        print(
-            "[nvshmem-worker] pipeline NCCL environment: "
-            + json.dumps(resolved, sort_keys=True),
-            flush=True,
+    overrides = {name: value for name, value in os.environ.items() if name.startswith("NCCL_")}
+    if policy == "tuned":
+        from ch04.optimized_nvshmem_pipeline_parallel_multigpu import (
+            _configure_blackwell_nccl,
         )
+
+        try:
+            _configure_blackwell_nccl()
+        finally:
+            os.environ.update(overrides)
+
+    resolved = {name: value for name, value in os.environ.items() if name.startswith("NCCL_")}
+    print(
+        f"[nvshmem-worker] {workload} NCCL environment: "
+        + json.dumps(resolved, sort_keys=True),
+        flush=True,
+    )
+    print(
+        f"[nvshmem-worker] {workload} NCCL policy: "
+        + json.dumps({"policy": policy, "operator_overrides": overrides}, sort_keys=True),
+        flush=True,
+    )
 
 
 def _parse_args() -> tuple[argparse.Namespace, list[str]]:
@@ -65,7 +70,7 @@ def _parse_args() -> tuple[argparse.Namespace, list[str]]:
 
 def _run_workload() -> None:
     args, workload_args = _parse_args()
-    _configure_worker_environment(workload=args.workload, variant=args.variant)
+    _configure_worker_environment(workload=args.workload)
 
     module_name = _WORKLOAD_MODULES[args.workload]
     module = importlib.import_module(module_name)

@@ -25,6 +25,7 @@ Usage:
     )
 """
 
+import argparse
 import contextlib
 import torch
 import torch.nn as nn
@@ -120,7 +121,6 @@ try:
     _TE_AVAILABLE = True
 except Exception:
     _TE_AVAILABLE = False
-    print("Info: Transformer Engine not available. FP8 will use standard autocast.")
     
     # No-op stand-in so the code runs without TE installed
     class _NullCtx(contextlib.ContextDecorator):
@@ -700,20 +700,34 @@ def quantize_kv_cache_on_memory_pressure(
     if target_precision == PrecisionMode.FP16:
         return kv_cache.to(torch.float16)
 
+    if target_precision == PrecisionMode.BF16:
+        return kv_cache.to(torch.bfloat16)
+
     return kv_cache
+
+
+def parse_args() -> argparse.Namespace:
+    """Parse the standalone Chapter 19 demo arguments."""
+    parser = argparse.ArgumentParser(
+        description="Dynamic precision switching demo for Chapter 19.",
+    )
+    return parser.parse_args()
 
 
 # Example usage and testing
 if __name__ == '__main__':
+    parse_args()
+
     print("=" * 70)
     print("Dynamic Precision Switching Demo (Chapter 19)")
     print("=" * 70)
     
     # Check if CUDA is available
     if not torch.cuda.is_available():
-        print("\nWarning: CUDA not available. This demo requires a GPU.")
-        print("Exiting...")
-        exit(0)
+        raise SystemExit("SKIPPED: Dynamic precision switching requires CUDA.")
+
+    if not _TE_AVAILABLE:
+        print("Info: Transformer Engine not available. FP8 will use standard autocast.")
     
     device = torch.device("cuda")
     

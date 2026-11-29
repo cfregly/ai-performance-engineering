@@ -33,6 +33,12 @@ The earlier `regional_compilation` expectations are retired. Its baseline runs t
 
 Both the regional and `piece_graphs` comparisons verify the weights and the full measured output. Graph paths poison their replay buffers before timing to catch stale outputs. Both comparisons need fresh B200 measurements.
 
+The standalone GPT tool compares eager and compiled execution of the same
+partitioned model. Its `--tensor-parallel-gpus` flag assigns whole layers to
+devices. The JSON records the requested and resolved attention and FP8 paths.
+The native `weight-only` mode stores E4M3 weights and quantizes activations for
+each GEMM. The GEMM returns BF16 before conversion to the model dtype.
+
 ## Profiler Evidence
 Use deep-dive runs when you want Nsight-backed evidence for backend selection and scheduling behavior:
 

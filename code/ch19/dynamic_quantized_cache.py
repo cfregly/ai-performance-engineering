@@ -86,6 +86,8 @@ def build_generation_kwargs(
     use_quantized_cache: bool,
     *,
     backend: str = "hqq",
+    start_bits: int = 8,
+    fallback_bits: int = 4,
     offload: bool = False,
 ) -> Dict[str, object]:
     if not use_quantized_cache:
@@ -93,7 +95,11 @@ def build_generation_kwargs(
         cache_cfg = None
     else:
         impl = "quantized"
-        cache_cfg = make_quantized_cache_config(backend).to_config()
+        cache_cfg = make_quantized_cache_config(
+            backend,
+            start_bits=start_bits,
+            fallback_bits=fallback_bits,
+        ).to_config()
 
     if offload:
         impl = "offloaded"
@@ -131,8 +137,12 @@ def main() -> None:
     args = parse_args()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    policy = make_quantized_cache_config(start_bits=args.bits, fallback_bits=4)
-    gen_kwargs = build_generation_kwargs(use_quantized_cache=True, backend=policy.backend, offload=args.offload)
+    gen_kwargs = build_generation_kwargs(
+        use_quantized_cache=True,
+        start_bits=args.bits,
+        fallback_bits=4,
+        offload=args.offload,
+    )
     print("Generation kwargs:", gen_kwargs)
 
     demo_quantized_cache(device, bits=args.bits)

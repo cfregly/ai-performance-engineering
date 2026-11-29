@@ -220,6 +220,19 @@ owned workers exited and the diagnostics were retained.
 At the suite entry point, verify that a deadline preserves completed results
 and leaves later targets unstarted. Exercise forced worker exit and check the
 coordinator's restoration of application clocks and persistence by GPU UUID.
+Repeat through the profiler and end-to-end entry points. Include a real child
+in a separate session, normal profiler exit, a forced cancellation, and a
+clock transition before checking restoration.
+
+For a training pipeline, verify forward outputs and backward gradients from
+each measured schedule. Use an independent serial reference with the same loss
+in both variants. Inject a missing or corrupted transfer where the expected
+value is nonzero. Validate the expected value before trusting the negative
+control.
+
+For a compiler option, check the selected framework's argument handling and
+generated kernel. For a tool or demo, run the registered CLI with the required
+inputs and hardware. Record a capability skip when execution cannot start.
 
 Report these fields:
 

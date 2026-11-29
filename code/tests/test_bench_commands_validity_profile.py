@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import signal
+import time
 
 import pytest
 
@@ -10,6 +11,7 @@ from core.benchmark.bench_commands import (
     _read_progress_payload_for_heartbeat,
     _validate_validity_profile,
 )
+from core.harness.suite_deadline import SuiteDeadlineExceeded
 
 
 def test_validate_validity_profile_default_is_strict() -> None:
@@ -101,3 +103,25 @@ def test_apply_suite_timeout_restores_previous_alarm_state() -> None:
     assert restored_handler is _handler
     assert 0.0 < restored_delay <= 5.0
     assert restored_interval == pytest.approx(0.0, abs=0.05)
+
+
+@pytest.mark.skipif(
+    not hasattr(signal, "SIGALRM") or not hasattr(signal, "getitimer"),
+    reason="SIGALRM interval timers unavailable on this platform",
+)
+def test_apply_suite_timeout_uses_the_remaining_time_and_preserves_the_configured_budget() -> None:
+    deadline = time.monotonic() + 1
+    restore = _apply_suite_timeout(14400, deadline_at=deadline)
+    try:
+        delay, _ = signal.getitimer(signal.ITIMER_REAL)
+        assert 0.0 < delay <= 1.0
+        with pytest.raises(SuiteDeadlineExceeded) as stopped:
+            signal.pause()
+        assert stopped.value.seconds == 14400
+    finally:
+        restore()
+
+    previous_handler = signal.getsignal(signal.SIGALRM)
+    with pytest.raises(SuiteDeadlineExceeded):
+        _apply_suite_timeout(14400, deadline_at=deadline)
+    assert signal.getsignal(signal.SIGALRM) is previous_handler

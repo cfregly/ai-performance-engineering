@@ -32,9 +32,11 @@ from core.benchmark.skip_reason import (
 )
 from core.harness.backend_policy import BackendPolicyName, apply_backend_policy
 from core.harness.torchrun_runtime_provenance import (
+    COORDINATOR_LOCKED_GPU_UUIDS_ENV,
     collect_torchrun_measured_devices,
     emit_torchrun_runtime_provenance,
     observe_torchrun_device,
+    parse_coordinator_locked_gpu_uuids,
 )
 from core.utils.cooperative_subprocess import unwind_on_process_termination
 from core.utils.python_entrypoints import temporary_sys_path
@@ -191,7 +193,12 @@ def main(argv: list[str] | None = None) -> None:
     expected_cuda_seed: int | None = args.aisp_expected_cuda_seed
 
     lock_requested = os.environ.get("AISP_LOCK_GPU_CLOCKS") == "1"
+    borrow_requested = os.environ.get("AISP_BORROW_GPU_CLOCKS") == "1"
     ramp_requested = os.environ.get("AISP_RAMP_GPU_CLOCKS", "1") == "1"
+    coordinator_locked_gpu_uuids = parse_coordinator_locked_gpu_uuids(
+        os.environ.get(COORDINATOR_LOCKED_GPU_UUIDS_ENV),
+        required=False,
+    )
     local_rank = _resolve_local_rank()
 
     if torch.cuda.is_available():
@@ -206,11 +213,21 @@ def main(argv: list[str] | None = None) -> None:
                 device=local_rank,
                 sm_clock_mhz=_parse_int_env("AISP_GPU_SM_CLOCK_MHZ"),
                 mem_clock_mhz=_parse_int_env("AISP_GPU_MEM_CLOCK_MHZ"),
-                borrow_only=os.environ.get("AISP_BORROW_GPU_CLOCKS") == "1",
+                borrow_only=borrow_requested,
             )
             with unwind_on_process_termination(), lock_ctx:
-                if args.aisp_emit_runtime_provenance:
+                if args.aisp_emit_runtime_provenance or coordinator_locked_gpu_uuids:
                     clock_lock_device = observe_torchrun_device(torch.device("cuda", local_rank))
+                    if (
+                        coordinator_locked_gpu_uuids
+                        and (
+                            clock_lock_device is None
+                            or clock_lock_device.uuid not in coordinator_locked_gpu_uuids
+                        )
+                    ):
+                        raise RuntimeError(
+                            f"Torchrun rank {local_rank} clock lock is outside the coordinator GPU UUID roster"
+                        )
                 if ramp_requested:
                     ramp_gpu_clocks(device=local_rank)
                 _run_profiled_target(script_path, module_name, remainder)

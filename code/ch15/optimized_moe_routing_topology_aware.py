@@ -12,6 +12,7 @@ class OptimizedMoERoutingTopologyAwareBenchmark(SharedExpertMoEBenchmarkBase):
     route_mode = "topology_aware"
     dispatch_mode = "mask_scan"
     normalize_mask_scan_shape = True
+    compare_routing_policies = True
     nvtx_label = "optimized_moe_routing_topology_aware"
 
 

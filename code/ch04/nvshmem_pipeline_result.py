@@ -22,7 +22,7 @@ NVSHMEM_PIPELINE_RESULT_DIR_ENV = "AISP_NVSHMEM_PIPELINE_RESULT_DIR"
 NVSHMEM_PIPELINE_RESULT_TOKEN_ENV = "AISP_NVSHMEM_PIPELINE_RESULT_TOKEN"
 NVSHMEM_PIPELINE_RESULT_VARIANT_ENV = "AISP_NVSHMEM_PIPELINE_RESULT_VARIANT"
 NVSHMEM_PIPELINE_RESULT_LAUNCH_WALL_NS_ENV = "AISP_TORCHRUN_RESULT_LAUNCH_WALL_NS"
-NVSHMEM_PIPELINE_RESULT_SCHEMA = "aisp.nvshmem.pipeline-result.v1"
+NVSHMEM_PIPELINE_RESULT_SCHEMA = "aisp.nvshmem.pipeline-result.v2"
 
 _ConfigurationValue = bool | int | str
 _SUPPORTED_VARIANTS = frozenset({"baseline", "optimized"})
@@ -105,6 +105,15 @@ class NVSHMEMPipelineWorkloadResult:
         configuration = _normalize_configuration(self.configuration)
         if configuration.get("transport") != self.transport:
             raise ValueError("Pipeline result transport/configuration mismatch")
+        if configuration.get("verification_dtype") != "float16":
+            raise ValueError("Pipeline result must declare float16 verification")
+        if configuration.get("verification_loss") != "output[...,0].sum":
+            raise ValueError("Pipeline result must declare its discriminating loss")
+        if (
+            configuration.get("verification_output")
+            != "forward-and-stage-parameter-gradients"
+        ):
+            raise ValueError("Pipeline result must declare forward and gradient evidence")
         if not self.verify_inputs:
             raise ValueError("Pipeline verification inputs cannot be empty")
         for name, tensor in self.verify_inputs.items():
@@ -115,8 +124,36 @@ class NVSHMEMPipelineWorkloadResult:
         reference = _require_finite_tensor("reference", self.reference_output)
         if output.shape != reference.shape or output.dtype != reference.dtype:
             raise RuntimeError("Pipeline output/reference shape or dtype differs")
+        pipeline_inputs = _require_finite_tensor(
+            "input 'pipeline_inputs'",
+            self.verify_inputs.get("pipeline_inputs"),
+        )
+        stage_parameters = _require_finite_tensor(
+            "input 'pipeline_stage_parameters'",
+            self.verify_inputs.get("pipeline_stage_parameters"),
+        )
+        if pipeline_inputs.ndim < 2 or pipeline_inputs.shape[0] != self.iterations:
+            raise RuntimeError("Pipeline inputs do not cover every measured schedule")
+        if (
+            stage_parameters.ndim != 2
+            or stage_parameters.shape[0] != self.world_size
+        ):
+            raise RuntimeError("Pipeline stage parameters do not cover every rank")
+        if output.ndim != 2 or output.shape[0] != self.iterations:
+            raise RuntimeError("Pipeline verification output must cover every schedule")
+        expected_values_per_schedule = (
+            int(pipeline_inputs[0].numel()) + int(stage_parameters.numel())
+        )
+        if output.shape[1] != expected_values_per_schedule:
+            raise RuntimeError(
+                "Pipeline verification output does not contain full forward and gradient values"
+            )
+        if output.dtype != pipeline_inputs.dtype or output.dtype != stage_parameters.dtype:
+            raise RuntimeError("Pipeline verification tensors must use one precision")
         if self.batch_size <= 0 or self.parameter_count <= 0:
             raise ValueError("Pipeline batch and parameter counts must be positive")
+        if int(stage_parameters.numel()) != self.parameter_count:
+            raise RuntimeError("Pipeline stage parameters differ from parameter_count")
         rtol, atol = (float(value) for value in self.output_tolerance)
         if not all(math.isfinite(value) and value >= 0 for value in (rtol, atol)):
             raise ValueError("Pipeline output tolerance must be finite and nonnegative")

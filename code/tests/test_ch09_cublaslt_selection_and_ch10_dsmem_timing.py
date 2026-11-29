@@ -74,6 +74,10 @@ def test_cublaslt_heuristic_distinguishes_unavailable_results_from_errors(tmp_pa
         #include <cassert>
         int main() {
             using aisp::check_rank_zero_heuristic;
+            using aisp::datacenter_blackwell_requires_cublaslt_algorithm;
+            static_assert(datacenter_blackwell_requires_cublaslt_algorithm(10));
+            static_assert(!datacenter_blackwell_requires_cublaslt_algorithm(12));
+            static_assert(!datacenter_blackwell_requires_cublaslt_algorithm(9));
             const auto ok = CUBLAS_STATUS_SUCCESS;
             const auto unavailable = CUBLAS_STATUS_NOT_SUPPORTED;
             const auto fault = CUBLAS_STATUS_INTERNAL_ERROR;
