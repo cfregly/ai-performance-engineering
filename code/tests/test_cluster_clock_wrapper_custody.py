@@ -6,11 +6,13 @@ import contextlib
 import json
 import os
 from pathlib import Path
+import selectors
 import signal
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 
 import pytest
 
@@ -574,6 +576,40 @@ def _clock_command_result(log: str) -> dict:
     return json.loads(result_lines[0])
 
 
+def _accept_or_process_exit(
+    listener: socket.socket,
+    process: subprocess.Popen,
+    *,
+    log=None,
+):
+    read_fd, write_fd = os.pipe()
+
+    def observe_exit() -> None:
+        process.wait()
+        with contextlib.suppress(BrokenPipeError):
+            os.write(write_fd, b"exited")
+        os.close(write_fd)
+
+    threading.Thread(target=observe_exit, daemon=True).start()
+    try:
+        with selectors.DefaultSelector() as selector:
+            selector.register(listener, selectors.EVENT_READ, "ready")
+            selector.register(read_fd, selectors.EVENT_READ, "exit")
+            events = selector.select()
+        if any(key.data == "ready" for key, _ in events):
+            return listener.accept()
+        output = ""
+        if log is not None:
+            log.flush()
+            log.seek(0)
+            output = log.read()
+        raise AssertionError(
+            f"fixture process exited with status {process.returncode} before readiness\n{output}"
+        )
+    finally:
+        os.close(read_fd)
+
+
 def _run_synchronized_wrapper_error(
     tmp_path: Path,
     *,
@@ -581,6 +617,7 @@ def _run_synchronized_wrapper_error(
     error_phase: str,
     invocation: str,
     close_stderr: bool,
+    environment_overrides: dict[str, str | None] | None = None,
 ) -> tuple[int, str, dict]:
     metadata = tmp_path / f"{wrapper}-{error_phase}-{invocation}.json"
     wrapper_options = (
@@ -596,6 +633,20 @@ def _run_synchronized_wrapper_error(
         address = str(Path(scratch) / "ready")
         error_ready.bind(address)
         error_ready.listen(1)
+        environment = {
+            **os.environ,
+            "CUDA_VISIBLE_DEVICES": "",
+            "OMPI_COMM_WORLD_LOCAL_RANK": "0",
+            "OMPI_COMM_WORLD_RANK": "0",
+            "OMPI_COMM_WORLD_SIZE": "1",
+            "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+            "RAMP_GPU_CLOCKS": "0",
+        }
+        for key, value in (environment_overrides or {}).items():
+            if value is None:
+                environment.pop(key, None)
+            else:
+                environment[key] = value
         process = subprocess.Popen(
             [
                 sys.executable,
@@ -614,18 +665,10 @@ def _run_synchronized_wrapper_error(
             stdout=log,
             stderr=subprocess.PIPE if close_stderr else log,
             start_new_session=True,
-            env={
-                **os.environ,
-                "CUDA_VISIBLE_DEVICES": "",
-                "OMPI_COMM_WORLD_LOCAL_RANK": "0",
-                "OMPI_COMM_WORLD_RANK": "0",
-                "OMPI_COMM_WORLD_SIZE": "1",
-                "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
-                "RAMP_GPU_CLOCKS": "0",
-            },
+            env=environment,
         )
         try:
-            connection, _ = error_ready.accept()
+            connection, _ = _accept_or_process_exit(error_ready, process, log=log)
             with connection, connection.makefile("r") as ready:
                 assert ready.readline() == "ready\n"
                 if close_stderr:
@@ -726,7 +769,7 @@ def test_clock_wrapper_reaps_the_command_before_restoring(
             },
         )
         try:
-            connection, _ = signal_ready.accept()
+            connection, _ = _accept_or_process_exit(signal_ready, process, log=log)
             with connection, connection.makefile("r") as ready:
                 child_pid = int(ready.readline())
             if wrapper == "lock_and_run":
@@ -830,7 +873,7 @@ def test_closed_stderr_cannot_interrupt_live_descendant_drain(
             },
         )
         try:
-            connection, _ = child_ready.accept()
+            connection, _ = _accept_or_process_exit(child_ready, process, log=log)
             with connection, connection.makefile("r") as ready:
                 child_pid = int(ready.readline())
 
@@ -841,7 +884,7 @@ def test_closed_stderr_cannot_interrupt_live_descendant_drain(
             else:
                 process.send_signal(signal.SIGTERM)
 
-            connection, _ = child_finished.accept()
+            connection, _ = _accept_or_process_exit(child_finished, process, log=log)
             with connection, connection.makefile("r") as finished:
                 assert int(finished.readline()) == child_pid
 
@@ -991,10 +1034,32 @@ def test_clock_wrapper_normalizes_a_direct_child_signal_status(
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires UNIX sockets and process groups")
-def test_normal_direct_child_exit_reports_and_drains_its_live_workload(tmp_path: Path) -> None:
+@pytest.mark.parametrize("wrapper", ["lock_and_run", "nccl_lock_wrapper"])
+@pytest.mark.parametrize(
+    ("leader_action", "expected_process_returncode", "expected_returncode"),
+    [
+        pytest.param("exit 0", 0, 1, id="normal-leader"),
+        pytest.param(
+            "kill -KILL $$",
+            -signal.SIGKILL,
+            128 + signal.SIGKILL,
+            id="signaled-leader",
+        ),
+    ],
+)
+def test_direct_child_exit_reports_and_drains_its_live_workload(
+    tmp_path: Path,
+    wrapper: str,
+    leader_action: str,
+    expected_process_returncode: int,
+    expected_returncode: int,
+) -> None:
     state = tmp_path / "clocks"
     child_receipt = tmp_path / "child.json"
     metadata = tmp_path / "lock.json"
+    wrapper_options = (
+        ["--lock-meta-out", str(metadata)] if wrapper == "lock_and_run" else []
+    )
     child_pid = None
     with (
         tempfile.TemporaryDirectory(prefix="aisp-clock-", dir="/tmp") as scratch,
@@ -1017,13 +1082,12 @@ def test_normal_direct_child_exit_reports_and_drains_its_live_workload(tmp_path:
                 sys.executable,
                 "-c",
                 _FIXTURE_OWNER,
-                "cluster.scripts.lock_and_run",
-                "--lock-meta-out",
-                str(metadata),
+                f"cluster.scripts.{wrapper}",
+                *wrapper_options,
                 "--",
                 "bash",
                 "-c",
-                "trap 'exit 0' USR1; \"$@\" \"$$\" & wait",
+                f"trap '{leader_action}' USR1; \"$@\" \"$$\" & wait",
                 "bash",
                 *workload,
             ],
@@ -1032,16 +1096,18 @@ def test_normal_direct_child_exit_reports_and_drains_its_live_workload(tmp_path:
             start_new_session=True,
             env={
                 **os.environ,
-                "CUDA_VISIBLE_DEVICES": "",
                 "AISP_TEST_CLOCK_CUSTODY_DIRECTORY": str(tmp_path),
+                "CUDA_VISIBLE_DEVICES": "",
+                "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+                "RAMP_GPU_CLOCKS": "0",
             },
         )
         try:
-            connection, _ = signal_ready.accept()
+            connection, _ = _accept_or_process_exit(signal_ready, process, log=log)
             with connection, connection.makefile("r") as ready:
                 child_pid = int(ready.readline())
 
-            assert process.wait() == 1
+            assert process.wait() == expected_returncode
             assert state.read_text() == "restored"
             assert json.loads(child_receipt.read_text()) == {
                 "signum": signal.SIGTERM,
@@ -1049,13 +1115,21 @@ def test_normal_direct_child_exit_reports_and_drains_its_live_workload(tmp_path:
             }
             with pytest.raises(ProcessLookupError):
                 os.kill(child_pid, 0)
-            receipt = json.loads(metadata.read_text())
+            if wrapper == "lock_and_run":
+                receipt = json.loads(metadata.read_text())
+            else:
+                log.seek(0)
+                receipt = _clock_command_result(log.read())
             assert receipt["outcome"] == "process_group_custody_error"
-            assert receipt["process_returncode"] == 0
-            assert receipt["returncode"] == 1
-            assert receipt["process_group_cleanup"]["signal_sent_after_direct_child"] == (
-                signal.SIGTERM.name
-            )
+            assert receipt["process_returncode"] == expected_process_returncode
+            assert receipt["returncode"] == expected_returncode
+            cleanup = receipt["process_group_cleanup"]
+            assert cleanup["status"] == "custody_error_drained"
+            assert cleanup["signal_sent_after_direct_child"] == signal.SIGTERM.name
+            assert [row["pid"] for row in cleanup["survivors_after_direct_child"]] == [
+                child_pid
+            ]
+            assert all(row["name"] for row in cleanup["survivors_after_direct_child"])
         finally:
             if process.poll() is None:
                 os.killpg(process.pid, signal.SIGKILL)
@@ -1123,7 +1197,7 @@ def test_wrapper_records_signal_before_command_owner_starts(
             },
         )
         try:
-            connection, _ = signal_ready.accept()
+            connection, _ = _accept_or_process_exit(signal_ready, process, log=log)
             with connection, connection.makefile("r") as ready:
                 assert int(ready.readline()) == process.pid
 
@@ -1210,10 +1284,10 @@ def test_wrapper_finishes_group_drain_after_a_second_signal(
             },
         )
         try:
-            connection, _ = signal_ready.accept()
+            connection, _ = _accept_or_process_exit(signal_ready, process, log=log)
             with connection, connection.makefile("r") as ready:
                 child_pid = int(ready.readline())
-            connection, _ = cleanup_ready.accept()
+            connection, _ = _accept_or_process_exit(cleanup_ready, process, log=log)
             with connection, connection.makefile("r") as ready:
                 assert int(ready.readline()) == child_pid
 
@@ -1290,7 +1364,7 @@ def test_wrapper_restores_both_devices_after_signal_during_first_restore(
             },
         )
         try:
-            connection, _ = restore_ready.accept()
+            connection, _ = _accept_or_process_exit(restore_ready, process, log=log)
             with connection, connection.makefile("r") as ready:
                 assert int(ready.readline()) == process.pid
 
@@ -1339,7 +1413,7 @@ def test_shell_entrypoint_records_acquisition_interruption(
             env=environment,
         )
         try:
-            connection, _ = signal_ready.accept()
+            connection, _ = _accept_or_process_exit(signal_ready, process, log=log)
             with connection, connection.makefile("r") as ready:
                 wrapper_pid = int(ready.readline())
 
@@ -1390,7 +1464,7 @@ def test_shell_entrypoint_preserves_child_exit_and_restore_receipt(tmp_path: Pat
             env=environment,
         )
         try:
-            connection, _ = signal_ready.accept()
+            connection, _ = _accept_or_process_exit(signal_ready, process, log=log)
             with connection, connection.makefile("r") as ready:
                 wrapper_pid = int(ready.readline())
 
@@ -1458,7 +1532,7 @@ def test_wrapper_interrupt_receipt_keeps_restore_exception_note(
             },
         )
         try:
-            connection, _ = signal_ready.accept()
+            connection, _ = _accept_or_process_exit(signal_ready, process, log=log)
             with connection, connection.makefile("r") as ready:
                 assert int(ready.readline()) == process.pid
 
@@ -1578,6 +1652,31 @@ def test_wrapper_restore_error_keeps_error_outcome_after_recorded_signal(
     assert receipt["process_returncode"] == 0
     assert receipt["returncode"] == 1
     assert receipt["cancellation"]["received_signal"] == signal.SIGTERM.name
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires UNIX sockets")
+def test_wrapper_handshake_reports_an_exit_before_readiness(tmp_path: Path) -> None:
+    with pytest.raises(
+        AssertionError,
+        match="fixture process exited with status 1 before readiness",
+    ) as raised:
+        _run_synchronized_wrapper_error(
+            tmp_path,
+            wrapper="nccl_lock_wrapper",
+            error_phase="pre_lock",
+            invocation="executable",
+            close_stderr=False,
+            environment_overrides={
+                "OMPI_COMM_WORLD_LOCAL_RANK": None,
+                "OMPI_COMM_WORLD_RANK": None,
+                "OMPI_COMM_WORLD_SIZE": "2",
+            },
+        )
+
+    assert (
+        "OMPI_COMM_WORLD_LOCAL_RANK must be set when OMPI_COMM_WORLD_SIZE > 1"
+        in str(raised.value)
+    )
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires UNIX sockets")
