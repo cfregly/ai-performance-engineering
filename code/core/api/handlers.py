@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import signal
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -69,13 +70,34 @@ def _benchmark_e2e_owner_state_publisher(
 ) -> Callable[[str, Dict[str, Any]], None]:
     """Keep E2E cancellation registered until every owned group member exits."""
     process_group_id: Optional[int] = None
+    observer_stop = threading.Event()
+    observer_thread: Optional[threading.Thread] = None
+
+    def _observe_owned_watcher() -> None:
+        while not observer_stop.is_set():
+            if process_group_id is not None:
+                owned_watcher = _benchmark_e2e_watcher_in_process_group(
+                    watcher_status_path=watcher_status_path,
+                    watcher_status_before=watcher_status_before,
+                    process_group_id=process_group_id,
+                )
+                if owned_watcher is not None:
+                    ownership["watcher"] = owned_watcher
+                    return
+            observer_stop.wait(0.05)
 
     def _publish(state: str, details: Dict[str, Any]) -> None:
-        nonlocal process_group_id
+        nonlocal observer_thread, process_group_id
         if state == "started":
             raw_process_group_id = details.get("process_group_id")
             if type(raw_process_group_id) is int and raw_process_group_id > 0:
                 process_group_id = raw_process_group_id
+                observer_thread = threading.Thread(
+                    target=_observe_owned_watcher,
+                    name=f"e2e-watcher-owner-{process_group_id}",
+                    daemon=True,
+                )
+                observer_thread.start()
         if state == "cleanup_completed" and process_group_id is not None:
             owned_watcher = _benchmark_e2e_watcher_in_process_group(
                 watcher_status_path=watcher_status_path,
@@ -84,6 +106,9 @@ def _benchmark_e2e_owner_state_publisher(
             )
             if owned_watcher is not None:
                 ownership["watcher"] = owned_watcher
+            observer_stop.set()
+            if observer_thread is not None:
+                observer_thread.join()
             while _benchmark_e2e_process_group_is_live(process_group_id):
                 if "watcher" not in ownership:
                     owned_watcher = _benchmark_e2e_watcher_in_process_group(
@@ -188,7 +213,12 @@ def _run_owned_benchmark_e2e_cli(
             ),
         )
     except CooperativeProcessInterrupted as exc:
-        watcher = dict(ownership.get("watcher") or {})
+        owned_watcher = ownership.get("watcher")
+        watcher = (
+            _read_json_if_exists(watcher_status_path) or dict(owned_watcher)
+            if isinstance(owned_watcher, dict)
+            else {}
+        )
         watcher_cancellation = watcher.get("cancellation")
         cancellation = dict(exc.result.get("cancellation") or {})
         signal_name = str(
@@ -208,6 +238,7 @@ def _run_owned_benchmark_e2e_cli(
                 run_dir=run_dir,
                 watcher_info=watcher,
                 signal_name=signal_name,
+                terminate_watcher=False,
             )
         raise
 
@@ -215,10 +246,22 @@ def _run_owned_benchmark_e2e_cli(
         str(completed.get("stdout") or ""),
         expected_run_id=expected_run_id,
     )
-    watcher = dict(ownership.get("watcher") or {})
+    owned_watcher = ownership.get("watcher")
+    watcher = (
+        _read_json_if_exists(watcher_status_path) or dict(owned_watcher)
+        if isinstance(owned_watcher, dict)
+        else {}
+    )
     watcher_cleanup = watcher.get("ownership_cleanup")
+    watcher_cancellation = watcher.get("cancellation")
+    watcher_was_cancelled = (
+        watcher.get("watch_state") == "owner_cancelled"
+        and isinstance(watcher_cancellation, dict)
+        and watcher_cancellation.get("cleanup_status") == "completed"
+    )
     if (
         watcher.get("owner_process_group") is True
+        and not watcher_was_cancelled
         and not (
             isinstance(watcher_cleanup, dict)
             and watcher_cleanup.get("cleanup_status") == "completed"
@@ -228,6 +271,7 @@ def _run_owned_benchmark_e2e_cli(
             run_id=expected_run_id,
             run_dir=run_dir,
             watcher_info=watcher,
+            terminate_watcher=False,
         )
 
     if watcher:
@@ -1087,6 +1131,10 @@ def benchmark_e2e_sweep(params: Dict[str, Any]) -> Dict[str, Any]:
     dry_run = bool(params.get("dry_run", False))
     run_id = _parse_str_param(params, "run_id")
     bench_root_raw = _parse_str_param(params, "bench_root")
+    suite_timeout = _parse_optional_int_param(params, "suite_timeout", minimum=0)
+    full_sweep_suite_timeout = _parse_optional_int_param(
+        params, "full_sweep_suite_timeout", minimum=0
+    )
     kwargs: Dict[str, Any] = {
         "run_tier1": bool(params.get("run_tier1", True)),
         "run_full_sweep": bool(params.get("run_full_sweep", False)),
@@ -1099,9 +1147,9 @@ def benchmark_e2e_sweep(params: Dict[str, Any]) -> Dict[str, Any]:
         "ssh_key": _parse_str_param(params, "ssh_key"),
         "bench_root": Path(bench_root_raw).resolve() if bench_root_raw else None,
         "profile_type": str(params.get("profile", "minimal")),
-        "suite_timeout": _parse_optional_int_param(params, "suite_timeout", minimum=0),
-        "full_sweep_suite_timeout": _parse_optional_int_param(
-            params, "full_sweep_suite_timeout", minimum=0
+        "suite_timeout": 0 if suite_timeout is None else suite_timeout,
+        "full_sweep_suite_timeout": (
+            0 if full_sweep_suite_timeout is None else full_sweep_suite_timeout
         ),
         "timeout_seconds": _parse_optional_int_param(params, "timeout_seconds", minimum=1),
         "artifacts_dir": _parse_str_param(params, "artifacts_dir"),

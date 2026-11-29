@@ -4383,8 +4383,9 @@ def _record_owned_watcher_cancellation(
     run_dir: Path,
     watcher_info: Optional[Dict[str, Any]],
     signal_name: str,
+    terminate_watcher: bool = True,
 ) -> Optional[Dict[str, Any]]:
-    """Reap an owner-group watcher and persist its terminal cancellation receipt."""
+    """Stop and reap an owner-group watcher, then persist its cancellation receipt."""
     if not watcher_info or not watcher_info.get("owner_process_group"):
         return None
     watcher_pid = watcher_info.get("watcher_pid")
@@ -4393,6 +4394,11 @@ def _record_owned_watcher_cancellation(
 
     cleanup_status = "completed"
     returncode: Optional[int] = None
+    if terminate_watcher:
+        try:
+            os.kill(watcher_pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
     try:
         waited_pid, wait_status = os.waitpid(watcher_pid, 0)
         if waited_pid == watcher_pid:
@@ -4435,8 +4441,9 @@ def _record_owned_watcher_terminal_cleanup(
     run_id: str,
     run_dir: Path,
     watcher_info: Optional[Dict[str, Any]],
+    terminate_watcher: bool = True,
 ) -> Optional[Dict[str, Any]]:
-    """Wait for an owner-group watcher to observe the terminal run state and exit."""
+    """Stop and reap an owner-group watcher after the run reaches a terminal state."""
     if not watcher_info or not watcher_info.get("owner_process_group"):
         return None
     watcher_pid = watcher_info.get("watcher_pid")
@@ -4445,6 +4452,11 @@ def _record_owned_watcher_terminal_cleanup(
 
     cleanup_status = "completed"
     returncode: Optional[int] = None
+    if terminate_watcher:
+        try:
+            os.kill(watcher_pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
     try:
         waited_pid, wait_status = os.waitpid(watcher_pid, 0)
         if waited_pid == watcher_pid:
@@ -4461,6 +4473,7 @@ def _record_owned_watcher_terminal_cleanup(
     status_path = e2e_watcher_status_path(run_dir)
     status = dict(_read_json_if_exists(status_path) or {})
     status["owner_process_group"] = True
+    status["watch_state"] = "completed"
     status["ownership_cleanup"] = receipt
     _write_json(status_path, status)
     _append_event(
@@ -5314,10 +5327,16 @@ def _validate_resume_contract(
         return "Resume contract mismatch: " + ". ".join(details)
 
     def _timeout_is_compatible(field_name: str, requested_value: Any, stored_value: Any) -> bool:
-        if field_name != "suite_timeout":
-            return False
         if requested_value == stored_value:
             return True
+        if (
+            field_name in {"suite_timeout", "full_sweep_suite_timeout"}
+            and requested_value in (0, None)
+            and stored_value in (0, None)
+        ):
+            return True
+        if field_name != "suite_timeout":
+            return False
         if requested_value in (0, None):
             return True
         if stored_value in (0, None):
@@ -6349,6 +6368,11 @@ def run_benchmark_e2e_sweep(
             previous_handlers[signum] = signal.getsignal(signum)
             signal.signal(signum, _handle_abort_signal)
 
+    def _restore_abort_signal_handlers() -> None:
+        for signum, handler in previous_handlers.items():
+            signal.signal(signum, handler)
+        previous_handlers.clear()
+
     try:
         if run_tier1:
             tier1_stage = _find_stage(stages, "tier1")
@@ -6989,6 +7013,7 @@ def run_benchmark_e2e_sweep(
             == "succeeded",
         )
         run_finished_event_emitted = True
+        _restore_abort_signal_handlers()
         _persist_state()
         _record_owned_watcher_terminal_cleanup(
             run_id=resolved_run_id,
@@ -7027,8 +7052,7 @@ def run_benchmark_e2e_sweep(
         resume_available = True
         _abort_current_stage(error)
     finally:
-        for signum, handler in previous_handlers.items():
-            signal.signal(signum, handler)
+        _restore_abort_signal_handlers()
 
     if not run_finished_event_emitted:
         _append_run_event(
