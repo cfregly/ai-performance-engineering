@@ -152,6 +152,20 @@ def test_zero_demo_uses_only_the_current_steps_gradient() -> None:
     torch.testing.assert_close(trainer.fsdp_model.weight.detach(), torch.tensor([[0.932]]))
 
 
+def test_lockfree_prototype_averages_the_ready_peer_values(monkeypatch) -> None:
+    accumulator = object.__new__(training.LockFreeGradientAccumulator)
+    accumulator.world_size = 2
+    accumulator.local_version = 1
+    accumulator.accum_buffer = torch.tensor([2.0, 4.0])
+    accumulator.sym_handle = SimpleNamespace(
+        get_buffer=lambda peer: {1: torch.tensor([6.0, 10.0])}[peer],
+    )
+    monkeypatch.setattr(accumulator, "wait_all_versions", lambda *_: True)
+    monkeypatch.setattr(training, "symmetric_memory_available", lambda: True)
+
+    torch.testing.assert_close(accumulator.get_averaged(rank=0), torch.tensor([4.0, 7.0]))
+
+
 @pytest.mark.parametrize("transport", ["nccl-broadcast", "symmetric-memory"])
 def test_symmem_transports_report_explicit_cuda_capability_failure(transport: str) -> None:
     completed = _run_child(

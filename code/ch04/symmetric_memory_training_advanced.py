@@ -515,8 +515,8 @@ class LockFreeGradientAccumulator:
             for peer in range(self.world_size):
                 if peer == rank:
                     continue
-                    remote_buf = self.sym_handle.get_buffer(peer)
-                    total.add_(remote_buf)
+                remote_buf = self.sym_handle.get_buffer(peer)
+                total.add_(remote_buf)
             return total / self.world_size
         else:
             # Fallback to NCCL
