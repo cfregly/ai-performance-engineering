@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import suppress
 import json
 import os
 from pathlib import Path
@@ -818,18 +819,24 @@ read -r _ < "$RUN_BLOCK"
         text=True,
         start_new_session=True,
     )
-    assert process.stdout is not None
-    assert process.stdout.readline().strip() == "READY"
-    run_fd = os.open(run_block, os.O_WRONLY)
-    os.kill(process.pid, signal.SIGTERM)
-    os.write(run_fd, b"continue\n")
-    assert cleanup_ready.read_text(encoding="utf-8").strip() == "cleanup-ready"
-    release_fd = os.open(cleanup_release, os.O_WRONLY)
-    os.kill(process.pid, repeated_signal)
-    os.write(release_fd, b"continue\n")
-    os.close(release_fd)
-    stdout, stderr = process.communicate()
-    os.close(run_fd)
+    try:
+        assert process.stdout is not None
+        assert process.stdout.readline().strip() == "READY"
+        with run_block.open("wb", buffering=0) as run_gate:
+            os.kill(process.pid, signal.SIGTERM)
+            # The trap may release the initial FIFO before the write.
+            with suppress(BrokenPipeError):
+                run_gate.write(b"continue\n")
+        assert cleanup_ready.read_text(encoding="utf-8").strip() == "cleanup-ready"
+        with cleanup_release.open("wb", buffering=0) as cleanup_gate:
+            os.kill(process.pid, repeated_signal)
+            cleanup_gate.write(b"continue\n")
+        stdout, stderr = process.communicate()
+    finally:
+        if process.poll() is None:
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            process.communicate()
 
     assert process.returncode == 128 + signal.SIGTERM, (stdout, stderr)
     repeated_name = "TERM" if repeated_signal == signal.SIGTERM else "HUP"
