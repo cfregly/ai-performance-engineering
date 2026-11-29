@@ -3,6 +3,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 
+import pytest
+
 from labs.python_concurrency import hybrid_three_stage_pipeline as hybrid
 from labs.python_concurrency import taskrun_round1_asyncio as round1
 from labs.python_concurrency import taskrun_round2_controls as round2
@@ -42,6 +44,42 @@ def test_round1_terminal_state_invariants_ordering_and_retries() -> None:
     assert summary["success"] == 1
     assert summary["failed"] == 2
     assert summary["timed_out"] == 1
+
+
+@pytest.mark.parametrize(
+    ("fetch_timeout_ms", "write_timeout_ms", "expected_status"),
+    [
+        (1, None, hybrid.FAILED_STAGE_A),
+        (None, 1, hybrid.FAILED_STAGE_C),
+    ],
+)
+def test_hybrid_emits_a_terminal_result_for_each_configured_io_timeout(
+    fetch_timeout_ms: int | None, write_timeout_ms: int | None, expected_status: str,
+) -> None:
+    args = argparse.Namespace(
+        stage_a_workers=1,
+        stage_b_workers=1,
+        stage_c_workers=1,
+        queue_size=1,
+        fetch_timeout_ms=fetch_timeout_ms,
+        write_timeout_ms=write_timeout_ms,
+        cpu_rounds=4_000,
+    )
+    items = [{
+        "id": "slow-io",
+        "payload": "test configured deadlines",
+        "fetch_delay_ms": 50,
+        "write_delay_ms": 50,
+        "fetch_fail": False,
+        "write_fail": False,
+    }]
+
+    result, = asyncio.run(hybrid.run_pipeline(args=args, items=items))
+
+    assert result.idx == 0
+    assert result.item_id == "slow-io"
+    assert result.status == expected_status
+    assert result.error is not None and result.error.startswith("TimeoutError:")
 
 
 def test_round2_global_timeout_preserves_order_and_marks_cancellations() -> None:
