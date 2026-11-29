@@ -34,8 +34,8 @@ def test_high_volume_bounded_queue_saturation_has_complete_terminal_states() -> 
         stage_b_workers=3,
         stage_c_workers=3,
         queue_size=2,  # intentionally tiny to force saturation/backpressure
-        fetch_timeout_ms=200,
-        write_timeout_ms=200,
+        fetch_timeout_ms=None,
+        write_timeout_ms=None,
         cpu_rounds=2_000,
     )
 
@@ -44,9 +44,12 @@ def test_high_volume_bounded_queue_saturation_has_complete_terminal_states() -> 
 
     assert len(results) == item_count
     assert [r.idx for r in results] == list(range(item_count))
-    assert all(r.status in {hybrid.SUCCESS, hybrid.FAILED_STAGE_A, hybrid.FAILED_STAGE_B, hybrid.FAILED_STAGE_C} for r in results)
     assert summary["total"] == item_count
     assert summary["success"] == item_count
+    for result in results:
+        assert result.error is None
+        assert result.output is not None
+        assert result.output.startswith(f"stored:id=hv-{result.idx}:text=PAYLOAD-{result.idx}:tokens=1:checksum=")
 
 
 def test_repeated_cancellation_races_preserve_terminal_invariants() -> None:

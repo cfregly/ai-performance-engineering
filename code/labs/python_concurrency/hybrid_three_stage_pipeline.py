@@ -178,7 +178,7 @@ async def stage_a_worker(
     input_queue: asyncio.Queue[tuple[int, WorkItem] | None],
     queue_a_to_b: asyncio.Queue[dict[str, Any] | None],
     results: list[PipelineResult | None],
-    fetch_timeout_ms: int,
+    fetch_timeout_ms: int | None,
 ) -> None:
     """Stage A worker: fetch input and push envelope to stage B."""
 
@@ -196,7 +196,7 @@ async def stage_a_worker(
         try:
             fetched_payload = await asyncio.wait_for(
                 simulated_fetch(item),
-                timeout=float(fetch_timeout_ms) / 1000.0,
+                timeout=None if fetch_timeout_ms is None else float(fetch_timeout_ms) / 1000.0,
             )
             fetch_ms = (time.perf_counter() - fetch_started_at) * 1000.0
 
@@ -296,7 +296,7 @@ async def stage_b_worker(
 async def stage_c_worker(
     queue_b_to_c: asyncio.Queue[dict[str, Any] | None],
     results: list[PipelineResult | None],
-    write_timeout_ms: int,
+    write_timeout_ms: int | None,
 ) -> None:
     """Stage C worker: perform final async write and record terminal result."""
 
@@ -318,7 +318,7 @@ async def stage_c_worker(
         try:
             output = await asyncio.wait_for(
                 simulated_write(item, envelope["parsed_payload"]),
-                timeout=float(write_timeout_ms) / 1000.0,
+                timeout=None if write_timeout_ms is None else float(write_timeout_ms) / 1000.0,
             )
             write_ms = (time.perf_counter() - write_started_at) * 1000.0
             total_ms = (time.perf_counter() - item_started_at) * 1000.0
@@ -356,12 +356,14 @@ async def stage_c_worker(
 
 
 async def run_pipeline(args: argparse.Namespace, items: list[WorkItem]) -> list[PipelineResult]:
-    """Run full 3-stage pipeline with bounded handoff queues."""
+    """Run the bounded pipeline, accepting None for an I/O stage's deadline."""
 
     stage_a_workers = max(1, int(args.stage_a_workers))
     stage_b_workers = max(1, int(args.stage_b_workers))
     stage_c_workers = max(1, int(args.stage_c_workers))
     queue_size = max(1, int(args.queue_size))
+    fetch_timeout_ms = None if args.fetch_timeout_ms is None else int(args.fetch_timeout_ms)
+    write_timeout_ms = None if args.write_timeout_ms is None else int(args.write_timeout_ms)
 
     input_queue: asyncio.Queue[tuple[int, WorkItem] | None] = asyncio.Queue()
     queue_a_to_b: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue(maxsize=queue_size)
@@ -389,7 +391,7 @@ async def run_pipeline(args: argparse.Namespace, items: list[WorkItem]) -> list[
                     input_queue=input_queue,
                     queue_a_to_b=queue_a_to_b,
                     results=results,
-                    fetch_timeout_ms=int(args.fetch_timeout_ms),
+                    fetch_timeout_ms=fetch_timeout_ms,
                 ),
                 name=f"stage-a-{i}",
             )
@@ -415,7 +417,7 @@ async def run_pipeline(args: argparse.Namespace, items: list[WorkItem]) -> list[
                 stage_c_worker(
                     queue_b_to_c=queue_b_to_c,
                     results=results,
-                    write_timeout_ms=int(args.write_timeout_ms),
+                    write_timeout_ms=write_timeout_ms,
                 ),
                 name=f"stage-c-{i}",
             )
