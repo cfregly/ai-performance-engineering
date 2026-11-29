@@ -1255,6 +1255,7 @@ def validate_environment(
     expected_device_uuid: str | None = None,
     expected_compute_capability: str | Sequence[int] | None = None,
     check_foreign_gpu_processes: bool = True,
+    additional_cuda_process_ordinals: Sequence[int] = (),
 ) -> EnvironmentValidationResult:
     """Validate benchmark environment is suitable (fail-fast on known invalid states)."""
     probe = probe or EnvironmentProbe()
@@ -1380,6 +1381,20 @@ def validate_environment(
                 errors.extend(processes.errors)
                 warnings_list.extend(processes.warnings)
                 details.update(processes.details)
+                other_devices = {}
+                for ordinal in dict.fromkeys(additional_cuda_process_ordinals):
+                    if ordinal == device_index:
+                        continue
+                    processes = validate_foreign_cuda_processes(
+                        ordinal,
+                        probe=probe,
+                        allow_foreign_gpu_processes=allow_foreign_gpu_processes,
+                    )
+                    errors.extend(processes.errors)
+                    warnings_list.extend(processes.warnings)
+                    other_devices[str(ordinal)] = processes.details
+                if other_devices:
+                    details["additional_cuda_process_checks"] = other_devices
     elif identity_expectation is not None:
         errors.append(
             "Expected GPU identity/capability cannot be observed for configured "

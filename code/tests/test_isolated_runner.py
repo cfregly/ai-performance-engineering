@@ -1,13 +1,53 @@
 from __future__ import annotations
 
 import io
+import json
 import os
+import signal
+import subprocess
 from contextlib import redirect_stderr
 import sys
 from types import SimpleNamespace
 from pathlib import Path
 
+import psutil
+
 from core.harness import isolated_runner
+
+
+def test_main_records_a_live_child_reaped_before_result_delivery(tmp_path: Path) -> None:
+    child_pid_path = tmp_path / "pid"
+    program = """\
+import os, subprocess, sys
+from pathlib import Path
+from core.harness import isolated_runner
+
+def benchmark(_payload):
+    child = subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"])
+    Path(sys.argv[1]).write_text(str(child.pid))
+    return {"success": True}
+
+isolated_runner.run_benchmark = benchmark
+isolated_runner.main()
+"""
+    try:
+        completed = subprocess.run(
+            [sys.executable, "-c", program, str(child_pid_path)],
+            input="{}", text=True, capture_output=True, check=True,
+        )
+        child_pid = int(child_pid_path.read_text())
+        result = json.loads(completed.stdout)
+        assert result["success"] is True
+        assert result["worker_exit_cleanup"] == {
+            "live_descendant_pids": [child_pid],
+            "errors": [],
+        }
+        assert not psutil.pid_exists(child_pid)
+    finally:
+        if child_pid_path.exists():
+            pid = int(child_pid_path.read_text())
+            if psutil.pid_exists(pid):
+                os.kill(pid, signal.SIGKILL)
 
 
 def test_run_benchmark_emits_warning_when_reap_fails(monkeypatch, tmp_path) -> None:

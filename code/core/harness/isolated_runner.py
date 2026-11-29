@@ -21,8 +21,12 @@ Protocol:
   {
     "success": true/false,
     "result_json": "<serialized PydanticBenchmarkResult>",
-    "errors": [...]
+    "errors": [...],
+    "worker_exit_cleanup": {"live_descendant_pids": [...], "errors": [...]}
   }
+
+The cleanup receipt is present when the exit sweep observed live descendants
+or could not verify cleanup.
 """
 
 from __future__ import annotations
@@ -41,10 +45,13 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+import psutil
+
 from core.harness.triton_cache_utils import (
     get_triton_runtime_env_overrides,
     reset_triton_runtime_cache,
 )
+from core.utils.cooperative_subprocess import defer_process_signals
 
 
 def _emit_runner_warning(message: str, **details: Any) -> None:
@@ -161,7 +168,7 @@ def reset_cuda_state(device: Optional[str] = None) -> None:
     gc.collect()
 
 
-def _reap_descendant_processes(grace_seconds: float = 5.0) -> None:
+def _reap_descendant_processes(grace_seconds: float = 5.0) -> dict[str, Any]:
     """Reap descendants, including children that started a separate session."""
     from core.harness.benchmark_harness import (
         _snapshot_descendant_processes,
@@ -172,15 +179,29 @@ def _reap_descendant_processes(grace_seconds: float = 5.0) -> None:
         os.getpid(),
         owner_label="isolated benchmark worker",
     )
+    live = []
+    for child in descendants:
+        try:
+            if child.is_running() and child.status() != psutil.STATUS_ZOMBIE:
+                live.append(child)
+        except psutil.NoSuchProcess:
+            continue
+        except psutil.AccessDenied:
+            errors.append(f"Could not inspect isolated benchmark worker descendant PID {child.pid}")
+            live.append(child)
     errors.extend(
         _terminate_snapshotted_descendants(
-            descendants,
+            live,
             grace_seconds=grace_seconds,
             owner_label="Isolated benchmark worker",
         )
     )
+    receipt = {"live_descendant_pids": sorted(child.pid for child in live), "errors": errors}
+    if live:
+        _emit_runner_warning("Isolated worker reclaimed live descendants at exit", **receipt)
     for error in errors:
         _emit_runner_warning(error)
+    return receipt
 
 
 def run_benchmark(input_data: Dict[str, Any]) -> Dict[str, Any]:
@@ -619,6 +640,7 @@ def main() -> None:
 
     previous_sigterm = signal.getsignal(signal.SIGTERM)
     signal.signal(signal.SIGTERM, terminate)
+    cleanup_done = False
     try:
         _apply_owner_markers_from_argv(sys.argv[1:])
         os.environ["AISP_ISOLATED_BENCHMARK_WORKER"] = "1"
@@ -629,18 +651,25 @@ def main() -> None:
         # Run benchmark
         result = run_benchmark(input_data)
 
-        # Keep serialization and the final stdout delivery under the active
-        # lifecycle budget until this worker actually exits.
-        serialized_result = json.dumps(result)
         progress_fd_raw = input_data.get("progress_fd")
         progress_fd = int(progress_fd_raw) if progress_fd_raw is not None else None
+        timed_out = result.get("timeout_stage") is not None
+        if not timed_out:
+            with defer_process_signals():
+                cleanup = _reap_descendant_processes()
+                cleanup_done = True
+            if cleanup["live_descendant_pids"] or cleanup["errors"]:
+                result["worker_exit_cleanup"] = cleanup
+
+        # Keep serialization and stdout delivery under the active lifecycle budget.
+        serialized_result = json.dumps(result)
         _emit_progress_phase(progress_fd, "client_exit")
         print(serialized_result, flush=True)
-        if result.get("timeout_stage") is not None:
+        if timed_out:
             # The timed-out executor may still have a running thread. The parent
             # reaps this process group after the worker publishes its result.
-            sys.stderr.flush()
             _reap_descendant_processes()
+            sys.stderr.flush()
             os._exit(0)
         
     except json.JSONDecodeError as e:
@@ -654,7 +683,8 @@ def main() -> None:
     finally:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         try:
-            _reap_descendant_processes()
+            if not cleanup_done:
+                _reap_descendant_processes()
             if input_data is not None and input_data.get("progress_fd") is not None:
                 try:
                     os.close(int(input_data["progress_fd"]))

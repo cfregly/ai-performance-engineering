@@ -49,6 +49,45 @@ def _pid_exists(pid: int) -> bool:
     return True
 
 
+def test_native_interrupt_during_spawn_reaps_child_and_retains_streams(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    original_popen = subprocess.Popen
+    ready = tmp_path / "ready"
+    processes = []
+
+    def spawn(*args, **kwargs):
+        child = original_popen(*args, **kwargs)
+        processes.append(child)
+        with ready.open("r", encoding="utf-8") as handshake:
+            assert handshake.read() == "ready"
+        signal.raise_signal(signal.SIGINT)
+        return child
+
+    os.mkfifo(ready)
+    stand_in = (
+        "import os, signal, sys; "
+        "print('retained stdout', flush=True); "
+        "print('retained stderr', file=sys.stderr, flush=True); "
+        "fd = os.open(sys.argv[1], os.O_WRONLY); os.write(fd, b'ready'); os.close(fd); signal.pause()"
+    )
+    monkeypatch.setattr(subprocess, "Popen", spawn)
+    try:
+        with pytest.raises(KeyboardInterrupt) as caught:
+            _run_subprocess_capture(
+                [sys.executable, "-c", stand_in, str(ready)], cwd=tmp_path, timeout=None,
+            )
+        assert not _pid_exists(processes[0].pid)
+        receipt = caught.value.native_subprocess_receipt
+        assert receipt.stdout == "retained stdout\n"
+        assert receipt.stderr == "retained stderr\n"
+    finally:
+        for child in processes:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+
+
 def test_native_cancellation_retains_streams_and_original_interrupt(tmp_path: Path) -> None:
     pid_path = tmp_path / "native-stand-in.pid"
     stand_in = tmp_path / "native-stand-in"

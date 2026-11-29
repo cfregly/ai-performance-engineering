@@ -3119,7 +3119,7 @@ def _profile_clock_scope(
         yield
         return
     validity = config.validity
-    if validity.validity_profile != "strict" or not validity.lock_gpu_clocks:
+    if validity.validity_profile != "strict":
         env.pop("AISP_LOCK_GPU_CLOCKS", None)
         yield
         return
@@ -3139,7 +3139,17 @@ def _profile_clock_scope(
         count = int(getattr(config, "nproc_per_node", None) or visible_count)
         ordinals: Sequence[int] = range(count)
     else:
-        ordinals = BenchmarkHarness._python_worker_clock_ordinals(benchmark, config, env, device)
+        ordinals = BenchmarkHarness._python_worker_cuda_ordinals(benchmark, config, env, device)
+    if torch.cuda.is_available():
+        admission_ordinals = (
+            range(max(len(ordinals), config.minimum_visible_gpus or 0))
+            if distributed else ordinals
+        )
+        BenchmarkHarness._validate_worker_cuda_processes(config, env, admission_ordinals)
+    if not validity.lock_gpu_clocks:
+        env.pop("AISP_LOCK_GPU_CLOCKS", None)
+        yield
+        return
     if not ordinals:
         raise RuntimeError("No CUDA devices available for profiler clock locking")
     env["AISP_LOCK_GPU_CLOCKS"] = "1"

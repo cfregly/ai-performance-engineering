@@ -455,7 +455,7 @@ def test_borrowed_clock_without_an_owner_roster_cannot_start(gpu_control_plane, 
     assert control.commands == []
 
 
-def _restore_with_external_nvidia_smi(state_path: Path) -> None:
+def _restore_with_external_nvidia_smi(state_path: Path, hold_signal: int | None) -> None:
     def load_state():
         return json.loads(state_path.read_text())
 
@@ -484,13 +484,16 @@ def _restore_with_external_nvidia_smi(state_path: Path) -> None:
             "get_device_properties",
             lambda _device: SimpleNamespace(multi_processor_count=132),
         )
-        with unwind_on_process_termination(), benchmark_harness.lock_gpu_clocks(0, 1500, 3996):
+        with benchmark_harness.lock_gpu_clocks(0, 1500, 3996):
             assert load_state() == {"application_clocks": [1500, 3996], "persistence": 1}
+            if hold_signal is not None:
+                signal.raise_signal(hold_signal)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX signals and process groups")
 @pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
-def test_group_signal_cannot_interrupt_the_external_clock_restore(tmp_path, signum) -> None:
+@pytest.mark.parametrize("phase", ["held", "restoring"])
+def test_direct_clock_owner_restores_after_signal(tmp_path, signum, phase) -> None:
     original = {"application_clocks": [1965, 3996], "persistence": 0}
     state_path = tmp_path / "clock-state.json"
     state_path.write_text(json.dumps(original))
@@ -506,7 +509,7 @@ def test_group_signal_cannot_interrupt_the_external_clock_restore(tmp_path, sign
         '    state["persistence"] = int(sys.argv[4])\n'
         "else:\n"
         '    memory, sm = map(int, operation.split("=")[1].split(","))\n'
-        "    if sm == 1965:\n"
+        f"    if sm == 1965 and {phase == 'restoring'}:\n"
         f'        os.killpg(int(os.environ["AIPERF_TEST_CLOCK_OWNER_GROUP"]), {int(signum)})\n'
         '    state["application_clocks"] = [sm, memory]\n'
         "path.write_text(json.dumps(state))\n",
@@ -516,8 +519,9 @@ def test_group_signal_cannot_interrupt_the_external_clock_restore(tmp_path, sign
         [
             sys.executable, "-c",
             'import runpy, sys; from pathlib import Path; '
-            'runpy.run_path(sys.argv[1])["_restore_with_external_nvidia_smi"](Path(sys.argv[2]))',
-            __file__, str(state_path),
+            'runpy.run_path(sys.argv[1])["_restore_with_external_nvidia_smi"]'
+            '(Path(sys.argv[2]), int(sys.argv[3]) or None)',
+            __file__, str(state_path), str(int(signum) if phase == "held" else 0),
         ],
         env={
             **os.environ,
@@ -529,8 +533,8 @@ def test_group_signal_cannot_interrupt_the_external_clock_restore(tmp_path, sign
         text=True,
     )
     expected_exit = -signal.SIGINT if signum == signal.SIGINT else 128 + signum
-    assert child.returncode == expected_exit, child.stderr
     assert json.loads(state_path.read_text()) == original, child.stderr
+    assert child.returncode == expected_exit, child.stderr
 
 
 def test_clock_restore_retries_after_a_confirmed_mismatch(monkeypatch, gpu_control_plane) -> None:

@@ -95,6 +95,7 @@ from core.utils.power_sampling import resolve_full_cuda_nvml_device
 if TYPE_CHECKING:
     from core.benchmark.evaluation_provenance import EvaluationContract
     from core.benchmark.verification import VerifyResult
+    from core.harness.validity_checks import EnvironmentProbe, EnvironmentValidationResult
 
 # Pydantic is required - fail fast if not available
 from core.benchmark.models import (
@@ -713,6 +714,17 @@ def lock_gpu_clocks(
     their prior ranges cannot be queried here and therefore cannot be restored.
     A managed child verifies its coordinator's lock without changing it.
     """
+    with unwind_on_process_termination():
+        yield from _hold_gpu_clocks(device, sm_clock_mhz, mem_clock_mhz, borrow_only=borrow_only)
+
+
+def _hold_gpu_clocks(
+    device: int,
+    sm_clock_mhz: Optional[int],
+    mem_clock_mhz: Optional[int],
+    *,
+    borrow_only: bool,
+):
     if not torch.cuda.is_available():
         raise RuntimeError("lock_gpu_clocks requires CUDA")
     props = torch.cuda.get_device_properties(device)
@@ -1063,7 +1075,7 @@ def _worker_parent_cuda_ordinals(env: Mapping[str, str], child_ordinals: Sequenc
     parent_mask = os.environ.get("CUDA_VISIBLE_DEVICES")
     child_mask = env.get("CUDA_VISIBLE_DEVICES")
     if env.get("CUDA_DEVICE_ORDER") != os.environ.get("CUDA_DEVICE_ORDER"):
-        raise RuntimeError("A clock-locked worker must inherit the coordinator's CUDA device order")
+        raise RuntimeError("A CUDA worker must inherit the coordinator's CUDA device order")
 
     device_count = torch.cuda.device_count()
     if child_mask == parent_mask:
@@ -1078,7 +1090,7 @@ def _worker_parent_cuda_ordinals(env: Mapping[str, str], child_ordinals: Sequenc
             if uuid is not None:
                 parent_devices[uuid] = index
         if child_mask is None:
-            raise RuntimeError("A clock-locked worker cannot remove the coordinator's CUDA device mask")
+            raise RuntimeError("A CUDA worker cannot remove the coordinator's CUDA device mask")
         child_tokens = [token.strip() for token in child_mask.split(",")]
         try:
             parent_ordinals = [
@@ -1086,10 +1098,10 @@ def _worker_parent_cuda_ordinals(env: Mapping[str, str], child_ordinals: Sequenc
                 for index in child_ordinals
             ]
         except (IndexError, KeyError) as exc:
-            raise RuntimeError("A clock-locked worker selected a device outside the coordinator's mask") from exc
+            raise RuntimeError("A CUDA worker selected a device outside the coordinator's mask") from exc
 
     if any(index < 0 or index >= device_count for index in parent_ordinals):
-        raise RuntimeError("A clock-locked worker selected an unavailable CUDA ordinal")
+        raise RuntimeError("A CUDA worker selected an unavailable CUDA ordinal")
     return list(dict.fromkeys(parent_ordinals))
 
 
@@ -3352,10 +3364,10 @@ class BenchmarkHarness:
         return "0"
 
     @staticmethod
-    def _python_worker_clock_ordinals(
+    def _python_worker_cuda_ordinals(
         benchmark: BaseBenchmark | None,
         config: BenchmarkConfig,
-        env: Dict[str, str],
+        env: Mapping[str, str],
         worker_device: torch.device,
     ) -> list[int]:
         """Return every child ordinal a Python-launched benchmark may use."""
@@ -3389,6 +3401,58 @@ class BenchmarkHarness:
         if not device_ordinal < count <= visible_count:
             raise RuntimeError("The declared CUDA world size does not cover the worker's visible device selection")
         return list(range(count))
+
+    @staticmethod
+    def _validate_worker_cuda_processes(
+        config: BenchmarkConfig,
+        env: Mapping[str, str],
+        child_ordinals: Sequence[int],
+        *,
+        probe: EnvironmentProbe | None = None,
+    ) -> None:
+        """Check the CUDA devices selected by the final worker environment."""
+        from core.harness.validity_checks import validate_foreign_cuda_processes
+
+        foreign_errors: list[str] = []
+        for index in _worker_parent_cuda_ordinals(env, child_ordinals):
+            validation = validate_foreign_cuda_processes(
+                index,
+                probe=probe,
+                allow_foreign_gpu_processes=config.allow_foreign_gpu_processes,
+            )
+            foreign_errors.extend(validation.errors)
+            for warning in validation.warnings:
+                _emit_harness_warning(warning)
+            if LOGGER_AVAILABLE and validation.details:
+                logger.info("WORKER CUDA PROCESS CHECK cuda:%d: %s", index, validation.details)
+        if foreign_errors:
+            message = _format_environment_invalid_message(foreign_errors)
+            if config.enforce_environment_validation:
+                raise RuntimeError(message)
+            _emit_harness_warning(message)
+
+    def _validate_python_environment(
+        self, benchmark: BaseBenchmark | None, config: BenchmarkConfig,
+    ) -> EnvironmentValidationResult:
+        """Validate the current Python process and its declared CUDA devices."""
+        from core.harness.validity_checks import validate_environment
+
+        additional_ordinals: list[int] = []
+        on_cuda = self.device.type == "cuda"
+        if on_cuda and torch.cuda.is_available():
+            device = self.device
+            if device.index is None:
+                device = torch.device("cuda", torch.cuda.current_device())
+            additional_ordinals = self._python_worker_cuda_ordinals(benchmark, config, os.environ, device)
+        return validate_environment(
+            device=self.device,
+            probe=self._environment_probe,
+            allow_virtualization=config.allow_virtualization,
+            allow_foreign_gpu_processes=config.allow_foreign_gpu_processes,
+            expected_device_uuid=config.expected_device_uuid if on_cuda else None,
+            expected_compute_capability=config.expected_compute_capability if on_cuda else None,
+            additional_cuda_process_ordinals=additional_ordinals,
+        )
 
     def _resolve_world_size_requirement(
         self,
@@ -3853,25 +3917,10 @@ class BenchmarkHarness:
         if getattr(config, "single_gpu", False):
             env["CUDA_VISIBLE_DEVICES"] = self._select_single_gpu_visible()
         if self.device.type == "cuda" and torch.cuda.is_available():
-            from core.harness.validity_checks import validate_foreign_cuda_processes
-
-            foreign_errors: list[str] = []
-            for index in _worker_parent_cuda_ordinals(env, range(nproc_per_node)):
-                validation = validate_foreign_cuda_processes(
-                    index,
-                    probe=self._environment_probe,
-                    allow_foreign_gpu_processes=config.allow_foreign_gpu_processes,
-                )
-                foreign_errors.extend(validation.errors)
-                for warning in validation.warnings:
-                    _emit_harness_warning(warning)
-                if LOGGER_AVAILABLE and validation.details:
-                    logger.info("TORCHRUN CUDA PROCESS CHECK cuda:%d: %s", index, validation.details)
-            if foreign_errors:
-                message = _format_environment_invalid_message(foreign_errors)
-                if config.enforce_environment_validation:
-                    raise RuntimeError(message)
-                _emit_harness_warning(message)
+            selected_devices = max(nproc_per_node, config.minimum_visible_gpus or 0)
+            self._validate_worker_cuda_processes(
+                config, env, range(selected_devices), probe=self._environment_probe,
+            )
         if getattr(config, "lock_gpu_clocks", False) and torch.cuda.is_available():
             env["AISP_LOCK_GPU_CLOCKS"] = "1"
             if getattr(config, "gpu_sm_clock_mhz", None) is not None:
@@ -5046,18 +5095,27 @@ class BenchmarkHarness:
                 env["CUDA_VISIBLE_DEVICES"] = self._select_single_gpu_visible()
                 if self.device.type == "cuda":
                     input_data["device"] = "cuda:0"
-            if self.device.type == "cuda" and getattr(config, "lock_gpu_clocks", False):
+            cuda_available = self.device.type == "cuda" and torch.cuda.is_available()
+            lock_clocks = self.device.type == "cuda" and config.lock_gpu_clocks
+            if cuda_available or lock_clocks:
                 worker_device = torch.device(input_data["device"])
-                worker_clock_ordinals = self._python_worker_clock_ordinals(
+                worker_ordinals = self._python_worker_cuda_ordinals(
                     benchmark,
                     config,
                     env,
                     worker_device,
                 )
+                if cuda_available and len(worker_ordinals) > 1:
+                    self._validate_worker_cuda_processes(
+                        config, env, worker_ordinals, probe=self._environment_probe,
+                    )
+            else:
+                worker_ordinals = []
+            if lock_clocks:
                 portable_mode = str(getattr(config, "validity_profile", "strict")).strip().lower() == "portable"
                 locked = child_streams.enter_context(_subprocess_clock_scope(
                     env,
-                    worker_clock_ordinals,
+                    worker_ordinals,
                     sm_clock_mhz=getattr(config, "gpu_sm_clock_mhz", None),
                     mem_clock_mhz=getattr(config, "gpu_mem_clock_mhz", None),
                     portable=portable_mode,
@@ -5212,6 +5270,11 @@ class BenchmarkHarness:
                     suffix = stdout[json_end:].strip()
                     if suffix and LOGGER_AVAILABLE:
                         logger.debug(f"Stripped non-JSON suffix from subprocess output: {suffix[:200]}")
+                    exit_cleanup = result_dict.get("worker_exit_cleanup")
+                    if isinstance(exit_cleanup, dict):
+                        errors.extend(exit_cleanup.get("errors", ()))
+                        if LOGGER_AVAILABLE:
+                            logger.info("ISOLATED WORKER EXIT CLEANUP: %s", exit_cleanup)
                     result_success = bool(result_dict.get("success"))
                     result_json_str = result_dict.get("result_json")
                     benchmark_result = (
@@ -5776,16 +5839,7 @@ class BenchmarkHarness:
         benchmark_name = getattr(benchmark, '__name__', None) or getattr(benchmark, 'name', None) or benchmark_class
 
         # Environment validity gate for direct thread invocations (tests call this directly).
-        from core.harness.validity_checks import validate_environment
-
-        env_result = validate_environment(
-            device=self.device,
-            probe=self._environment_probe,
-            allow_virtualization=bool(getattr(config, "allow_virtualization", False)),
-            allow_foreign_gpu_processes=bool(getattr(config, "allow_foreign_gpu_processes", False)),
-            expected_device_uuid=config.expected_device_uuid if self.device.type == "cuda" else None,
-            expected_compute_capability=config.expected_compute_capability if self.device.type == "cuda" else None,
-        )
+        env_result = self._validate_python_environment(benchmark, config)
         if LOGGER_AVAILABLE:
             for warning in env_result.warnings:
                 logger.warning("ENVIRONMENT WARNING: %s", warning)
@@ -7018,21 +7072,14 @@ class BenchmarkHarness:
         # These checks address benchmark validity issues.
         from core.harness.validity_checks import (
             reset_cuda_memory_pool, capture_gpu_state, gc_disabled,
-            clear_compile_cache, force_tensor_evaluation, validate_environment,
+            clear_compile_cache, force_tensor_evaluation,
             capture_precision_policy_state, check_precision_policy_consistency,
             MemoryAllocationTracker, get_active_streams,
             check_benchmark_fn_antipatterns, check_benchmark_fn_sync_calls,
         )
         
         # 0. Validate environment and log device enumeration
-        env_result = validate_environment(
-            device=self.device,
-            probe=self._environment_probe,
-            allow_virtualization=bool(getattr(config, "allow_virtualization", False)),
-            allow_foreign_gpu_processes=bool(getattr(config, "allow_foreign_gpu_processes", False)),
-            expected_device_uuid=config.expected_device_uuid if self.device.type == "cuda" else None,
-            expected_compute_capability=config.expected_compute_capability if self.device.type == "cuda" else None,
-        )
+        env_result = self._validate_python_environment(benchmark_obj, config)
         for warning in env_result.warnings:
             import warnings as warn_module
             warn_module.warn(f"ENVIRONMENT WARNING: {warning}", RuntimeWarning)

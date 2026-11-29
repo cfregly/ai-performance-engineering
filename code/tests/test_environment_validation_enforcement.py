@@ -885,7 +885,10 @@ def test_torchrun_never_defers_a_foreign_process_error_to_isolated_python(monkey
         BenchmarkHarness(config=config).benchmark(_CpuOnlyBenchmark())
 
 
-def test_torchrun_checks_foreign_compute_on_the_second_selected_gpu(monkeypatch) -> None:
+@pytest.mark.parametrize(("ranks", "minimum_gpus"), [(2, None), (1, 2)])
+def test_torchrun_checks_foreign_compute_on_the_second_selected_gpu(
+    monkeypatch, ranks, minimum_gpus,
+) -> None:
     requested_ordinals = []
 
     class Target:
@@ -910,7 +913,8 @@ def test_torchrun_checks_foreign_compute_on_the_second_selected_gpu(monkeypatch)
     config = BenchmarkConfig(
         device=torch.device("cuda:0"),
         launch_via=LaunchVia.TORCHRUN,
-        nproc_per_node=2,
+        nproc_per_node=ranks,
+        minimum_visible_gpus=minimum_gpus,
         enforce_environment_validation=True,
         lock_gpu_clocks=False,
     )
@@ -920,6 +924,79 @@ def test_torchrun_checks_foreign_compute_on_the_second_selected_gpu(monkeypatch)
     with pytest.raises(RuntimeError, match="Foreign CUDA compute process"):
         harness._benchmark_with_torchrun(Target(), config)
     assert requested_ordinals == [0, 1, 1]
+
+
+@pytest.mark.parametrize("target_kind", ["python", "native"])
+def test_python_worker_rejects_foreign_compute_on_its_second_gpu(monkeypatch, target_kind) -> None:
+    from ch02.baseline_memory_transfer_multigpu import BaselineMemoryTransferMultigpuBenchmark
+    from ch04.baseline_nvlink_multigpu import BaselineNVLinkBenchmark
+
+    requested_ordinals = []
+
+    def listed_processes(*, device_index, current_pid):
+        requested_ordinals.append(device_index)
+        if device_index == 1:
+            return [{"pid": 4321, "process_name": "foreign", "used_memory_mb": 1024.0}], None
+        return [], None
+
+    def unexpected_launch(*args, **kwargs):
+        pytest.fail("A worker launched while the second selected GPU had foreign compute")
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(validity_checks, "_list_foreign_cuda_compute_processes", listed_processes)
+    monkeypatch.setattr(validity_checks, "_pid_is_live_process", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(validity_checks, "validate_environment", lambda **_: _valid_environment_result())
+    monkeypatch.setattr("core.harness.benchmark_harness.subprocess.Popen", unexpected_launch)
+    target = (
+        BaselineNVLinkBenchmark() if target_kind == "python"
+        else BaselineMemoryTransferMultigpuBenchmark()
+    )
+    config = BenchmarkConfig(
+        device=torch.device("cuda:0"),
+        execution_mode=ExecutionMode.SUBPROCESS,
+        enforce_environment_validation=True,
+        lock_gpu_clocks=False,
+    )
+
+    result = BenchmarkHarness(config=config).benchmark(target)
+
+    assert any("Foreign CUDA compute process" in error and "CUDA ordinal 1" in error
+               for error in result.errors)
+    assert requested_ordinals == [0, 1, 1]
+
+
+def test_strict_profiler_checks_the_reordered_worker_mask_with_clocks_disabled(monkeypatch) -> None:
+    from core.harness.run_benchmarks import _profile_clock_scope
+
+    requested_ordinals = []
+
+    def listed_processes(*, device_index, current_pid):
+        requested_ordinals.append(device_index)
+        if device_index == 0:
+            return [{"pid": 4321, "process_name": "foreign", "used_memory_mb": 1024.0}], None
+        return [], None
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 3)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _index: SimpleNamespace())
+    monkeypatch.setattr(validity_checks, "_list_foreign_cuda_compute_processes", listed_processes)
+    monkeypatch.setattr(validity_checks, "_pid_is_live_process", lambda *_args, **_kwargs: True)
+    env = {**os.environ, "CUDA_VISIBLE_DEVICES": "1,0"}
+    config = BenchmarkConfig(
+        device=torch.device("cuda:0"), multi_gpu_required=True, validity_profile="strict",
+        enforce_environment_validation=True, lock_gpu_clocks=False,
+    )
+
+    with (
+        pytest.raises(RuntimeError, match="Foreign CUDA compute process.*CUDA ordinal 0"),
+        _profile_clock_scope(env, config, None),
+    ):
+        pytest.fail("Profiler started while its second GPU had foreign compute")
+    assert requested_ordinals == [1, 0, 0]
 
 
 def test_benchmark_subprocess_mode_skips_parent_cuda_seed_initialization(

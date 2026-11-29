@@ -41,7 +41,7 @@ from core.harness.benchmark_harness import (
 )
 from core.harness.cuda_capabilities import pipeline_runtime_allowed
 from core.profiling import gpu_telemetry
-from core.utils.cooperative_subprocess import defer_process_signals
+from core.utils.cooperative_subprocess import defer_process_signals, unwind_on_process_termination
 from core.utils.exception_notes import add_exception_note
 from core.utils.launch_ownership import (
     mark_launch_environment,
@@ -87,6 +87,7 @@ def _confirm_full_gpu_uuids(devices: list[dict]) -> list[dict]:
     return confirmed
 
 
+@unwind_on_process_termination()
 def _run_subprocess_capture(
     args: Sequence[str],
     *,
@@ -116,50 +117,56 @@ def _run_subprocess_capture(
     launch_owner_marker = mark_launch_environment(env)
     command = list(args)
     with tempfile.TemporaryFile() as stdout_file, tempfile.TemporaryFile() as stderr_file:
-        process = subprocess.Popen(
-            command,
-            cwd=cwd,
-            stdout=stdout_file,
-            stderr=stderr_file,
-            env=env,
-            preexec_fn=_benchmark_child_preexec,
-        )
+        process: subprocess.Popen[bytes] | None = None
 
-        def captured_result() -> subprocess.CompletedProcess[str]:
+        def captured_result(child: subprocess.Popen[bytes]) -> subprocess.CompletedProcess[str]:
             stdout_file.seek(0)
             stderr_file.seek(0)
             stdout = stdout_file.read().decode("utf-8", errors="replace")
             stderr = stderr_file.read().decode("utf-8", errors="replace")
             return subprocess.CompletedProcess(
                 args=command,
-                returncode=getattr(process, "returncode", None),
+                returncode=getattr(child, "returncode", None),
                 stdout=stdout,
                 stderr=stderr,
             )
 
-        def stop_owned_processes(error: BaseException) -> None:
-            _terminate_process_group(process, process.pid, grace_seconds=2.0)
+        def stop_owned_processes(child: subprocess.Popen[bytes], error: BaseException) -> None:
+            _terminate_process_group(child, child.pid, grace_seconds=2.0)
             for detail in terminate_marked_launch_processes(
                 launch_owner_marker,
-                excluded_pids={process.pid, os.getpid()},
+                excluded_pids={child.pid, os.getpid()},
                 grace_seconds=2.0,
                 owner_label="native benchmark",
             ):
                 add_exception_note(error, detail)
 
         try:
+            with defer_process_signals():
+                process = subprocess.Popen(
+                    command,
+                    cwd=cwd,
+                    stdout=stdout_file,
+                    stderr=stderr_file,
+                    env=env,
+                    preexec_fn=_benchmark_child_preexec,
+                )
             process.wait(timeout=timeout)
         except subprocess.TimeoutExpired as exc:
+            if process is None:
+                raise
             with defer_process_signals():
-                stop_owned_processes(exc)
-                completed = captured_result()
+                stop_owned_processes(process, exc)
+                completed = captured_result(process)
                 exc.output = completed.stdout
                 exc.stderr = completed.stderr
             raise
         except BaseException as exc:
+            if process is None:
+                raise
             with defer_process_signals():
-                stop_owned_processes(exc)
-                completed = captured_result()
+                stop_owned_processes(process, exc)
+                completed = captured_result(process)
                 setattr(exc, "native_subprocess_receipt", completed)
                 for stream_name, stream, content in (
                     ("stdout", sys.stdout, completed.stdout),
@@ -192,7 +199,7 @@ def _run_subprocess_capture(
         with defer_process_signals():
             cleanup_errors = reap_remaining_launch_processes(launch_owner_marker, owner_label="native benchmark")
             _cleanup_process_group(process.pid)
-            completed = captured_result()
+            completed = captured_result(process)
             if cleanup_errors:
                 error = RuntimeError(" | ".join(cleanup_errors))
                 setattr(error, "native_subprocess_receipt", completed)

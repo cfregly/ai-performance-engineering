@@ -107,12 +107,12 @@ def test_strict_chapter_thread_opt_out_is_dispatched_to_subprocess(monkeypatch) 
     [(None, [0, 1, 2, 3]), (2, [0, 1])],
     ids=["scales_to_visible_devices", "uses_declared_count"],
 )
-def test_multidevice_python_worker_clock_ordinals(declared_count, expected) -> None:
+def test_multidevice_python_worker_cuda_ordinals(declared_count, expected) -> None:
     harness = object.__new__(BenchmarkHarness)
     benchmark = SimpleNamespace(multi_gpu_required=True, required_world_size=declared_count)
     config = BenchmarkConfig(multi_gpu_required=True, minimum_visible_gpus=2)
 
-    ordinals = harness._python_worker_clock_ordinals(
+    ordinals = harness._python_worker_cuda_ordinals(
         benchmark,
         config,
         {"CUDA_VISIBLE_DEVICES": "GPU-a,GPU-b,GPU-c,GPU-d"},
