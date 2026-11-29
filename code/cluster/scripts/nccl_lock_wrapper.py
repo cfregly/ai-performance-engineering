@@ -40,6 +40,7 @@ from cluster.scripts.process_group_custody import (
     ClockSignalOwner,
     drain_owned_process_group,
     finalize_clock_custody_streams,
+    normalize_subprocess_returncode,
     run_clock_custody_entrypoint,
 )
 
@@ -237,12 +238,15 @@ def _run_rank(cmd: list[str], *, world_rank: int, local_rank: int, ramp_requeste
                 }
             else:
                 process_returncode = int(completed["returncode"])
+                wrapper_returncode = normalize_subprocess_returncode(process_returncode)
                 receipt = {
                     "outcome": (
                         "process_group_custody_error" if custody_error else "command_completed"
                     ),
                     "returncode": (
-                        process_returncode if process_returncode != 0 or not custody_error else 1
+                        wrapper_returncode
+                        if wrapper_returncode != 0 or not custody_error
+                        else 1
                     ),
                 }
 

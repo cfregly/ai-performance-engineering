@@ -46,6 +46,7 @@ from .process_group_custody import (
     ClockSignalOwner,
     drain_owned_process_group,
     finalize_clock_custody_streams,
+    normalize_subprocess_returncode,
     run_clock_custody_entrypoint,
 )
 
@@ -323,8 +324,11 @@ def _run() -> int:
                     "process_group_custody_error" if custody_error else "command_completed"
                 )
                 process_returncode = int(run_meta["process_returncode"])
+                wrapper_returncode = normalize_subprocess_returncode(process_returncode)
                 run_meta["returncode"] = (
-                    process_returncode if process_returncode != 0 or not custody_error else 1
+                    wrapper_returncode
+                    if wrapper_returncode != 0 or not custody_error
+                    else 1
                 )
         finally:
             if signal_owner.received is not None and "cancellation" not in run_meta:

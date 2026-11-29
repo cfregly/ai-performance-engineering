@@ -914,6 +914,60 @@ def test_clock_wrapper_keeps_healthy_restore_diagnostic(
     assert receipt["returncode"] == 0
 
 
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX signal status")
+@pytest.mark.parametrize("wrapper", ["lock_and_run", "nccl_lock_wrapper"])
+def test_clock_wrapper_normalizes_a_direct_child_signal_status(
+    tmp_path: Path,
+    wrapper: str,
+) -> None:
+    state = tmp_path / "clocks"
+    metadata = tmp_path / "lock.json"
+    wrapper_options = (
+        ["--lock-meta-out", str(metadata)] if wrapper == "lock_and_run" else []
+    )
+    with (tmp_path / "wrapper.log").open("w+", encoding="utf-8") as log:
+        process = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                _FIXTURE_OWNER,
+                f"cluster.scripts.{wrapper}",
+                *wrapper_options,
+                "--",
+                sys.executable,
+                "-c",
+                "import os, signal; os.kill(os.getpid(), signal.SIGKILL)",
+            ],
+            stdout=log,
+            stderr=log,
+            start_new_session=True,
+            env={
+                **os.environ,
+                "AISP_TEST_CLOCK_CUSTODY_DIRECTORY": str(tmp_path),
+                "CUDA_VISIBLE_DEVICES": "",
+                "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+                "RAMP_GPU_CLOCKS": "0",
+            },
+        )
+        log.seek(0)
+        output = log.read()
+
+    receipt = (
+        json.loads(metadata.read_text())
+        if wrapper == "lock_and_run"
+        else _clock_command_result(output)
+    )
+    expected_returncode = 128 + signal.SIGKILL
+
+    assert state.read_text() == "restored"
+    assert receipt["outcome"] == "command_completed"
+    assert receipt["process_returncode"] == -signal.SIGKILL
+    assert (process.returncode, receipt["returncode"]) == (
+        expected_returncode,
+        expected_returncode,
+    )
+
+
 @pytest.mark.skipif(os.name != "posix", reason="requires UNIX sockets and process groups")
 def test_normal_direct_child_exit_reports_and_drains_its_live_workload(tmp_path: Path) -> None:
     state = tmp_path / "clocks"

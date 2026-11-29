@@ -263,6 +263,8 @@ before device state is restored and the final receipt identifies the survivor.
 Compare process exit with the receipt after a restore warning and after an
 uncaught lock or restore error. Verify that open streams show the warning
 and traceback.
+Signal the child directly in a separate control. Retain its native negative
+status and check that the wrapper and its receipt report the same shell exit.
 At the suite entry point, verify that a deadline preserves completed results
 and leaves later targets unstarted. Exercise forced worker exit and check the
 coordinator's restoration of application clocks and persistence by GPU UUID.
