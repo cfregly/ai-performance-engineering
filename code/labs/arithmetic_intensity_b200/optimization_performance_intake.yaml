@@ -54,7 +54,7 @@ environment:
     kernel: captured_in_run_provenance
     driver: captured_in_run_provenance
     cuda: "13.0"
-    pytorch: "2.13.0+cu130_exact_readback_required"
+    pytorch: "2.14.1+cu130_exact_readback_required"
     triton: optional_recorded_at_runtime_nonbinding
     triton_role: unused_by_lab_source
     global_repository_default_changed: false
@@ -110,7 +110,7 @@ evidence:
   hardware_counter_artifacts: []
   static_review_findings:
     - retained PyTorch 2.11 evidence exposed eight supported cuBLASLt heuristics
-    - the PyTorch 2.13 qualification must inventory support again before reusing a signature
+    - the PyTorch 2.14.1 qualification must inventory support again before reusing a signature
     - native copy launch shape and cache-global load policy are bounded tuning variables
 
 candidate_optimizations:
@@ -198,7 +198,7 @@ sustained_search_and_calibration:
     GPU: NVIDIA_B200_GPU0_only
     power_limit_w: 1000
     power_or_clock_changes: forbidden
-    pytorch: "2.13.0+cu130_exact_readback_required"
+    pytorch: "2.14.1+cu130_exact_readback_required"
     pytorch_cuda: "13.0_exact_readback_required"
     triton: optional_recorded_at_runtime_nonbinding
     triton_role: unused_by_lab_source
