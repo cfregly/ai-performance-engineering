@@ -29,10 +29,10 @@ The small script `tests/fixtures/mcp_torch_profile_target.py` performs a real
 matrix multiply. It is a capture smoke test, not a performance benchmark. It uses
 CUDA if available and otherwise CPU, so a CPU trace does not prove CUDA capture.
 
-PyTorch 2.9 with CUDA 13.0 can silently omit CUDA activity because its older
-Kineto build resets the CUPTI buffer mode before flushing recorded events.
-The repository's Torch profiling entrypoints initialize that mode before
-profiling to avoid the [upstream ordering bug](https://github.com/pytorch/kineto/pull/1115).
+Older PyTorch 2.9 builds with CUDA 13.0 could silently omit CUDA activity because their
+older Kineto build reset the CUPTI buffer mode before flushing recorded events.
+The repository's Torch profiling entrypoints still initialize that mode before
+profiling to guard against the [upstream ordering bug](https://github.com/pytorch/kineto/pull/1115).
 This preserves the default Torch and serving dependencies. Check that the trace
 contains CUDA kernel, copy, or memset events with positive durations before
 treating it as evidence of GPU activity.
@@ -79,11 +79,11 @@ nsys stats timeline_attempt_01.nsys-rep
 ```
 
 On Linux, `cuda,nvtx,osrt` are supported trace categories in
-[Nsight Systems 2026.3](https://archive.docs.nvidia.com/nsight-systems/2026.3/UserGuide/index.html),
+[Nsight Systems 2026.5.1](https://docs.nvidia.com/nsight-systems/UserGuide/index.html),
 the version `code/setup.sh` installs.
 `triton` is not a trace category: Triton-generated CUDA kernels appear in the CUDA
 timeline. Add library/NCCL tracing only if the installed version advertises it.
-The timeline can expose stream dependencies, transfers and idle gaps; verify that
+The timeline can expose stream dependencies, transfers and idle gaps. Verify that
 its captured interval covers the intended work.
 
 The repository wrapper accepts a quoted command:

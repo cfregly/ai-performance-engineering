@@ -5,9 +5,9 @@ Copy this file when adding a new benchmark. It demonstrates:
 - VerificationPayloadMixin to surface inputs/output/signature/tolerance
 - Explicit BenchmarkConfig with warmup/iterations
 
-Run standalone checks from the repo root via ``python -m chXX.your_benchmark``
-or ``python -m cli.aisp bench ...``. Do not add local ``sys.path`` surgery to
-benchmark files.
+Run checks from the `code/` directory via ``python -m cli.aisp bench run`` or
+``python -m cli.aisp bench verify``. Do not add local ``sys.path`` surgery or
+``if __name__ == "__main__"`` blocks to discoverable benchmark modules.
 """
 
 from __future__ import annotations
@@ -36,7 +36,7 @@ class CompliantBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.input = torch.randn(self.batch_size, self.hidden_dim, device=self.device, dtype=torch.float32)
 
     def benchmark_fn(self) -> None:
-        """Benchmark hot path; avoid syncs, host transfers, and input regeneration here."""
+        """Benchmark hot path. Avoid syncs, host transfers, and input regeneration here."""
         if self.model is None or self.input is None:
             raise RuntimeError("Benchmark not initialized")
         with torch.inference_mode():

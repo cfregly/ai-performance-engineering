@@ -1,0 +1,64 @@
+---
+name: mcp-and-cluster-ops
+description: Maintain and operate the 120-tool `aisp` MCP server, CLI/Engine/MCP parity, and cluster evaluation/promotion workflows (`aisp cluster common-eval`, `promote-run`, field reports). Use when adding or modifying MCP tools, fixing CLI/engine mismatches, or working in `code/mcp/`, `code/cli/`, or `code/cluster/`.
+---
+
+# MCP Server, CLI Parity, and Cluster Operations
+
+Use this skill when updating the `aisp` CLI, `PerformanceEngine`, MCP server tools,
+or cluster evaluation and publication packages.
+
+## MCP server and CLI/Engine parity
+
+The MCP server (`code/mcp/mcp_server.py`), Typer CLI (`code/cli/aisp.py`), and
+unified Python engine (`code/core/engine.py`) share a single contract:
+
+- Keep `PerformanceEngine.DOMAINS` fixed to its 10 canonical domains. Expose helper
+  integrations (such as `engine.hf`) without breaking `test_interface_consistency.py`.
+- Register MCP tools with explicit JSON schema descriptions for every property, no
+  `"default": None` in JSON schemas, and accurate MCP `annotations`
+  (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`).
+- Never leak secrets or raw credentials in tool errors or async job payloads. Route
+  parameters and error text through `redact_sensitive_data()`.
+- Run the MCP server via `python -m mcp.mcp_server --serve` or `aisp mcp serve`.
+  Configure timeout overrides with `AISP_MCP_REQUEST_TIMEOUT`.
+- Whenever tool definitions, descriptions, or categories change, update
+  `code/tests/test_mcp_tools.py` (`CATEGORY_TOOLS`), regenerate docs, and run the
+  full MCP/CLI contract suite:
+
+```bash
+cd code
+python -m scripts.generate_mcp_docs
+python -m pytest -q \
+  tests/test_mcp_tools.py \
+  tests/test_mcp_docs.py \
+  tests/test_review_mcp_protocol.py \
+  tests/test_mcp_async_job_custody.py \
+  tests/test_mcp_cli_cleanup.py \
+  tests/test_interface_consistency.py \
+  tests/test_engine_fail_fast.py \
+  tests/test_cli_smoke.py
+```
+
+## Cluster evaluation and promotion
+
+Run cluster evaluations and promotion through the CLI:
+
+```bash
+cd code
+python -m cli.aisp cluster common-eval --preset modern-llm --run-id <run_id>
+python -m cli.aisp cluster common-eval --preset multinode-readiness --run-id <run_id>
+python -m cli.aisp cluster promote-run --run-id <run_id>
+```
+
+- Collect new runs under `cluster/runs/<run_id>/` and publish validated packages into
+  `cluster/published/current/`.
+- Validate every field report against its backing manifests and structured outputs
+  before promotion. Never claim cluster numbers that are not backed by retained JSON
+  and CSV artifacts.
+
+## Public identifier hygiene
+
+This repository is public. Never commit live pod names, Kubernetes namespaces or
+contexts, internal hostnames, IP addresses, GPU UUIDs, organization IDs, or private
+workspace credentials. Use placeholders such as `<gb300-pod>` and `<namespace>`.

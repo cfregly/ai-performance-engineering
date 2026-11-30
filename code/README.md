@@ -157,9 +157,9 @@ The current published canonical package lives under `cluster/published/current/`
 | --- | --- |
 | `ch01` - `ch20` | One directory per chapter with baseline/optimized benchmarks, workload configs, and chapter-level harness entrypoints such as `ch01/compare.py`. |
 | `labs/` | Deep-dive labs for memory-bandwidth patterns, matmul, routing, FlexAttention, MoE, persistent decode, distributed training, and more. |
-| `core/benchmark/`, `profiling/`, `core/`, `optimization/`, `analysis/` | Shared harness, logging, workload metadata, profiling, and optimization utilities used by every chapter. |
+| `core/benchmark/`, `core/profiling/`, `core/optimization/`, `core/analysis/` | Shared harness, logging, workload metadata, profiling, and optimization utilities used by every chapter. |
 | `python -m cli.aisp bench` | Typer-based CLI for running and profiling targets with reproducible artifacts. |
-| `docs/` + `core/scripts/` | Operational guides, profiling workflows, and setup/reset helpers (`setup.sh`, `cleanup.py`, `reset-gpu.sh`). |
+| `docs/` + `core/scripts/` | Operational guides, profiling workflows, and setup/reset helpers (`setup.sh`, `core/scripts/cleanup.py`, `reset-gpu.sh`). |
 
 ## Running the Benchmarks
 Use the benchmark harness for quick comparisons or drive the Typer CLI when you need repeatable artifact capture.

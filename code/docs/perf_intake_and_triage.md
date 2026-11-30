@@ -62,7 +62,7 @@ core/scripts/profiling/perf_triage_bundle.sh --output-root ./artifacts/runs
 
 # Snapshots + runtime capture for a representative command
 core/scripts/profiling/perf_triage_bundle.sh --output-root ./artifacts/runs --tag baseline --nsys -- \
-  python ch10/baseline_matmul.py --batch-size 32
+  python -m cli.aisp bench run --targets ch10:matmul --profile none
 ```
 
 What it does:

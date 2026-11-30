@@ -10,7 +10,7 @@
 - When you intentionally diverge from an existing convention, call out the prior convention, explain why it is insufficient, and make the convention change explicit in the task summary.
 
 ## Performance Review Workflow (CRITICAL)
-- For performance-sensitive code, optimization proposals, hot-path reviews, or benchmark design, read and follow [`../.agents/skills/dean-performance-review/SKILL.md`](../.agents/skills/dean-performance-review/SKILL.md).
+- For performance-sensitive code, optimization proposals, hot-path reviews, or benchmark design, read and follow [`../../.agents/skills/dean-performance-review/SKILL.md`](../../.agents/skills/dean-performance-review/SKILL.md).
 - Treat static review as hypothesis generation. Do not claim a performance win without a representative baseline, correctness gate, repeated control/candidate measurements, and profiler or counter evidence for the proposed mechanism.
 - Start with algorithmic or structural work avoided, then API batching, representation/locality, allocations/copies, synchronization/parallelism, and generated-code size. Prefer the highest-level change supported by evidence.
 - Keep setup, warmup, steady-state, and teardown costs explicit. Moving work outside `benchmark_fn()` is valid only when the benchmark contract is steady-state replay and the excluded cost remains visible elsewhere.
@@ -517,7 +517,7 @@ Origin: the 2026-06-11 GB300 sm_103a `tcgen05.wait.st` incident (runbook B69/B70
 
 The table below documents known issues that can cause benchmark results to be misleading, along with their protections. Use this as a checklist when creating or reviewing benchmarks. DO NOT ALLOW THESE IN OUR BENCHMARKS.
 
-This threat inventory includes scoped checks and unsupported policies. It is not a guarantee that every listed attack is detected. Unsupported cases and missing CUDA runs are explicit skips, never passing coverage. See the [protection-test disposition](../docs/audits/2026-08-30/evidence/validation/protection-coverage-receipt.json) and [clock-lock follow-up](../docs/audits/2026-08-30/evidence/validation/clock-lock-followup/receipt.json). Unmapped rows below retain an advertised mechanism but remain individually unaudited; no independent coverage or runtime qualification is asserted.
+This threat inventory includes scoped checks and unsupported policies. It is not a guarantee that every listed attack is detected. Unsupported cases and missing CUDA runs are explicit skips, never passing coverage. See the [protection-test disposition](../../docs/audits/2026-08-30/evidence/validation/protection-coverage-receipt.json) and [clock-lock follow-up](../../docs/audits/2026-08-30/evidence/validation/clock-lock-followup/receipt.json). Unmapped rows below retain an advertised mechanism but remain individually unaudited; no independent coverage or runtime qualification is asserted.
 
 **CUDA Graph Note:** Capturing CUDA graphs in `setup()` is allowed for steady-state replay benchmarks (we intentionally measure replay, not capture). It is NOT allowed to precompute and reuse the final output from `setup()`; the output used for verification must come from the timed `benchmark_fn()` run and be surfaced via `capture_verification_payload()`.
 

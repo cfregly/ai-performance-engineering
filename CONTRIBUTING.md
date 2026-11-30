@@ -34,9 +34,12 @@ git checkout -b feature/your-feature-name
 
 # Create an isolated environment from the code directory
 cd code
-python3.12 -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements_latest.txt
+python3.12 -m venv .venv-torch2141
+source .venv-torch2141/bin/activate
+python -m pip install --extra-index-url https://download.pytorch.org/whl/cu130 \
+  --find-links vendor/python-wheels \
+  --require-hashes --no-deps \
+  -r requirements_torch2141_linux_x86_64.lock
 ```
 
 ## Contribution Guidelines
@@ -57,7 +60,7 @@ python -m pip install -r requirements_latest.txt
 
 ### Architecture Support
 
-B200/GB200 are **SM100**; B300/GB300 are **SM103**. SM120/121 have separate feature constraints. Use the shared `code/core/common/cuda_arch.mk` selection and the CUDA 13 toolchain described in [the environment guide](docs/environment.md). Preserve explicit unsupported-target checks; do not rewrite one architecture as another to make a build proceed. The B200 dependency baseline does not qualify B300/GB300. See [NVIDIA compute capabilities](https://developer.nvidia.com/cuda/gpus).
+B200/GB200 are **SM100**, and B300/GB300 are **SM103**. SM120/121 have separate feature constraints. Use the shared `code/core/common/cuda_arch.mk` selection and the CUDA 13 toolchain described in [the environment guide](docs/environment.md). Preserve explicit unsupported-target checks rather than rewriting one architecture as another to make a build proceed. The B200 dependency baseline does not qualify B300/GB300. See [NVIDIA compute capabilities](https://developer.nvidia.com/cuda/gpus).
 
 ## Development Workflow
 

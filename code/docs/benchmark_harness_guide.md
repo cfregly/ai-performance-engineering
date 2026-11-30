@@ -656,7 +656,7 @@ python -m cli.aisp bench run --cold-start
 ### Example 5: Profiling Disabled (Faster Runs)
 
 ```bash
-python -m cli.aisp bench run --no-profile
+python -m cli.aisp bench run --profile none
 ```
 
 **Result**: Timing-only runs (no nsys/ncu/PyTorch profiler), faster execution, still collects timing and memory stats.

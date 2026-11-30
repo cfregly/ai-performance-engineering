@@ -61,7 +61,7 @@ explicit skip.
 | CMake | 4.4.4 | pip wheel pin in the dependency source and Linux hash lock. Must be at least the newest first-party `cmake_minimum_required` (3.31.8 in `labs/custom_vs_cublas/cutlass_gemm`) |
 | Ninja | 1.13.2 | pip wheel pin in the dependency source and Linux hash lock |
 | Nsight Systems | 2026.5.1 | Exact CLI-only package `nsight-systems-cli-2026.5.1=2026.5.1.161-265138896106v0` from NVIDIA's signed DEVTOOLS repository. Supports drivers from 450 on for CUDA 11+ |
-| Nsight Compute | 2026.2.1 | Installer target in `setup.sh` and the only version `core/profiling/ncu_torchrun_capture.py` accepts. Requires a driver compatible with CUDA 13 (r580 or newer) |
+| Nsight Compute | 2026.2.1 | Installer target in `setup.sh` (`core/profiling/ncu_torchrun_capture.py` accepts `2026.2.1.0` and `2026.3.1.0`). Requires a driver compatible with CUDA 13 (r580 or newer) |
 
 This is the B200 compute capability 10.0 dependency baseline. Package and
 kernel support on other architectures requires separate validation. Read the

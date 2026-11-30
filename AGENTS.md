@@ -13,6 +13,14 @@ For work under `code/`, also follow [code/AGENTS.md](code/AGENTS.md), which rout
 
 ## Agent skills
 
+Repository skills live under `.agents/skills/` (also linked at `.claude/skills/`):
+
+- [`dean-performance-review`](.agents/skills/dean-performance-review/SKILL.md): evidence-first performance review, cost models, and verification gates
+- [`aisp-benchmark-workflow`](.agents/skills/aisp-benchmark-workflow/SKILL.md): running benchmarks, Tier-1 suites, `strict`/`portable` profiles, expectations, and README refreshes
+- [`benchmark-pair-authoring`](.agents/skills/benchmark-pair-authoring/SKILL.md): authoring and repairing `BaseBenchmark`/`VerificationPayloadMixin` pairs, deterministic seeds, and discriminating tolerances
+- [`blackwell-kernel-profiling`](.agents/skills/blackwell-kernel-profiling/SKILL.md): SM100/SM103/SM120/SM121 architecture discipline, cold-cache abort attribution, and Nsys/NCU/Torch profiling
+- [`mcp-and-cluster-ops`](.agents/skills/mcp-and-cluster-ops/SKILL.md): 120-tool MCP server maintenance, CLI/Engine parity, cluster evals, and public identifier hygiene
+
 ### Issue tracker
 
 For specs, tickets, and issue updates, follow the [GitHub Issues workflow](docs/agents/issue-tracker.md).

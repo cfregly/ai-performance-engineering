@@ -54,7 +54,11 @@ This repository is public. Never commit live pod names, Kubernetes namespaces or
 
 | Scope or trigger | Read before changing |
 |---|---|
-| Performance-sensitive code, benchmark design, hot paths | [Performance Review Workflow](docs/agent-instructions-authority.md#performance-review-workflow-critical), then the Dean skill linked above |
+| Performance-sensitive code, benchmark design, hot paths | [Performance Review Workflow](docs/agent-instructions-authority.md#performance-review-workflow-critical) and [`.agents/skills/dean-performance-review/SKILL.md`](../.agents/skills/dean-performance-review/SKILL.md) |
+| Running benchmarks, Tier-1 suites, expectations, or README refreshes | [`.agents/skills/aisp-benchmark-workflow/SKILL.md`](../.agents/skills/aisp-benchmark-workflow/SKILL.md) |
+| Authoring or repairing baseline/optimized benchmark pairs | [`.agents/skills/benchmark-pair-authoring/SKILL.md`](../.agents/skills/benchmark-pair-authoring/SKILL.md) |
+| Blackwell kernel builds, SM100/SM103/SM12x guards, or Nsys/NCU profiling | [`.agents/skills/blackwell-kernel-profiling/SKILL.md`](../.agents/skills/blackwell-kernel-profiling/SKILL.md) |
+| CLI, `PerformanceEngine`, MCP server, or cluster evaluation workflows | [`.agents/skills/mcp-and-cluster-ops/SKILL.md`](../.agents/skills/mcp-and-cluster-ops/SKILL.md) |
 | Toolchain aborts, compatibility shims, architecture transforms, guard removal | [Toolchain Workarounds & Abort Attribution](docs/agent-instructions-authority.md#toolchain-workarounds--abort-attribution-critical) |
 | `code/cluster*`, cluster suites, canonical artifacts, or field reports | [Root-Cause First](docs/agent-instructions-authority.md#root-cause-first-critical), [Report Completeness + Sync](docs/agent-instructions-authority.md#report-completeness--sync-critical), [Case Study Contract](docs/agent-instructions-authority.md#case-study-contract-critical), [Discovery + Metadata](docs/agent-instructions-authority.md#discovery--metadata-critical), and [Benchmarks](docs/agent-instructions-authority.md#benchmarks-critical) |
 | Field-report edits or cleanup | [Report Update Checklist](docs/agent-instructions-authority.md#report-update-checklist-critical), [Stakeholder Markdown Presentation](docs/agent-instructions-authority.md#stakeholder-markdown-presentation-critical), and [Execution Order](docs/agent-instructions-authority.md#execution-order-critical) |
