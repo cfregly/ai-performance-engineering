@@ -251,10 +251,18 @@ async def worker(
                 final_error = f"timeout_after_{timeout_ms}ms"
 
             except asyncio.CancelledError:
-                # Worker task cancellation should map to explicit item status.
-                final_status = CANCELLED
-                final_error = "worker cancelled"
-                break
+                # Record explicit cancelled status, acknowledge the queue item, and propagate cancellation.
+                latency_ms = (time.perf_counter() - started_at) * 1000.0
+                results[idx] = Result(
+                    idx=idx,
+                    item_id=str(work_item["id"]),
+                    status=CANCELLED,
+                    attempts=attempts,
+                    latency_ms=latency_ms,
+                    error="worker cancelled",
+                )
+                queue.task_done()
+                raise
 
             except Exception as exc:  # noqa: BLE001 - status classification is explicit.
                 final_status = FAILED

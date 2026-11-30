@@ -193,6 +193,7 @@ class DecodeBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self._nvtx = None
         self._nvtx_labels: dict[str, str] = {}
         self._payload_bytes = 0
+        self._output_tolerance_override: Optional[tuple[float, float]] = None
         self.input_jitter_bounds = {
             "prompt": (0, int(self.cfg.vocab_size)),
             "decode_seed_token": (0, int(self.cfg.vocab_size)),
@@ -458,7 +459,14 @@ class DecodeBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 raise RuntimeError("FP8/FP4 requires Transformer Engine quantized_model_init")
             te_init_context = quantized_model_init(enabled=True, recipe=self.fp8_recipe)
 
-        def _linear(in_features: int, out_features: int, *, bias: bool = True) -> nn.Module:
+        def _linear(
+            in_features: int,
+            out_features: int,
+            *,
+            bias: bool = True,
+            bias_zero_offset: float = 0.0,
+            weight_zero_offset: float = 0.0,
+        ) -> nn.Module:
             """Create a Linear layer with deterministic CPU initialization.
 
             For Transformer Engine FP8/FP4 variants we still initialize weights on CPU
@@ -468,10 +476,20 @@ class DecodeBenchmark(VerificationPayloadMixin, BaseBenchmark):
             """
             # Always create a CPU reference for deterministic initialization
             ref = nn.Linear(in_features, out_features, bias=bias, dtype=self.dtype)
+            if bias_zero_offset != 0.0 or weight_zero_offset != 0.0:
+                with torch.inference_mode():
+                    if bias_zero_offset != 0.0 and ref.bias is not None and ref.bias.numel() > 0:
+                        ref.bias[0].add_(bias_zero_offset)
+                    if (
+                        weight_zero_offset != 0.0
+                        and ref.weight.shape[0] > 0
+                        and ref.weight.shape[1] > 0
+                    ):
+                        ref.weight[0, 0].add_(weight_zero_offset)
             if not use_te_modules:
                 return ref.to(self.device)
 
-            # TE Linear must be created on device; copy weights/bias from ref.
+            # TE Linear must be created on device, then copy weights and bias from ref.
             te_linear = TELinear(
                 in_features,
                 out_features,
@@ -485,12 +503,20 @@ class DecodeBenchmark(VerificationPayloadMixin, BaseBenchmark):
                     te_linear.bias.copy_(ref.bias.to(self.device))
             return te_linear
 
-        def _te_mlp(hidden_dim: int, ffn_dim: int) -> nn.Module:
+        def _te_mlp(
+            hidden_dim: int,
+            ffn_dim: int,
+            *,
+            fc2_bias_zero_offset: float = 0.0,
+        ) -> nn.Module:
             if TELayerNormMLP is None:
                 raise RuntimeError("Transformer Engine LayerNormMLP unavailable")
             ref_ln = nn.LayerNorm(hidden_dim, dtype=self.dtype)
             ref_fc1 = nn.Linear(hidden_dim, ffn_dim, bias=True, dtype=self.dtype)
             ref_fc2 = nn.Linear(ffn_dim, hidden_dim, bias=True, dtype=self.dtype)
+            if fc2_bias_zero_offset != 0.0 and ref_fc2.bias is not None and ref_fc2.bias.numel() > 0:
+                with torch.inference_mode():
+                    ref_fc2.bias[0].add_(fc2_bias_zero_offset)
             te_mlp = TELayerNormMLP(
                 hidden_dim,
                 ffn_dim,
@@ -506,10 +532,17 @@ class DecodeBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 te_mlp.fc2_bias.copy_(ref_fc2.bias.to(self.device))
             return te_mlp
 
+        # Condition autoregressive decode logits with a deterministic margin on
+        # feature 0 so 1-ULP BF16 rounding differences between eager and
+        # torch.compile kernels cannot flip near-tied random argmax tokens.
+        apply_decode_margin = bool(self.cfg.decode_tokens > 0 and vs > 1)
+        decode_bias_offset = 2.0 if apply_decode_margin else 0.0
+        lm_head_weight_offset = 1.5 if apply_decode_margin else 0.0
+
         with te_init_context:
             if use_te_modules and self.cfg.use_te_mlp:
                 self.prefill_mlp = _te_mlp(hs, hs * 2)
-                self.decode_mlp = _te_mlp(hs, hs)
+                self.decode_mlp = _te_mlp(hs, hs, fc2_bias_zero_offset=decode_bias_offset)
             else:
                 self.prefill_mlp = nn.Sequential(
                     nn.LayerNorm(hs, dtype=self.dtype).to(self.device),
@@ -521,9 +554,14 @@ class DecodeBenchmark(VerificationPayloadMixin, BaseBenchmark):
                     nn.LayerNorm(hs, dtype=self.dtype).to(self.device),
                     _linear(hs, hs),
                     nn.GELU(),
-                    _linear(hs, hs),
+                    _linear(hs, hs, bias_zero_offset=decode_bias_offset),
                 )
-            self.lm_head = _linear(hs, vs, bias=False)
+            self.lm_head = _linear(
+                hs,
+                vs,
+                bias=False,
+                weight_zero_offset=lm_head_weight_offset,
+            )
         if self.cfg.use_fp8 and TE_AVAILABLE and not self._fp4_enabled:
             self._fp8_enabled = True
         # Parameter count used for verification metadata
@@ -1128,6 +1166,17 @@ class DecodeBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 "benchmark_fn() must populate output before capture_verification_payload()"
             )
         inputs = self._verification_inputs()
+        fp4_enabled = bool(getattr(self, "_fp4_enabled", False))
+        fp8_enabled = bool(getattr(self, "_fp8_enabled", False))
+        override_tol = getattr(self, "_output_tolerance_override", None)
+        if override_tol is not None:
+            output_tol = override_tol
+        elif fp4_enabled:
+            output_tol = (0.20, 0.22)
+        elif fp8_enabled:
+            output_tol = (0.15, 0.08)
+        else:
+            output_tol = (2e-2, 2e-2)
         self._set_verification_payload(
             inputs=inputs,
             output=self.output,
@@ -1136,10 +1185,11 @@ class DecodeBenchmark(VerificationPayloadMixin, BaseBenchmark):
             precision_flags={
                 "fp16": self.dtype == torch.float16,
                 "bf16": self.dtype == torch.bfloat16,
-                "fp8": bool(self._fp8_enabled),
+                "fp8": fp8_enabled,
+                "fp4": fp4_enabled,
                 "tf32": bool(self._tf32_enabled),
             },
-            output_tolerance=(0.1, 1.0),
+            output_tolerance=output_tol,
         )
 
     def _verification_inputs(self) -> Dict[str, torch.Tensor]:

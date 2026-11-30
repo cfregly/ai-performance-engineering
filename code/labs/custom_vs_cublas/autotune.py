@@ -26,14 +26,24 @@ from typing import Callable, Dict, Optional, Union
 import torch
 
 # Import all kernel variants
-from tcgen05_loader import (
-    matmul_tcgen05,
-    matmul_tcgen05_pipelined,
-    matmul_tcgen05_3stage,
-    matmul_tcgen05_swizzled,
-    matmul_tcgen05_cluster,
-    matmul_tcgen05_warp_spec,
-)
+try:
+    from labs.custom_vs_cublas.tcgen05_loader import (
+        matmul_tcgen05,
+        matmul_tcgen05_pipelined,
+        matmul_tcgen05_3stage,
+        matmul_tcgen05_swizzled,
+        matmul_tcgen05_cluster,
+        matmul_tcgen05_warp_spec,
+    )
+except ModuleNotFoundError:
+    from tcgen05_loader import (
+        matmul_tcgen05,
+        matmul_tcgen05_pipelined,
+        matmul_tcgen05_3stage,
+        matmul_tcgen05_swizzled,
+        matmul_tcgen05_cluster,
+        matmul_tcgen05_warp_spec,
+    )
 
 # Cache file location
 _CACHE_DIR = os.path.dirname(os.path.abspath(__file__))

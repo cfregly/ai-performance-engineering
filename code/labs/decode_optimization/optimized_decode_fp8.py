@@ -32,6 +32,7 @@ def get_benchmark() -> DecodeBenchmark:
         warmup=15,
     )
     bench = attach_benchmark_metadata(DecodeBenchmark(cfg), __file__)
+    bench._output_tolerance_override = (0.15, 0.08)
     bench.signature_equivalence_group = "labs_decode_fp8_precision"
     bench.signature_equivalence_ignore_fields = ("precision_flags",)
     bench.story_metadata = {

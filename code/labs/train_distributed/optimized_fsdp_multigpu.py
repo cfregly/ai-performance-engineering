@@ -23,10 +23,7 @@ from torch.utils.data import DataLoader, DistributedSampler
 
 from core.common.device_utils import resolve_local_rank
 
-try:
-    from arch_config import prefer_sdpa_backends  # type: ignore
-except Exception:  # pragma: no cover - defensive import
-    prefer_sdpa_backends = None  # type: ignore
+from core.harness.arch_config import prefer_sdpa_backends
 
 from core.benchmark.gpu_requirements import require_min_gpus
 from labs.train_distributed.training_utils.fsdp_training import (

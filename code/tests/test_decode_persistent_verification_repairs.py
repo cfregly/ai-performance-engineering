@@ -24,6 +24,7 @@ from labs.persistent_decode.paged_kv_offload_common import PagedKVOffloadBenchma
 
 def test_decode_lifecycle_collection_reset_restores_reusable_types() -> None:
     benchmark = object.__new__(DecodeBenchmark)
+    benchmark._device = torch.device("cpu")
     for name in (
         "host_prompts",
         "gpu_prompts",
@@ -60,6 +61,7 @@ def test_decode_payload_uses_live_prompt_and_complete_prefill_decode_states(
     reuse_device_prompt: bool,
 ) -> None:
     benchmark = object.__new__(DecodeBenchmark)
+    benchmark._device = torch.device("cpu")
     benchmark.cfg = SimpleNamespace(
         batch_size=2,
         prefetch_batches=2,

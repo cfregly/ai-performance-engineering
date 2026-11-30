@@ -291,7 +291,7 @@ class GPT4ArchitectureOptimizationBenchmark(VerificationPayloadMixin, BaseBenchm
                 "fp8": bool(self.model_wrapper.use_fp8),
                 "tf32": torch.backends.cuda.matmul.allow_tf32 if torch.cuda.is_available() else False,
             },
-            output_tolerance=(0.1, 1.0),
+            output_tolerance=(2e-2, 2e-2),
         )
 
     def teardown(self) -> None:

@@ -165,9 +165,9 @@ def generate_input(
         # Reorder scale factor tensor to (32, 4, rest_m, 4, rest_k, l) layout
         # Which is needed by the CuTe customized kernel
         mma_permute_order = (3, 4, 1, 5, 2, 0)
-        # Generate a random int8 tensor, then convert to float8_e4m3fn
-        rand_int_tensor = torch.empty(mma_shape, dtype=torch.int8, device='cuda')
-        reordered_f8_torch_tensor = rand_int_tensor.to(dtype=torch.float8_e4m3fn)
+        # Initialize padding elements deterministically with zeros.
+        zero_int_tensor = torch.zeros(mma_shape, dtype=torch.int8, device='cuda')
+        reordered_f8_torch_tensor = zero_int_tensor.to(dtype=torch.float8_e4m3fn)
         # Permute according to mma_permute_order
         reordered_f8_torch_tensor = reordered_f8_torch_tensor.permute(*mma_permute_order)
 

@@ -51,6 +51,42 @@ def test_flash_backend_value_is_accepted_by_pytorch_kernel_options(monkeypatch) 
     assert options["FLOAT32_PRECISION"] == "'ieee'"
 
 
+def test_flash_backend_adapts_128_block_mask_to_256_without_touching_flex_providers(
+    monkeypatch,
+) -> None:
+    seen_block_sizes: list[int] = []
+
+    def _fake_build_block_mask(config, *, device):
+        seen_block_sizes.append(config.block_size)
+        return SimpleNamespace(block_size=config.block_size)
+
+    monkeypatch.setattr(flash_common, "build_flex_block_mask", _fake_build_block_mask)
+    cfg = FlashAttention4Config(batch=1, heads=2, seq_len=512, head_dim=64, mode="windowed", block_size=128)
+    sentinel_mask = SimpleNamespace(block_size=128)
+    inputs = FlashAttention4Inputs(
+        q=torch.zeros(1, 2, 512, 64),
+        k=torch.zeros(1, 2, 512, 64),
+        v=torch.zeros(1, 2, 512, 64),
+        dense_mask=None,
+        block_mask=sentinel_mask,
+        alibi_slopes=None,
+        softcap_scale=None,
+        mode="windowed",
+        window_size=256,
+        block_size=128,
+    )
+
+    flex_inputs = flash_common._inputs_for_provider(inputs, cfg, provider="flex_tma")
+    assert flex_inputs is inputs
+    assert seen_block_sizes == []
+
+    flash_inputs = flash_common._inputs_for_provider(inputs, cfg, provider="flash_backend")
+    assert seen_block_sizes == [256]
+    assert flash_inputs.block_size == 256
+    assert flash_inputs.block_mask.block_size == 256
+    assert flash_inputs.q is inputs.q
+
+
 def test_dense_attention_mask_for_windowed_mode_is_causal_and_bounded() -> None:
     _DENSE_MASK_POSITION_CACHE.clear()
     mask = build_dense_attention_mask(

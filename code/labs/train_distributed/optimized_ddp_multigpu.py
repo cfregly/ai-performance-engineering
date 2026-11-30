@@ -16,10 +16,7 @@ from core.benchmark.gpu_requirements import require_min_gpus
 from core.common.device_utils import resolve_local_rank
 from core.utils.compile_utils import get_optimal_compile_mode
 
-try:
-    from arch_config import prefer_sdpa_backends  # type: ignore
-except Exception:  # pragma: no cover - defensive
-    prefer_sdpa_backends = None  # type: ignore
+from core.harness.arch_config import prefer_sdpa_backends
 
 from labs.train_distributed.training_utils.child_result import child_result_requested
 from labs.train_distributed.training_utils.ddp_child_result import (

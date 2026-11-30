@@ -8,6 +8,7 @@ import torch
 
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig, WorkloadMetadata
 from core.benchmark.verification_mixin import VerificationPayloadMixin
+from core.utils.compile_utils import get_optimal_compile_mode
 from labs.moe_cuda.moe_backend_common import (
     MoEBackendConfig,
     MoEBackendWorkload,
@@ -16,7 +17,7 @@ from labs.moe_cuda.moe_backend_common import (
 
 
 class OptimizedMoEBackendSelectionBenchmark(VerificationPayloadMixin, BaseBenchmark):
-    """Optimized: auto-select the fastest backend (vectorized vs trtllm-gen)."""
+    """Optimized: auto-select the fastest backend (eager vectorized vs compiled vectorized)."""
 
     def __init__(self, cfg: Optional[MoEBackendConfig] = None) -> None:
         super().__init__()
@@ -41,7 +42,7 @@ class OptimizedMoEBackendSelectionBenchmark(VerificationPayloadMixin, BaseBenchm
 
         vectorized = self.workload.forward_vectorized
         try:
-            compiled = torch.compile(vectorized, mode="max-autotune")
+            compiled = torch.compile(vectorized, mode=get_optimal_compile_mode("max-autotune"))
         except Exception as exc:
             raise RuntimeError("torch.compile failed for MoE backend selection benchmark.") from exc
 
@@ -56,7 +57,7 @@ class OptimizedMoEBackendSelectionBenchmark(VerificationPayloadMixin, BaseBenchm
 
         candidates: Dict[str, Callable[[torch.Tensor], torch.Tensor]] = {
             "vectorized": vectorized,
-            "trtllm_gen": compiled,
+            "compiled_vectorized": compiled,
         }
 
         # Only benchmark/select backends that preserve baseline math under benchmark tolerances.
@@ -68,9 +69,9 @@ class OptimizedMoEBackendSelectionBenchmark(VerificationPayloadMixin, BaseBenchm
                 valid_candidates[name] = fn
 
         if not valid_candidates:
-            self._backend_name = "vectorized"
-            self._backend_fn = vectorized
-            return
+            raise RuntimeError(
+                "No MoE backend candidate matched the baseline reference output within tolerance"
+            )
 
         self._backend_name, self._backend_fn = select_best_backend(
             valid_candidates,
@@ -103,9 +104,9 @@ class OptimizedMoEBackendSelectionBenchmark(VerificationPayloadMixin, BaseBenchm
         )
 
     def get_custom_metrics(self) -> Optional[dict]:
-        backend_flag = 1.0 if self._backend_name == "trtllm_gen" else 0.0
+        backend_flag = 1.0 if self._backend_name == "compiled_vectorized" else 0.0
         return {
-            "moe.backend.trtllm_gen": backend_flag,
+            "moe.backend.compiled_vectorized": backend_flag,
         }
 
     def get_workload_metadata(self) -> Optional[WorkloadMetadata]:

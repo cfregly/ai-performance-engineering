@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import multiprocessing
 import random
 import time
 from concurrent.futures import ProcessPoolExecutor
@@ -915,7 +916,10 @@ async def run_pipeline(
     fetch_semaphore = asyncio.Semaphore(max(1, int(fetch_inflight)))
     write_semaphore = asyncio.Semaphore(max(1, int(write_inflight)))
 
-    process_pool = ProcessPoolExecutor(max_workers=b_workers)
+    process_pool = ProcessPoolExecutor(
+        max_workers=b_workers,
+        mp_context=multiprocessing.get_context("spawn"),
+    )
 
     producer_task = asyncio.create_task(
         producer(

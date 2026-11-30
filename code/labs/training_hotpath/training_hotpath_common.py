@@ -121,7 +121,7 @@ def apply_padding_aware_overrides(
 
 def build_metric_inputs(workload: MetricReductionWorkload, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
     generator = torch.Generator()
-    generator.manual_seed(4242)
+    generator.manual_seed(resolve_verification_input_seed(default=4242))
     preds = torch.randn(
         workload.batch_size,
         workload.max_num_tokens,
@@ -181,7 +181,7 @@ def build_gradient_inputs(
     device: torch.device,
 ) -> tuple[torch.Tensor, torch.Tensor, int]:
     cpu_generator = torch.Generator()
-    cpu_generator.manual_seed(4242)
+    cpu_generator.manual_seed(resolve_verification_input_seed(default=4242))
     lengths = torch.randint(
         workload.min_segment_length,
         workload.max_segment_length + 1,

@@ -10,16 +10,12 @@ from pathlib import Path
 
 import torch
 import torch.distributed as dist
-from torch.distributed._composable.fsdp import MixedPrecisionPolicy, fully_shard
+from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 from torch.distributed.device_mesh import init_device_mesh
 from torch.utils.data import DataLoader, DistributedSampler
 
 from core.common.device_utils import resolve_local_rank
-
-try:
-    from arch_config import prefer_sdpa_backends  # type: ignore
-except Exception:  # pragma: no cover - defensive import
-    prefer_sdpa_backends = None  # type: ignore
+from core.harness.arch_config import prefer_sdpa_backends
 
 from labs.train_distributed.training_utils.fsdp_training import (
     initialize_fsdp_seed,

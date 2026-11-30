@@ -380,6 +380,8 @@ def simulate(
                     if task.req_id == rid:
                         dst_gpu.decode_q.append(task)
                         del src_gpu.decode_q[idx]
+                        if rid in requests:
+                            requests[rid].decode_gpu = dst
                         break
 
         # 5) Clean up finished requests

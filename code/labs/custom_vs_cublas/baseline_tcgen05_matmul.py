@@ -62,7 +62,7 @@ class BaselineTcgen05MatmulBenchmark(VerificationPayloadMixin, BaseBenchmark):
             output=self.output,
             batch_size=self.size,
             precision_flags={"fp16": True, "bf16": False, "fp8": False, "tf32": False},
-            output_tolerance=(0.1, 0.5),
+            output_tolerance=(2e-2, 0.5),
         )
 
     def validate_result(self) -> Optional[str]:

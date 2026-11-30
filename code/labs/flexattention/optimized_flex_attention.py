@@ -42,9 +42,9 @@ class CompiledFlexAttention(nn.Module):
 
 
 class OptimizedFlexAttentionBenchmark(VerificationPayloadMixin, BaseBenchmark):
-    """Compiled FlexAttention with the blog's DSL hooks."""
+    """Compiled FlexAttention with score_mod and block_mask."""
 
-    allow_cpu = True
+    allow_cpu = False
 
     def __init__(self) -> None:
         super().__init__()
@@ -60,6 +60,8 @@ class OptimizedFlexAttentionBenchmark(VerificationPayloadMixin, BaseBenchmark):
         self.compiled = None
         self.output: Optional[torch.Tensor] = None
         self._verify_output_buffer: Optional[torch.Tensor] = None
+        self._prev_cudagraphs: Optional[bool] = None
+        self._prev_max_autotune: Optional[bool] = None
         tokens = self.batch * self.seq_len
         self._workload = WorkloadMetadata(
             requests_per_iteration=float(self.batch),
@@ -68,6 +70,8 @@ class OptimizedFlexAttentionBenchmark(VerificationPayloadMixin, BaseBenchmark):
 
     def setup(self) -> None:
         self.device = resolve_device()
+        self._prev_cudagraphs = torch._inductor.config.triton.cudagraphs
+        self._prev_max_autotune = torch._inductor.config.max_autotune
         torch._inductor.config.triton.cudagraphs = True
         torch._inductor.config.max_autotune = True
 
@@ -121,10 +125,16 @@ class OptimizedFlexAttentionBenchmark(VerificationPayloadMixin, BaseBenchmark):
             batch_size=self.batch,
             parameter_count=0,
             precision_flags={"bf16": True, "fp16": False, "tf32": torch.backends.cuda.matmul.allow_tf32},
-            output_tolerance=(0.1, 1.0),
+            output_tolerance=(2e-2, 2e-2),
         )
 
     def teardown(self) -> None:
+        if self._prev_cudagraphs is not None:
+            torch._inductor.config.triton.cudagraphs = self._prev_cudagraphs
+            self._prev_cudagraphs = None
+        if self._prev_max_autotune is not None:
+            torch._inductor.config.max_autotune = self._prev_max_autotune
+            self._prev_max_autotune = None
         torch.cuda.empty_cache()
         self.inputs = None
         self.module = None

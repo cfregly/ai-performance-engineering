@@ -96,10 +96,20 @@ LATENCY_FRIENDLY_SCHEDULE = MatmulSchedule(
     notes="Small tile for high occupancy; useful for verifying Proton vs Nsight agreement.",
 )
 
+LARGE_TILE_SCHEDULE = MatmulSchedule(
+    name="bm256_bn256_bk64",
+    block_m=256,
+    block_n=256,
+    block_k=64,
+    num_warps=8,
+    notes="Large 256x256 tile for peak compute density on Blackwell SMs.",
+)
+
 SCHEDULES = [
     BASELINE_SCHEDULE,
     OPTIMIZED_SCHEDULE,
     EXTRA_SCHEDULE,
+    LARGE_TILE_SCHEDULE,
     WIDE_N_LATENCY_SCHEDULE,
     WARP_HEAVY_SCHEDULE,
     LATENCY_FRIENDLY_SCHEDULE,
@@ -114,7 +124,7 @@ def _ensure_inductor_env() -> None:
 class TritonMatmulProtonBenchmark(VerificationPayloadMixin, BaseBenchmark):
     """Wrap a Triton matmul run so the harness can drive Proton automatically."""
 
-    allow_cpu = True
+    allow_cpu = False
 
     def __init__(
         self,

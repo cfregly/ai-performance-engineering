@@ -23,7 +23,7 @@ import torch.nn.functional as F
 from torch.nn.attention import SDPBackend
 
 try:
-    from arch_config import prefer_sdpa_backends  # type: ignore
+    from core.harness.arch_config import prefer_sdpa_backends  # type: ignore
 except Exception:  # pragma: no cover - defensive fallback when running standalone
     prefer_sdpa_backends = None  # type: ignore
 

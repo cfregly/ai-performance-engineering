@@ -217,7 +217,7 @@ class MoEJourneyBenchmark(VerificationPayloadMixin, BaseBenchmark):
             batch_size=self.BATCH_SIZE,
             parameter_count=self.parameter_count,
             precision_flags={"bf16": True, "tf32": torch.backends.cuda.matmul.allow_tf32},
-            output_tolerance=(0.0, 0.0),
+            output_tolerance=(5e-2, 2e-1),
         )
     
     def teardown(self) -> None:

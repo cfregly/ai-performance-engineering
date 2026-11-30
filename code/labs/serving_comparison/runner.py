@@ -874,6 +874,9 @@ def run_comparison(
         "max_itl_s": None if max_itl_ms is None else max_itl_ms / 1000.0,
     }
     run_id = f"serving-comparison-{uuid.uuid4()}"
+    catchable_errors: tuple[type[BaseException], ...] = (ConfigError, OSError)
+    if protocol.httpx is not None:
+        catchable_errors = (*catchable_errors, protocol.httpx.HTTPError)
     try:
         return asyncio.run(
             _execute(
@@ -888,7 +891,7 @@ def run_comparison(
                 run_id=run_id,
             )
         )
-    except (ConfigError, OSError, protocol.require_httpx().HTTPError) as exc:
+    except catchable_errors as exc:
         manifest_path = output_dir / "manifest.json"
         if not manifest_path.exists():
             raise

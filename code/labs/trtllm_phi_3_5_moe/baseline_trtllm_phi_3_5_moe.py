@@ -75,13 +75,25 @@ class BaselineTrtLlmPhi35MoeBenchmark(VerificationPayloadMixin, BaseBenchmark):
             raise RuntimeError("SKIPPED: transformers is required for the baseline TRT-LLM lab") from exc
 
         self.tokenizer = AutoTokenizer.from_pretrained(self.model_path)
-        self.pad_token_id = int(self.tokenizer.pad_token_id)
         input_ids, attention_mask = build_prompt_tokens(
             self.tokenizer,
             prompt_len=self.prompt_len,
             batch_size=self.batch_size,
         )
+        pad_id = self.tokenizer.pad_token_id
+        if pad_id is None:
+            pad_id = self.tokenizer.eos_token_id if self.tokenizer.eos_token_id is not None else 0
+        self.pad_token_id = int(pad_id)
         self.prompt_lengths = [input_ids.size(1)] * self.batch_size
+        actual_tokens = float((input_ids.size(1) + self.max_new_tokens) * self.batch_size)
+        self._workload = WorkloadMetadata(
+            requests_per_iteration=float(self.batch_size),
+            tokens_per_iteration=actual_tokens,
+        )
+        self.register_workload_metadata(
+            requests_per_iteration=float(self.batch_size),
+            tokens_per_iteration=actual_tokens,
+        )
         self.input_ids = input_ids.to(self.device)
         self.attention_mask = attention_mask.to(self.device)
         self._verify_output_buffer = torch.empty(

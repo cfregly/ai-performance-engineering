@@ -381,7 +381,7 @@ class DeepSeekR1MoEOptimization(VerificationPayloadMixin, BaseBenchmark):
                 "bf16": True,
                 "tf32": torch.backends.cuda.matmul.allow_tf32 if self.device.type == "cuda" else False,
             },
-            output_tolerance=(0.1, 1.0),
+            output_tolerance=(2e-2, 2e-2),
         )
 
     def get_custom_metrics(self) -> Dict[str, Any]:
@@ -397,8 +397,8 @@ class DeepSeekR1MoEOptimization(VerificationPayloadMixin, BaseBenchmark):
 
     def teardown(self):
         """Clean up resources."""
-        del self.moe_layer
-        del self.input
+        self.moe_layer = None
+        self.input = None
         self.output = None
         self._verify_output_buffer = None
         self._timing_events = None

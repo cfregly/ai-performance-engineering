@@ -376,15 +376,23 @@ class ParameterizedGraphReplayBenchmark(ParameterizedGraphBenchmarkBase):
             raise RuntimeError("cuda graph runtime bindings are unavailable")
 
         raw_graph = self.graph.raw_cuda_graph()
-        _, _, node_count = cudart.cudaGraphGetNodes(raw_graph)
-        _, nodes, _ = cudart.cudaGraphGetNodes(raw_graph, node_count)
+        count_res = cudart.cudaGraphGetNodes(raw_graph)
+        self._check_cudart(count_res, "cudaGraphGetNodes(count)")
+        _, _, node_count = count_res
+        nodes_res = cudart.cudaGraphGetNodes(raw_graph, node_count)
+        self._check_cudart(nodes_res, "cudaGraphGetNodes(nodes)")
+        _, nodes, _ = nodes_res
 
         node_by_endpoints = {}
         for node in nodes:
-            _, node_type = cudart.cudaGraphNodeGetType(node)
+            type_res = cudart.cudaGraphNodeGetType(node)
+            self._check_cudart(type_res, "cudaGraphNodeGetType")
+            _, node_type = type_res
             if int(node_type) != int(cudart.cudaGraphNodeType.cudaGraphNodeTypeMemcpy):
                 continue
-            _, params = cudart.cudaGraphMemcpyNodeGetParams(node)
+            params_res = cudart.cudaGraphMemcpyNodeGetParams(node)
+            self._check_cudart(params_res, "cudaGraphMemcpyNodeGetParams")
+            _, params = params_res
             node_by_endpoints[(int(params.srcPtr.ptr), int(params.dstPtr.ptr))] = node
 
         try:

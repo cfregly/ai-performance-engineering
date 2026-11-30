@@ -584,6 +584,7 @@ class CacheAwareDisaggBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 chunks = prompt_chunks[plan.request_idx]
                 seed = self.shared_seed_store.get(plan.request_idx)
                 owner = owners.get(plan.request_idx)
+                switches_before = metrics["worker_switches"]
                 current_worker = self._choose_worker(plan.request_idx, 0, owner)
                 accumulated_kv = self._load_request_cache(
                     request_idx=plan.request_idx,
@@ -592,8 +593,6 @@ class CacheAwareDisaggBenchmark(VerificationPayloadMixin, BaseBenchmark):
                     owners=owners,
                     metrics=metrics,
                 )
-                if plan.is_warm and owners.get(plan.request_idx) == current_worker:
-                    metrics["warm_requests_served_local"] += 1.0
 
                 for chunk_idx in decode_chunk_ranges[plan.request_idx]:
                     chunk = chunks[chunk_idx]
@@ -647,6 +646,8 @@ class CacheAwareDisaggBenchmark(VerificationPayloadMixin, BaseBenchmark):
                     self.decode_model.decode(seed, accumulated_kv, self.cfg.decode_tokens)
                 )
                 decode_end.record(current_stream)
+                if plan.is_warm and metrics["worker_switches"] == switches_before:
+                    metrics["warm_requests_served_local"] += 1.0
 
         self._last_outputs = outputs
         self._outputs_ready = True

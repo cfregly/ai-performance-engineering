@@ -358,6 +358,7 @@ class PlanEvaluator:
             model.layers
             * model.sequence_length
             * plan.microbatch_sequences
+            * plan.microbatches
             / max(tp_ep_product, 1)
         ) * self.COMPUTE_COEFF
 

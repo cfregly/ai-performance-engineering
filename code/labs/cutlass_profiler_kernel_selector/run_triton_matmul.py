@@ -15,7 +15,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-import arch_config  # noqa: E402,F401  # triggers triton_compat patch
+import core.harness.arch_config  # noqa: E402,F401  # triggers triton_compat patch
 from labs.cutlass_profiler_kernel_selector.shapes import (  # noqa: E402
     GemmShape,
     transformer_gemm_shapes,
@@ -101,7 +101,7 @@ if TRITON_AVAILABLE:
             b_ptrs += BLOCK_K * stride_bk
             k_remaining -= BLOCK_K
 
-        c = acc
+        c = acc.to(c_ptr.dtype.element_ty)
         tl.store(
             c_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn,
             c,
@@ -145,7 +145,7 @@ def benchmark_triton_matmul(
     device = torch.device("cuda")
     a = torch.randn((shape.m, shape.k), device=device, dtype=dtype)
     b = torch.randn((shape.k, shape.n), device=device, dtype=dtype)
-    c = torch.empty((shape.m, shape.n), device=device, dtype=torch.float32)
+    c = torch.empty((shape.m, shape.n), device=device, dtype=dtype)
 
     def grid(meta):
         return (
@@ -234,12 +234,12 @@ def main(argv: list[str] | None = None) -> int:
         print("No shapes selected.", file=sys.stderr)
         return 1
 
-    dtype = _dtype_from_str(shapes[0].dtype)
     results = []
     failed = []
 
     for shape in shapes:
-        print(f"→ Triton matmul {shape.name} (m={shape.m}, n={shape.n}, k={shape.k})")
+        dtype = _dtype_from_str(shape.dtype)
+        print(f"→ Triton matmul {shape.name} (m={shape.m}, n={shape.n}, k={shape.k}, dtype={shape.dtype})")
         try:
             metrics = benchmark_triton_matmul(shape, args.warmup, args.iters, dtype)
         except Exception as exc:  # pylint: disable=broad-except

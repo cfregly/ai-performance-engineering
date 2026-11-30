@@ -200,7 +200,9 @@ class PagedKVOffloadBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 page_major[page_idx, ..., slice_len:, :].zero_()
 
     def _init_host_cache(self, shape: Tuple[int, ...]) -> None:
-        generator = torch.Generator().manual_seed(42)
+        from core.benchmark.verification import resolve_verification_input_seed
+
+        generator = torch.Generator().manual_seed(resolve_verification_input_seed(default=42))
         self._host_cache_is_pinned = False
         if self.cfg.use_memmap:
             np_dtype = _np_dtype_for(self.runtime_dtype)
@@ -691,7 +693,7 @@ class PagedKVOffloadBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 "fp8": fp8_enabled,
                 "tf32": torch.backends.cuda.matmul.allow_tf32,
             },
-            output_tolerance=(0.1, 1.0),
+            output_tolerance=(1e-2, 2e-3),
         )
 
     # -------------------- Teardown --------------------

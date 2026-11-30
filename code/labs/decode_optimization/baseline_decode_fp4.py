@@ -26,6 +26,8 @@ def get_benchmark() -> DecodeBenchmark:
         iterations=12,
         warmup=15,
     )
-    return attach_benchmark_metadata(DecodeBenchmark(cfg), __file__)
+    bench = attach_benchmark_metadata(DecodeBenchmark(cfg), __file__)
+    bench._output_tolerance_override = (0.20, 0.22)
+    return bench
 
 

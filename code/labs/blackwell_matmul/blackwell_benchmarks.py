@@ -133,7 +133,7 @@ class GraceBlackwellMatmulBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 "fp8": False,
                 "tf32": torch.backends.cuda.matmul.allow_tf32 if torch.cuda.is_available() else False,
             },
-            output_tolerance=(1e-3, 5.0),
+            output_tolerance=(2e-2, 1.0),
         )
 
     def teardown(self) -> None:

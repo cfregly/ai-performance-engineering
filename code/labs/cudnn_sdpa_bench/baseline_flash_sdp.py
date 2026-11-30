@@ -165,7 +165,7 @@ class FlashSDPLabBenchmark(VerificationPayloadMixin, BaseBenchmark):
     def benchmark_fn(self) -> None:
         if self.model is None or self.inputs is None:
             raise RuntimeError("Model/inputs not initialized")
-        nvtx_label = f"sdp_{self.backend}_baseline"
+        nvtx_label = f"sdp_{self.backend}"
         with nvtx_range(nvtx_label, enable=self._enable_nvtx):
             with torch.inference_mode():
                 self.output = self.model(self.inputs)
@@ -192,7 +192,7 @@ class FlashSDPLabBenchmark(VerificationPayloadMixin, BaseBenchmark):
             batch_size=self.batch,
             parameter_count=self._payload_parameter_count,
             precision_flags={"fp16": True, "bf16": False, "tf32": torch.backends.cuda.matmul.allow_tf32},
-            output_tolerance=(0.1, 1.0),
+            output_tolerance=(1e-2, 2e-3),
         )
 
     def teardown(self) -> None:
@@ -208,7 +208,7 @@ class FlashSDPLabBenchmark(VerificationPayloadMixin, BaseBenchmark):
 
     def get_config(self) -> BenchmarkConfig:
         return BenchmarkConfig(
-            iterations=1,
+            iterations=5,
             warmup=5,
             enable_profiling=False,
             enable_nsys=False,
@@ -221,7 +221,8 @@ class FlashSDPLabBenchmark(VerificationPayloadMixin, BaseBenchmark):
         return self._workload
 
     def get_custom_metrics(self) -> Optional[dict]:
-        return {"backend": self.backend}
+        backend_ids = {"math": 0.0, "efficient": 1.0, "flash": 2.0, "cudnn": 3.0}
+        return {"cudnn_sdpa.backend_id": backend_ids.get(self.backend, -1.0)}
 
     # Harness hook: apply per-target CLI args such as --baseline-backend cudnn.
     def apply_target_overrides(self, argv: List[str]) -> None:

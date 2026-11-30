@@ -1,12 +1,17 @@
 #!POPCORN leaderboard nvfp4_gemm
 #!POPCORN gpu NVIDIA
 
+import hashlib
 import os
 from pathlib import Path
 import torch
-from task import input_t, output_t
+try:
+    from task import input_t, output_t
+    from reference_submission import ref_kernel
+except ModuleNotFoundError:
+    from labs.nvfp4_gemm.task import input_t, output_t
+    from labs.nvfp4_gemm.reference_submission import ref_kernel
 from torch.utils.cpp_extension import _get_build_directory, load_inline
-from reference_submission import ref_kernel
 
 CUDA_SRC_COMMON = r"""
 #include <cudaTypedefs.h>
@@ -1079,14 +1084,16 @@ if _selected_case0_module is not None and _selected_case0_module != "my_module_v
     _cuda_sources.append(CUDA_SRC_COMMON + _make_v4_src_with_case0(_selected_case0_module, _selected_case0_launch))
 
 def _load_inline_or_cached_library(name: str, src: str) -> None:
-    build_dir = Path(_get_build_directory(name, verbose=False))
-    so_path = build_dir / f"{name}.so"
+    src_hash = hashlib.sha256(src.encode("utf-8")).hexdigest()[:12]
+    versioned_name = f"{name}_{src_hash}"
+    build_dir = Path(_get_build_directory(versioned_name, verbose=False))
+    so_path = build_dir / f"{versioned_name}.so"
     if so_path.exists():
         torch.ops.load_library(str(so_path))
         return
 
     load_inline(
-        name,
+        versioned_name,
         cpp_sources="",
         cuda_sources=src,
         verbose=True,

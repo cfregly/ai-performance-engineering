@@ -70,7 +70,7 @@ if TRITON_AVAILABLE:
         K: tl.constexpr,  # noqa: N803
     ):
         accepted = tl.full((), 0, tl.int64)
-        prefix_alive = True
+        prefix_alive = tl.full((), True, tl.int1)
         for idx in range(0, K):
             match = tl.load(matches_ptr + idx * stride_t)
             prefix_alive = prefix_alive & match

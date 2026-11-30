@@ -581,7 +581,7 @@ class Level4Triton(VerificationPayloadMixin, BaseBenchmark):
             batch_size=self.config.batch_size,
             parameter_count=self.parameter_count,
             precision_flags={"bf16": True, "tf32": torch.backends.cuda.matmul.allow_tf32},
-            output_tolerance=(0.1, 1.0),
+            output_tolerance=(2e-2, 2e-2),
         )
     
     def teardown(self) -> None:

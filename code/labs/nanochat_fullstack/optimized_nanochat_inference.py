@@ -15,6 +15,7 @@ from labs.nanochat_fullstack.nanochat.gpt import GPT, GPTConfig
 
 class OptimizedNanochatInferenceBenchmark(VerificationPayloadMixin, BaseBenchmark):
     allow_cpu = False
+    input_jitter_bounds = {"prompt": (0, 10_000), "decode_tokens": (0, 10_000)}
 
     def __init__(self) -> None:
         super().__init__()
@@ -177,7 +178,7 @@ class OptimizedNanochatInferenceBenchmark(VerificationPayloadMixin, BaseBenchmar
             batch_size=self.batch_size,
             parameter_count=self._payload_parameter_count,
             precision_flags={"fp16": False, "bf16": True, "fp8": False, "tf32": False},
-            output_tolerance=(0.05, 0.2),
+            output_tolerance=(1e-2, 1e-2),
         )
 
     def validate_result(self) -> str | None:

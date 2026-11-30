@@ -237,7 +237,7 @@ def load_trtllm_runtime():
     with _suppress_optional_modelopt_plugin_warnings():
         spec = importlib.util.find_spec("tensorrt_llm")
         if spec is None or not spec.submodule_search_locations:
-            raise RuntimeError("TensorRT-LLM is not installed")
+            raise RuntimeError("SKIPPED: TensorRT-LLM is not installed")
         root = Path(spec.submodule_search_locations[0])
 
         pkg_name = "tensorrt_llm"
@@ -249,7 +249,7 @@ def load_trtllm_runtime():
         common_path = root / "_common.py"
         spec_common = importlib.util.spec_from_file_location("tensorrt_llm._common", common_path)
         if spec_common is None or spec_common.loader is None:
-            raise RuntimeError("TensorRT-LLM _common module not found")
+            raise RuntimeError("SKIPPED: TensorRT-LLM _common module not found")
         common_mod = importlib.util.module_from_spec(spec_common)
         spec_common.loader.exec_module(common_mod)  # type: ignore[union-attr]
         common_mod._init()
@@ -257,7 +257,7 @@ def load_trtllm_runtime():
         runtime_path = root / "runtime" / "__init__.py"
         spec_runtime = importlib.util.spec_from_file_location("tensorrt_llm.runtime", runtime_path)
         if spec_runtime is None or spec_runtime.loader is None:
-            raise RuntimeError("TensorRT-LLM runtime module not found")
+            raise RuntimeError("SKIPPED: TensorRT-LLM runtime module not found")
         runtime_mod = importlib.util.module_from_spec(spec_runtime)
         spec_runtime.loader.exec_module(runtime_mod)  # type: ignore[union-attr]
         return runtime_mod

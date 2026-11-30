@@ -39,7 +39,7 @@ class ScanPlan:
         self.levels = []
         current = x
         while True:
-            level_block_size = min(block_size, 1 << (current.numel() - 1).bit_length())
+            level_block_size = max(2, min(block_size, 1 << (current.numel() - 1).bit_length()))
             blocks = (current.numel() + level_block_size - 1) // level_block_size
             output = torch.empty_like(current)
             totals = torch.empty(blocks, dtype=x.dtype, device=x.device)

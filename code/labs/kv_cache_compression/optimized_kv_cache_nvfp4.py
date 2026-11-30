@@ -36,11 +36,11 @@ class OptimizedKVCacheNVFP4Benchmark(BaselineKVCacheBenchmark):
 
     def setup(self) -> None:
         if not TE_AVAILABLE:
-            raise RuntimeError(f"Transformer Engine not available: {TE_IMPORT_ERROR}")
+            raise RuntimeError(f"SKIPPED: Transformer Engine not available: {TE_IMPORT_ERROR}")
         if self.nvfp4_recipe is None:
-            raise RuntimeError("NVFP4 recipe not available in this Transformer Engine version")
+            raise RuntimeError("SKIPPED: NVFP4 recipe not available in this Transformer Engine version")
         if not is_nvfp4_available():
-            raise RuntimeError("NVFP4 kernels unavailable on this hardware/driver.")
+            raise RuntimeError("SKIPPED: NVFP4 kernels unavailable on this hardware/driver.")
         self._setup_with_recipe(self.nvfp4_recipe)
         self.nvfp4_active = True
 

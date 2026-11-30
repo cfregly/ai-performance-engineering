@@ -232,77 +232,89 @@ async def worker(
         output: str | None = None
         terminal_status = FAILED
 
-        for attempt_index in range(retries + 1):
-            if stop_event.is_set():
-                final_error = "global_timeout_during_execution"
-                terminal_status = CANCELLED
-                break
+        try:
+            for attempt_index in range(retries + 1):
+                if stop_event.is_set():
+                    final_error = "global_timeout_during_execution"
+                    terminal_status = CANCELLED
+                    break
 
-            attempts = attempt_index + 1
+                attempts = attempt_index + 1
 
-            try:
-                output = await run_one(item, timeout_ms=timeout_ms)
-                terminal_status = SUCCESS
-                final_error = None
-                break
+                try:
+                    output = await run_one(item, timeout_ms=timeout_ms)
+                    terminal_status = SUCCESS
+                    final_error = None
+                    break
 
-            except TransientError as exc:
-                final_error = f"TransientError: {exc}"
-                terminal_status = POISON
+                except TransientError as exc:
+                    final_error = f"TransientError: {exc}"
+                    terminal_status = POISON
 
-                if attempt_index < retries:
-                    shared.retried_attempts += 1
-                    backoff_seconds = min(0.5, 0.05 * (2**attempt_index))
-                    await asyncio.sleep(backoff_seconds)
-                    continue
-                break
+                    if attempt_index < retries:
+                        shared.retried_attempts += 1
+                        backoff_seconds = min(0.5, 0.05 * (2**attempt_index))
+                        await asyncio.sleep(backoff_seconds)
+                        continue
+                    break
 
-            except asyncio.TimeoutError:
-                final_error = f"timeout_after_{timeout_ms}ms"
-                terminal_status = POISON
+                except asyncio.TimeoutError:
+                    final_error = f"timeout_after_{timeout_ms}ms"
+                    terminal_status = POISON
 
-                if attempt_index < retries:
-                    shared.retried_attempts += 1
-                    backoff_seconds = min(0.5, 0.05 * (2**attempt_index))
-                    await asyncio.sleep(backoff_seconds)
-                    continue
-                break
+                    if attempt_index < retries:
+                        shared.retried_attempts += 1
+                        backoff_seconds = min(0.5, 0.05 * (2**attempt_index))
+                        await asyncio.sleep(backoff_seconds)
+                        continue
+                    break
 
-            except PermanentError as exc:
-                final_error = f"PermanentError: {exc}"
-                terminal_status = FAILED
-                break
+                except PermanentError as exc:
+                    final_error = f"PermanentError: {exc}"
+                    terminal_status = FAILED
+                    break
 
-            except Exception as exc:  # noqa: BLE001 - explicit status classification.
-                final_error = f"{type(exc).__name__}: {exc}"
-                terminal_status = FAILED
-                break
-
-        latency_ms = (time.perf_counter() - started_at) * 1000.0
-
-        # Release key ownership and mark completion atomically.
-        async with shared.dedupe_lock:
-            shared.in_progress_keys.discard(idem_key)
-            if terminal_status == SUCCESS:
-                shared.completed_keys.add(idem_key)
-
-        result = ItemResult(
-            idx=idx,
-            item_id=item_id,
-            idempotency_key=idem_key,
-            status=terminal_status,
-            attempts=attempts,
-            latency_ms=latency_ms,
-            error=final_error,
-            output=output,
-        )
-
-        results[idx] = result
-
-        if terminal_status == POISON:
-            shared.poison_items.append(result)
-
-        queue.task_done()
+                except Exception as exc:  # noqa: BLE001 - explicit status classification.
+                    final_error = f"{type(exc).__name__}: {exc}"
+                    terminal_status = FAILED
+                    break
+        except asyncio.CancelledError:
+            terminal_status = CANCELLED
+            final_error = "worker_cancelled"
+            latency_ms = (time.perf_counter() - started_at) * 1000.0
+            results[idx] = ItemResult(
+                idx=idx,
+                item_id=item_id,
+                idempotency_key=idem_key,
+                status=terminal_status,
+                attempts=attempts,
+                latency_ms=latency_ms,
+                error=final_error,
+                output=output,
+            )
+            raise
+        finally:
+            # Release key ownership and mark completion atomically even on cancellation.
+            async with shared.dedupe_lock:
+                shared.in_progress_keys.discard(idem_key)
+                if terminal_status == SUCCESS:
+                    shared.completed_keys.add(idem_key)
+            if results[idx] is None:
+                latency_ms = (time.perf_counter() - started_at) * 1000.0
+                result = ItemResult(
+                    idx=idx,
+                    item_id=item_id,
+                    idempotency_key=idem_key,
+                    status=terminal_status,
+                    attempts=attempts,
+                    latency_ms=latency_ms,
+                    error=final_error,
+                    output=output,
+                )
+                results[idx] = result
+                if terminal_status == POISON:
+                    shared.poison_items.append(result)
+            queue.task_done()
 
 
 async def run_pipeline(

@@ -11,6 +11,8 @@
  */
 
 #include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
 
 #include <cuda_runtime.h>
 
@@ -70,6 +72,7 @@ void validate_inputs(const torch::Tensor& a, const torch::Tensor& b_rows) {
 
 torch::Tensor matmul_cutlass_topk(const torch::Tensor& a, const torch::Tensor& b_rows) {
     validate_inputs(a, b_rows);
+    c10::cuda::CUDAGuard device_guard(a.device());
 
     const int64_t m = a.size(0);
     const int64_t k = a.size(1);
@@ -106,7 +109,7 @@ torch::Tensor matmul_cutlass_topk(const torch::Tensor& a, const torch::Tensor& b
         "CUTLASS arguments unsupported: ",
         cutlassGetStatusString(support)
     );
-    auto status = gemm_op(args);
+    auto status = gemm_op(args, nullptr, at::cuda::getCurrentCUDAStream());
     if (status != cutlass::Status::kSuccess) {
         cudaError_t cuda_status = cudaGetLastError();
         std::string error_msg = cutlassGetStatusString(status);

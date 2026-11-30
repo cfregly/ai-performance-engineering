@@ -37,7 +37,7 @@ def fused_quantize(
             residual_ptr + index * num_cols + offsets, (offsets < num_cols) & active, other=0
         ).to(tl.float32)
         h = (x + r).to(tl.bfloat16).to(tl.float32)
-        tl.store(residual_out_ptr + index * num_cols + offsets, h, offsets < num_cols)
+        tl.store(residual_out_ptr + index * num_cols + offsets, h.to(tl.bfloat16), offsets < num_cols)
         variance = tl.sum(h * h, axis=0) / num_cols
         weight = tl.load(weight_ptr + offsets, offsets < num_cols, other=0).to(tl.float32)
         values = (h * tl.rsqrt(variance + eps) * weight).to(tl.bfloat16).to(tl.float32)

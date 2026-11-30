@@ -132,12 +132,14 @@ def main(argv: list[str] | None = None) -> int:
 
     module_name = _VARIANT_MODULES[args.variant]
     module = importlib.import_module(module_name)
-    if args.variant.startswith("tcgen05"):
-        benchmark = module.get_benchmark(
-            size=args.size, cta2=(args.variant == "tcgen05_cta2")
-        )
+    if args.variant == "tcgen05_cta2":
+        benchmark = module.Tcgen05Cta2GraceBlackwellBenchmark(size=args.size)
+    elif args.variant == "tcgen05":
+        benchmark = module.Tcgen05GraceBlackwellBenchmark(size=args.size)
     else:
-        benchmark = module.get_benchmark(size=args.size)
+        benchmark = module.get_benchmark()
+        if hasattr(benchmark, "_size"):
+            benchmark._size = args.size
     config = benchmark.get_config()
     if args.iterations is not None and config is not None:
         config.iterations = args.iterations

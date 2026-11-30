@@ -230,7 +230,8 @@ void tma_copy_tile(torch::Tensor src, torch::Tensor dst, int64_t tile_elems) {
         case 64: launch_kernel<64>(in_desc, out_desc, total_tiles, stream); break;
         case 128: launch_kernel<128>(in_desc, out_desc, total_tiles, stream); break;
         case 256: launch_kernel<256>(in_desc, out_desc, total_tiles, stream); break;
-        default: launch_kernel<128>(in_desc, out_desc, total_tiles, stream); break;
+        default:
+            TORCH_CHECK(false, "tma_copy_tile: unsupported tile size ", tile, " (expected 64, 128, or 256)");
     }
 
     auto err = cudaGetLastError();
@@ -334,7 +335,7 @@ class OptimizedTmaPrefillDecodeBenchmark(VerificationPayloadMixin, BaseBenchmark
         # Skip on GPUs without TMA support to avoid false regressions.
         supported, reason = tma_support_status()
         if not supported:
-            raise RuntimeError(f"SKIP: TMA not supported on this GPU ({reason})")
+            raise RuntimeError(f"SKIPPED: TMA not supported on this GPU ({reason})")
         self._tma_ext = _load_cp_async_tma_ext()
         self.prefill_src = torch.randn(
             self.prefill_chunks, self.prefill_chunk_elems, device=self.device
@@ -570,7 +571,7 @@ class OptimizedTmaPrefillDecodeBenchmark(VerificationPayloadMixin, BaseBenchmark
                 "fp8": False,
                 "tf32": torch.backends.cuda.matmul.allow_tf32,
             },
-            output_tolerance=(0.1, 1.0),
+            output_tolerance=(1e-2, 2e-3),
         )
 
     def get_custom_streams(self):

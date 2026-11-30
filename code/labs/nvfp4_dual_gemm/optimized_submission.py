@@ -786,10 +786,13 @@ void dual_gemm_launch(
 
   // cutlass incantation (this affects ptxas)
   auto this_kernel = kernel_cutlass<K, BLOCK_N, NUM_STAGES, ONE_MMA>;
-  cudaFuncSetAttribute(this_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size);
-  // Launch on the current torch stream (capture-legal); a raw legacy-stream
+  cudaError_t attr_err = cudaFuncSetAttribute(this_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size);
+  TORCH_CHECK(attr_err == cudaSuccess, "dual_gemm cudaFuncSetAttribute failed: ", cudaGetErrorString(attr_err));
+  // Launch on the current torch stream (capture-legal). A raw legacy-stream
   // launch is silently dropped from CUDA-graph capture (B45/B62 class).
   this_kernel<<<grid, TB_SIZE, smem_size, c10::cuda::getCurrentCUDAStream()>>>(A_tmap, B1_tmap, B2_tmap, SFA_tmap, SFB1_tmap, SFB2_tmap, C_ptr, M, N);
+  cudaError_t launch_err = cudaGetLastError();
+  TORCH_CHECK(launch_err == cudaSuccess, "dual_gemm kernel launch failed: ", cudaGetErrorString(launch_err));
 }
 
 at::Tensor dual_gemm(
@@ -829,6 +832,9 @@ at::Tensor dual_gemm(
   else if (K == 2048) LAUNCH(2048, 128)
   else if (K == 2304) LAUNCH(2304, 128)
   else if (K == 7168) LAUNCH(7168, 128)
+  else {
+    TORCH_CHECK(false, "dual_gemm: unsupported shape M=", M, ", N=", N, ", K=", K);
+  }
 
 #undef LAUNCH
 

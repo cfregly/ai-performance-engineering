@@ -16,12 +16,13 @@ import argparse
 import datetime
 import json
 import socket
+import sys
 from pathlib import Path
 from typing import Any, Dict, Optional
 
 import torch
 
-from ch02.uma_memory_utils import format_bytes, is_integrated_gpu, read_meminfo  # noqa: E402
+from labs.uma_memory.uma_memory_utils import format_bytes, is_integrated_gpu, read_meminfo  # noqa: E402
 
 
 def _collect_per_process_usage_bytes(device_index: int) -> Optional[int]:
@@ -53,6 +54,7 @@ def collect_snapshot(*, reclaim_fraction: float, device_index: int) -> Dict[str,
     reclaim_fraction = float(reclaim_fraction)
 
     free_bytes, total_bytes = torch.cuda.mem_get_info(device_index)
+    integrated = is_integrated_gpu(device_index)
     meminfo = read_meminfo()
 
     if meminfo is None:
@@ -62,7 +64,10 @@ def collect_snapshot(*, reclaim_fraction: float, device_index: int) -> Dict[str,
     else:
         memavailable_bytes = int(meminfo.effective_available_kb() * 1024)
         swapfree_bytes = int(meminfo.swap_free_kb * 1024)
-        allocatable_bytes = int(meminfo.allocatable_bytes(reclaim_fraction=reclaim_fraction))
+        if integrated:
+            allocatable_bytes = int(meminfo.allocatable_bytes(reclaim_fraction=reclaim_fraction))
+        else:
+            allocatable_bytes = int(free_bytes)
 
     per_process_bytes = _collect_per_process_usage_bytes(device_index)
     props = torch.cuda.get_device_properties(device_index)
@@ -77,7 +82,7 @@ def collect_snapshot(*, reclaim_fraction: float, device_index: int) -> Dict[str,
         "device_name": props.name,
         "compute_capability": f"{props.major}.{props.minor}",
         "total_mem_bytes": int(props.total_memory),
-        "integrated_gpu": is_integrated_gpu(),
+        "integrated_gpu": integrated,
         "reclaim_fraction": reclaim_fraction,
         "cuda_free_bytes": int(free_bytes),
         "cuda_total_bytes": int(total_bytes),
@@ -180,7 +185,7 @@ def main() -> int:
 
     if args.snapshot:
         out_path = _write_snapshot(snapshot, args.snapshot_dir, args.snapshot_name)
-        print(f"\nSnapshot written: {out_path}")
+        print(f"\nSnapshot written: {out_path}", file=sys.stderr if args.json else sys.stdout)
     return 0
 
 

@@ -338,7 +338,7 @@ class OptimizedMoEPadQuantBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 "fp8": False,
                 "tf32": torch.backends.cuda.matmul.allow_tf32,
             },
-            output_tolerance=(0.1, 1.0),
+            output_tolerance=(5e-2, 1.5e-1),
         )
 
     def get_workload_metadata(self) -> Optional[WorkloadMetadata]:

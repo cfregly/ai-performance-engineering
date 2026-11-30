@@ -112,7 +112,7 @@ class BaselineRouterDenseBenchmark(VerificationPayloadMixin, BaseBenchmark):
             batch_size=self.batch_size,
             parameter_count=self._payload_parameter_count,
             precision_flags={"bf16": True, "tf32": torch.backends.cuda.matmul.allow_tf32},
-            output_tolerance=(0.1, 1.0),
+            output_tolerance=(1e-2, 1e-5),
         )
 
     def teardown(self) -> None:

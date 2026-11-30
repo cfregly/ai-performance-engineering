@@ -1914,6 +1914,8 @@ class MoEHybridEPBenchmark(
         script_args = ["--skip-preflight"]
         if self.optimized:
             script_args = ["--optimized", *script_args]
+            if nnodes > 1:
+                script_args.extend(["--overlap-mode", "disabled"])
         return TorchrunLaunchSpec(
             module_name=MOE_HYBRID_EP_ENTRYPOINT_MODULE,
             script_args=script_args,

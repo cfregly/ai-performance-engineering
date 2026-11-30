@@ -158,7 +158,7 @@ class NvlinkOffloadBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 "bf16": self.cfg.dtype == torch.bfloat16,
                 "tf32": torch.backends.cuda.matmul.allow_tf32,
             },
-            output_tolerance=(0.1, 1.0),
+            output_tolerance=(1e-2, 2e-3),
         )
 
     def teardown(self) -> None:

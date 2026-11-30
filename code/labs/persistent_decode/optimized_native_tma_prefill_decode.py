@@ -194,7 +194,7 @@ class OptimizedNativeTmaPrefillDecodeBenchmark(VerificationPayloadMixin, BaseBen
                 "bf16": self.inputs.q.dtype == torch.bfloat16,
                 "tf32": torch.backends.cuda.matmul.allow_tf32,
             },
-            output_tolerance=(0.1, 1.0),
+            output_tolerance=(1e-2, 2e-3),
         )
 
     def get_custom_streams(self) -> list[torch.cuda.Stream]:

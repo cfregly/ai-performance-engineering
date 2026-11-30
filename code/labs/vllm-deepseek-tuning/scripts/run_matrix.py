@@ -96,7 +96,7 @@ def _load_vllm_cmd(global_cfg: dict, override: str, base_dir: Path):
     return cmd
 
 
-def _start_server(run_cfg: dict, tokenizer: str, vllm_cmd: list[str]):
+def _start_server(run_cfg: dict, tokenizer: str, vllm_cmd: list[str], log_path: Path):
     serve = run_cfg.get("serve", {})
     cmd = list(vllm_cmd) + ["serve", run_cfg["model"]]
 
@@ -109,10 +109,13 @@ def _start_server(run_cfg: dict, tokenizer: str, vllm_cmd: list[str]):
 
     spec = serve.get("speculative", {})
     if spec:
+        spec_payload = {}
         if spec.get("method"):
-            cmd += ["--speculative-config.method", str(spec["method"])]
+            spec_payload["method"] = str(spec["method"])
         if spec.get("num_speculative_tokens") is not None:
-            cmd += ["--speculative-config.num_speculative_tokens", str(spec["num_speculative_tokens"])]
+            spec_payload["num_speculative_tokens"] = int(spec["num_speculative_tokens"])
+        if spec_payload:
+            cmd += ["--speculative-config", json.dumps(spec_payload)]
 
     cmd += ["--tokenizer", tokenizer]
     cmd += [str(x) for x in serve.get("extra_args", [])]
@@ -120,15 +123,16 @@ def _start_server(run_cfg: dict, tokenizer: str, vllm_cmd: list[str]):
     env = os.environ.copy()
     env.update({k: str(v) for k, v in run_cfg.get("env", {}).items()})
 
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_handle = log_path.open("w", encoding="utf-8")
     proc = subprocess.Popen(
         cmd,
         env=env,
-        stdout=subprocess.PIPE,
+        stdout=log_handle,
         stderr=subprocess.STDOUT,
         text=True,
-        bufsize=1,
     )
-    return proc, cmd
+    return proc, cmd, log_handle
 
 
 def _run_bench(
@@ -184,6 +188,7 @@ def _extract_metrics(raw: str) -> dict:
     metrics = {
         "prefill_lines": [],
         "decode_lines": [],
+        "total_lines": [],
         "ttft_lines": [],
         "tpot_lines": [],
     }
@@ -192,7 +197,9 @@ def _extract_metrics(raw: str) -> dict:
         if "throughput" in lower and "tok" in lower:
             if "output" in lower or "decode" in lower:
                 metrics["decode_lines"].append(line.strip())
-            else:
+            elif "total" in lower:
+                metrics["total_lines"].append(line.strip())
+            elif "input" in lower or "prefill" in lower or "prompt" in lower:
                 metrics["prefill_lines"].append(line.strip())
         if "ttft" in lower:
             metrics["ttft_lines"].append(line.strip())
@@ -201,6 +208,7 @@ def _extract_metrics(raw: str) -> dict:
 
     metrics["prefill_toks_per_s"] = _num_from_line(metrics["prefill_lines"][-1]) if metrics["prefill_lines"] else None
     metrics["decode_toks_per_s"] = _num_from_line(metrics["decode_lines"][-1]) if metrics["decode_lines"] else None
+    metrics["total_toks_per_s"] = _num_from_line(metrics["total_lines"][-1]) if metrics["total_lines"] else None
     return metrics
 
 
@@ -221,29 +229,14 @@ def _load_concurrency(global_cfg: dict, profile: str):
     return global_cfg.get("max_concurrency_values", [8, 16, 32, 64, 128, 256])
 
 
-def _capture_server_log_head(proc: subprocess.Popen, max_lines: int = 100, max_wait_sec: float = 3.0):
-    if not proc.stdout:
+def _capture_server_log_head(log_path: Path, max_lines: int = 100):
+    if not log_path.exists():
         return []
-
-    lines = []
-    deadline = time.time() + max_wait_sec
-    while len(lines) < max_lines and time.time() < deadline:
-        if proc.poll() is not None:
-            remaining = proc.stdout.read() or ""
-            lines.extend([ln.rstrip() for ln in remaining.splitlines()])
-            break
-        try:
-            ready, _, _ = select.select([proc.stdout], [], [], 0.1)
-        except Exception:
-            break
-        if not ready:
-            continue
-        line = proc.stdout.readline()
-        if not line:
-            break
-        lines.append(line.rstrip())
-
-    return lines[:max_lines]
+    try:
+        text = log_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    return [ln.rstrip() for ln in text.splitlines()[:max_lines]]
 
 
 def _detect_local_gpu_count() -> Optional[int]:
@@ -579,7 +572,10 @@ def main():
         while not run_completed:
             print(f"\n=== Starting run: {candidate_run['name']} ({candidate_run['model']}) ===")
             started_runs += 1
-            proc, serve_cmd = _start_server(candidate_run, tokenizer, vllm_cmd=vllm_cmd)
+            server_log_path = results_dir / f"{_ts()}_{candidate_run['name']}_server.log"
+            proc, serve_cmd, log_handle = _start_server(
+                candidate_run, tokenizer, vllm_cmd=vllm_cmd, log_path=server_log_path
+            )
             server_log = []
             retry_with_oom = False
             startup_ok = False
@@ -592,7 +588,8 @@ def main():
                         proc=proc,
                     )
                 except Exception as e:
-                    server_log = _capture_server_log_head(proc, max_lines=200, max_wait_sec=2.0)
+                    log_handle.flush()
+                    server_log = _capture_server_log_head(server_log_path, max_lines=200)
                     print(f"ERROR: server failed to become healthy for run '{candidate_run['name']}': {e}", file=sys.stderr)
                     for ln in server_log[:20]:
                         print(f"[server] {ln}", file=sys.stderr)
@@ -628,7 +625,8 @@ def main():
                 else:
                     startup_ok = True
                     print("Server healthy.")
-                    server_log = _capture_server_log_head(proc)
+                    log_handle.flush()
+                    server_log = _capture_server_log_head(server_log_path)
 
                 if startup_ok:
                     for scenario_name in candidate_run.get("scenarios", []):
@@ -654,7 +652,9 @@ def main():
                             except subprocess.TimeoutExpired as e:
                                 bench_cmd = e.cmd
                                 rc = 124
-                                raw = f"TIMEOUT after {e.timeout}s\n" + ((e.stdout or "") + "\n" + (e.stderr or ""))
+                                out_s = e.stdout.decode("utf-8", errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+                                err_s = e.stderr.decode("utf-8", errors="replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
+                                raw = f"TIMEOUT after {e.timeout}s\n{out_s}\n{err_s}"
                             if rc == 0:
                                 bench_success += 1
                             else:
@@ -695,6 +695,7 @@ def main():
 
             finally:
                 _terminate(proc)
+                log_handle.close()
                 print(f"Stopped run: {candidate_run['name']}")
 
             if retry_with_oom:

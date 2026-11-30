@@ -101,7 +101,7 @@ class CapstoneMatmulBenchmark(VerificationPayloadMixin, BaseBenchmark):
                 "fp8": False,
                 "tf32": torch.backends.cuda.matmul.allow_tf32 if torch.cuda.is_available() else False,
             },
-            output_tolerance=(1e-3, 200.0),
+            output_tolerance=(2e-2, 1.0),
         )
 
     def validate_result(self) -> Optional[str]:
@@ -113,9 +113,8 @@ class CapstoneMatmulBenchmark(VerificationPayloadMixin, BaseBenchmark):
         max_diff = scalar_tensor_to_float(diff.max())
         if math.isnan(max_diff) or math.isinf(max_diff):
             return "Non-finite values detected in output tensor"
-        # Empirically we see ~1e2 difference due to layout/pipeline differences.
-        if max_diff > 200.0:
-            return f"Max abs diff {max_diff:.2f} exceeds tolerance 200"
+        if max_diff > 2.0:
+            return f"Max abs diff {max_diff:.4f} exceeds tolerance 2.0"
         return None
 
     def get_custom_metrics(self) -> Optional[dict]:

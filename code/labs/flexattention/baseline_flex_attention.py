@@ -1,4 +1,4 @@
-"""Baseline FlexAttention lab: uncompiled CuTe DSL path."""
+"""Baseline FlexAttention lab: eager uncompiled FlexAttention path."""
 
 from __future__ import annotations
 
@@ -18,9 +18,9 @@ from labs.flexattention.flexattention_common import (
 
 
 class BaselineFlexAttentionBenchmark(VerificationPayloadMixin, BaseBenchmark):
-    """Eager FlexAttention using the DSL score_mod + block_mask."""
+    """Eager FlexAttention using score_mod and block_mask without compilation."""
 
-    allow_cpu = True
+    allow_cpu = False
 
     def __init__(self) -> None:
         super().__init__()
@@ -87,7 +87,7 @@ class BaselineFlexAttentionBenchmark(VerificationPayloadMixin, BaseBenchmark):
             batch_size=self.batch,
             parameter_count=0,
             precision_flags={"bf16": True, "fp16": False, "tf32": torch.backends.cuda.matmul.allow_tf32},
-            output_tolerance=(0.1, 1.0),
+            output_tolerance=(2e-2, 2e-2),
         )
 
     def teardown(self) -> None:

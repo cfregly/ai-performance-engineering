@@ -13,7 +13,7 @@ import inspect
 import json
 import math
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -799,6 +799,30 @@ def build_cudnn_sdpa_kernel(inputs: FlashAttention4Inputs) -> FlashAttention4Ker
     )
 
 
+def _inputs_for_provider(
+    inputs: FlashAttention4Inputs,
+    config: FlashAttention4Config,
+    *,
+    provider: str,
+) -> FlashAttention4Inputs:
+    """Adapt sparse BlockMask block size for providers that require 256-token blocks.
+
+    PyTorch's Blackwell SM100 CuTeDSL FLASH FlexAttention backend requires block-sparse
+    masks whose block size is a multiple of 256. Rebuilding only the BlockMask for that
+    provider keeps Q, K, V, and the dense verification reference identical across backends.
+    """
+    if provider != "flash_backend" or inputs.block_mask is None:
+        return inputs
+    if config.block_size % 256 == 0:
+        return inputs
+    flash_block_size = ((config.block_size + 255) // 256) * 256
+    if config.seq_len % flash_block_size != 0:
+        return inputs
+    flash_config = replace(config, block_size=flash_block_size)
+    flash_block_mask = build_flex_block_mask(flash_config, device=inputs.q.device)
+    return replace(inputs, block_mask=flash_block_mask, block_size=flash_block_size)
+
+
 def compile_flashattention4_provider(
     inputs: FlashAttention4Inputs,
     config: FlashAttention4Config,
@@ -809,8 +833,9 @@ def compile_flashattention4_provider(
     provider_options = get_flashattention4_candidate_kernel_options(config, device=inputs.q.device)
     if provider not in provider_options:
         raise ValueError(f"Unsupported provider {provider!r}; expected one of {tuple(provider_options)}")
+    provider_inputs = _inputs_for_provider(inputs, config, provider=provider)
     return _compile_candidate(
-        inputs,
+        provider_inputs,
         kernel_options=provider_options[provider],
         provider=provider,
         compile_mode=config.compile_mode,
@@ -861,10 +886,10 @@ def _experimental_windowed_skip_reason(
 ) -> Optional[str]:
     """Return a skip reason when experimental sliding-window paths are unsupported.
 
-    The local torch 2.9.1 + sm_100 stack is known to produce non-finite outputs
-    for some cold-start windowed kernels. Those targets should remain visible as
-    explicit probes, but they should skip cleanly when every candidate fails for
-    that known stack limitation rather than reporting a misleading lab failure.
+    Some PyTorch + sm_100 FlexAttention stacks produce non-finite outputs for
+    cold-start windowed kernels. Those targets stay visible as explicit probes,
+    and skip cleanly when every candidate fails for that known stack limitation
+    rather than reporting a misleading lab failure.
     """
     if mode not in {"windowed", "alibi_windowed"}:
         return None
@@ -877,8 +902,8 @@ def _experimental_windowed_skip_reason(
     normalized = [str(message).lower() for message in messages]
     if normalized and all("non-finite output" in message for message in normalized):
         return (
-            "experimental sliding-window FlashAttention-4 kernels are unstable on this "
-            "torch 2.9.1 + sm_100 stack (all candidate providers produced non-finite outputs)."
+            f"experimental sliding-window FlashAttention-4 kernels are unstable on this "
+            f"torch {torch.__version__} + sm_100 stack (all candidate providers produced non-finite outputs)."
         )
     return None
 
