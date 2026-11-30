@@ -81,9 +81,8 @@ def _plot_topology_and_stage_balance(out_path: Path) -> None:
     base_load[0] += 0.6
     base_load[-1] += 1.5
     opt_load = [float(n_layers) for n_layers in opt_stages]
-    # DualPipeV pairs chunk 0 + final chunk on stage 0, balancing boundary work
-    opt_load[0] += 1.05
-    opt_load[-1] += 1.05
+    # DualPipeV pairs embed + lm_head on Stage 0 (~1.8 layer-eq), balancing Stage 0's 9 layers vs 10-11 interior stages.
+    opt_load[0] += 1.8
 
     ax2.plot(
         range(1, len(base_load) + 1),
@@ -186,109 +185,145 @@ def _plot_wgrad_roofline(out_path: Path) -> None:
 
 
 def _plot_mfu_sensitivity(out_path: Path) -> None:
+    from dataclasses import replace
+
     effs = (0.40, 0.50, 0.60, 0.70)
     pair_xdr = build_frontier_moe_gb200_scenario(racks=16, interconnect_tier="xdr800")
     pair_ndr = build_frontier_moe_gb200_scenario(racks=16, interconnect_tier="ndr400")
 
     base_xdr = analyze_step_time_sensitivity(pair_xdr.model, pair_xdr.cluster, pair_xdr.baseline, efficiencies=effs)
-    opt_xdr = analyze_step_time_sensitivity(pair_xdr.model, pair_xdr.cluster, pair_xdr.optimized, efficiencies=effs)
+    opt_ndr_flat = analyze_step_time_sensitivity(
+        pair_ndr.model,
+        pair_ndr.cluster,
+        replace(pair_ndr.optimized, hierarchical_dense_sync=False),
+        efficiencies=effs,
+    )
     opt_ndr = analyze_step_time_sensitivity(pair_ndr.model, pair_ndr.cluster, pair_ndr.optimized, efficiencies=effs)
+    opt_xdr = analyze_step_time_sensitivity(pair_xdr.model, pair_xdr.cluster, pair_xdr.optimized, efficiencies=effs)
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.5, 4.8), dpi=180)
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.8, 4.9), dpi=180)
     e_pct = [e * 100.0 for e in effs]
 
-    ax1.plot(e_pct, [r["mfu"] * 100.0 for r in base_xdr], marker="o", color="#DC2626", linewidth=2.2, label="Naive PP16/CP8 1F1B (XDR 800G)")
-    ax1.plot(e_pct, [r["mfu"] * 100.0 for r in opt_ndr], marker="^", color="#D97706", linewidth=2.0, linestyle="--", label="Balanced PP6/CP4 DualPipeV (NDR 400G)")
-    ax1.plot(e_pct, [r["mfu"] * 100.0 for r in opt_xdr], marker="s", color="#059669", linewidth=2.4, label="Balanced PP6/CP4 DualPipeV (XDR 800G)")
+    ax1.plot(e_pct, [r["mfu"] * 100.0 for r in base_xdr], marker="o", color="#DC2626", linewidth=2.2, label="Naive PP16/CP8 1F1B (Flat IB, XDR)")
+    ax1.plot(e_pct, [r["mfu"] * 100.0 for r in opt_ndr_flat], marker="v", color="#D97706", linewidth=2.0, linestyle=":", label="Balanced PP6/CP4 DualPipeV (Flat IB, NDR)")
+    ax1.plot(e_pct, [r["mfu"] * 100.0 for r in opt_ndr], marker="^", color="#2563EB", linewidth=2.0, linestyle="--", label="Balanced PP6/CP4 DualPipeV (Hier EP->DP, NDR)")
+    ax1.plot(e_pct, [r["mfu"] * 100.0 for r in opt_xdr], marker="s", color="#059669", linewidth=2.4, label="Balanced PP6/CP4 DualPipeV (Hier EP->DP, XDR)")
     ax1.set_xlabel("Sustained GEMM Efficiency (% of Peak BF16)")
     ax1.set_ylabel("Modeled End-to-End MFU (%)")
     ax1.set_title("Modeled MFU Across 40%-70% GEMM Efficiency")
-    ax1.legend(frameon=True, fontsize=8.5)
+    ax1.legend(frameon=True, fontsize=8.0, loc="upper left")
 
-    ax2.plot(e_pct, [r["step_time_s"] for r in base_xdr], marker="o", color="#DC2626", linewidth=2.2, label="Naive PP16/CP8 1F1B (XDR 800G)")
-    ax2.plot(e_pct, [r["step_time_s"] for r in opt_ndr], marker="^", color="#D97706", linewidth=2.0, linestyle="--", label="Balanced PP6/CP4 DualPipeV (NDR 400G)")
-    ax2.plot(e_pct, [r["step_time_s"] for r in opt_xdr], marker="s", color="#059669", linewidth=2.4, label="Balanced PP6/CP4 DualPipeV (XDR 800G)")
+    ax2.plot(e_pct, [r["tokens_per_s"] / 1e6 for r in base_xdr], marker="o", color="#DC2626", linewidth=2.2, label="Naive PP16/CP8 1F1B (Flat IB, XDR)")
+    ax2.plot(e_pct, [r["tokens_per_s"] / 1e6 for r in opt_ndr_flat], marker="v", color="#D97706", linewidth=2.0, linestyle=":", label="Balanced PP6/CP4 DualPipeV (Flat IB, NDR)")
+    ax2.plot(e_pct, [r["tokens_per_s"] / 1e6 for r in opt_ndr], marker="^", color="#2563EB", linewidth=2.0, linestyle="--", label="Balanced PP6/CP4 DualPipeV (Hier EP->DP, NDR)")
+    ax2.plot(e_pct, [r["tokens_per_s"] / 1e6 for r in opt_xdr], marker="s", color="#059669", linewidth=2.4, label="Balanced PP6/CP4 DualPipeV (Hier EP->DP, XDR)")
     ax2.set_xlabel("Sustained GEMM Efficiency (% of Peak BF16)")
-    ax2.set_ylabel("Modeled Global Step Time (seconds)")
-    ax2.set_title("Modeled Step Time (16 NVL72 Racks = 1,152 GPUs)")
-    ax2.legend(frameon=True, fontsize=8.5)
+    ax2.set_ylabel("Modeled Cluster Throughput (M tokens / s)")
+    ax2.set_title("Cluster Throughput (Exact Causal Attn 61.4 GF/tok)")
+    ax2.legend(frameon=True, fontsize=8.0, loc="upper left")
 
-    fig.suptitle("Analytical Model: MFU & Step-Time Sensitivity (Not Measured GPU Data)", fontsize=12.5, fontweight="bold")
+    fig.suptitle("Analytical Model: MFU & Throughput Sensitivity (16 NVL72 Racks, Not Measured GPU Data)", fontsize=12.0, fontweight="bold")
     fig.tight_layout()
     fig.savefig(out_path)
     plt.close(fig)
 
 
 def _plot_hbm_and_overlap(out_path: Path) -> None:
-    pair = build_frontier_moe_gb200_scenario(racks=16, interconnect_tier="xdr800")
-    ev = PlanEvaluator(pair.cluster, pair.model)
-    opt_muon = ev.analyze(pair.optimized)
     from dataclasses import replace
 
+    pair = build_frontier_moe_gb200_scenario(racks=16, interconnect_tier="ndr400")
+    ev = PlanEvaluator(pair.cluster, pair.model)
+    opt_muon = ev.analyze(pair.optimized)
     opt_adamw = ev.analyze(replace(pair.optimized, optimizer="adamw"))
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.5, 4.8), dpi=180)
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.2, 5.1), dpi=180)
 
-    # Panel A: Per-stage HBM3e stacked breakdown
+    # Panel A: Strict Stage-0 DualPipeV V-lifetime + deferred-W HBM3e breakdown
     labels = [
-        "AdamW\n(No Recompute)",
-        "AdamW\n(Selective Recomp)",
-        "Muon ZeRO-1\n(No Recompute)",
-        "Muon ZeRO-1\n(Selective Recomp)",
+        "AdamW\n(No Recomp)",
+        "AdamW\n(Selective)",
+        "Muon ZeRO-1\n(No Recomp)",
+        "Muon ZeRO-1\n(Selective)",
     ]
     h_a = opt_adamw.stage_hbm
     h_m = opt_muon.stage_hbm
     weights = np.array([h_a.bf16_weights_gb, h_a.bf16_weights_gb, h_m.bf16_weights_gb, h_m.bf16_weights_gb])
     grads = np.array([h_a.fp32_grad_accum_gb, h_a.fp32_grad_accum_gb, h_m.fp32_grad_accum_gb, h_m.fp32_grad_accum_gb])
     opts = np.array([h_a.zero1_optimizer_gb, h_a.zero1_optimizer_gb, h_m.zero1_optimizer_gb, h_m.zero1_optimizer_gb])
-    acts = np.array(
+    def_w = np.array(
         [
-            h_a.activations_no_gemm_recompute_gb,
-            h_a.activations_selective_recompute_gb,
-            h_m.activations_no_gemm_recompute_gb,
-            h_m.activations_selective_recompute_gb,
+            h_a.deferred_w_activation_gb,
+            h_a.deferred_w_activation_gb * 0.35,
+            h_m.deferred_w_activation_gb,
+            h_m.deferred_w_activation_gb * 0.35,
+        ]
+    )
+    acts_v = np.array(
+        [
+            max(h_a.activations_no_gemm_recompute_gb - h_a.deferred_w_activation_gb, 0.0),
+            max(h_a.activations_selective_recompute_gb - h_a.deferred_w_activation_gb * 0.35, 0.0),
+            max(h_m.activations_no_gemm_recompute_gb - h_m.deferred_w_activation_gb, 0.0),
+            max(h_m.activations_selective_recompute_gb - h_m.deferred_w_activation_gb * 0.35, 0.0),
         ]
     )
     ws = np.array([h_a.workspace_gb] * 4)
 
     x = np.arange(len(labels))
     ax1.bar(x, weights, label="BF16 Weights", color="#1D4ED8")
-    ax1.bar(x, grads, bottom=weights, label="FP32 Grad Accum", color="#0EA5E9")
+    ax1.bar(x, grads, bottom=weights, label="FP32 Grads", color="#0EA5E9")
     ax1.bar(x, opts, bottom=weights + grads, label="ZeRO-1 Optimizer", color="#8B5CF6")
-    ax1.bar(x, acts, bottom=weights + grads + opts, label="Activations", color="#F59E0B")
-    ax1.bar(x, ws, bottom=weights + grads + opts + acts, label="Workspace", color="#94A3B8")
-    ax1.axhline(192.0, color="#DC2626", linestyle="--", linewidth=1.8, label="GB200 HBM3e (192 GB)")
+    ax1.bar(x, acts_v, bottom=weights + grads + opts, label="V-Lifetime Acts", color="#F59E0B")
+    ax1.bar(x, def_w, bottom=weights + grads + opts + acts_v, label="Deferred-W Buf", color="#EA580C")
+    ax1.bar(x, ws, bottom=weights + grads + opts + acts_v + def_w, label="Workspace", color="#94A3B8")
+    totals = weights + grads + opts + acts_v + def_w + ws
+    for idx, tot in enumerate(totals):
+        ax1.text(idx, tot + 2.0, f"{tot:.1f} GB", ha="center", va="bottom", fontsize=8.0, fontweight="bold")
+    ax1.axhline(h_m.usable_hbm_gb, color="#DC2626", linestyle="--", linewidth=1.8, label=f"Usable HBM3e ({h_m.usable_hbm_gb:.0f} GB)")
+    ax1.axhline(h_m.hbm_capacity_gb, color="#64748B", linestyle=":", linewidth=1.3, label=f"Raw HBM3e ({h_m.hbm_capacity_gb:.0f} GB)")
     ax1.set_xticks(x)
-    ax1.set_xticklabels(labels, fontsize=8.5)
-    ax1.set_ylabel("Per-GPU Memory (GB)")
-    ax1.set_title("Per-Stage HBM3e Breakdown (PP6/EP24/CP4)")
-    ax1.legend(frameon=True, fontsize=7.5, loc="upper right")
+    ax1.set_xticklabels(labels, fontsize=8.3)
+    ax1.set_ylabel("Stage-0 Per-GPU Memory (GB)")
+    ax1.set_ylim(0, 212)
+    ax1.set_title("Strict DualPipeV Stage-0 HBM3e (V-Lifetime + Deferred-W)")
+    ax1.legend(frameon=True, fontsize=7.0, ncol=2, loc="upper right")
 
-    # Panel B: DualPipeV + Bucketed Backward RS Overlap Schematic
-    ax2.set_title("DualPipeV F+B & Bucketed Backward RS Timeline")
-    # Row 0: Compute stream (F/B microbatches)
-    compute_blocks = [(0.0, 2.0, "F(mb k)", "#2563EB"), (2.0, 2.2, "B(mb k-1)", "#059669"), (4.2, 2.0, "F(mb k+1)", "#2563EB"), (6.2, 2.2, "B(mb k)", "#059669"), (8.4, 0.6, "Muon NS5", "#7C3AED")]
-    for start, dur, txt, col in compute_blocks:
-        ax2.barh(2, dur, left=start, height=0.55, color=col, edgecolor="#FFFFFF")
-        ax2.text(start + dur / 2, 2, txt, ha="center", va="center", color="white", fontsize=8, fontweight="bold")
-    # Row 1: NVLink EP All-to-All stream
-    ep_blocks = [(0.4, 1.4, "NVLink EP A2A", "#0D9488"), (2.3, 1.5, "NVLink EP A2A", "#0D9488"), (4.5, 1.4, "NVLink EP A2A", "#0D9488"), (6.5, 1.5, "NVLink EP A2A", "#0D9488")]
-    for start, dur, txt, col in ep_blocks:
-        ax2.barh(1, dur, left=start, height=0.55, color=col, edgecolor="#FFFFFF")
-        ax2.text(start + dur / 2, 1, txt, ha="center", va="center", color="white", fontsize=7.5, fontweight="bold")
-    # Row 2: IB Bucketed FP32 Reduce-Scatter stream
-    ib_blocks = [(2.6, 1.7, "IB Bucket RS 0", "#D97706"), (4.5, 1.7, "IB Bucket RS 1", "#D97706"), (6.4, 1.8, "IB Bucket RS 2", "#D97706")]
-    for start, dur, txt, col in ib_blocks:
-        ax2.barh(0, dur, left=start, height=0.55, color=col, edgecolor="#FFFFFF")
-        ax2.text(start + dur / 2, 0, txt, ha="center", va="center", color="white", fontsize=7.5, fontweight="bold")
+    # Panel B: Hierarchical EP->DP Sync & FLOP-Aware Muon NS5 Critical Path
+    ma = opt_muon.muon_analysis
+    cat_labels = [
+        "Stage-0 Dense Sync\nFlat IB (NDR 400G)",
+        "Stage-0 Dense Sync\nHier EP->DP (NDR)",
+        "Stage-0 Dense Sync\nFlat IB (XDR 800G)",
+        "Stage-0 Dense Sync\nHier EP->DP (XDR)",
+        "Muon NS5 (32R)\nNaive Co-placed",
+        "Muon NS5 (32R)\nDense-L0 Isolated",
+    ]
+    pair_32 = build_frontier_moe_gb200_scenario(racks=32, interconnect_tier="ndr400")
+    ma32 = PlanEvaluator(pair_32.cluster, pair_32.model).analyze(pair_32.optimized).muon_analysis
+    vals = [
+        ma.dense_sync_flat_ib_ndr400_ms,
+        ma.dense_sync_hierarchical_ndr400_ms,
+        ma.dense_sync_flat_ib_xdr800_ms,
+        ma.dense_sync_hierarchical_xdr800_ms,
+        ma32.ns5_naive_coplacement_ms,
+        ma32.ns5_critical_path_ms,
+    ]
+    colors = ["#DC2626", "#059669", "#EF4444", "#10B981", "#D97706", "#7C3AED"]
+    y = np.arange(len(cat_labels))
+    bars = ax2.barh(y, vals, color=colors, alpha=0.88, height=0.62)
+    ax2.set_yticks(y)
+    ax2.set_yticklabels(cat_labels, fontsize=8.2)
+    ax2.invert_yaxis()
+    ax2.set_xlabel("Analytical Step Overhead (ms, lower is better)")
+    ax2.set_title("Hierarchical EP->DP Sync (24x Less IB) & Dense-L0 NS5")
+    ax2.set_xlim(0, max(vals) * 1.22)
+    for bar, val in zip(bars, vals, strict=True):
+        ax2.text(val + 6.0, bar.get_y() + bar.get_height() / 2, f"{val:.1f} ms", va="center", ha="left", fontsize=8.2, fontweight="bold")
 
-    ax2.set_yticks([0, 1, 2])
-    ax2.set_yticklabels(["IB DP Stream\n(XDR 800G)", "NVLink EP Stream\n(1.8 TB/s)", "Compute Stream\n(BF16 MMA)"])
-    ax2.set_xlabel("Relative Step Progress (Schematic Overlap)")
-    ax2.set_xlim(0, 9.4)
-    ax2.set_ylim(-0.6, 2.7)
-
-    fig.suptitle("Analytical Model: Per-Stage HBM3e & DualPipeV Overlap (Not Measured GPU Data)", fontsize=12.5, fontweight="bold")
+    fig.suptitle(
+        "Analytical Model: Strict Stage-0 HBM3e, Hierarchical EP->DP Sync & Dense-L0 Muon NS5 (Not Measured Multi-Rack Data)",
+        fontsize=11.5,
+        fontweight="bold",
+    )
     fig.tight_layout()
     fig.savefig(out_path)
     plt.close(fig)
