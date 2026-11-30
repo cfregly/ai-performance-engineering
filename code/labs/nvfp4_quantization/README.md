@@ -57,3 +57,18 @@ Workload shapes follow the
 [pinned public B200 task export](https://github.com/wafer-ai/wafer-data/blob/7be29c1ea2a6681009b6e62ea778cba1d97d4a82/kernel-arena/exports/waferbench-nvfp4-b200/index.json),
 whose historical reference is FlashInfer `0.2.6.post1`. These kernels are local
 implementations; upstream speedups are not local measurements.
+
+## Outlier calibration and scale-direction demo
+
+Run [nvfp4_outlier_calibration_demo.py](nvfp4_outlier_calibration_demo.py) to see
+why a naive static global scale (`a_gs = 32`) clips extreme SwiGLU `down_proj`
+outliers, how disjoint-prompt static activation scaling and surgical BF16 guards
+recover parity, how `MXFP4 (W4A8)` `E8M0` block scales avoid calibration, and how
+a single-GEMM `mag_ratio` test verifies `global_scale` direction:
+
+```bash
+python -m labs.nvfp4_quantization.nvfp4_outlier_calibration_demo
+```
+
+See [code/docs/blackwell_tcgen05_nvfp4_guide.md](../../docs/blackwell_tcgen05_nvfp4_guide.md)
+for the full Blackwell `tcgen05` precision and calibration guide.

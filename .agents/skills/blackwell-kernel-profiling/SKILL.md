@@ -67,3 +67,20 @@ replay, follow the rank-local TCP workflow in `docs/tooling-and-profiling.md` an
   paths instead of pairing symlinks.
 - Inspect NCU roofline, occupancy, stall reasons, and HBM vs L2 traffic before
   claiming a kernel optimization mechanism.
+
+## `tcgen05` NVFP4, MXFP4, NVLink 5, and CUDA-Graph rules
+
+Read `code/docs/blackwell_tcgen05_nvfp4_guide.md` when authoring or tuning `sm_100a`
+FP4/FP8 decode, MoE, hybrid DeltaNet, or `TP=2` NVLink P2P kernels:
+
+- Match precision to batch regime: persistent `W4A16` for `B = 1..4`, native `tcgen05`
+  `W4A4`/`W8A8` for dense `B >= 8`, and `MXFP4 (W4A8: MXFP8 acts x MXFP4 weights)` as
+  the default high-batch MoE FP4 path (zero activation calibration via `E8M0` scales).
+- Clear `flashinfer.autotuner.AutoTuner.get().clear_cache()` per batch size with real
+  non-zero tokens before tuning, and verify `global_scale` direction with a 1-GEMM
+  `mag_ratio` test instead of trusting docstrings.
+- Read peer-written NVLink 5 P2P buffers with L1-bypassing `.cv` loads (`__ldcv` /
+  `ld.global.cv.*`) so CUDA Graph replays never serve stale L1 lines.
+- Benchmark `tcgen05` decode inside a CUDA Graph after a `>= 40`-replay boost-clock
+  warmup, verify `graph_diff < 1e-3`, and report apples-to-apples `Full + argmax`
+  latency alongside held-out cosine and top-1 parity.
