@@ -77,10 +77,15 @@ FP4/FP8 decode, MoE, hybrid DeltaNet, or `TP=2` NVLink P2P kernels:
   `W4A4`/`W8A8` for dense `B >= 8`, and `MXFP4 (W4A8: MXFP8 acts x MXFP4 weights)` as
   the default high-batch MoE FP4 path (zero activation calibration via `E8M0` scales).
 - Clear `flashinfer.autotuner.AutoTuner.get().clear_cache()` per batch size with real
-  non-zero tokens before tuning, and verify `global_scale` direction with a 1-GEMM
-  `mag_ratio` test instead of trusting docstrings.
-- Read peer-written NVLink 5 P2P buffers with L1-bypassing `.cv` loads (`__ldcv` /
-  `ld.global.cv.*`) so CUDA Graph replays never serve stale L1 lines.
+  non-zero tokens before tuning, broadcast Rank 0's winning tactic map to peer TP ranks
+  (`dist.broadcast_object_list`) to prevent `+3.7 ms` NVLink barrier skew, and verify
+  `global_scale` direction with a 1-GEMM `mag_ratio` test instead of trusting docstrings.
+- Read peer-written NVLink 5 P2P buffers with double-buffered IPC slots (`epoch & 1`)
+  and L1-bypassing `.cv` loads (`__ldcv` / `ld.global.cv.*`) so CUDA Graph replays
+  never serve stale L1 lines or race across epochs.
+- Prefer register-direct Tensor Core `mma.m16n8k32.e4m3` / `mma.m16n8k16.bf16` over
+  scalar SIMT FP8 GEMVs at `B = 1..8`, overlap Shared Expert with Routed MoE on a
+  second CUDA stream inside the CUDA Graph, and absorb `W_uk`/`W_uv` for NoPE MLA.
 - Benchmark `tcgen05` decode inside a CUDA Graph after a `>= 40`-replay boost-clock
   warmup, verify `graph_diff < 1e-3`, and report apples-to-apples `Full + argmax`
   latency alongside held-out cosine and top-1 parity.

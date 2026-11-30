@@ -8,12 +8,27 @@ from pathlib import Path
 import pytest
 import torch
 
+from ch04.tp_autotuner_tactic_sync_demo import (
+    AutoTunerCacheKey,
+    simulate_tp2_barrier_step_latency,
+    synchronize_autotuner_tactics,
+)
 from ch19.mxfp4_moe_precision_regime_demo import (
     amdahls_end_to_end_speedup,
     effective_tokens_per_expert,
     gemm_arithmetic_intensity,
     reset_flashinfer_autotuner_for_batch,
     select_blackwell_decode_regime,
+)
+from labs.decode_optimization.frontier_mhc4_kda_mla_demo import (
+    estimate_dual_stream_moe_overlap,
+    kda_step_k_major,
+    kda_step_v_major_coalesced,
+    mhc4_pre_and_post,
+    mla_kv_cache_compression_ratio,
+    nope_mla_decode_absorbed,
+    nope_mla_decode_decompressed,
+    sinkhorn_knopp_project,
 )
 from labs.decode_optimization.gated_deltanet_layout_demo import (
     deltanet_step_k_major,
@@ -212,3 +227,95 @@ def test_calibrate_nvfp4_activation_scale_headroom() -> None:
     act = torch.tensor([[100.0, -200.0]], dtype=torch.float32)
     a_gs = calibrate_nvfp4_activation_scale(act, headroom=1.5)
     assert a_gs == pytest.approx(NVFP4_MAX_REPRESENTABLE / 300.0)
+
+
+def test_tp2_autotuner_tactic_broadcast_eliminates_barrier_skew() -> None:
+    tactic_us = {498: 112.0, 499: 149.0}
+    summary = simulate_tp2_barrier_step_latency([498] * 94, [499] * 94, tactic_us)
+    assert summary.mismatched_layers == 94
+    assert summary.skew_penalty_ms == pytest.approx((94 * 37.0) / 1000.0)
+    assert summary.synced_step_ms < summary.unsynced_step_ms
+
+    key = AutoTunerCacheKey("trtllm_fp8_block_scale_moe", (128, 128, 4096))
+    r0_cache = {key: ((16, 498), "r0_runner")}
+    r1_cache = {key: ((16, 499), "r1_runner")}
+    wire: list[object] = [None]
+
+    def _bcast(objs: list[object], src: int) -> None:
+        assert src == 0
+        if objs[0] is not None:
+            wire[0] = objs[0]
+        else:
+            objs[0] = wire[0]
+
+    assert synchronize_autotuner_tactics(r0_cache, rank=0, world_size=2, broadcast_object_list_fn=_bcast) == 0
+    assert synchronize_autotuner_tactics(r1_cache, rank=1, world_size=2, broadcast_object_list_fn=_bcast) == 1
+    assert r1_cache[key] == ((16, 498), "r1_runner")
+
+
+def test_frontier_mhc4_kda_and_absorbed_nope_mla_parity() -> None:
+    gen = torch.Generator().manual_seed(37)
+
+    # 1. mHC-4 Sinkhorn-Knopp converges to doubly stochastic Birkhoff polytope
+    logits = torch.randn(4, 4, 4, generator=gen) * 0.5
+    comb = sinkhorn_knopp_project(logits, num_iters=20)
+    assert float((comb.sum(dim=-1) - 1.0).abs().max().item()) < 1e-4
+    assert float((comb.sum(dim=-2) - 1.0).abs().max().item()) < 1e-4
+    assert float(comb.min().item()) > 0.0
+
+    streams = torch.randn(4, 4, 64, generator=gen)
+    fn_w = torch.randn(24, 256, generator=gen) * 0.05
+    collapsed, comb_out, next_streams = mhc4_pre_and_post(
+        streams,
+        fn_w,
+        torch.tensor([0.1, 0.1, 0.1]),
+        torch.zeros(24),
+        torch.randn(4, 64, generator=gen) * 0.1,
+    )
+    assert collapsed.shape == (4, 64)
+    assert comb_out.shape == (4, 4, 4)
+    assert float((comb_out.sum(dim=-1) - 1.0).abs().max().item()) < 1e-4
+    assert float((comb_out.sum(dim=-2) - 1.0).abs().max().item()) < 1e-4
+    assert next_streams.shape == (4, 4, 64)
+
+    # 2. KDA (channel-wise decay) V-major matches K-major exactly
+    b, h, k_dim, v_dim = 2, 4, 128, 64
+    state_vk = torch.randn(b, h, v_dim, k_dim, generator=gen)
+    state_kv = state_vk.transpose(-1, -2).contiguous()
+    q = torch.nn.functional.normalize(torch.randn(b, h, k_dim, generator=gen), dim=-1)
+    k = torch.nn.functional.normalize(torch.randn(b, h, k_dim, generator=gen), dim=-1)
+    v = torch.randn(b, h, v_dim, generator=gen)
+    g_exp_k = torch.exp(-0.5 * torch.sigmoid(torch.randn(b, h, k_dim, generator=gen)))
+    beta = torch.sigmoid(torch.randn(b, h, generator=gen))
+    gate = torch.randn(b, h, v_dim, generator=gen)
+    w_norm = torch.ones(v_dim)
+
+    core_k, next_kv = kda_step_k_major(state_kv, q, k, v, g_exp_k, beta)
+    ref_out = (
+        core_k
+        * torch.rsqrt(core_k.square().mean(dim=-1, keepdim=True) + 1e-5)
+        * w_norm
+        * torch.sigmoid(gate)
+    )
+    v_out, next_vk = kda_step_v_major_coalesced(
+        state_vk, q, k, v, g_exp_k, beta, gate, w_norm
+    )
+    assert next_vk.stride(-1) == 1
+    assert torch.allclose(v_out, ref_out, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(next_vk.transpose(-1, -2), next_kv, atol=1e-5, rtol=1e-5)
+
+    # 3. Absorbed NoPE MLA matches decompressed MLA algebraically and compresses KV cache 24x
+    q_nope = torch.randn(b, 8, 32, generator=gen)
+    kv_cache = torch.randn(b, 48, 128, generator=gen)
+    w_uk = torch.randn(8, 32, 128, generator=gen) * 0.1
+    w_uv_t = torch.randn(8, 128, 64, generator=gen) * 0.1
+    ref_mla = nope_mla_decode_decompressed(q_nope, kv_cache, w_uk, w_uv_t)
+    abs_mla = nope_mla_decode_absorbed(q_nope, kv_cache, w_uk, w_uv_t)
+    assert torch.allclose(abs_mla, ref_mla, atol=1e-5, rtol=1e-5)
+    assert mla_kv_cache_compression_ratio(32, 128, 256, 512) == pytest.approx(24.0)
+
+    # 4. Dual-stream MoE overlap recovers shared-expert latency minus event overhead
+    sched = estimate_dual_stream_moe_overlap(routed_us=92.0, shared_us=28.0, event_overhead_us=1.5)
+    assert sched.sequential_us == pytest.approx(120.0)
+    assert sched.overlapped_us == pytest.approx(93.5)
+    assert sched.saved_us == pytest.approx(26.5)

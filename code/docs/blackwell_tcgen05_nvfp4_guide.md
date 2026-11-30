@@ -1,4 +1,4 @@
-# Blackwell (`sm_100a`) `tcgen05` NVFP4, MXFP4, FP8, NVLink 5, and Hybrid MoE Guide
+# Blackwell (`sm_100a`) `tcgen05` NVFP4, MXFP4, FP8, NVLink 5, and Frontier Hybrid MoE Guide
 
 Field-tested engineering rules and failure modes distilled from custom Blackwell (`sm_100a`, `PyTorch 2.14.1+cu130`, `FlashInfer 0.7.3` field runtime, CUDA `13.0`) decode-engine work on NVIDIA B200 GPUs. Note that `code/requirements_latest.txt` currently pins `flashinfer-python==0.7.2`, so verify exact FlashInfer symbol names and scale contracts against your installed wheel before deploying. Use these rules when designing, quantizing, fusing, or benchmarking high-throughput inference kernels on Blackwell.
 
@@ -6,8 +6,10 @@ Field-tested engineering rules and failure modes distilled from custom Blackwell
 
 - **Outlier-safe NVFP4 calibration, MXFP4 `E8M0` comparison, and `mag_ratio` scale verification**: [`code/labs/nvfp4_quantization/nvfp4_outlier_calibration_demo.py`](../labs/nvfp4_quantization/nvfp4_outlier_calibration_demo.py)
 - **Blackwell precision-regime selector (`W4A16` vs `W4A4` vs `MXFP4 W4A8`), MoE `M_eff` roofline, and `AutoTuner` isolation**: [`code/ch19/mxfp4_moe_precision_regime_demo.py`](../ch19/mxfp4_moe_precision_regime_demo.py)
-- **Zero-NCCL NVLink 5 (`TP=2`) `PUSH` + `.sys` barrier with mandatory L1-bypassing `.cv` loads**: [`code/ch04/nvlink5_p2p_push_cv_demo.cu`](../ch04/nvlink5_p2p_push_cv_demo.cu)
-- **Hybrid Gated DeltaNet V-major `[B, H_v, V, K]` layout, paired-V-head ownership, `GemmaRMSNorm (1 + w)` vs `RMSNormGated (w)`, and fused `[Router, SharedGate]` GEMM**: [`code/labs/decode_optimization/gated_deltanet_layout_demo.py`](../labs/decode_optimization/gated_deltanet_layout_demo.py)
+- **Zero-NCCL NVLink 5 (`TP=2`) double-buffered `PUSH` + `.sys` barrier with mandatory L1-bypassing `.cv` loads**: [`code/ch04/nvlink5_p2p_push_cv_demo.cu`](../ch04/nvlink5_p2p_push_cv_demo.cu)
+- **Multi-GPU `TP=2` `AutoTuner` Rank-0 tactic broadcast (eliminating asymmetric NVLink barrier skew)**: [`code/ch04/tp_autotuner_tactic_sync_demo.py`](../ch04/tp_autotuner_tactic_sync_demo.py)
+- **Hybrid Gated DeltaNet V-major `[B, H_v, V, K]` layout, paired-V-head ownership, `GemmaRMSNorm (1 + w)` vs `RMSNormGated (w)`, and load-time packed `[Router, SharedGate]` GEMM**: [`code/labs/decode_optimization/gated_deltanet_layout_demo.py`](../labs/decode_optimization/gated_deltanet_layout_demo.py)
+- **Frontier 2026 primitives (`mHC-4` 20-iter Sinkhorn-Knopp, Kimi Delta Attention channel-wise decay, Absorbed NoPE MLA algebraic equivalence + KV compression, and dual-stream Shared-Expert || Routed-MoE overlap)**: [`code/labs/decode_optimization/frontier_mhc4_kda_mla_demo.py`](../labs/decode_optimization/frontier_mhc4_kda_mla_demo.py)
 
 ## 1. Precision Regime Selection
 
@@ -36,18 +38,22 @@ NVFP4 represents activations as `fp4_e2m1 (max 6.0) * fp8_e4m3_block_scale (max 
 - **Wire `trtllm_fp4_block_scale_moe` `MXFP4 (W4A8)` cleanly.** Quantize weights with `fp4_quantize(..., global_scale=None, sf_vec_size=32, sf_use_ue8m0=True, is_sf_swizzled_layout=False)`, permute weight rows with `epilogue_tile_m=128`, permute scale rows with `num_elts_per_sf=32`, apply batched `block_scale_interleave(...)` (`~20x` faster than per-expert loops), pass `hidden_states_scale=mxfp8_sf.view(torch.float8_e4m3fn)`, and pass `None` for all three `output*_scale*_scalar` arguments.
 - **Run `flashinfer.autotune(True)` only from a `.py` file guarded by `if __name__ == "__main__":`.** CuTe-DSL worker spawning fails under stdin heredocs (`FileNotFoundError: '<stdin>'`).
 
-## 4. Zero-NCCL NVLink 5 (`TP=2`) P2P Collectives
+## 4. Zero-NCCL NVLink 5 (`TP=2`) P2P Collectives and Tactic Sync
 
-- **Use direct NVLink 5 `PUSH` + `.sys` barrier over `cudaIpcMemHandle`.** On 2x B200 (`NV18`), fusing peer writes into `add_rmsnorm` achieves `4.50` to `7.81 us` per AllReduce vs `19.02` to `24.59 us` for NCCL (`3.1x` to `4.2x` faster, saving `~3 ms`/step over 188 AllReduces on 94-layer models).
+- **Use direct NVLink 5 `PUSH` + `.sys` barrier over `cudaIpcMemHandle`.** On 2x B200 (`NV18`), fusing peer writes into `add_rmsnorm` achieves `4.50` to `7.81 us` per AllReduce vs `19.02` to `24.59 us` for NCCL (`3.1x` to `4.2x` faster, saving `~3 ms`/step over 188 AllReduces on 94-layer models). Alternate between two double-buffered IPC slots (`slot = epoch & 1`) so epoch `k + 1` never overwrites epoch `k` while the peer is still reading.
 - **Always read peer-written NVLink buffers with L1-bypassing `.cv` loads (`ld.global.cv.*` / `__ldcv`).** Regular cached loads can silently serve stale L1 lines across layers and CUDA Graph replays, causing non-deterministic corruption.
 - **Bootstrap `torchrun` IPC exchange on `gloo` (not `nccl`)** to eliminate NCCL communicator teardown hangs, keep `__syncthreads()` inside uniform CTA loop bounds, and exchange only 8 bytes (`val + idx`) per batch item for `TP=2` global argmax.
+- **Synchronize `AutoTuner` tactics from Rank 0 to all peer TP ranks.** Running independent `AutoTuner` passes per GPU can select mismatched MoE GEMM tactics between Rank 0 and Rank 1, causing asymmetric NVLink barrier stalls (`+3.7 ms` at `B = 128` on `Qwen3-235B`, dropping `15.17 ms -> 11.44 ms` once synchronized). Run a single balanced tuning pass (`tune_max_tokens=128`, distinct real tokens) and `dist.broadcast_object_list` the `(custom_op, nearest_profile) -> tactic` map from Rank 0 before CUDA Graph capture.
 
-## 5. Hybrid Linear Attention (Gated DeltaNet) and Shared-Expert MoE Fusion
+## 5. Hybrid Linear Attention (Gated DeltaNet / KDA), `mHC-4`, NoPE MLA, and Shared-Expert MoE Fusion
 
-- **Store Gated DeltaNet recurrent state `S` in V-major `[B, H_v, V, K]` layout** (contiguous along `K = 128`) so each warp streams rows with 100% coalesced `float4` loads and stores (`32 lanes x 4 floats = 128`).
+- **Store Gated DeltaNet and KDA recurrent states `S` in V-major `[B, H_v, V, K]` layout** (contiguous along `K = 128`) so each warp streams rows with 100% coalesced `float4` loads and stores (`32 lanes x 4 floats = 128`).
 - **Map `Grid = (B, H_k)` with each CTA owning both paired value heads (`2 * kh`, `2 * kh + 1`)** when `H_v = 2 * H_k`. This eliminates write races on shared `Q`/`K` `conv_state` updates and collapses FP8 QKVZ dequant + causal `conv1d(k=4)` + SiLU + L2-norm + `exp(g)`/`sigmoid(beta)` + state update + `RMSNormGated` into one zero-spill, 40-register kernel.
-- **Distinguish zero-centered `GemmaRMSNorm (1.0 + weight)` from standard `RMSNormGated (weight)`.** Hybrid Qwen3.5/3.6 models use `(1 + w)` on `input_layernorm`, `post_attention_layernorm`, `q_norm`, `k_norm`, and `final_norm`, and standard `w` on `linear_attn.norm`.
-- **Fuse `[Router(E), SharedExpertGate(1)]` into one `[H, E + 1]` BF16 GEMM**, and fuse both `shared_expert_down` epilogue dequant and `routed_moe_out` addition into the next layer's `add_rmsnorm` kernel.
+- **Distinguish scalar Gated DeltaNet decay from channel-wise Kimi Delta Attention (`KDA`) decay, and zero-centered `GemmaRMSNorm (1.0 + weight)` from standard `RMSNormGated (weight)`.** KDA applies a full `K`-dimensional decay vector `g_exp[B, H, K]` per head with `sigmoid`-gated `RMSNormGated`, whereas Gated DeltaNet uses scalar per-head decay and `SiLU`-gated `RMSNormGated`. Hybrid Qwen3.5/3.6 models use `(1 + w)` on `input_layernorm`, `post_attention_layernorm`, `q_norm`, `k_norm`, and `final_norm`, and standard `w` on `linear_attn.norm`.
+- **Keep `mHC-4` Sinkhorn-Knopp hyper-connection mixing doubly stochastic in registers.** Projecting the `4 x 4` mixing matrix through 20 iterations of alternating row/column normalization (`row_sum == col_sum == 1.0`) stabilizes multi-stream residual norms across depth inside a single 48-register, 0-spill fused kernel.
+- **Absorb `W_uk` and `W_uv` into NoPE MLA decode.** Projecting `q_abs = q_nope @ W_uk` and attending directly over the compressed `[B, S, d_latent]` KV cache (`latent_out @ W_uv^T`) is algebraically identical to full K/V decompression while cutting KV-cache HBM traffic by `(H * (d_k + d_v)) / d_latent`.
+- **Use Blackwell Tensor Cores (`mma.m16n8k32.e4m3` / `mma.m16n8k16.bf16`) for low-batch projections (`B = 1..8`) instead of scalar SIMT FP8 GEMVs.** Scalar SIMT FP8 GEMVs spike by `+1.8 ms` at `B = 8` on hybrid 35B MoE, whereas a 0-spill register-direct `mma.m16n8k32.e4m3` kernel plus Zero-SplitK `mma.m16n8k16.bf16` Router stays fast from `B = 1` through `B = 128`.
+- **Pre-pack `[Router(E), SharedExpertGate(1)]` once at load time and overlap Shared Expert || Routed MoE on a second CUDA stream inside the CUDA Graph**, fusing `shared_expert_down` dequant and `routed_moe_out` addition into the next layer's `add_rmsnorm` kernel.
 
 ## 6. Synced Baselines and CUDA-Graph Measurement Hygiene
 
@@ -55,3 +61,18 @@ NVFP4 represents activations as `fp4_e2m1 (max 6.0) * fp8_e4m3_block_scale (max 
 - **Benchmark inside a CUDA Graph, never eager.** Eager FlashInfer Python dispatch adds `15` to `20 us` per GEMM (`>2,000 us` across 144 GEMMs), inverting true NVFP4 vs FP8 rankings.
 - **Warm up GPU boost clocks (`>= 40` graph replays) before timed repetitions** and report median latency across `5` reps of `>= 80` iterations each.
 - **Verify `graph_diff == 0.0` (or `< 1e-3`)** between eager and graphed logits for every batch size and precision mode, and always compare apples-to-apples using `Full + argmax` latency (including LM-head and sampling) alongside held-out logit cosine, top-1 match, and multi-step greedy match.
+
+## 7. Evidence-Based Target Model Selection (3-Source Triangulation)
+
+Before downloading multi-hundred-gigabyte checkpoints or writing custom kernels for a new model, triangulate candidates across three independent public sources:
+
+1. **HuggingFace** (`/api/models`, `/tree/main`, `config.json`, `hf_quant_config.json`): self-hosting adoption, exact `.safetensors` byte footprint (never estimate packed FP4/FP8 VRAM from parameter count alone), native quantization format, and layer/MoE architecture.
+2. **Artificial Analysis** (intelligence index and throughput/latency scatter): frontier capability and high-intelligence models whose default serving speed lags peers.
+3. **OpenRouter** (live `/api/v1/models`, token-volume rankings, and $/M token pricing): real-world developer demand and context-length economics.
+
+Apply four hardware and engineering gates:
+
+- **VRAM headroom gate**: keep total `.safetensors` bytes `<= ~130 GB` for `1x B200` (`183 GB`) and `<= ~280 GB` for `2x B200 TP=2` (`366 GB`), preserving `>= 40 GB/GPU` for KV/recurrent state, workspaces, and CUDA Graphs.
+- **Architectural diversity gate**: prioritize sparse MoE models exercising frontier primitives (`KDA`, Gated DeltaNet, NoPE MLA, `mHC-4`, native `NVFP4`/`MXFP8` QAT).
+- **Baseline comparability gate**: verify first-class checkpoint support in both `vLLM` and `SGLang` before downloading so live apples-to-apples comparisons are guaranteed.
+- **Optimizer note (Muon vs AdamW)**: models trained with Muon (`MuonClip` / `Muon Split`) export standard inference weights and require no special decode kernels.
