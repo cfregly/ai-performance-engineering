@@ -28,7 +28,8 @@ def test_symmetric_memory_perf_uses_small_allocation_dominated_regime() -> None:
     baseline.setup()
     optimized.setup()
     try:
-        assert tuple(baseline._verify_input.shape) == tuple(optimized._verify_input.shape) == (128, 128)
+        assert baseline.numel == optimized.numel == 16384
+        assert tuple(baseline.tensor.shape) == tuple(optimized.local_tensor.shape) == (16384,)
     finally:
         baseline.teardown()
         optimized.teardown()

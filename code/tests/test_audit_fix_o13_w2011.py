@@ -548,7 +548,9 @@ def _run_real(benchmark_type: type[CudaBinaryBenchmark]) -> CudaBinaryBenchmark:
     benchmark = benchmark_type()
     try:
         benchmark.setup()
+        benchmark.prepare_timed_iteration()
         benchmark.benchmark_fn()
+        benchmark.capture_verification_payload()
     except RuntimeError as exc:
         if str(exc).startswith("SKIPPED:"):
             pytest.skip(str(exc))

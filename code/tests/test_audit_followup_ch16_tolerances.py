@@ -202,6 +202,8 @@ def _captured(bench):
     """Seed as the harness does, then run the benchmark's real setup and capture."""
     set_deterministic_seeds(HARNESS_SEED)
     bench.setup()
+    if hasattr(bench, "prepare_timed_iteration"):
+        bench.prepare_timed_iteration()
     bench.benchmark_fn()
     bench.capture_verification_payload()
     return bench

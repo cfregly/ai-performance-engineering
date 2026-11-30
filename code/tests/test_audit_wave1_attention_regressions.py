@@ -660,9 +660,7 @@ def test_real_paged_prefetch_repeated_page_content(host_worker):
                 expected = F.scaled_dot_product_attention(
                     bench.q.double(), expected_kv[0].double(), expected_kv[1].double(),
                 )
-            assert_low_precision_attention_accuracy(
-                bench.output, expected[:, :, :1, :bench._verify_head_dim]
-            )
+            assert_low_precision_attention_accuracy(bench.output, expected)
             bench.capture_verification_payload()
         bench.output[..., -1].add_(1)
         with pytest.raises(AssertionError, match="attention accuracy failed"):

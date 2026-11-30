@@ -151,7 +151,13 @@ class TestTimingEdgeCases:
         outputs = []
         def work():
             outputs.append(torch.ones(8) + 1)
-        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]):
+        # On CUDA builds (PyTorch 2.14+), initializing Kineto with CPU-only
+        # activities on the first profiler session disables CUPTI capture for
+        # subsequent CUDA profiler calls in the same process.
+        activities = [torch.profiler.ProfilerActivity.CPU]
+        if torch.cuda.is_available():
+            activities.append(torch.profiler.ProfilerActivity.CUDA)
+        with torch.profiler.profile(activities=activities):
             with pytest.raises(RuntimeError, match='Active PyTorch profiler'):
                 harness._benchmark_custom(work, config)
         assert not outputs

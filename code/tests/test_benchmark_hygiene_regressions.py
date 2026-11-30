@@ -24985,31 +24985,44 @@ def test_run_benchmarks_reaps_current_run_descendants() -> None:
     if not sys.platform.startswith("linux"):
         pytest.skip("Actual descendant reaping requires the production Linux /proc backend")
     assert Path("/proc/self/stat").is_file(), "Linux runtime must expose /proc process metadata"
-    process = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(60)"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
+    # Run inside a dedicated child process so _reap_run_descendants() only reaps
+    # that child's sleeper descendant and never kills pytest's own background
+    # workers such as PyTorch Inductor's AsyncCompile subprocess pool.
+    script = (
+        "import subprocess, sys, time\n"
+        "from core.harness.run_benchmarks import _reap_run_descendants\n"
+        "proc = subprocess.Popen(\n"
+        "    [sys.executable, '-c', 'import time; time.sleep(60)'],\n"
+        "    stdout=subprocess.DEVNULL,\n"
+        "    stderr=subprocess.DEVNULL,\n"
+        "    start_new_session=True,\n"
+        ")\n"
+        "try:\n"
+        "    time.sleep(0.2)\n"
+        "    assert proc.poll() is None, 'sleeper exited before reap'\n"
+        "    _reap_run_descendants('unit_test_descendant_cleanup', grace_seconds=0.2)\n"
+        "    deadline = time.time() + 5.0\n"
+        "    while proc.poll() is None and time.time() < deadline:\n"
+        "        time.sleep(0.05)\n"
+        "    assert proc.poll() is not None, 'descendant process survived reap'\n"
+        "finally:\n"
+        "    if proc.poll() is None:\n"
+        "        proc.terminate()\n"
+        "        try:\n"
+        "            proc.wait(timeout=2)\n"
+        "        except subprocess.TimeoutExpired:\n"
+        "            proc.kill()\n"
+        "            proc.wait(timeout=2)\n"
     )
-    try:
-        time.sleep(0.2)
-        assert process.poll() is None
-
-        _reap_run_descendants("unit_test_descendant_cleanup", grace_seconds=0.2)
-
-        deadline = time.time() + 5.0
-        while process.poll() is None and time.time() < deadline:
-            time.sleep(0.05)
-
-        assert process.poll() is not None
-    finally:
-        if process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=2)
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
 
 
 def test_benchmark_leftover_cleanup_does_not_kill_unmarked_current_descendants() -> None:

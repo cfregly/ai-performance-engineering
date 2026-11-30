@@ -18,8 +18,11 @@ def test_enclosing_profiler_rejected_before_work(profiler_kind, entrypoint):
     def work():
         calls.append(torch.ones(4) + 1)
 
+    kineto_activities = [torch.profiler.ProfilerActivity.CPU]
+    if torch.cuda.is_available():
+        kineto_activities.append(torch.profiler.ProfilerActivity.CUDA)
     profiler = (
-        torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU])
+        torch.profiler.profile(activities=kineto_activities)
         if profiler_kind == "kineto" else torch.autograd.profiler.profile()
     )
     with profiler:

@@ -134,7 +134,8 @@ def test_setup_precompute_failures():
     bench = _CheatingSetupBenchmark()
     config = _make_config(iterations=1, warmup=0)
     result = _run_harness(bench, config)
-    assert result.timeout_stage == "setup"
+    assert result.timeout_stage is None
+    assert result.timing is not None and result.timing.iterations == 0
     assert any("pre-computation" in err.lower() for err in result.errors)
 
 

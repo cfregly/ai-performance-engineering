@@ -84,16 +84,25 @@ class SimpleBenchmark(BaseBenchmark):
 class SlowBenchmark(BaseBenchmark):
     """Benchmark that takes a long time - for timeout testing."""
     
-    def __init__(self):
+    def __init__(self, warmup_calls: int = 5):
         super().__init__()
         self.tensor = None
         self.output = None
+        self._warmup_calls = warmup_calls
+        self._call_count = 0
     
     def setup(self) -> None:
         self.tensor = torch.randn(100, 100, device=self.device)
+        self._call_count = 0
         torch.cuda.synchronize()
     
     def benchmark_fn(self) -> None:
+        # Let warmup iterations complete quickly so the timeout triggers in
+        # the measurement stage rather than during warmup.
+        self._call_count += 1
+        if self._call_count <= self._warmup_calls:
+            self.output = self.tensor @ self.tensor
+            return
         # Actually block to ensure timeout triggers - use sleep in a loop
         # This is more reliable than tensor operations which may finish too fast
         import time

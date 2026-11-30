@@ -40,6 +40,6 @@ def test_ch04_symmetric_memory_perf_reuses_timing_pair(benchmark_cls) -> None:
 
         benchmark.capture_verification_payload()
         assert benchmark._verification_payload is not None
-        assert benchmark._verification_payload.output.numel() == benchmark._verify_numel
+        assert benchmark._verification_payload.output.numel() == benchmark.numel
     finally:
         benchmark.teardown()

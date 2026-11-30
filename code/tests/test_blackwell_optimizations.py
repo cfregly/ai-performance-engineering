@@ -549,7 +549,11 @@ class TestMemoryManagement:
         """Test for memory leaks in repeated operations"""
         device = "cuda"
         
-        # Clear memory
+        # Warm up lazy cuBLAS workspace allocation before measuring leak delta
+        warm = torch.randn(1024, 1024, device=device)
+        _ = warm @ warm.T
+        del warm
+        torch.cuda.synchronize()
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
         

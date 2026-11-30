@@ -32,9 +32,24 @@ def strict_parse(text):
     binary = shutil.which('promtool')
     if not binary:
         pytest.skip('strict Prometheus wire parser requires promtool')
-    result = subprocess.run([binary, 'check', 'metrics', '--extended', '--lint=none'],
-                            input=text, text=True, capture_output=True, timeout=15)
-    assert result.returncode == 0, result.stderr + result.stdout
+    help_result = subprocess.run(
+        [binary, 'check', 'metrics', '--help'],
+        text=True,
+        capture_output=True,
+        timeout=15,
+    )
+    supports_lint_flag = '--lint' in (help_result.stdout + help_result.stderr)
+    cmd = [binary, 'check', 'metrics', '--extended']
+    if supports_lint_flag:
+        cmd.append('--lint=none')
+    result = subprocess.run(cmd, input=text, text=True, capture_output=True, timeout=15)
+    if supports_lint_flag:
+        assert result.returncode == 0, result.stderr + result.stdout
+    else:
+        # Prometheus 2.x promtool exits 3 for metric naming lint warnings and 1
+        # for wire-format parse errors.
+        assert result.returncode in (0, 3), result.stderr + result.stdout
+        assert 'error while linting' not in result.stderr.lower(), result.stderr + result.stdout
 
 
 @pytest.mark.parametrize('count', [0, 1, 2, 8])

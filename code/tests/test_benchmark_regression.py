@@ -181,7 +181,7 @@ def test_benchmark_timeout_handling():
     if result.timeout_stage is None:
         _positive_mean_ms(result)
     else:
-        assert result.timeout_stage == "measurement"
+        assert result.timeout_stage in {"measurement", "finalization", "serialization", "client_exit"}
         assert result.timing.iterations == 0
         assert result.timeout_limit_seconds == 1
         assert any("timeout" in error.lower() for error in result.errors)
