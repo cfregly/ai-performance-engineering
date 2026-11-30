@@ -40,6 +40,20 @@ def test_benchmark_coverage_main_scans_repository_root(monkeypatch) -> None:
     assert scanned_roots == [expected_root]
 
 
+def test_benchmark_coverage_scans_zero_padded_single_digit_chapters(tmp_path: Path) -> None:
+    ch01 = tmp_path / "ch01"
+    ch01.mkdir()
+    (ch01 / "baseline_demo.py").write_text("def get_benchmark():\n    pass\n", encoding="utf-8")
+    (ch01 / "optimized_demo.py").write_text("def get_benchmark():\n    pass\n", encoding="utf-8")
+
+    stats = benchmark_coverage.analyze_chapter(tmp_path, 1)
+
+    assert stats.baseline_count == 1
+    assert stats.optimized_count == 1
+    assert stats.paired_count == 1
+    assert stats.topic == benchmark_coverage.CHAPTER_TOPICS[1]
+
+
 def test_extension_health_check_uses_temporary_repo_import_path(monkeypatch) -> None:
     events: list[object] = []
 

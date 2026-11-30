@@ -14,7 +14,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-repo_root = Path(__file__).parent.parent
+repo_root = Path(__file__).resolve().parents[2]
 
 
 def main():
@@ -27,7 +27,7 @@ def main():
     # Update file registry
     print("1. Updating file registry...")
     result = subprocess.run(
-        [sys.executable, "core/scripts/generate_file_registry.py"],
+        [sys.executable, "-m", "core.scripts.generate_file_registry"],
         cwd=repo_root,
         capture_output=True,
         text=True
@@ -43,7 +43,7 @@ def main():
     # Update concept mapping
     print("2. Updating concept mapping...")
     result = subprocess.run(
-        [sys.executable, "core/scripts/generate_concept_mapping.py", "--preserve-existing"],
+        [sys.executable, "-m", "core.scripts.generate_concept_mapping", "--preserve-existing"],
         cwd=repo_root,
         capture_output=True,
         text=True

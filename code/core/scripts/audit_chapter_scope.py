@@ -387,12 +387,19 @@ def audit_chapter(chapter_dir: Path, chapter: int) -> AuditResult:
     return result
 
 
+def _resolve_chapter_dir(base_dir: Path, ch_num: int) -> Path:
+    padded = base_dir / f"ch{ch_num:02d}"
+    if padded.exists():
+        return padded
+    return base_dir / f"ch{ch_num}"
+
+
 def audit_all_chapters(base_dir: Path) -> Dict[int, AuditResult]:
     """Audit all chapters in the codebase."""
     results = {}
     
     for ch_num in range(1, 21):
-        chapter_dir = base_dir / f"ch{ch_num}"
+        chapter_dir = _resolve_chapter_dir(base_dir, ch_num)
         if chapter_dir.exists():
             results[ch_num] = audit_chapter(chapter_dir, ch_num)
     
@@ -447,7 +454,9 @@ def print_report(results: Dict[int, AuditResult], verbose: bool = False):
     suggestions: Dict[str, Set[str]] = {}
     for result in results.values():
         for v in result.violations:
-            key = f"ch{result.chapter}/{Path(v.file).name}"
+            v_path = Path(v.file)
+            chapter_label = v_path.parent.name if v_path.parent.name else f"ch{result.chapter:02d}"
+            key = f"{chapter_label}/{v_path.name}"
             suggestions.setdefault(key, set()).add(
                 f"Remove/replace {v.technique} (Ch{v.introduced_chapter} topic)"
             )
@@ -485,7 +494,7 @@ def main():
     if args.chapter:
         results = {
             args.chapter: audit_chapter(
-                base_dir / f"ch{args.chapter}", 
+                _resolve_chapter_dir(base_dir, args.chapter),
                 args.chapter
             )
         }

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import os
 import shutil
 import subprocess
 import sys
@@ -33,13 +34,24 @@ def _ensure_rustbpe_extension() -> None:
 
     crate_dir = PROJECT_ROOT / "rustbpe"
     release_dir = crate_dir / "target" / "release"
-    src = release_dir / "librustbpe.so"
+    lib_name = "librustbpe.dylib" if sys.platform == "darwin" else "librustbpe.so"
+    src = release_dir / lib_name
     dest = PROJECT_ROOT / "rustbpe.so"
 
     if not src.exists():
+        build_env = os.environ.copy()
+        build_env.setdefault("PYO3_PYTHON", sys.executable)
+        if sys.platform == "darwin":
+            extra_flags = "-C link-arg=-undefined -C link-arg=dynamic_lookup"
+            existing_flags = build_env.get("RUSTFLAGS", "").strip()
+            if "dynamic_lookup" not in existing_flags:
+                build_env["RUSTFLAGS"] = (
+                    f"{existing_flags} {extra_flags}".strip() if existing_flags else extra_flags
+                )
         result = subprocess.run(
             ["cargo", "build", "--release"],
             cwd=str(crate_dir),
+            env=build_env,
             capture_output=True,
             text=True,
             check=False,

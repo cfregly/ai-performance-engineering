@@ -126,7 +126,9 @@ def analyze_file(filepath: Path) -> Dict[str, bool | str | None]:
 
 def analyze_chapter(root: Path, chapter: int) -> ChapterStats:
     """Analyze a single chapter."""
-    ch_dir = root / f"ch{chapter}"
+    ch_dir = root / f"ch{chapter:02d}"
+    if not ch_dir.exists():
+        ch_dir = root / f"ch{chapter}"
     if not ch_dir.exists():
         return ChapterStats(chapter=chapter)
     
@@ -137,7 +139,7 @@ def analyze_chapter(root: Path, chapter: int) -> ChapterStats:
     optimized = set()
     
     for f in ch_dir.glob("baseline_*.py"):
-        if f.is_file():
+        if f.is_file() and not is_generated_benchmark_copy(f):
             baselines.add(f.stem.replace("baseline_", ""))
             stats.baseline_count += 1
             
@@ -154,7 +156,7 @@ def analyze_chapter(root: Path, chapter: int) -> ChapterStats:
                 stats.has_nvtx_range += 1
     
     for f in ch_dir.glob("optimized_*.py"):
-        if f.is_file():
+        if f.is_file() and not is_generated_benchmark_copy(f):
             optimized.add(f.stem.replace("optimized_", ""))
             stats.optimized_count += 1
             

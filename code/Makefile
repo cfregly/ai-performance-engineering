@@ -216,10 +216,10 @@ validate-ch%:
 # CUTLASS setup verification (critical for Blackwell/SM100a builds)
 verify-cutlass:
 	@echo "Verifying CUTLASS setup for Blackwell..."
-	python core/verification/verify_cutlass_setup.py
+	$(PYTHON) -m core.verification.verify_cutlass_setup
 	@echo ""
 	@echo "Verifying CUTLASS runtime (torch.compile backend)..."
-	python core/verification/verify_cutlass.py
+	$(PYTHON) -m core.verification.verify_cutlass
 
 # Quick pre-build check for third-party dependencies
 verify-deps:
@@ -686,13 +686,13 @@ metrics-apply:
 # =============================================================================
 
 coverage:
-	python core/scripts/benchmark_coverage.py
+	$(PYTHON) -m core.scripts.benchmark_coverage
 
 coverage-md:
-	python core/scripts/benchmark_coverage.py --markdown
+	$(PYTHON) -m core.scripts.benchmark_coverage --markdown
 
 coverage-json:
-	python core/scripts/benchmark_coverage.py --json
+	$(PYTHON) -m core.scripts.benchmark_coverage --json
 
 # =============================================================================
 # Maintenance

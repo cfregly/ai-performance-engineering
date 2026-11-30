@@ -155,9 +155,13 @@ def generate_concept_mapping(repo_root: Path, existing_json: Optional[Dict] = No
     
     # Process each chapter
     for ch_num in range(1, 21):
-        ch_id = f"ch{ch_num}"
+        ch_id = f"ch{ch_num:02d}"
         ch_dir = repo_root / ch_id
+        if not ch_dir.exists():
+            ch_dir = repo_root / f"ch{ch_num}"
         md_file = repo_root / "book" / f"{ch_id}.md"
+        if not md_file.exists():
+            md_file = repo_root / "book" / f"ch{ch_num}.md"
         
         # Extract concepts from book
         book_concepts = set()
