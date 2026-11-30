@@ -778,17 +778,14 @@ def _cuda_reduced_group_backward(
     q_dtype: torch.dtype,
     k_dtype: torch.dtype,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    block_k = block_k_saved.to(dtype=torch.float16)
     grad_block_scores = _softmax_topk_backward(
         probs,
         topk_indices,
         grad_probs,
         workload,
-    ).to(dtype=torch.float16)
-    q_sum = q_sum_saved.to(dtype=torch.float16)
-
-    grad_q_single = torch.matmul(grad_block_scores, block_k).float()
-    grad_block_k = torch.matmul(grad_block_scores.transpose(-1, -2), q_sum).float()
+    )
+    grad_q_single = torch.matmul(grad_block_scores, block_k_saved)
+    grad_block_k = torch.matmul(grad_block_scores.transpose(-1, -2), q_sum_saved)
 
     return (
         _broadcast_group_query_grads(grad_q_single, workload, q_dtype),
@@ -1131,8 +1128,8 @@ class TopKKernelBenchmark(VerificationPayloadMixin, BaseBenchmark):
         # captured any outputs. Declare the complete mode-specific key set up
         # front so the transported policy must match the child receipt.
         if self.workload.mode == "fwd_bwd":
-            tolerances["q_grad"] = (1e-2, 1e-2)
-            tolerances["k_grad"] = (1e-2, 1e-2)
+            tolerances["q_grad"] = (1e-2, 1e-3)
+            tolerances["k_grad"] = (1e-2, 1e-3)
         return tolerances
 
     def teardown(self) -> None:

@@ -16,6 +16,7 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 from core.benchmark.utils import calculate_tflops, scalar_tensor_to_float
 from core.harness.benchmark_harness import lock_gpu_clocks
 from labs.flashattention4.flashattention4_common import (
+    FLASHATTENTION4_OUTPUT_TOLERANCE,
     FlashAttention4Config,
     build_flashattention4_mode_table_payload,
     build_reference_inputs,
@@ -268,7 +269,8 @@ def _verify_backend(args: argparse.Namespace, mode: str, backend: BenchBackend) 
     if not torch.isfinite(candidate_out).all():
         raise RuntimeError("non-finite output")
     max_diff = scalar_tensor_to_float((candidate_out - reference_out).abs().max())
-    if not torch.allclose(candidate_out, reference_out, atol=0.5, rtol=0.05):
+    rtol, atol = FLASHATTENTION4_OUTPUT_TOLERANCE
+    if not torch.allclose(candidate_out, reference_out, atol=atol, rtol=rtol):
         raise RuntimeError(f"max_diff={max_diff:.6f}")
     return max_diff
 

@@ -438,3 +438,39 @@ def test_flashattention_capture_keeps_the_full_output_and_attention_mask() -> No
     bench.output[-1, -1, -1, -1] += 3.0
     bench.capture_verification_payload()
     assert not torch.equal(bench.get_verify_output(), before)
+
+
+def test_flashattention_output_tolerance_rejects_zero_and_passes_verify_runner() -> None:
+    from core.benchmark.verification import ToleranceSpec
+    from core.benchmark.verify_runner import VerifyRunner
+
+    bench = BaselineFlashAttention4DenseBenchmark()
+    cfg = FlashAttention4Config(batch=1, heads=2, seq_len=64, head_dim=32, mode="dense")
+    inputs = build_reference_inputs(cfg, device=torch.device("cpu"), include_block_mask=False)
+    bench.config = cfg
+    bench.inputs = inputs
+    bench.output = reference_attention(inputs)
+    bench._verify_output_buffer = torch.empty(
+        inputs.q.shape, device=torch.device("cpu"), dtype=torch.float32
+    )
+    bench.capture_verification_payload()
+
+    rtol, atol = bench.get_output_tolerance()
+    assert (rtol, atol) == flash_common.FLASHATTENTION4_OUTPUT_TOLERANCE
+    tol = ToleranceSpec(rtol=rtol, atol=atol)
+    verify_out = bench.get_verify_output()
+    runner = VerifyRunner()
+    passed = runner._compare_outputs(
+        {"output": verify_out},
+        {"output": verify_out.clone()},
+        tolerance=tol,
+        require_discriminating_tolerance=True,
+    )
+    assert passed.passed, passed.rejection_reason
+    zeros_rejected = runner._compare_outputs(
+        {"output": verify_out},
+        {"output": torch.zeros_like(verify_out)},
+        tolerance=tol,
+        require_discriminating_tolerance=True,
+    )
+    assert not zeros_rejected.passed

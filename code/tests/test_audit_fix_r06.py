@@ -341,7 +341,7 @@ def _assert_topk_verification_receipts_match(
         "indices": (0.0, 0.0),
     }
     if mode == "fwd_bwd":
-        tolerances.update({"q_grad": (1e-2, 1e-2), "k_grad": (1e-2, 1e-2)})
+        tolerances.update({"q_grad": (1e-2, 1e-3), "k_grad": (1e-2, 1e-3)})
     details = VerifyRunner(persist_golden=False).compare_perf_outputs(
         topk_common.build_verification_outputs(expected),
         topk_common.build_verification_outputs(actual),

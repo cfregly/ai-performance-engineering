@@ -11,6 +11,7 @@ from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig, WorkloadMetadata
 from labs.flashattention4.flashattention4_common import (
     BEST_AVAILABLE_PROVIDERS,
+    FLASHATTENTION4_OUTPUT_TOLERANCE,
     FLASHATTENTION4_PROVIDER_ORDER,
     FlashAttention4Config,
     FlashAttention4Inputs,
@@ -134,7 +135,7 @@ class FlashAttention4BenchmarkBase(VerificationPayloadMixin, BaseBenchmark):
                 "bf16": self.config.dtype == torch.bfloat16,
                 "tf32": False,
             },
-            output_tolerance=(5e-2, 5e-1),
+            output_tolerance=FLASHATTENTION4_OUTPUT_TOLERANCE,
             signature_overrides={"sparsity_ratio": self._sparsity_ratio},
         )
 

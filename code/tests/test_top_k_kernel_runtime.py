@@ -192,8 +192,8 @@ def test_top_k_benchmark_publishes_exact_indices_and_numeric_tolerances(
     assert benchmark.get_output_tolerances() == {
         "probability_log_receipt": (0.0, math.log1p(1e-2)),
         "indices": (0.0, 0.0),
-        "q_grad": (1e-2, 1e-2),
-        "k_grad": (1e-2, 1e-2),
+        "q_grad": (1e-2, 1e-3),
+        "k_grad": (1e-2, 1e-3),
     }
 
 

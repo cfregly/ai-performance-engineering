@@ -67,6 +67,10 @@ FLASHATTENTION4_CLAIM_TYPE_IDS = {
 FLASHATTENTION4_EDUCATIONAL_TARGET = "labs/flashattention4:flashattention4"
 FLASHATTENTION4_ABSOLUTE_TARGET = "labs/flashattention4:best_available_attention"
 FLASHATTENTION4_REPRODUCTION_ENTRYPOINT = "labs/flashattention4/tflops_microbench.py"
+# BF16 attention outputs have median nonzero magnitudes down to ~0.024 on dense
+# mode and observed baseline-vs-optimized diffs within ~1 BF16 ULP. Keep atol
+# tight enough that VerifyRunner cannot accept zero or half-scale tensors.
+FLASHATTENTION4_OUTPUT_TOLERANCE: tuple[float, float] = (2e-2, 1e-2)
 _ALIBI_DISTANCE_CACHE: dict[tuple[int, torch.device], torch.Tensor] = {}
 _ALIBI_SLOPE_CACHE: dict[tuple[int, torch.device], torch.Tensor] = {}
 _DENSE_MASK_POSITION_CACHE: dict[tuple[int, torch.device], tuple[torch.Tensor, torch.Tensor]] = {}
@@ -843,7 +847,8 @@ def _candidate_matches_reference(
     if not torch.isfinite(candidate_output).all():
         return False, reference_output, "non-finite output"
 
-    if not torch.allclose(candidate_output, reference_output, atol=0.5, rtol=0.05):
+    rtol, atol = FLASHATTENTION4_OUTPUT_TOLERANCE
+    if not torch.allclose(candidate_output, reference_output, atol=atol, rtol=rtol):
         max_diff = scalar_tensor_to_float((candidate_output - reference_output).abs().max())
         return False, reference_output, f"max_diff={max_diff:.6f}"
 
