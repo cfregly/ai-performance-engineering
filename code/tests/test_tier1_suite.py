@@ -1409,6 +1409,17 @@ def test_execute_benchmarks_sets_owner_run_id_env(tmp_path: Path, monkeypatch) -
     monkeypatch.setattr(bench_commands, "BENCHMARK_AVAILABLE", False)
     monkeypatch.setattr(bench_commands, "TEST_FUNCTIONS_AVAILABLE", False)
     monkeypatch.delenv("AISP_BENCHMARK_OWNER_RUN_ID", raising=False)
+    monkeypatch.delenv("AISP_BENCHMARK_OWNER_PID", raising=False)
+
+    observed_during_run: dict[str, str | None] = {}
+    orig_setup_logging = bench_commands.setup_logging
+
+    def _capture_owner_env(*args, **kwargs):
+        observed_during_run["run_id"] = os.environ.get("AISP_BENCHMARK_OWNER_RUN_ID")
+        observed_during_run["pid"] = os.environ.get("AISP_BENCHMARK_OWNER_PID")
+        return orig_setup_logging(*args, **kwargs)
+
+    monkeypatch.setattr(bench_commands, "setup_logging", _capture_owner_env)
 
     bench_commands._execute_benchmarks(
         targets=["ch04:gradient_fusion"],
@@ -1420,7 +1431,10 @@ def test_execute_benchmarks_sets_owner_run_id_env(tmp_path: Path, monkeypatch) -
         exit_on_failure=False,
     )
 
-    assert os.environ["AISP_BENCHMARK_OWNER_RUN_ID"] == "tier1_owner_env_smoke"
+    assert observed_during_run["run_id"] == "tier1_owner_env_smoke"
+    assert observed_during_run["pid"] == str(os.getpid())
+    assert "AISP_BENCHMARK_OWNER_RUN_ID" not in os.environ
+    assert "AISP_BENCHMARK_OWNER_PID" not in os.environ
 
 
 def test_execute_benchmarks_batch_preflight_is_structured_and_defers_external_assets(
@@ -1710,7 +1724,8 @@ def test_run_tier1_cli_does_not_advertise_post_benchmark_promotion_options(
     result = CliRunner().invoke(app, args)
 
     assert result.exit_code != 0
-    error = unstyle(result.stderr)
+    raw_error = result.stderr if getattr(result, "stderr_bytes", None) is not None else result.output
+    error = unstyle(raw_error)
     assert "No such option" in error
     assert option in error
 

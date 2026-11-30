@@ -88,6 +88,7 @@ from core.harness.triton_cache_utils import reset_triton_runtime_cache
 from core.utils.cooperative_subprocess import (
     defer_process_signals,
     reset_child_termination_signals,
+    restore_benchmark_owner_env,
     unwind_on_process_termination,
 )
 from core.utils.launch_ownership import mark_launch_environment, reap_remaining_launch_processes
@@ -11811,6 +11812,7 @@ def _preflight_target_coverage_and_assets(
     return issues
 
 
+@restore_benchmark_owner_env()
 def main():
     parser = argparse.ArgumentParser(
         description='Test all benchmarks and generate summary',

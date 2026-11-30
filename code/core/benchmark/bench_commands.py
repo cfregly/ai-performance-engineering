@@ -65,6 +65,7 @@ from core.plugins.loader import load_plugin_apps
 from core.utils.cooperative_subprocess import (
     PROCESS_TERMINATION_SIGNALS,
     defer_process_signals,
+    restore_benchmark_owner_env,
     unwind_on_process_termination,
 )
 from core.utils.exception_notes import exception_notes
@@ -837,6 +838,7 @@ def _run_test_chapter_with_failure_boundary(
 
 
 @restore_cuda_visible_devices_after_call
+@restore_benchmark_owner_env()
 @unwind_on_process_termination()
 def _execute_benchmarks(
     targets: Optional[List[str]] = None,

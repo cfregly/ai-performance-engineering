@@ -924,6 +924,7 @@ def test_cli_triage_retains_an_unattributed_only_run(tmp_path: Path) -> None:
 
 
 def test_cli_triage_surfaces_discovered_ingest_errors_without_discarding_good_rows(tmp_path: Path, monkeypatch) -> None:
+    import inspect
     from typer.testing import CliRunner
     from core.benchmark import bench_commands
 
@@ -937,7 +938,12 @@ def test_cli_triage_surfaces_discovered_ingest_errors_without_discarding_good_ro
         lambda data_file: load_benchmark_data(data_file, bench_roots=[tmp_path]),
     )
 
-    result = CliRunner().invoke(bench_commands.app, ["triage", "--json"])
+    runner_kwargs = (
+        {"mix_stderr": False}
+        if "mix_stderr" in inspect.signature(CliRunner.__init__).parameters
+        else {}
+    )
+    result = CliRunner(**runner_kwargs).invoke(bench_commands.app, ["triage", "--json"])
 
     assert result.exit_code == 0, result.output
     payload = json.loads(result.stdout)

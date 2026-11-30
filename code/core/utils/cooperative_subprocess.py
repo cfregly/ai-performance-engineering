@@ -9,7 +9,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -36,6 +36,21 @@ def reset_child_termination_signals(*, include_sigint: bool = False) -> None:
         signal.signal(signum, signal.SIG_DFL)
     if include_sigint:
         signal.signal(signal.SIGINT, signal.SIG_DFL)
+
+
+@contextmanager
+def restore_benchmark_owner_env() -> Iterator[None]:
+    """Snapshot and restore benchmark owner environment markers on scope exit."""
+    keys = ("AISP_BENCHMARK_OWNER_RUN_ID", "AISP_BENCHMARK_OWNER_PID")
+    previous = {key: os.environ.get(key) for key in keys}
+    try:
+        yield
+    finally:
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 
 class CooperativeProcessInterrupted(KeyboardInterrupt):

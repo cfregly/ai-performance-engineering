@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 import json
+import os
 import signal
 from pathlib import Path
 
@@ -417,3 +418,68 @@ def test_failure_boundary_does_not_capture_run_level_abort(
 
     with pytest.raises(type(abort)):
         bench_commands._run_test_chapter_with_failure_boundary(isolate_failures=True)
+
+
+def test_execute_benchmarks_restores_owner_env_markers_after_return_and_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("AISP_BENCHMARK_OWNER_RUN_ID", raising=False)
+    monkeypatch.delenv("AISP_BENCHMARK_OWNER_PID", raising=False)
+    _prepare_cuda_hidden_control(monkeypatch)
+
+    bench_root = tmp_path / "bench_root"
+    _write_pair(bench_root / "ch01", "owner_env_demo")
+    seen_during_run: dict[str, str | None] = {}
+
+    def record_owner_env(**_kwargs):
+        seen_during_run["run_id"] = os.environ.get("AISP_BENCHMARK_OWNER_RUN_ID")
+        seen_during_run["pid"] = os.environ.get("AISP_BENCHMARK_OWNER_PID")
+        return {
+            "chapter": "ch01",
+            "status": "completed",
+            "benchmarks": [],
+            "manifests": [],
+            "summary": {
+                "total_benchmarks": 0,
+                "successful": 0,
+                "failed": 0,
+                "skipped_hardware": 0,
+                "skipped_input": 0,
+            },
+        }
+
+    monkeypatch.setattr(bench_commands, "test_chapter", record_owner_env)
+    result = bench_commands._execute_benchmarks(
+        targets=["ch01:owner_env_demo"],
+        bench_root=bench_root,
+        output_format="json",
+        profile_type="none",
+        suite_timeout=0,
+        artifacts_dir=str(tmp_path / "artifacts"),
+        run_id="owner_env_restore_check",
+        exit_on_failure=False,
+    )
+    assert result["run_id"] == "owner_env_restore_check"
+    assert seen_during_run == {
+        "run_id": "owner_env_restore_check",
+        "pid": str(os.getpid()),
+    }
+    assert "AISP_BENCHMARK_OWNER_RUN_ID" not in os.environ
+    assert "AISP_BENCHMARK_OWNER_PID" not in os.environ
+
+    monkeypatch.setenv("AISP_BENCHMARK_OWNER_RUN_ID", "outer-run")
+    monkeypatch.setenv("AISP_BENCHMARK_OWNER_PID", "999999")
+    with pytest.raises(SystemExit):
+        bench_commands._execute_benchmarks(
+            targets=["ch01:nonexistent_target"],
+            bench_root=bench_root,
+            output_format="json",
+            profile_type="none",
+            suite_timeout=0,
+            artifacts_dir=str(tmp_path / "artifacts_exit"),
+            run_id="owner_env_restore_exit",
+            exit_on_failure=True,
+        )
+    assert os.environ["AISP_BENCHMARK_OWNER_RUN_ID"] == "outer-run"
+    assert os.environ["AISP_BENCHMARK_OWNER_PID"] == "999999"
