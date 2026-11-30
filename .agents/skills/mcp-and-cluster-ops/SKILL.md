@@ -1,6 +1,6 @@
 ---
 name: mcp-and-cluster-ops
-description: Maintain and operate the 120-tool `aisp` MCP server, CLI/Engine/MCP parity, and cluster evaluation/promotion workflows (`aisp cluster common-eval`, `promote-run`, field reports). Use when adding or modifying MCP tools, fixing CLI/engine mismatches, or working in `code/mcp/`, `code/cli/`, or `code/cluster/`.
+description: Maintain and operate the 121-tool `aisp` MCP server, CLI/Engine/MCP parity, profiler explanation hooks, and cluster evaluation/promotion workflows (`aisp cluster common-eval`, `promote-run`, field reports). Use when adding or modifying MCP tools, fixing CLI/engine mismatches, updating `profile_insights`, or working in `code/mcp/`, `code/cli/`, or `code/cluster/`.
 ---
 
 # MCP Server, CLI Parity, and Cluster Operations
@@ -22,6 +22,11 @@ unified Python engine (`code/core/engine.py`) share a single contract:
   parameters and error text through `redact_sensitive_data()`.
 - Run the MCP server via `python -m mcp.mcp_server --serve` or `aisp mcp serve`.
   Configure timeout overrides with `AISP_MCP_REQUEST_TIMEOUT`.
+- When updating `core/profile_insights.py` or automated `profile_evaluation` wiring in
+  `core/harness/run_benchmarks.py`, verify both the per-variant profiling path and the
+  best-only profiling path attach `profile_evaluation`, and guard
+  `classify_nsys_bottleneck` against empty kernel name strings in sparse Nsight SQLite
+  exports.
 - Whenever tool definitions, descriptions, or categories change, update
   `code/tests/test_mcp_tools.py` (`CATEGORY_TOOLS`), regenerate docs, and run the
   full MCP/CLI contract suite:

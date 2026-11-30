@@ -10,7 +10,7 @@ Execute every step in order. Do not declare an upgrade or audit complete until a
 ## 1. Map and update every version pin
 
 1. Search the whole repository for the outgoing version string (exact, major.minor, and regex-escaped forms like `2\.13\.0\+cu130`).
-2. Update root pins (`code/setup.sh`, `code/requirements_latest.txt`, `code/pyproject.toml`, Dockerfiles, `docs/`).
+2. Update root pins (`code/setup.sh`, `code/requirements_latest.txt`, `code/pyproject.toml`, Dockerfiles, `docs/`). Test unified solver compatibility with `uv pip compile` before bumping serving packages (`vllm` vs `torchtitan`/`datasets` `huggingface-hub` major-version bounds) so `code/requirements_latest.txt` stays `pip check`-clean, and document any held-back upstream pin with its exact blocker instead of breaking the shared environment.
 3. Inspect standalone per-lab manifests, intake specs, and tests (for example `code/labs/arithmetic_intensity_b200/` has its own `*.yaml` intake files, runner, README, and regex assertions in `tests/`). Update every standalone pin unless a documented hardware or upstream incompatibility requires keeping a pin.
 4. Confirm zero stale outgoing version strings remain outside historical release notes and completed benchmark receipts.
 

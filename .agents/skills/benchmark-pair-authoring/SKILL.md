@@ -43,14 +43,30 @@ dtype and magnitude:
 - Exact integer or discrete outputs: `(0.0, 0.0)`
 - FP32 mathematically equivalent ops: `(1e-4, 1e-4)` to `(1e-3, 1e-3)`
 - FP16 / BF16 matrix multiplies or attention: `(1e-2, 1e-2)` or `(2e-2, 1e-2)`, scaled
-  strictly below output magnitude so zero and half-scale outputs always fail
+  strictly below output magnitude so zero and half-scale outputs always fail. Initialize
+  inputs at realistic `O(1)` LayerNorm/RMSNorm scale rather than shrinking them (shrunk
+  inputs produce tiny SwiGLU/MLP outputs near `atol` that trigger `VerifyRunner`'s
+  zero-admission rejection). When baseline and optimized run identical BF16/FP16 math
+  across different stream schedules, tighten to `(1e-3, 1e-3)`.
 - FP8 / NVFP4 quantized paths: measure actual baseline vs optimized error on target
   hardware and set a discriminating tolerance backed by that measurement
 
-## Multi-GPU and capability skips
+## Multi-GPU, planner-tool boundaries, and capability skips
 
-- Multi-GPU benchmarks implement `get_torchrun_spec(config)` returning a
+- Distributed multi-GPU benchmarks implement `get_torchrun_spec(config)` returning a
   `TorchrunLaunchSpec` and consume real rank receipts.
+- Single-process multi-GPU NVLink P2P overlap benchmarks set `multi_gpu_required = True`,
+  call `require_min_gpus(2, ...)`, allow explicit end-of-step multi-GPU sync via
+  `allowed_benchmark_fn_antipatterns = ("sync",)`, seed inputs deterministically on
+  `cuda:0` before transferring peer shards so both arms receive identical hashes, gather
+  all ranks' outputs onto `cuda:0` in `capture_verification_payload()`, and keep
+  cross-rank event waits symmetric between baseline and optimized.
+- Keep tool-only planner labs (such as `labs/moe_parallelism`, where `list-targets`
+  intentionally returns empty) free of `baseline_*.py` / `optimized_*.py` pairs. Put
+  empirical GPU benchmarks in the companion CUDA lab (such as `labs/moe_cuda`) and
+  cross-link both READMEs. In `PlanEvaluator.analyze()`, preserve raw un-overlapped
+  collective times (`ep_time_ms`) for invariant tests and model schedule overlap
+  (such as `DualPipeV`) separately via `exposed_ep_time_ms` inside `estimated_step_ms`.
 - Missing required hardware or software features must raise
   `RuntimeError("SKIPPED: <clear reason>")` (note the exact `SKIPPED:` prefix so the
   harness classifies the capability skip cleanly instead of failing or falling back).
