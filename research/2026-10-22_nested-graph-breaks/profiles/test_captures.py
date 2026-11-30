@@ -40,14 +40,14 @@ class CaptureIntegrityTests(unittest.TestCase):
         for expected in NATIVE_HASHES:
             self.assertIn(expected, receipt)
         self.assertEqual(digest(root / "exports/offline-profiler-export-result.json"),
-                         "579f69ff51fd11cdf05b7121e97dbcd0305012f7abb9ab84b2ae1e858d1592a0")
+                         "c825d00869f6bf5bc41a040467653508e0a61f4e99413633c286ad121c951c87")
 
     def test_accepted_strict_and_final_receipts_are_unchanged(self):
         root = ROOT / "fresh022/qualification"
         self.assertEqual(digest(root / "STRICT-PROFILER-QUALIFICATION.json"),
-                         "6c2ec3215b144b06f771e0dfa2e2b90898c0c7744c0504e57d3a9c1a399fc538")
+                         "d283022efa63cf7731e5981ca308cfcf7e21464b809148cd2aad19688c345a36")
         self.assertEqual(digest(root / "FINAL-SCIENTIFIC-QUALIFICATION.json"),
-                         "0b836a908264d2592d3a79eb7ff304bf0bc9b0d9031f4ccf7627577ce9844a3a")
+                         "84055444165e4d479a24a7b68cf7066f45eae15d758484df10290c115d8d02a3")
 
 
 if __name__ == "__main__":

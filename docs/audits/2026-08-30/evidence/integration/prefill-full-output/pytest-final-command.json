@@ -11,9 +11,9 @@
     "tests/test_audit_wave1_attention_regressions.py",
     "tests/test_persistent_decode_shared_benchmark_wrappers.py",
     "tests/test_decode_optimization_config.py",
-    "--junitxml=/Users/admin/dev/ai-perf/ai-performance-engineering/docs/audits/2026-08-30/evidence/integration/prefill-full-output/pytest-final.xml"
+    "--junitxml=<repo>/docs/audits/2026-08-30/evidence/integration/prefill-full-output/pytest-final.xml"
   ],
-  "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering/code",
+  "cwd": "<repo>/code",
   "environment": {
     "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
   },

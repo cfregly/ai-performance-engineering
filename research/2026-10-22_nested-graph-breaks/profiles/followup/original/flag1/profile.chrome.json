@@ -6,7 +6,7 @@
       "cuda_driver_version": 13000,
       "cuda_runtime_version": 13000,
       "cupti_version": 130001,
-      "host_name": "fregly-dev",
+      "host_name": "<gpu-host>",
     "displayTimeUnit": "ms",
     "baseTimeNanoseconds": 1790857026000000000,
     "traceEvents": [
@@ -3100,4 +3100,4 @@
     "ts": 2130453099940.910
     
   }
-  ],"traceName": "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/profile-nested_break_depth8-seed0-flag1-original/profile.chrome.json" }
+  ],"traceName": "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/profile-nested_break_depth8-seed0-flag1-original/profile.chrome.json" }

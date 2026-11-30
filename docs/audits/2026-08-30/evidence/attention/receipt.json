@@ -22,7 +22,7 @@
   "status": "source_and_CPU_contracts_verified_CUDA_compilation_runtime_and_performance_HOLD",
   "tests": {
     "command": "PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 /opt/miniconda3/bin/python -m pytest -q -p no:cacheprovider tests/test_audit_wave1_attention_regressions.py tests/test_flashattention4_common.py tests/test_flashattention4_pipeline_model.py tests/test_persistent_decode_shared_benchmark_wrappers.py",
-    "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering/code",
+    "cwd": "<repo>/code",
     "passed": 65,
     "skipped": 25,
     "failed": 0,

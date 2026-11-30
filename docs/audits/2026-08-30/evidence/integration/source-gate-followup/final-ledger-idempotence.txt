@@ -1,5 +1,5 @@
 {
-  "ledger": "/Users/admin/dev/ai-perf/ai-performance-engineering/docs/audits/2026-08-30/remediation-ledger.json",
+  "ledger": "<repo>/docs/audits/2026-08-30/remediation-ledger.json",
   "would_write": false,
   "original_status_counts": {
     "source_fixed": 52,

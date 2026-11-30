@@ -1,6 +1,6 @@
 from pathlib import Path
 import json,subprocess,datetime,time,concurrent.futures,sys
-root=Path('/Users/admin/dev/ai-perf/ai-performance-engineering')
+root=Path('<repo>')
 out=root/'docs/audits/2026-08-30/evidence/integration/pinned-linux-readiness'
 work=Path(json.loads((out/'venv-create.json').read_text())['argv'][-1]).parent
 # Resolve-only: package code is not built, imported, or installed.
@@ -15,7 +15,7 @@ cases={
 def run(name):
     content,extra,input_override=cases[name];case=out/name;case.mkdir(exist_ok=False)
     req=case/'requirements.in';req.write_text(content)
-    args=['/Users/admin/.local/bin/uv','pip','compile','--python','/opt/miniconda3/bin/python','--python-version','3.12','--python-platform','x86_64-unknown-linux-gnu',*extra,'--only-binary',':all:','--no-python-downloads','--no-config','--default-index','https://pypi.org/simple','--cache-dir',str(work/(name+'-cache')),'--no-progress','--color','never','--generate-hashes','--emit-index-annotation','--emit-index-url','--output-file',str(case/'resolved-requirements.txt'),str(input_override or req)]
+    args=['<home>/.local/bin/uv','pip','compile','--python','/opt/miniconda3/bin/python','--python-version','3.12','--python-platform','x86_64-unknown-linux-gnu',*extra,'--only-binary',':all:','--no-python-downloads','--no-config','--default-index','https://pypi.org/simple','--cache-dir',str(work/(name+'-cache')),'--no-progress','--color','never','--generate-hashes','--emit-index-annotation','--emit-index-url','--output-file',str(case/'resolved-requirements.txt'),str(input_override or req)]
     start=time.time();begun=datetime.datetime.now(datetime.timezone.utc).isoformat();cwd=root/'code' if input_override else work
     try:p=subprocess.run(args,cwd=cwd,capture_output=True,text=True,timeout=120);status=p.returncode;stdout=p.stdout;stderr=p.stderr
     except subprocess.TimeoutExpired as e:status=124;stdout=e.stdout or b'';stderr=e.stderr or b'';stdout=stdout.decode() if isinstance(stdout,bytes) else stdout;stderr=stderr.decode() if isinstance(stderr,bytes) else stderr

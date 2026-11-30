@@ -8,7 +8,7 @@
     "no:cacheprovider",
     "tests/test_tma_2d_layout.py"
   ],
-  "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering/code",
+  "cwd": "<repo>/code",
   "environment": {
     "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
   },

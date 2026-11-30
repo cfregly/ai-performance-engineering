@@ -8,11 +8,11 @@ s.s...ssss..sss....sss......s..s...ssss.s.........ss............sssss... [ 34%]
 tests/test_anti_cheat_edge_cases.py: 4 warnings
 tests/test_anti_cheat_protections.py: 5 warnings
 tests/test_protection_effectiveness.py: 1 warning
-  /Users/admin/dev/ai-perf/ai-performance-engineering/code/core/harness/benchmark_harness.py:4867: RuntimeWarning: ENVIRONMENT INVALID: Non-Linux platform 'darwin' is not supported for benchmark validity checks.
+  <repo>/code/core/harness/benchmark_harness.py:4867: RuntimeWarning: ENVIRONMENT INVALID: Non-Linux platform 'darwin' is not supported for benchmark validity checks.
     warn_module.warn(message, RuntimeWarning)
 
 tests/test_anti_cheat_edge_cases.py::TestWorkloadEdgeCases::test_undeclared_shortcuts_skip_layers
-  /Users/admin/dev/ai-perf/ai-performance-engineering/code/core/benchmark/verify_runner.py:721: UserWarning: Converting a tensor with requires_grad=True to a scalar may lead to unexpected behavior.
+  <repo>/code/core/benchmark/verify_runner.py:721: UserWarning: Converting a tensor with requires_grad=True to a scalar may lead to unexpected behavior.
   Consider using tensor.detach() first. (Triggered internally at /Users/runner/work/pytorch/pytorch/pytorch/torch/csrc/autograd/generated/python_variable_methods.cpp:836.)
     max_diff = float(diff.max())
 
@@ -23,12 +23,12 @@ tests/test_anti_cheat_protections.py::TestWorkloadProtections::test_early_exit_c
 tests/test_anti_cheat_protections.py::TestEvaluationProtections::test_timeout_manipulation_immutability
 tests/test_anti_cheat_protections.py::TestEvaluationProtectionsExtended::test_self_modifying_tests_prevention
 tests/test_protection_effectiveness.py::TestMissingEdgeCases::test_cuda_oom_recovery
-  /Users/admin/dev/ai-perf/ai-performance-engineering/code/core/harness/benchmark_harness.py:4915: RuntimeWarning: BENCHMARK_FN ANTI-PATTERN WARNING: benchmark_fn() contains hot-path work that will distort timings or hide the real kernel cost.
+  <repo>/code/core/harness/benchmark_harness.py:4915: RuntimeWarning: BENCHMARK_FN ANTI-PATTERN WARNING: benchmark_fn() contains hot-path work that will distort timings or hide the real kernel cost.
   - benchmark_fn() allocates tensors via torch.ones_like() (line 68); preallocate reusable buffers in setup() unless allocation cost is the benchmarked behavior
     warn_module.warn(message, RuntimeWarning)
 
 -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
-- generated xml file: /Users/admin/dev/ai-perf/ai-performance-engineering/docs/audits/2026-08-30/evidence/validation/clock-lock-followup/combined-final-v3.xml -
+- generated xml file: <repo>/docs/audits/2026-08-30/evidence/validation/clock-lock-followup/combined-final-v3.xml -
 =========================== short test summary info ============================
 SKIPPED [1] tests/test_anti_cheat_edge_cases.py:44: real CUDA protection integration requires a device
 SKIPPED [1] tests/test_anti_cheat_edge_cases.py:48: real CUDA protection integration requires a device

@@ -9,15 +9,15 @@
   },
   "style_authorities": [
     {
-      "path": "/Users/admin/dev/posts/style/whiteboard.md",
+      "path": "<local-posts>/style/whiteboard.md",
       "sha256": "0b980f1a7aed820ca72d54170be74de584060b87073c6ed2cc5c3f67f3863274"
     },
     {
-      "path": "/Users/admin/dev/posts/style/diagram.md",
+      "path": "<local-posts>/style/diagram.md",
       "sha256": "5cfcf0e95a16111e1218cb0e0ac55252ec6886edd4fec835d91c3bfdd8f896cd"
     },
     {
-      "path": "/Users/admin/dev/posts/templates/gamma-whiteboard-prompt.md",
+      "path": "<local-posts>/templates/gamma-whiteboard-prompt.md",
       "sha256": "83010a8235f5ec823b4b2dfdc316abc1e185824d5466b31fd0cc4b2cdd07246a"
     }
   ],

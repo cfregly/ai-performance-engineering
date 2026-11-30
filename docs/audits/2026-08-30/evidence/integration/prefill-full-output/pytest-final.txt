@@ -1,6 +1,6 @@
 ................................sssssss................................. [ 53%]
 ......sssssssssssssssss.ssssssss..............................s          [100%]
-- generated xml file: /Users/admin/dev/ai-perf/ai-performance-engineering/docs/audits/2026-08-30/evidence/integration/prefill-full-output/pytest-final.xml -
+- generated xml file: <repo>/docs/audits/2026-08-30/evidence/integration/prefill-full-output/pytest-final.xml -
 =========================== short test summary info ============================
 SKIPPED [7] tests/test_audit_wave1_prefill_full_output.py:235: Actual CUDA device required; CPU payload checks are not GPU qualification
 SKIPPED [3] tests/test_audit_wave1_attention_regressions.py:139: Actual CUDA runtime required; host checks are not GPU qualification

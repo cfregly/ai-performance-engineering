@@ -6,30 +6,30 @@
   "inputs": {
     "disabled": {
       "pid": 632510,
-      "gpu_uuid": "GPU-7f4a68da-6dbf-a5df-0493-5f3f6e7786fd",
+      "gpu_uuid": "GPU-00000000-0000-0000-0000-000000000001",
       "accepted_records": 104,
       "excluded_records": 0,
       "sum_exported_time_weights": 0.04519660299999999,
       "sum_gpu_time_fractions": 1.0,
       "native_unfiltered_root_weight": 0.045196597,
       "sha256": {
-        "zymtrace/captures/torch2141-b200-20261026/disabled/zymtrace-export/cuda-events.raw.json": "29bf27a908c16899b21fde3eaf458644e16b3c29e97b042514bd3bf26572667f",
-        "zymtrace/captures/torch2141-b200-20261026/disabled/zymtrace-export/audit.json": "c2b3c7a01f9d7a919912239d7cf0daed7fd382dfb7c22d9a0c86e15a82bfa1c7",
-        "zymtrace/captures/torch2141-b200-20261026/disabled/zymtrace-export/cuda-flamegraph.raw.json": "e7e19416637f3ab0064a416f15b4648193cbb592186df760ee6c834abd7372db"
+        "zymtrace/captures/torch2141-b200-20261026/disabled/zymtrace-export/cuda-events.raw.json": "5ea20981b033524a8410096ae1e0788ec6685331c9825cfe3d74af5557c94c8c",
+        "zymtrace/captures/torch2141-b200-20261026/disabled/zymtrace-export/audit.json": "b1656139a0ec27889863a5324b1076b69de3cb63f1471f4a3579d039cb28b01b",
+        "zymtrace/captures/torch2141-b200-20261026/disabled/zymtrace-export/cuda-flamegraph.raw.json": "f85f279caedf8287032825d2499d0d667d5c658fe0b89c52d2de9d150b32e5f5"
       }
     },
     "enabled": {
       "pid": 632770,
-      "gpu_uuid": "GPU-7f4a68da-6dbf-a5df-0493-5f3f6e7786fd",
+      "gpu_uuid": "GPU-00000000-0000-0000-0000-000000000001",
       "accepted_records": 188,
       "excluded_records": 104,
       "sum_exported_time_weights": 0.06432514837848449,
       "sum_gpu_time_fractions": 1.0,
       "native_unfiltered_root_weight": 0.10951621,
       "sha256": {
-        "zymtrace/captures/torch2141-b200-20261026/enabled/zymtrace-export/cuda-events.raw.json": "9e734975e97702399966d5c5d95454f256affb6b763db7d237b1503a678d1185",
-        "zymtrace/captures/torch2141-b200-20261026/enabled/zymtrace-export/audit.json": "05c893367acae8abbca3a0cdcb36244e9ec5c6eef5dd326c2f082842d03044d7",
-        "zymtrace/captures/torch2141-b200-20261026/enabled/zymtrace-export/cuda-flamegraph.raw.json": "30e44102279d7ffb38091c8f1368cedc27ae8e5d8e9644aaa0a275baee26778a"
+        "zymtrace/captures/torch2141-b200-20261026/enabled/zymtrace-export/cuda-events.raw.json": "9eb5fe5c699e2da50781451c9206a81f7a9f07708688c67936e04755ca0b2337",
+        "zymtrace/captures/torch2141-b200-20261026/enabled/zymtrace-export/audit.json": "797b27c1681407d00992ea87bad701dac227d9f9ef4b005ddfe328f87c42acb1",
+        "zymtrace/captures/torch2141-b200-20261026/enabled/zymtrace-export/cuda-flamegraph.raw.json": "16c7e3aecf3d48b2ca8307876da7915b3d7bc3344f2f0073f9acd741a606c0b3"
       }
     }
   },
@@ -47,7 +47,7 @@
       "bytes": 37964
     },
     "zymtrace/views/time-weighted/zymtrace-with-nested-graph-breaks.stacks.json": {
-      "sha256": "9d95d9c11adf5adc5de259af1e76e6dd207af2f8e9a8ebb708a71aec643f7364",
+      "sha256": "37a83ecb6f0f3ac8cb7691471e550ab5c7c568c791c4f1d9aa02b22fce55a1ff",
       "bytes": 704650
     },
     "zymtrace/views/time-weighted/zymtrace-with-nested-graph-breaks.svg": {
@@ -67,7 +67,7 @@
       "bytes": 33935
     },
     "zymtrace/views/time-weighted/zymtrace-without-nested-graph-breaks.stacks.json": {
-      "sha256": "da858ef29d1e92e6d12f78616acc2529e5c49dbe3a5bdce1cf3d5f19b03dd172",
+      "sha256": "fafd2609e393b7606769181696a25f595e60969449527b5a9766a2bafa0b3791",
       "bytes": 385668
     },
     "zymtrace/views/time-weighted/zymtrace-without-nested-graph-breaks.svg": {
@@ -79,7 +79,7 @@
       "bytes": 248268
     },
     "zymtrace/views/social-layout/zymtrace-without-nested-graph-breaks-square.stacks.json": {
-      "sha256": "da858ef29d1e92e6d12f78616acc2529e5c49dbe3a5bdce1cf3d5f19b03dd172",
+      "sha256": "fafd2609e393b7606769181696a25f595e60969449527b5a9766a2bafa0b3791",
       "bytes": 385668
     },
     "zymtrace/views/social-layout/zymtrace-with-nested-graph-breaks-square.png": {
@@ -87,7 +87,7 @@
       "bytes": 380634
     },
     "zymtrace/views/social-layout/zymtrace-with-nested-graph-breaks-square.stacks.json": {
-      "sha256": "9d95d9c11adf5adc5de259af1e76e6dd207af2f8e9a8ebb708a71aec643f7364",
+      "sha256": "37a83ecb6f0f3ac8cb7691471e550ab5c7c568c791c4f1d9aa02b22fce55a1ff",
       "bytes": 704650
     },
     "zymtrace/views/social-layout/zymtrace-without-nested-graph-breaks-x.png": {
@@ -95,7 +95,7 @@
       "bytes": 248466
     },
     "zymtrace/views/social-layout/zymtrace-without-nested-graph-breaks-x.stacks.json": {
-      "sha256": "da858ef29d1e92e6d12f78616acc2529e5c49dbe3a5bdce1cf3d5f19b03dd172",
+      "sha256": "fafd2609e393b7606769181696a25f595e60969449527b5a9766a2bafa0b3791",
       "bytes": 385668
     },
     "zymtrace/views/social-layout/zymtrace-with-nested-graph-breaks-x.png": {
@@ -103,7 +103,7 @@
       "bytes": 380925
     },
     "zymtrace/views/social-layout/zymtrace-with-nested-graph-breaks-x.stacks.json": {
-      "sha256": "9d95d9c11adf5adc5de259af1e76e6dd207af2f8e9a8ebb708a71aec643f7364",
+      "sha256": "37a83ecb6f0f3ac8cb7691471e550ab5c7c568c791c4f1d9aa02b22fce55a1ff",
       "bytes": 704650
     }
   },

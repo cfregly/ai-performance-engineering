@@ -15,16 +15,16 @@
   "inputs": {
     "without": {
       "path": "zymtrace/views/time-weighted/zymtrace-without-nested-graph-breaks.stacks.json",
-      "sha256": "da858ef29d1e92e6d12f78616acc2529e5c49dbe3a5bdce1cf3d5f19b03dd172",
+      "sha256": "fafd2609e393b7606769181696a25f595e60969449527b5a9766a2bafa0b3791",
       "pid": 632510,
-      "gpu_uuid": "GPU-7f4a68da-6dbf-a5df-0493-5f3f6e7786fd",
+      "gpu_uuid": "GPU-00000000-0000-0000-0000-000000000001",
       "accepted_records": 104
     },
     "with": {
       "path": "zymtrace/views/time-weighted/zymtrace-with-nested-graph-breaks.stacks.json",
-      "sha256": "9d95d9c11adf5adc5de259af1e76e6dd207af2f8e9a8ebb708a71aec643f7364",
+      "sha256": "37a83ecb6f0f3ac8cb7691471e550ab5c7c568c791c4f1d9aa02b22fce55a1ff",
       "pid": 632770,
-      "gpu_uuid": "GPU-7f4a68da-6dbf-a5df-0493-5f3f6e7786fd",
+      "gpu_uuid": "GPU-00000000-0000-0000-0000-000000000001",
       "accepted_records": 188
     }
   },

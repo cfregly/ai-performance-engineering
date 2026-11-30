@@ -7,13 +7,13 @@
   "files": [
     {
       "path": "cuda-events.raw.json",
-      "bytes": 111804,
-      "sha256": "a52e57a437ee43dce7a964d56df982ffeddac6f52b7e47db34f54064bf12e361"
+      "bytes": 111736,
+      "sha256": "3494a45244f812f888d53afc0db031686d67b19fa0d2421268f8e5350beadfbd"
     },
     {
       "path": "audit.json",
-      "bytes": 1123,
-      "sha256": "77077dd2e0f52070bac683e05343bbe478266d9ca0e8c596b9b4a4adc141b8a0"
+      "bytes": 1115,
+      "sha256": "6a1afa3962b7338d68f8c79774da2b699e8c4680d6b403327097fd58e675fa7b"
     },
     {
       "path": "profiler.log",
@@ -22,23 +22,23 @@
     },
     {
       "path": "cuda-flamegraph.raw.json",
-      "bytes": 154617,
-      "sha256": "41ac1cd85f6d8cbced78d8e9ea29ad988336a3c34161d8c5148f8576c7bfad86"
+      "bytes": 154417,
+      "sha256": "9d121492629419af211a10036b49ffde3375caff6b4d0a7fb14a4e83d7032b69"
     },
     {
       "path": "worker-result.json",
-      "bytes": 26102,
-      "sha256": "6581df7a7404ad2c26dbe80ef040be87319013a645bfb79afa8854de96406465"
+      "bytes": 26078,
+      "sha256": "5acd1464efe5ed1a11cd0a666d434be1d7a4b2cb319fcddce9b93a9aafd7fe82"
     },
     {
       "path": "original-handback.json",
-      "bytes": 7598,
-      "sha256": "345a879c1da61b9130edafff14f69f5c3b50e0ba68891e03026caa220c4802ea"
+      "bytes": 7530,
+      "sha256": "a4a026dc8182c5d94b95d06cdb5e1de7a20c844a9fb9653de0a43ed4c0b0b5d9"
     },
     {
       "path": "cleanup-readback.json",
       "bytes": 263,
-      "sha256": "11fb568ef0cd3d9d99899d9f79515be3c2069b362979ce4679426c4a2f1cdfe5"
+      "sha256": "5b22486b0b13795ebf2deccddbcec6af421067a227ac78cbc379fa8aa5ebd14a"
     }
   ]
 }

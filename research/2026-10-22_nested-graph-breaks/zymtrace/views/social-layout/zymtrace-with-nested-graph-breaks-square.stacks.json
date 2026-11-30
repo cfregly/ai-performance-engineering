@@ -1,6 +1,6 @@
 {
   "pid": 632770,
-  "gpu_uuid": "GPU-7f4a68da-6dbf-a5df-0493-5f3f6e7786fd",
+  "gpu_uuid": "GPU-00000000-0000-0000-0000-000000000001",
   "unit": "fraction of captured GPU time",
   "records": [
     {

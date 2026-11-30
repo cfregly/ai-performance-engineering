@@ -16,9 +16,9 @@
     "-q",
     "-p",
     "no:cacheprovider",
-    "--junitxml=/Users/admin/dev/ai-perf/ai-performance-engineering/docs/audits/2026-08-30/evidence/integration/full-dependency-graph/isolated-cli-regressions-attempt-1.xml"
+    "--junitxml=<repo>/docs/audits/2026-08-30/evidence/integration/full-dependency-graph/isolated-cli-regressions-attempt-1.xml"
   ],
-  "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering/code",
+  "cwd": "<repo>/code",
   "exit_code": 0,
   "elapsed_seconds": 23.23622488975525
 }

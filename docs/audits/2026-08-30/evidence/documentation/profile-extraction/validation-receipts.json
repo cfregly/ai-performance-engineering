@@ -42,12 +42,12 @@
     {
       "command": [
         "/opt/miniconda3/bin/python",
-        "/Users/admin/dev/ai-perf/ai-performance-engineering/code/core/profiling/extract_pytorch_profile.py",
-        "/Users/admin/dev/ai-perf/ai-performance-engineering/docs/audits/2026-08-30/evidence/documentation/cpu-profile/20260830_191844__profile_torch__docs_smoke/profiles/tools/torch/docs_smoke/docs-smoke_20260830_191844",
+        "<repo>/code/core/profiling/extract_pytorch_profile.py",
+        "<repo>/docs/audits/2026-08-30/evidence/documentation/cpu-profile/20260830_191844__profile_torch__docs_smoke/profiles/tools/torch/docs_smoke/docs-smoke_20260830_191844",
         "--output-prefix",
-        "/Users/admin/dev/ai-perf/ai-performance-engineering/docs/audits/2026-08-30/evidence/documentation/profile-extraction/root-cpu-smoke"
+        "<repo>/docs/audits/2026-08-30/evidence/documentation/profile-extraction/root-cpu-smoke"
       ],
-      "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering/code",
+      "cwd": "<repo>/code",
       "exit_code": 0,
       "read_only_input_sha256": {
         "docs/audits/2026-08-30/evidence/documentation/cpu-profile/20260830_191844__profile_torch__docs_smoke/profiles/tools/torch/docs_smoke/docs-smoke_20260830_191844/trace.json": "db466403ead96e2a69850fc508b4c23d9fc9f71d60d08cbaa805e17c1f54011d",

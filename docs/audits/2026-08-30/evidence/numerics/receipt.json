@@ -20,7 +20,7 @@
   "status": "source_and_CPU_contracts_verified_GPU_runtime_and_calibration_HOLD",
   "tests": {
     "command": "PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 /opt/miniconda3/bin/python -m pytest -q -p no:cacheprovider tests/test_audit_wave1_numerics_regressions.py tests/test_ozaki_scheme_lab.py",
-    "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering/code",
+    "cwd": "<repo>/code",
     "passed": 41,
     "skipped": 1,
     "failed": 0,

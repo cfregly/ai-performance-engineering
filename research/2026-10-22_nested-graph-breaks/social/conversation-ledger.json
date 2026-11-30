@@ -12,7 +12,7 @@
       "profile": "https://x.com/ming85GG",
       "question_url": "https://x.com/ming85GG/status/2113141199733453183",
       "topic": "CPU gaps versus GPU kernel scheduling",
-      "draft_id": 11481018,
+      "draft_id": "<redacted>",
       "tag_verification": "Exact question URL restored after API update and read back in Typefully. Body @mention and ming image tag verified on the new single Nsys image. Four single-image profile posts reviewed.",
       "sent": false
     },
@@ -23,8 +23,8 @@
       "parent_post_url": "https://www.linkedin.com/feed/update/urn:li:ugcPost:7518891357956907008/",
       "parent_comment_id": "7518892754291216385",
       "topic": "B200 versus other GPUs",
-      "draft_id": 11481014,
-      "tag_verification": "Exact parent comment and profile verified. Native person mention, final answer text and one loaded 1400×1750 portrait comparison are prepared and unsent.",
+      "draft_id": "<redacted>",
+      "tag_verification": "Exact parent comment and profile verified. Native person mention, final answer text and one loaded 1400\u00d71750 portrait comparison are prepared and unsent.",
       "native_comment_backup": "social/native-linkedin-replies/11481014.txt",
       "sent": false
     },
@@ -35,8 +35,8 @@
       "parent_post_url": "https://www.linkedin.com/feed/update/urn:li:ugcPost:7518891357956907008/",
       "parent_comment_id": "7518991000019714048",
       "topic": "Compilation break-even",
-      "draft_id": 11481015,
-      "tag_verification": "Exact parent comment and profile verified. Native person mention, final answer text and one loaded 1400×1750 portrait comparison are prepared and unsent.",
+      "draft_id": "<redacted>",
+      "tag_verification": "Exact parent comment and profile verified. Native person mention, final answer text and one loaded 1400\u00d71750 portrait comparison are prepared and unsent.",
       "native_comment_backup": "social/native-linkedin-replies/11481015.txt",
       "sent": false
     },
@@ -47,8 +47,8 @@
       "parent_post_url": "https://www.linkedin.com/feed/update/urn:li:ugcPost:7518891357956907008/",
       "parent_comment_id": "7519006833911590913",
       "topic": "Memory footprint",
-      "draft_id": 11481016,
-      "tag_verification": "Exact parent comment and profile verified. Native person mention, final answer text and one loaded 1400×1750 portrait comparison are prepared and unsent.",
+      "draft_id": "<redacted>",
+      "tag_verification": "Exact parent comment and profile verified. Native person mention, final answer text and one loaded 1400\u00d71750 portrait comparison are prepared and unsent.",
       "native_comment_backup": "social/native-linkedin-replies/11481016.txt",
       "sent": false
     },
@@ -59,8 +59,8 @@
       "parent_post_url": "https://www.linkedin.com/feed/update/urn:li:ugcPost:7518891357956907008/",
       "parent_comment_id": "7519060297219911680",
       "topic": "Training and defaults claim",
-      "draft_id": 11481017,
-      "tag_verification": "Exact parent comment and profile verified. Native person mention, final answer text and one loaded 1400×1750 portrait comparison are prepared and unsent.",
+      "draft_id": "<redacted>",
+      "tag_verification": "Exact parent comment and profile verified. Native person mention, final answer text and one loaded 1400\u00d71750 portrait comparison are prepared and unsent.",
       "native_comment_backup": "social/native-linkedin-replies/11481017.txt",
       "sent": false
     }
@@ -84,7 +84,7 @@
     }
   ],
   "additional_relevant_comment": {
-    "name": "Enéias Brum",
+    "name": "En\u00e9ias Brum",
     "profile": "https://www.linkedin.com/in/eneiasbrumjr/",
     "comment_id": "7520526551713538048",
     "topic": "Including compilation in readiness checks for autoscaled services",

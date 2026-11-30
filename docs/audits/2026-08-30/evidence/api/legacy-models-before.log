@@ -109,7 +109,7 @@ tests/test_audit_wave1_api_regressions.py:117: AssertionError
 =============================== warnings summary ===============================
 tests/test_audit_wave1_api_regressions.py::test_parallelism_advisor_sends_supported_default_or_override_locally[None]
 tests/test_audit_wave1_api_regressions.py::test_parallelism_advisor_sends_supported_default_or_override_locally[explicit-anthropic-model]
-  /Users/admin/dev/ai-perf/ai-performance-engineering/code/core/optimization/parallelism_planner/llm_advisor.py:436: DeprecationWarning: The model 'claude-sonnet-4-20250514' is deprecated and will reach end-of-life on June 15th, 2026.
+  <repo>/code/core/optimization/parallelism_planner/llm_advisor.py:436: DeprecationWarning: The model 'claude-sonnet-4-20250514' is deprecated and will reach end-of-life on June 15th, 2026.
   Please migrate to a newer model. Visit https://docs.anthropic.com/en/docs/resources/model-deprecations for more information.
     response = client.messages.create(
 

@@ -9,9 +9,9 @@
     "no:cacheprovider",
     "tests/test_labs_runtime_gating.py",
     "tests/test_audit_wave1_numerics_regressions.py",
-    "--junitxml=/Users/admin/dev/ai-perf/ai-performance-engineering/docs/audits/2026-08-30/evidence/integration/final-local/kv-payload-test-reconciliation/combined-attempt-1.xml"
+    "--junitxml=<repo>/docs/audits/2026-08-30/evidence/integration/final-local/kv-payload-test-reconciliation/combined-attempt-1.xml"
   ],
-  "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering/code",
+  "cwd": "<repo>/code",
   "env_overrides": {
     "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
   },

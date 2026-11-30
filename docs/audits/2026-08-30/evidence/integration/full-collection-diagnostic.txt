@@ -3080,7 +3080,7 @@ tests/test_watch_run_for_promotion.py::test_watch_run_for_promotion_marks_failed
 
 ==================================== ERRORS ====================================
 _________ ERROR collecting tests/test_benchmark_hygiene_regressions.py _________
-ImportError while importing test module '/Users/admin/dev/ai-perf/ai-performance-engineering/code/tests/test_benchmark_hygiene_regressions.py'.
+ImportError while importing test module '<repo>/code/tests/test_benchmark_hygiene_regressions.py'.
 Hint: make sure your test modules/packages have valid Python names.
 Traceback:
 /opt/miniconda3/lib/python3.12/importlib/__init__.py:90: in import_module
@@ -3095,7 +3095,7 @@ labs/occupancy_tuning/triton_matmul.py:8: in <module>
     import triton
 E   ModuleNotFoundError: No module named 'triton'
 _______ ERROR collecting tests/test_blackwell_gemm_optimizations_lab.py ________
-ImportError while importing test module '/Users/admin/dev/ai-perf/ai-performance-engineering/code/tests/test_blackwell_gemm_optimizations_lab.py'.
+ImportError while importing test module '<repo>/code/tests/test_blackwell_gemm_optimizations_lab.py'.
 Hint: make sure your test modules/packages have valid Python names.
 Traceback:
 /opt/miniconda3/lib/python3.12/importlib/__init__.py:90: in import_module
@@ -3111,7 +3111,7 @@ labs/blackwell_gemm_optimizations/blackwell_grouped_gemm_autotune.py:8: in <modu
     import triton
 E   ModuleNotFoundError: No module named 'triton'
 _________ ERROR collecting tests/test_flashattention_gluon_runtime.py __________
-ImportError while importing test module '/Users/admin/dev/ai-perf/ai-performance-engineering/code/tests/test_flashattention_gluon_runtime.py'.
+ImportError while importing test module '<repo>/code/tests/test_flashattention_gluon_runtime.py'.
 Hint: make sure your test modules/packages have valid Python names.
 Traceback:
 /opt/miniconda3/lib/python3.12/importlib/__init__.py:90: in import_module
@@ -3125,7 +3125,7 @@ labs/flashattention_gluon/flashattention_gluon_common.py:14: in <module>
     import triton
 E   ModuleNotFoundError: No module named 'triton'
 _________ ERROR collecting tests/test_labs_schedule_and_entrypoints.py _________
-ImportError while importing test module '/Users/admin/dev/ai-perf/ai-performance-engineering/code/tests/test_labs_schedule_and_entrypoints.py'.
+ImportError while importing test module '<repo>/code/tests/test_labs_schedule_and_entrypoints.py'.
 Hint: make sure your test modules/packages have valid Python names.
 Traceback:
 /opt/miniconda3/lib/python3.12/importlib/__init__.py:90: in import_module
@@ -3140,7 +3140,7 @@ labs/occupancy_tuning/triton_matmul.py:8: in <module>
     import triton
 E   ModuleNotFoundError: No module named 'triton'
 _____________ ERROR collecting tests/test_min_speedup_contracts.py _____________
-ImportError while importing test module '/Users/admin/dev/ai-perf/ai-performance-engineering/code/tests/test_min_speedup_contracts.py'.
+ImportError while importing test module '<repo>/code/tests/test_min_speedup_contracts.py'.
 Hint: make sure your test modules/packages have valid Python names.
 Traceback:
 /opt/miniconda3/lib/python3.12/importlib/__init__.py:90: in import_module
@@ -3155,7 +3155,7 @@ labs/occupancy_tuning/triton_matmul.py:8: in <module>
     import triton
 E   ModuleNotFoundError: No module named 'triton'
 _______________ ERROR collecting tests/test_occupancy_tuning.py ________________
-ImportError while importing test module '/Users/admin/dev/ai-perf/ai-performance-engineering/code/tests/test_occupancy_tuning.py'.
+ImportError while importing test module '<repo>/code/tests/test_occupancy_tuning.py'.
 Hint: make sure your test modules/packages have valid Python names.
 Traceback:
 /opt/miniconda3/lib/python3.12/importlib/__init__.py:90: in import_module
@@ -3170,7 +3170,7 @@ labs/occupancy_tuning/triton_matmul.py:8: in <module>
     import triton
 E   ModuleNotFoundError: No module named 'triton'
 ___________________ ERROR collecting tests/test_optimize.py ____________________
-ImportError while importing test module '/Users/admin/dev/ai-perf/ai-performance-engineering/code/tests/test_optimize.py'.
+ImportError while importing test module '<repo>/code/tests/test_optimize.py'.
 Hint: make sure your test modules/packages have valid Python names.
 Traceback:
 /opt/miniconda3/lib/python3.12/importlib/__init__.py:90: in import_module
@@ -3185,7 +3185,7 @@ E   ModuleNotFoundError: No module named 'examples.optimize_examples'
     haveNameConstant = hasattr(ast,'NameConstant')
 
 ch15/placement_sim.py:35
-  /Users/admin/dev/ai-perf/ai-performance-engineering/code/ch15/placement_sim.py:35: RuntimeWarning: [ch15] placement_sim expects torch>=2.10 with CUDA 13 for Blackwell (B200/B300, GB200/GB300); falling back to compatibility mode.
+  <repo>/code/ch15/placement_sim.py:35: RuntimeWarning: [ch15] placement_sim expects torch>=2.10 with CUDA 13 for Blackwell (B200/B300, GB200/GB300); falling back to compatibility mode.
     warnings.warn(
 
 -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html

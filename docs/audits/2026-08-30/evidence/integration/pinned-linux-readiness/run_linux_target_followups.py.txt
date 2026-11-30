@@ -1,6 +1,6 @@
 from pathlib import Path
 import json,subprocess,datetime,time,concurrent.futures,re
-root=Path('/Users/admin/dev/ai-perf/ai-performance-engineering');out=root/'docs/audits/2026-08-30/evidence/integration/pinned-linux-readiness';work=Path(json.loads((out/'venv-create.json').read_text())['argv'][-1]).parent
+root=Path('<repo>');out=root/'docs/audits/2026-08-30/evidence/integration/pinned-linux-readiness';work=Path(json.loads((out/'venv-create.json').read_text())['argv'][-1]).parent
 pins=(out/'cpu-workflow-package-pins-v2.txt').read_text();url=json.loads((out/'torch-cpu-wheel-link.json').read_text())['href']
 constraints=out/'linux-cpu-first-pypi-transaction-attempt-1/resolved-requirements.txt'
 full=(root/'code/requirements_latest.txt').read_text();assert full.count('-f ./third_party/wheels')==1
@@ -11,7 +11,7 @@ cases={
 }
 def run(name):
     content,extra,target,scope=cases[name];case=out/name;case.mkdir(exist_ok=False);req=case/'requirements.in';req.write_text(content)
-    args=['/Users/admin/.local/bin/uv','pip','compile','--python','/opt/miniconda3/bin/python','--python-version','3.12','--python-platform',target,*extra,'--only-binary',':all:','--no-python-downloads','--no-config','--default-index','https://pypi.org/simple','--cache-dir',str(work/(name+'-cache')),'--no-progress','--color','never','--generate-hashes','--emit-index-annotation','--emit-index-url','--output-file',str(case/'resolved-requirements.txt'),str(req)]
+    args=['<home>/.local/bin/uv','pip','compile','--python','/opt/miniconda3/bin/python','--python-version','3.12','--python-platform',target,*extra,'--only-binary',':all:','--no-python-downloads','--no-config','--default-index','https://pypi.org/simple','--cache-dir',str(work/(name+'-cache')),'--no-progress','--color','never','--generate-hashes','--emit-index-annotation','--emit-index-url','--output-file',str(case/'resolved-requirements.txt'),str(req)]
     start=time.time();begun=datetime.datetime.now(datetime.timezone.utc).isoformat()
     try:p=subprocess.run(args,cwd=work,capture_output=True,text=True,timeout=120);status=p.returncode;stdout=p.stdout;stderr=p.stderr
     except subprocess.TimeoutExpired as e:status=124;stdout=e.stdout or b'';stderr=e.stderr or b'';stdout=stdout.decode() if isinstance(stdout,bytes) else stdout;stderr=stderr.decode() if isinstance(stderr,bytes) else stderr

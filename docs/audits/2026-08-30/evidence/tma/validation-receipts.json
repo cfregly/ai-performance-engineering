@@ -37,7 +37,7 @@
         "tests/test_tma_2d_layout.py",
         "tests/test_ch10_makefile_contract.py"
       ],
-      "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering/code",
+      "cwd": "<repo>/code",
       "exit_code": 0,
       "log": "host-after.txt"
     },
@@ -63,7 +63,7 @@
         "code/tests/cuda/tma_2d_layout_validation.cu",
         "code/tests/cuda/run_tma_2d_layout_validation.py"
       ],
-      "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering",
+      "cwd": "<repo>",
       "exit_code": 0,
       "log": "diff-check.txt"
     },
@@ -78,7 +78,7 @@
         "/var/folders/tn/kptc2mn55wlclhrzlvg316tw0000gn/T/aisp-tma-cuda-gate-c777nfdd/run",
         "--compute-sanitizer"
       ],
-      "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering/code",
+      "cwd": "<repo>/code",
       "exit_code": 3,
       "log": "cuda-gate-unavailable.txt"
     }

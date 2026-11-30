@@ -10,7 +10,7 @@
     "tests/test_dual_arch_make_contract.py",
     "--tb=short"
   ],
-  "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering/code",
+  "cwd": "<repo>/code",
   "environment": {
     "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
   },

@@ -1,7 +1,7 @@
 {
   "started_utc": "2026-08-31T00:31:53.199954+00:00",
   "argv": [
-    "/Users/admin/.local/bin/uv",
+    "<home>/.local/bin/uv",
     "pip",
     "compile",
     "--python",
@@ -27,8 +27,8 @@
     "--emit-index-annotation",
     "--emit-index-url",
     "--output-file",
-    "/Users/admin/dev/ai-perf/ai-performance-engineering/docs/audits/2026-08-30/evidence/integration/pinned-linux-readiness/linux-serving-torch-vllm-pair-glibc231-attempt-1/resolved-requirements.txt",
-    "/Users/admin/dev/ai-perf/ai-performance-engineering/docs/audits/2026-08-30/evidence/integration/pinned-linux-readiness/linux-serving-torch-vllm-pair-glibc231-attempt-1/requirements.in"
+    "<repo>/docs/audits/2026-08-30/evidence/integration/pinned-linux-readiness/linux-serving-torch-vllm-pair-glibc231-attempt-1/resolved-requirements.txt",
+    "<repo>/docs/audits/2026-08-30/evidence/integration/pinned-linux-readiness/linux-serving-torch-vllm-pair-glibc231-attempt-1/requirements.in"
   ],
   "cwd": "/var/folders/tn/kptc2mn55wlclhrzlvg316tw0000gn/T/aisp-pinned-linux-tm3bih7u",
   "uv_version": "uv 0.9.18 (0cee76417 2025-12-16)",

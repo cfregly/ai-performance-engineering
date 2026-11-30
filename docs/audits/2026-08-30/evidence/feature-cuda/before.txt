@@ -40,7 +40,7 @@ _____ test_cluster_and_overlap_labels_do_not_claim_unimplemented_features ______
 >       assert "does not multicast" in module.stage6_cluster.__doc__
 E       AssertionError: assert 'does not multicast' in 'Stage 6: Thread block cluster structure.\n    \n    Uses 3-stage pipeline optimized for cluster execution.\n    Cluster launch enables L2 multicast for better cache utilization.\n    '
 E        +  where 'Stage 6: Thread block cluster structure.\n    \n    Uses 3-stage pipeline optimized for cluster execution.\n    Cluster launch enables L2 multicast for better cache utilization.\n    ' = <function stage6_cluster at 0x30a845da0>.__doc__
-E        +    where <function stage6_cluster at 0x30a845da0> = <module 'audit_run_lab' from '/Users/admin/dev/ai-perf/ai-performance-engineering/code/labs/custom_vs_cublas/run_lab.py'>.stage6_cluster
+E        +    where <function stage6_cluster at 0x30a845da0> = <module 'audit_run_lab' from '<repo>/code/labs/custom_vs_cublas/run_lab.py'>.stage6_cluster
 
 code/tests/test_blackwell_feature_sources.py:27: AssertionError
 _ test_feature_control_launch_geometry_is_legal_and_errors_are_checked[test_tma.cu] _
@@ -96,7 +96,7 @@ _______ test_retired_nonexistent_multicast_api_has_no_production_source ________
 >       assert not (CODE / "labs/custom_vs_cublas/experimental/tcgen05_multicast.cu").exists()
 E       AssertionError: assert not True
 E        +  where True = exists()
-E        +    where exists = (PosixPath('/Users/admin/dev/ai-perf/ai-performance-engineering/code') / 'labs/custom_vs_cublas/experimental/tcgen05_multicast.cu').exists
+E        +    where exists = (PosixPath('<repo>/code') / 'labs/custom_vs_cublas/experimental/tcgen05_multicast.cu').exists
 
 code/tests/test_blackwell_feature_sources.py:59: AssertionError
 _________ test_feature_make_runner_propagates_a_real_failed_executable _________
@@ -111,7 +111,7 @@ tmp_path = PosixPath('/private/var/folders/tn/kptc2mn55wlclhrzlvg316tw0000gn/T/p
                                 capture_output=True,text=True)
 >       assert result.returncode != 0
 E       AssertionError: assert 0 != 0
-E        +  where 0 = CompletedProcess(args=['make', '-f', '/Users/admin/dev/ai-perf/ai-performance-engineering/code/core/benchmark/blackwel...irectory\n/bin/sh: ./test_dsmem: No such file or directory\n/bin/sh: ./test_all_features: No such file or directory\n').returncode
+E        +  where 0 = CompletedProcess(args=['make', '-f', '<repo>/code/core/benchmark/blackwel...irectory\n/bin/sh: ./test_dsmem: No such file or directory\n/bin/sh: ./test_all_features: No such file or directory\n').returncode
 
 code/tests/test_blackwell_feature_sources.py:69: AssertionError
 =========================== short test summary info ============================

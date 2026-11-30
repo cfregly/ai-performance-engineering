@@ -597,7 +597,7 @@
   "source_trace": {
     "bytes": 71888,
     "mapping_event_count": 266,
-    "path": "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/profile-nested_break_depth8-seed0-flag1-original/profile.chrome.json",
+    "path": "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/profile-nested_break_depth8-seed0-flag1-original/profile.chrome.json",
     "raw_event_count": 266,
     "sha256": "b53d52a5e1ca6772c48a6f0c62b205d13621de008d451816eec8cc254318cd71"
   },

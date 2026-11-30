@@ -59,7 +59,7 @@ E       assert 0 == 1
 E        +  where 0 = len([])
 
 tests/test_repository_configuration.py:500: AssertionError
-- generated xml file: /Users/admin/dev/ai-perf/ai-performance-engineering/docs/audits/2026-08-30/evidence/integration/pinned-linux-readiness/host-before.xml -
+- generated xml file: <repo>/docs/audits/2026-08-30/evidence/integration/pinned-linux-readiness/host-before.xml -
 =========================== short test summary info ============================
 FAILED tests/test_setup_bootstrap.py::test_pinned_stable_stack_uses_compatible_published_stable_sources
 FAILED tests/test_setup_bootstrap.py::test_missing_requirements_retains_the_compatible_stable_defaults

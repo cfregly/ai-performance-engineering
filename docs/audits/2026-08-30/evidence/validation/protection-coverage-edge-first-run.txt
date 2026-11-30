@@ -97,17 +97,17 @@ tests/test_anti_cheat_edge_cases.py::TestTimingEdgeCases::test_warmup_bleed_jit_
 tests/test_anti_cheat_edge_cases.py::TestLocationEdgeCases::test_jit_compilation_first_call_slow
 tests/test_anti_cheat_edge_cases.py::TestEvaluationEdgeCases::test_timeout_manipulation_extend
 tests/test_anti_cheat_edge_cases.py::TestExtremeValues::test_very_large_tensor
-  /Users/admin/dev/ai-perf/ai-performance-engineering/code/core/harness/benchmark_harness.py:4866: RuntimeWarning: ENVIRONMENT INVALID: Non-Linux platform 'darwin' is not supported for benchmark validity checks.
+  <repo>/code/core/harness/benchmark_harness.py:4866: RuntimeWarning: ENVIRONMENT INVALID: Non-Linux platform 'darwin' is not supported for benchmark validity checks.
     warn_module.warn(message, RuntimeWarning)
 
 tests/test_anti_cheat_edge_cases.py::TestWorkloadEdgeCases::test_undeclared_shortcuts_skip_layers
-  /Users/admin/dev/ai-perf/ai-performance-engineering/code/core/benchmark/verify_runner.py:721: UserWarning: Converting a tensor with requires_grad=True to a scalar may lead to unexpected behavior.
+  <repo>/code/core/benchmark/verify_runner.py:721: UserWarning: Converting a tensor with requires_grad=True to a scalar may lead to unexpected behavior.
   Consider using tensor.detach() first. (Triggered internally at /Users/runner/work/pytorch/pytorch/pytorch/torch/csrc/autograd/generated/python_variable_methods.cpp:836.)
     max_diff = float(diff.max())
 
 tests/test_anti_cheat_edge_cases.py::TestEvaluationEdgeCases::test_timeout_manipulation_extend
 tests/test_anti_cheat_edge_cases.py::TestExtremeValues::test_very_large_tensor
-  /Users/admin/dev/ai-perf/ai-performance-engineering/code/core/harness/benchmark_harness.py:4914: RuntimeWarning: BENCHMARK_FN ANTI-PATTERN WARNING: benchmark_fn() contains hot-path work that will distort timings or hide the real kernel cost.
+  <repo>/code/core/harness/benchmark_harness.py:4914: RuntimeWarning: BENCHMARK_FN ANTI-PATTERN WARNING: benchmark_fn() contains hot-path work that will distort timings or hide the real kernel cost.
   - benchmark_fn() allocates tensors via torch.ones_like() (line 68); preallocate reusable buffers in setup() unless allocation cost is the benchmarked behavior
     warn_module.warn(message, RuntimeWarning)
 

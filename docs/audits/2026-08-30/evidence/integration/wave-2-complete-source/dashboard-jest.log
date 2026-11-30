@@ -5,16 +5,16 @@
  ⚠ Found lockfile missing swc dependencies, patching...
  ⨯ Failed to patch lockfile, please try uninstalling and reinstalling next in this workspace
 TypeError: Cannot read properties of undefined (reading 'os')
-    at fetchPkgInfo (/Users/admin/dev/ai-perf/ai-performance-engineering/code/dashboard/web/node_modules/next/dist/lib/patch-incorrect-lockfile.js:73:25)
+    at fetchPkgInfo (<repo>/code/dashboard/web/node_modules/next/dist/lib/patch-incorrect-lockfile.js:73:25)
     at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
     at async Promise.all (index 0)
-    at async patchIncorrectLockfile (/Users/admin/dev/ai-perf/ai-performance-engineering/code/dashboard/web/node_modules/next/dist/lib/patch-incorrect-lockfile.js:162:26)
-    at async /Users/admin/dev/ai-perf/ai-performance-engineering/code/dashboard/web/node_modules/next/dist/build/jest/jest.js:137:17
-    at async readConfigFileAndSetRootDir (/Users/admin/dev/ai-perf/ai-performance-engineering/code/dashboard/web/node_modules/@jest/core/node_modules/jest-config/build/readConfigFileAndSetRootDir.js:129:20)
-    at async readInitialOptions (/Users/admin/dev/ai-perf/ai-performance-engineering/code/dashboard/web/node_modules/@jest/core/node_modules/jest-config/build/index.js:403:13)
-    at async readConfig (/Users/admin/dev/ai-perf/ai-performance-engineering/code/dashboard/web/node_modules/@jest/core/node_modules/jest-config/build/index.js:147:48)
-    at async readConfigs (/Users/admin/dev/ai-perf/ai-performance-engineering/code/dashboard/web/node_modules/@jest/core/node_modules/jest-config/build/index.js:424:26)
-    at async runCLI (/Users/admin/dev/ai-perf/ai-performance-engineering/code/dashboard/web/node_modules/@jest/core/build/cli/index.js:151:59)
+    at async patchIncorrectLockfile (<repo>/code/dashboard/web/node_modules/next/dist/lib/patch-incorrect-lockfile.js:162:26)
+    at async <repo>/code/dashboard/web/node_modules/next/dist/build/jest/jest.js:137:17
+    at async readConfigFileAndSetRootDir (<repo>/code/dashboard/web/node_modules/@jest/core/node_modules/jest-config/build/readConfigFileAndSetRootDir.js:129:20)
+    at async readInitialOptions (<repo>/code/dashboard/web/node_modules/@jest/core/node_modules/jest-config/build/index.js:403:13)
+    at async readConfig (<repo>/code/dashboard/web/node_modules/@jest/core/node_modules/jest-config/build/index.js:147:48)
+    at async readConfigs (<repo>/code/dashboard/web/node_modules/@jest/core/node_modules/jest-config/build/index.js:424:26)
+    at async runCLI (<repo>/code/dashboard/web/node_modules/@jest/core/build/cli/index.js:151:59)
 PASS src/lib/utils.test.ts
   mebibytesToBytes
     ✓ converts nvidia-smi MiB values with the binary multiplier (1 ms)

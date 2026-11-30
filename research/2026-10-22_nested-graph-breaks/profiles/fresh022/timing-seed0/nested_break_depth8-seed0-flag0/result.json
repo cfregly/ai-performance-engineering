@@ -24,8 +24,8 @@
         "path": "/root/nested-graph-breaks-b200-pr41-006-run-022/caches/timing/nested_break_depth8-seed0-flag0/triton"
       }
     },
-    "cuda_visible_devices": "GPU-7f4a68da-6dbf-a5df-0493-5f3f6e7786fd",
-    "expected_gpu_uuid": "GPU-7f4a68da-6dbf-a5df-0493-5f3f6e7786fd"
+    "cuda_visible_devices": "GPU-00000000-0000-0000-0000-000000000001",
+    "expected_gpu_uuid": "GPU-00000000-0000-0000-0000-000000000001"
   },
   "correctness": {
     "first_compiled_call": {
@@ -247,10 +247,10 @@
       10,
       0
     ],
-    "cuda_visible_devices": "GPU-7f4a68da-6dbf-a5df-0493-5f3f6e7786fd",
-    "expected_gpu_uuid": "GPU-7f4a68da-6dbf-a5df-0493-5f3f6e7786fd",
+    "cuda_visible_devices": "GPU-00000000-0000-0000-0000-000000000001",
+    "expected_gpu_uuid": "GPU-00000000-0000-0000-0000-000000000001",
     "logical_index": 0,
-    "observed_uuid": "GPU-7f4a68da-6dbf-a5df-0493-5f3f6e7786fd",
+    "observed_uuid": "GPU-00000000-0000-0000-0000-000000000001",
     "observed_uuid_source": "controller-bound CUDA_VISIBLE_DEVICES",
     "optional_torch_device_uuid": "<torch._C._CUuuid object at 0x78e9ce79fab0>",
     "torch_name": "NVIDIA B200",
@@ -429,7 +429,7 @@
       "--out",
       "/root/nested-graph-breaks-b200-pr41-006-run-022/results/timing/nested_break_depth8-seed0-flag0",
       "--expected-gpu-uuid",
-      "GPU-7f4a68da-6dbf-a5df-0493-5f3f6e7786fd",
+      "GPU-00000000-0000-0000-0000-000000000001",
       "--profile"
     ],
     "flag_source_snapshot_line": 587,
@@ -462,7 +462,7 @@
       "enable_autograd_cache": false,
       "enable_remote_autograd_cache": false
     },
-    "hostname": "fregly-dev",
+    "hostname": "<gpu-host>",
     "inductor_options": {
       "autotune_remote_cache": false,
       "bundled_autotune_remote_cache": false,

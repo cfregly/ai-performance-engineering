@@ -8,9 +8,9 @@
     "-q",
     "-p",
     "no:cacheprovider",
-    "--junitxml=/Users/admin/dev/ai-perf/ai-performance-engineering/docs/audits/2026-08-30/evidence/integration/pinned-linux-readiness/final-host.xml"
+    "--junitxml=<repo>/docs/audits/2026-08-30/evidence/integration/pinned-linux-readiness/final-host.xml"
   ],
-  "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering/code",
+  "cwd": "<repo>/code",
   "exit_code": 0,
   "elapsed_seconds": 2.1749250888824463
 }

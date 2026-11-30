@@ -42,7 +42,6 @@
     }
   ],
   "review_receipt": "images/review.json",
-  "typefully_receipt": "social/typefully-receipt.json",
   "source_revision": "cad868447c570fecba713b98d3b6ad777718e1d8",
   "evidence_cohorts": [
     "historical published primary",

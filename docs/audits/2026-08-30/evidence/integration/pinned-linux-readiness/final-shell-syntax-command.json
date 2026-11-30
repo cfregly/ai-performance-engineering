@@ -4,6 +4,6 @@
     "-n",
     "code/setup.sh"
   ],
-  "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering",
+  "cwd": "<repo>",
   "exit_code": 0
 }

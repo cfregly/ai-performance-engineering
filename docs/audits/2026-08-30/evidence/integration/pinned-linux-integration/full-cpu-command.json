@@ -10,9 +10,9 @@
     "timeout=120",
     "-p",
     "no:cacheprovider",
-    "--junitxml=/Users/admin/dev/ai-perf/ai-performance-engineering/docs/audits/2026-08-30/evidence/integration/pinned-linux-integration/full-cpu.xml"
+    "--junitxml=<repo>/docs/audits/2026-08-30/evidence/integration/pinned-linux-integration/full-cpu.xml"
   ],
-  "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering/code",
+  "cwd": "<repo>/code",
   "env_overrides": {
     "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
   },

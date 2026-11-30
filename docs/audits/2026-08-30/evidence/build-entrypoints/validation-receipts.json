@@ -58,7 +58,7 @@
         "tests/test_ch10_makefile_contract.py",
         "tests/test_tma_2d_layout.py"
       ],
-      "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering/code",
+      "cwd": "<repo>/code",
       "exit_code": 0,
       "output": "after.txt"
     },
@@ -72,7 +72,7 @@
         "core/scripts/ci/run_compare_builds.sh",
         "labs/custom_vs_cublas/cutlass_gemm/build.sh"
       ],
-      "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering/code",
+      "cwd": "<repo>/code",
       "exit_code": 0,
       "output": "bash-syntax.txt"
     },
@@ -120,7 +120,7 @@
         "code/tests/test_dual_arch_make_contract.py",
         "code/tests/test_repository_configuration.py"
       ],
-      "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering",
+      "cwd": "<repo>",
       "exit_code": 0,
       "output": "diff-check.txt"
     },
@@ -130,7 +130,7 @@
         "/opt/homebrew/bin/cmake",
         "--version"
       ],
-      "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering/code",
+      "cwd": "<repo>/code",
       "exit_code": 0,
       "output": "cmake-version.txt"
     },
@@ -141,7 +141,7 @@
         "-c",
         "import json,torch;print(json.dumps({'version':torch.__version__,'cuda':torch.version.cuda,'cxx11_abi':torch.compiled_with_cxx11_abi()}))"
       ],
-      "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering/code",
+      "cwd": "<repo>/code",
       "exit_code": 0,
       "output": "torch-metadata.txt"
     },
@@ -150,13 +150,13 @@
       "command": [
         "/opt/homebrew/bin/cmake",
         "-S",
-        "/Users/admin/dev/ai-perf/ai-performance-engineering/code/labs/custom_vs_cublas/cutlass_gemm",
+        "<repo>/code/labs/custom_vs_cublas/cutlass_gemm",
         "-B",
         "/var/folders/tn/kptc2mn55wlclhrzlvg316tw0000gn/T/aisp-cutlass-cmake-zdx18_du/build",
         "-DCMAKE_CUDA_ARCHITECTURES=100a;103a",
         "-DPython_EXECUTABLE=/opt/miniconda3/bin/python"
       ],
-      "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering/code",
+      "cwd": "<repo>/code",
       "exit_code": 1,
       "output": "cuda-configure-unavailable.txt"
     },
@@ -167,7 +167,7 @@
         "-c",
         "from core.verification.tma_cuda_probe import run_cuda_tma_sample; result=run_cuda_tma_sample(); print('STATUS='+result); raise SystemExit(3 if result=='skip' else 1)"
       ],
-      "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering/code",
+      "cwd": "<repo>/code",
       "exit_code": 3,
       "output": "sm121-missing-tool.txt"
     }

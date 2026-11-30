@@ -4,6 +4,6 @@
     "-c",
     "from core.benchmark import bench_commands; print(bench_commands.app)"
   ],
-  "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering/code",
+  "cwd": "<repo>/code",
   "exit_code": 1
 }

@@ -1061,7 +1061,7 @@ core/harness/benchmark_harness.py:2592: in _benchmark_with_torchrun
 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
 
 args = (['/opt/miniconda3/bin/python', '-m', 'torch.distributed.run', '--nproc_per_node', '1', '--nnodes', ...],)
-kwargs = {'env': {'AISP_BENCHMARK_OWNER_PID': '34974', 'AISP_BENCHMARK_OWNER_RUN_ID': '34974', 'BUN_INSTALL': '/Users/admin/.bu...b21d04b.sock', ...}, 'preexec_fn': &lt;function _benchmark_child_preexec at 0x33601da80&gt;, 'stderr': -1, 'stdout': -1, ...}
+kwargs = {'env': {'AISP_BENCHMARK_OWNER_PID': '34974', 'AISP_BENCHMARK_OWNER_RUN_ID': '34974', 'BUN_INSTALL': '<home>/.bu...b21d04b.sock', ...}, 'preexec_fn': &lt;function _benchmark_child_preexec at 0x33601da80&gt;, 'stderr': -1, 'stdout': -1, ...}
 
     def forbidden_spawn(*args, **kwargs):
         launches.append(args)
@@ -1125,7 +1125,7 @@ core/harness/benchmark_harness.py:2592: in _benchmark_with_torchrun
 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
 
 args = (['/opt/miniconda3/bin/python', '-m', 'torch.distributed.run', '--nproc_per_node', '1', '--nnodes', ...],)
-kwargs = {'env': {'AISP_BENCHMARK_OWNER_PID': '34974', 'AISP_BENCHMARK_OWNER_RUN_ID': '34974', 'BUN_INSTALL': '/Users/admin/.bu...b21d04b.sock', ...}, 'preexec_fn': &lt;function _benchmark_child_preexec at 0x33601da80&gt;, 'stderr': -1, 'stdout': -1, ...}
+kwargs = {'env': {'AISP_BENCHMARK_OWNER_PID': '34974', 'AISP_BENCHMARK_OWNER_RUN_ID': '34974', 'BUN_INSTALL': '<home>/.bu...b21d04b.sock', ...}, 'preexec_fn': &lt;function _benchmark_child_preexec at 0x33601da80&gt;, 'stderr': -1, 'stdout': -1, ...}
 
     def forbidden_spawn(*args, **kwargs):
         launches.append(args)

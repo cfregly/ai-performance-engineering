@@ -11,7 +11,7 @@
       "no:cacheprovider",
       "tests/test_setup_bootstrap.py"
     ],
-    "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering/code",
+    "cwd": "<repo>/code",
     "environment": {
       "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
     },
@@ -27,7 +27,7 @@
       "-n",
       "code/setup.sh"
     ],
-    "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering",
+    "cwd": "<repo>",
     "environment": {
       "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
     },
@@ -47,7 +47,7 @@
       "code/requirements_latest.txt",
       "code/tests/test_setup_bootstrap.py"
     ],
-    "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering",
+    "cwd": "<repo>",
     "environment": {
       "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
     },
@@ -80,12 +80,12 @@
       "--index-url",
       "https://download.pytorch.org/whl/cu130",
       "--report",
-      "/Users/admin/dev/ai-perf/ai-performance-engineering/docs/audits/2026-08-30/evidence/bootstrap/resolver-x86-stack.json",
+      "<repo>/docs/audits/2026-08-30/evidence/bootstrap/resolver-x86-stack.json",
       "torch==2.9.1+cu130",
       "torchaudio==2.9.1+cu130",
       "torchao==0.15.0+cu130"
     ],
-    "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering",
+    "cwd": "<repo>",
     "environment": {
       "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
     },
@@ -118,11 +118,11 @@
       "--index-url",
       "https://download.pytorch.org/whl/cu130",
       "--report",
-      "/Users/admin/dev/ai-perf/ai-performance-engineering/docs/audits/2026-08-30/evidence/bootstrap/resolver-arm-torch-audio.json",
+      "<repo>/docs/audits/2026-08-30/evidence/bootstrap/resolver-arm-torch-audio.json",
       "torch==2.9.1+cu130",
       "torchaudio==2.9.1"
     ],
-    "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering",
+    "cwd": "<repo>",
     "environment": {
       "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
     },
@@ -156,7 +156,7 @@
       "https://download.pytorch.org/whl/cu130",
       "torchao==0.15.0+cu130"
     ],
-    "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering",
+    "cwd": "<repo>",
     "environment": {
       "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
     },
@@ -189,10 +189,10 @@
       "--index-url",
       "https://download.pytorch.org/whl",
       "--report",
-      "/Users/admin/dev/ai-perf/ai-performance-engineering/docs/audits/2026-08-30/evidence/bootstrap/resolver-x86-triton.json",
+      "<repo>/docs/audits/2026-08-30/evidence/bootstrap/resolver-x86-triton.json",
       "triton==3.5.0"
     ],
-    "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering",
+    "cwd": "<repo>",
     "environment": {
       "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
     },

@@ -12,6 +12,6 @@
     "tests/test_benchmark_hygiene_regressions.py::test_ch02_cublas_metrics_report_gemm_workload_not_transfer_placeholders",
     "tests/test_benchmark_hygiene_regressions.py::test_occupancy_tuning_schedule_preserves_inference_and_validation_hygiene"
   ],
-  "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering/code",
+  "cwd": "<repo>/code",
   "exit_code": 0
 }

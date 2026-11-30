@@ -17,7 +17,7 @@ args = [], menu_input = 'q\n'
         )
 >       assert result.returncode == 0, result.stderr
 E       AssertionError: ╭───────────────────── Traceback (most recent call last) ──────────────────────╮
-E         │ /Users/admin/dev/ai-perf/ai-performance-engineering/code/cli/aisp.py:267 in  │
+E         │ <repo>/code/cli/aisp.py:267 in  │
 E         │ _root                                                                        │
 E         │                                                                              │
 E         │    264 │   │   │   for key in ["TORCH_LOGS", "TORCH_COMPILE_DEBUG"]:         │
@@ -59,7 +59,7 @@ args = ['tui'], menu_input = 'q\n'
         )
 >       assert result.returncode == 0, result.stderr
 E       AssertionError: ╭───────────────────── Traceback (most recent call last) ──────────────────────╮
-E         │ /Users/admin/dev/ai-perf/ai-performance-engineering/code/cli/aisp.py:2046 in │
+E         │ <repo>/code/cli/aisp.py:2046 in │
 E         │ tui_command                                                                  │
 E         │                                                                              │
 E         │   2043 │   │   ctx: typer.Context,                                           │
@@ -98,7 +98,7 @@ args = [], menu_input = ''
         )
 >       assert result.returncode == 0, result.stderr
 E       AssertionError: ╭───────────────────── Traceback (most recent call last) ──────────────────────╮
-E         │ /Users/admin/dev/ai-perf/ai-performance-engineering/code/cli/aisp.py:267 in  │
+E         │ <repo>/code/cli/aisp.py:267 in  │
 E         │ _root                                                                        │
 E         │                                                                              │
 E         │    264 │   │   │   for key in ["TORCH_LOGS", "TORCH_COMPILE_DEBUG"]:         │
@@ -140,7 +140,7 @@ args = ['tui'], menu_input = ''
         )
 >       assert result.returncode == 0, result.stderr
 E       AssertionError: ╭───────────────────── Traceback (most recent call last) ──────────────────────╮
-E         │ /Users/admin/dev/ai-perf/ai-performance-engineering/code/cli/aisp.py:2046 in │
+E         │ <repo>/code/cli/aisp.py:2046 in │
 E         │ tui_command                                                                  │
 E         │                                                                              │
 E         │   2043 │   │   ctx: typer.Context,                                           │

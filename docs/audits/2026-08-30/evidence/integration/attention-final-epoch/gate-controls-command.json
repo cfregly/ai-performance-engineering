@@ -7,11 +7,11 @@
     "-rs",
     "-p",
     "no:cacheprovider",
-    "/Users/admin/dev/ai-perf/ai-performance-engineering/docs/audits/2026-08-30/evidence/integration/attention-final-epoch/test_gate_controls.py",
+    "<repo>/docs/audits/2026-08-30/evidence/integration/attention-final-epoch/test_gate_controls.py",
     "--junitxml",
-    "/Users/admin/dev/ai-perf/ai-performance-engineering/docs/audits/2026-08-30/evidence/integration/attention-final-epoch/gate-controls.xml"
+    "<repo>/docs/audits/2026-08-30/evidence/integration/attention-final-epoch/gate-controls.xml"
   ],
-  "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering/code",
+  "cwd": "<repo>/code",
   "environment": {
     "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
   },

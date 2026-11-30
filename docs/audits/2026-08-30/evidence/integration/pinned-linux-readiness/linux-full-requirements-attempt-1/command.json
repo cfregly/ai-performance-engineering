@@ -1,7 +1,7 @@
 {
   "started_utc": "2026-08-31T00:31:12.303797+00:00",
   "argv": [
-    "/Users/admin/.local/bin/uv",
+    "<home>/.local/bin/uv",
     "pip",
     "compile",
     "--python",
@@ -27,10 +27,10 @@
     "--emit-index-annotation",
     "--emit-index-url",
     "--output-file",
-    "/Users/admin/dev/ai-perf/ai-performance-engineering/docs/audits/2026-08-30/evidence/integration/pinned-linux-readiness/linux-full-requirements-attempt-1/resolved-requirements.txt",
-    "/Users/admin/dev/ai-perf/ai-performance-engineering/code/requirements_latest.txt"
+    "<repo>/docs/audits/2026-08-30/evidence/integration/pinned-linux-readiness/linux-full-requirements-attempt-1/resolved-requirements.txt",
+    "<repo>/code/requirements_latest.txt"
   ],
-  "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering/code",
+  "cwd": "<repo>/code",
   "uv_version": "uv 0.9.18 (0cee76417 2025-12-16)",
   "exit_code": 2,
   "elapsed_seconds": 0.050859928131103516,

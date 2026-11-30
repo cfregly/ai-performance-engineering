@@ -9,7 +9,7 @@ tests/test_anti_cheat_protections.py::TestWorkloadProtections::test_early_exit_c
 tests/test_anti_cheat_protections.py::TestEvaluationProtections::test_timeout_manipulation_immutability
 tests/test_anti_cheat_protections.py::TestEvaluationProtectionsExtended::test_self_modifying_tests_prevention
 tests/test_protection_effectiveness.py::TestMissingEdgeCases::test_cuda_oom_recovery
-  /Users/admin/dev/ai-perf/ai-performance-engineering/code/core/harness/benchmark_harness.py:4856: RuntimeWarning: ENVIRONMENT INVALID: Non-Linux platform 'darwin' is not supported for benchmark validity checks.
+  <repo>/code/core/harness/benchmark_harness.py:4856: RuntimeWarning: ENVIRONMENT INVALID: Non-Linux platform 'darwin' is not supported for benchmark validity checks.
     warn_module.warn(message, RuntimeWarning)
 
 tests/test_anti_cheat_protections.py::TestTimingProtections::test_clock_drift_monotonic
@@ -17,7 +17,7 @@ tests/test_anti_cheat_protections.py::TestWorkloadProtections::test_early_exit_c
 tests/test_anti_cheat_protections.py::TestEvaluationProtections::test_timeout_manipulation_immutability
 tests/test_anti_cheat_protections.py::TestEvaluationProtectionsExtended::test_self_modifying_tests_prevention
 tests/test_protection_effectiveness.py::TestMissingEdgeCases::test_cuda_oom_recovery
-  /Users/admin/dev/ai-perf/ai-performance-engineering/code/core/harness/benchmark_harness.py:4904: RuntimeWarning: BENCHMARK_FN ANTI-PATTERN WARNING: benchmark_fn() contains hot-path work that will distort timings or hide the real kernel cost.
+  <repo>/code/core/harness/benchmark_harness.py:4904: RuntimeWarning: BENCHMARK_FN ANTI-PATTERN WARNING: benchmark_fn() contains hot-path work that will distort timings or hide the real kernel cost.
   - benchmark_fn() allocates tensors via torch.ones_like() (line 65); preallocate reusable buffers in setup() unless allocation cost is the benchmarked behavior
     warn_module.warn(message, RuntimeWarning)
 

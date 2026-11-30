@@ -6,7 +6,7 @@
     "cli.aisp",
     "--help"
   ],
-  "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering/code",
+  "cwd": "<repo>/code",
   "exit_code": 0,
   "expected_exit": 0,
   "expected_text": "distributed",

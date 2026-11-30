@@ -23,7 +23,7 @@ def run(name):
     req = case / 'requirements.in'
     req.write_text(content)
     argv = [
-        '/Users/admin/.local/bin/uv', 'pip', 'compile', '--verbose',
+        '<home>/.local/bin/uv', 'pip', 'compile', '--verbose',
         '--python', str(WORK / 'venv/bin/python'), '--python-version', '3.12',
         '--python-platform', 'x86_64-manylinux_2_31',
         '--only-binary', ':all:', *flags,

@@ -145,7 +145,7 @@ tests/test_tp_attention.py:201: AssertionError
     haveNameConstant = hasattr(ast,'NameConstant')
 
 ch15/placement_sim.py:35
-  /Users/admin/dev/ai-perf/ai-performance-engineering/code/ch15/placement_sim.py:35: RuntimeWarning: [ch15] placement_sim expects torch>=2.10 with CUDA 13 for Blackwell (B200/B300, GB200/GB300); falling back to compatibility mode.
+  <repo>/code/ch15/placement_sim.py:35: RuntimeWarning: [ch15] placement_sim expects torch>=2.10 with CUDA 13 for Blackwell (B200/B300, GB200/GB300); falling back to compatibility mode.
     warnings.warn(
 
 tests/test_anti_cheat_edge_cases.py: 4 warnings
@@ -154,11 +154,11 @@ tests/test_audit_wave1_harness.py: 5 warnings
 tests/test_benchmark_story_metadata.py: 1 warning
 tests/test_protection_effectiveness.py: 1 warning
 tests/test_seed_config_immutability.py: 2 warnings
-  /Users/admin/dev/ai-perf/ai-performance-engineering/code/core/harness/benchmark_harness.py:4898: RuntimeWarning: ENVIRONMENT INVALID: Non-Linux platform 'darwin' is not supported for benchmark validity checks.
+  <repo>/code/core/harness/benchmark_harness.py:4898: RuntimeWarning: ENVIRONMENT INVALID: Non-Linux platform 'darwin' is not supported for benchmark validity checks.
     warn_module.warn(message, RuntimeWarning)
 
 tests/test_anti_cheat_edge_cases.py::TestWorkloadEdgeCases::test_undeclared_shortcuts_skip_layers
-  /Users/admin/dev/ai-perf/ai-performance-engineering/code/core/benchmark/verify_runner.py:721: UserWarning: Converting a tensor with requires_grad=True to a scalar may lead to unexpected behavior.
+  <repo>/code/core/benchmark/verify_runner.py:721: UserWarning: Converting a tensor with requires_grad=True to a scalar may lead to unexpected behavior.
   Consider using tensor.detach() first. (Triggered internally at /Users/runner/work/pytorch/pytorch/pytorch/torch/csrc/autograd/generated/python_variable_methods.cpp:836.)
     max_diff = float(diff.max())
 
@@ -169,12 +169,12 @@ tests/test_anti_cheat_protections.py::TestWorkloadProtections::test_early_exit_c
 tests/test_anti_cheat_protections.py::TestEvaluationProtections::test_timeout_manipulation_immutability
 tests/test_anti_cheat_protections.py::TestEvaluationProtectionsExtended::test_self_modifying_tests_prevention
 tests/test_protection_effectiveness.py::TestMissingEdgeCases::test_cuda_oom_recovery
-  /Users/admin/dev/ai-perf/ai-performance-engineering/code/core/harness/benchmark_harness.py:4946: RuntimeWarning: BENCHMARK_FN ANTI-PATTERN WARNING: benchmark_fn() contains hot-path work that will distort timings or hide the real kernel cost.
+  <repo>/code/core/harness/benchmark_harness.py:4946: RuntimeWarning: BENCHMARK_FN ANTI-PATTERN WARNING: benchmark_fn() contains hot-path work that will distort timings or hide the real kernel cost.
   - benchmark_fn() allocates tensors via torch.ones_like() (line 68); preallocate reusable buffers in setup() unless allocation cost is the benchmarked behavior
     warn_module.warn(message, RuntimeWarning)
 
 tests/test_environment_validation_enforcement.py::test_environment_virtualization_strict_is_warning_only
-  /Users/admin/dev/ai-perf/ai-performance-engineering/code/core/harness/benchmark_harness.py:4888: RuntimeWarning: ENVIRONMENT WARNING: Cgroup mount (/sys/fs/cgroup) not found; cannot validate cgroup resource limits.
+  <repo>/code/core/harness/benchmark_harness.py:4888: RuntimeWarning: ENVIRONMENT WARNING: Cgroup mount (/sys/fs/cgroup) not found; cannot validate cgroup resource limits.
     warn_module.warn(f"ENVIRONMENT WARNING: {warning}", RuntimeWarning)
 
 tests/test_fail_fast_helper_narrowing.py::test_benchmark_harness_warns_when_mark_execution_complete_fails_on_cpu
@@ -188,7 +188,7 @@ tests/test_training_speed_common.py::test_training_speed_model_reuses_position_i
     warnings.warn(
 
 -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
-- generated xml file: /Users/admin/dev/ai-perf/ai-performance-engineering/docs/audits/2026-08-30/evidence/integration/source-gate-followup/full-cpu.xml -
+- generated xml file: <repo>/docs/audits/2026-08-30/evidence/integration/source-gate-followup/full-cpu.xml -
 =========================== short test summary info ============================
 FAILED tests/test_tp_attention.py::test_tensor_parallel_attention_with_kv_cache_matches_reference
 1 failed, 4181 passed, 450 skipped, 34 warnings in 535.53s (0:08:55)

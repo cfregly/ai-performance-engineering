@@ -782,7 +782,7 @@ def write_sidecars() -> None:
             "public_setting_labels": ["Support off", "Support on"],
             "output": ["1600x900", "1080x1080", "400x225", "400x400"],
             "style": {
-                "authority": "/Users/admin/dev/posts/style/whiteboard.md",
+                "authority": "<local-posts>/style/whiteboard.md",
                 "background": BG,
                 "ink": INK,
                 "blue": BLUE,
@@ -975,9 +975,9 @@ def write_provenance_and_receipt() -> None:
             "workload_executed": False,
         },
         "style_authorities": [
-            {"path": "/Users/admin/dev/posts/style/whiteboard.md", "sha256": sha256(Path("/Users/admin/dev/posts/style/whiteboard.md"))},
-            {"path": "/Users/admin/dev/posts/style/diagram.md", "sha256": sha256(Path("/Users/admin/dev/posts/style/diagram.md"))},
-            {"path": "/Users/admin/dev/posts/templates/gamma-whiteboard-prompt.md", "sha256": sha256(Path("/Users/admin/dev/posts/templates/gamma-whiteboard-prompt.md"))},
+            {"path": "<local-posts>/style/whiteboard.md", "sha256": sha256(Path("<local-posts>/style/whiteboard.md"))},
+            {"path": "<local-posts>/style/diagram.md", "sha256": sha256(Path("<local-posts>/style/diagram.md"))},
+            {"path": "<local-posts>/templates/gamma-whiteboard-prompt.md", "sha256": sha256(Path("<local-posts>/templates/gamma-whiteboard-prompt.md"))},
         ],
         "source_files": source_files,
         "primary_visual_cohort": {

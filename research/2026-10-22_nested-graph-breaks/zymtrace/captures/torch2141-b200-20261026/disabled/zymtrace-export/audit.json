@@ -1,5 +1,5 @@
 {
-  "expected_gpu_uuid": "GPU-7f4a68da-6dbf-a5df-0493-5f3f6e7786fd",
+  "expected_gpu_uuid": "GPU-00000000-0000-0000-0000-000000000001",
   "filter": {
     "end_ts": 1793046100826,
     "event_kind": "cuda",
@@ -13,14 +13,14 @@
   "project_slug": "ngb-root161-zymtrace-20261026-004",
   "raw_cuda_rows": 104,
   "raw_events": {
-    "bytes": 40434,
-    "path": "/opt/piq-campaigns/ngb-zymtrace-root161-20261026-004/attempt/disabled/zymtrace-export/cuda-events.raw.json",
-    "sha256": "29bf27a908c16899b21fde3eaf458644e16b3c29e97b042514bd3bf26572667f"
+    "bytes": 39950,
+    "path": "<campaign-dir>/ngb-zymtrace-root161-20261026-004/attempt/disabled/zymtrace-export/cuda-events.raw.json",
+    "sha256": "5ea20981b033524a8410096ae1e0788ec6685331c9825cfe3d74af5557c94c8c"
   },
   "raw_flamegraph": {
-    "bytes": 58504,
-    "path": "/opt/piq-campaigns/ngb-zymtrace-root161-20261026-004/attempt/disabled/zymtrace-export/cuda-flamegraph.raw.json",
-    "sha256": "e7e19416637f3ab0064a416f15b4648193cbb592186df760ee6c834abd7372db"
+    "bytes": 57516,
+    "path": "<campaign-dir>/ngb-zymtrace-root161-20261026-004/attempt/disabled/zymtrace-export/cuda-flamegraph.raw.json",
+    "sha256": "f85f279caedf8287032825d2499d0d667d5c658fe0b89c52d2de9d150b32e5f5"
   },
   "source_pid": 632510,
   "visibility_only": true

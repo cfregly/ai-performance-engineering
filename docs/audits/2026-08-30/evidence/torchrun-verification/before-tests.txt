@@ -1134,7 +1134,7 @@ core/harness/benchmark_harness.py:2592: in _benchmark_with_torchrun
 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
 
 args = (['/opt/miniconda3/bin/python', '-m', 'torch.distributed.run', '--nproc_per_node', '1', '--nnodes', ...],)
-kwargs = {'env': {'AISP_BENCHMARK_OWNER_PID': '34974', 'AISP_BENCHMARK_OWNER_RUN_ID': '34974', 'BUN_INSTALL': '/Users/admin/.bu...b21d04b.sock', ...}, 'preexec_fn': <function _benchmark_child_preexec at 0x33601da80>, 'stderr': -1, 'stdout': -1, ...}
+kwargs = {'env': {'AISP_BENCHMARK_OWNER_PID': '34974', 'AISP_BENCHMARK_OWNER_RUN_ID': '34974', 'BUN_INSTALL': '<home>/.bu...b21d04b.sock', ...}, 'preexec_fn': <function _benchmark_child_preexec at 0x33601da80>, 'stderr': -1, 'stdout': -1, ...}
 
     def forbidden_spawn(*args, **kwargs):
         launches.append(args)
@@ -1173,8 +1173,8 @@ E               assert not [(['/opt/miniconda3/bin/python', '-m', 'torch.distrib
 tests/test_audit_wave1_torchrun_verification.py:114: AssertionError
 ----------------------------- Captured stdout call -----------------------------
 [harness] _benchmark_with_torchrun start
-[harness] torchrun spec script=/Users/admin/dev/ai-perf/ai-performance-engineering/code/tests/test_audit_wave1_torchrun_verification.py module=None args=[]
-[harness] torchrun cmd: /opt/miniconda3/bin/python -m torch.distributed.run --nproc_per_node 1 --nnodes 1 --rdzv_backend c10d --rdzv_endpoint 127.0.0.1:0 -m core.harness.torchrun_wrapper --aisp-target-script /Users/admin/dev/ai-perf/ai-performance-engineering/code/tests/test_audit_wave1_torchrun_verification.py --aisp-expected-torch-seed 42
+[harness] torchrun spec script=<repo>/code/tests/test_audit_wave1_torchrun_verification.py module=None args=[]
+[harness] torchrun cmd: /opt/miniconda3/bin/python -m torch.distributed.run --nproc_per_node 1 --nnodes 1 --rdzv_backend c10d --rdzv_endpoint 127.0.0.1:0 -m core.harness.torchrun_wrapper --aisp-target-script <repo>/code/tests/test_audit_wave1_torchrun_verification.py --aisp-expected-torch-seed 42
 [harness] torchrun env passthrough: ['CUDA_VISIBLE_DEVICES']
 ___________ test_declared_spec_error_propagates_before_spawn[error1] ___________
 
@@ -1206,7 +1206,7 @@ core/harness/benchmark_harness.py:2592: in _benchmark_with_torchrun
 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
 
 args = (['/opt/miniconda3/bin/python', '-m', 'torch.distributed.run', '--nproc_per_node', '1', '--nnodes', ...],)
-kwargs = {'env': {'AISP_BENCHMARK_OWNER_PID': '34974', 'AISP_BENCHMARK_OWNER_RUN_ID': '34974', 'BUN_INSTALL': '/Users/admin/.bu...b21d04b.sock', ...}, 'preexec_fn': <function _benchmark_child_preexec at 0x33601da80>, 'stderr': -1, 'stdout': -1, ...}
+kwargs = {'env': {'AISP_BENCHMARK_OWNER_PID': '34974', 'AISP_BENCHMARK_OWNER_RUN_ID': '34974', 'BUN_INSTALL': '<home>/.bu...b21d04b.sock', ...}, 'preexec_fn': <function _benchmark_child_preexec at 0x33601da80>, 'stderr': -1, 'stdout': -1, ...}
 
     def forbidden_spawn(*args, **kwargs):
         launches.append(args)
@@ -1245,8 +1245,8 @@ E               assert not [(['/opt/miniconda3/bin/python', '-m', 'torch.distrib
 tests/test_audit_wave1_torchrun_verification.py:114: AssertionError
 ----------------------------- Captured stdout call -----------------------------
 [harness] _benchmark_with_torchrun start
-[harness] torchrun spec script=/Users/admin/dev/ai-perf/ai-performance-engineering/code/tests/test_audit_wave1_torchrun_verification.py module=None args=[]
-[harness] torchrun cmd: /opt/miniconda3/bin/python -m torch.distributed.run --nproc_per_node 1 --nnodes 1 --rdzv_backend c10d --rdzv_endpoint 127.0.0.1:0 -m core.harness.torchrun_wrapper --aisp-target-script /Users/admin/dev/ai-perf/ai-performance-engineering/code/tests/test_audit_wave1_torchrun_verification.py --aisp-expected-torch-seed 42
+[harness] torchrun spec script=<repo>/code/tests/test_audit_wave1_torchrun_verification.py module=None args=[]
+[harness] torchrun cmd: /opt/miniconda3/bin/python -m torch.distributed.run --nproc_per_node 1 --nnodes 1 --rdzv_backend c10d --rdzv_endpoint 127.0.0.1:0 -m core.harness.torchrun_wrapper --aisp-target-script <repo>/code/tests/test_audit_wave1_torchrun_verification.py --aisp-expected-torch-seed 42
 [harness] torchrun env passthrough: ['CUDA_VISIBLE_DEVICES']
 ______________ test_generic_torchrun_harness_rejects_before_spawn ______________
 
@@ -1394,5 +1394,5 @@ tests/test_audit_wave1_torchrun_verification.py:158: AssertionError
 [harness] torchrun spec script=/private/var/folders/tn/kptc2mn55wlclhrzlvg316tw0000gn/T/pytest-of-admin/pytest-1630/test_explicit_none_spec_retain0/local019_launch_control.py module=None args=[]
 [harness] torchrun cmd: /opt/miniconda3/bin/python -m torch.distributed.run --nproc_per_node 1 --nnodes 1 --rdzv_backend c10d --rdzv_endpoint 127.0.0.1:0 -m core.harness.torchrun_wrapper --aisp-target-script /private/var/folders/tn/kptc2mn55wlclhrzlvg316tw0000gn/T/pytest-of-admin/pytest-1630/test_explicit_none_spec_retain0/local019_launch_control.py --aisp-expected-torch-seed 42
 [harness] torchrun env passthrough: ['CUDA_VISIBLE_DEVICES']
-- generated xml file: /Users/admin/dev/ai-perf/ai-performance-engineering/docs/audits/2026-08-30/evidence/torchrun-verification/before-tests.xml -
+- generated xml file: <repo>/docs/audits/2026-08-30/evidence/torchrun-verification/before-tests.xml -
 27 failed, 1 passed in 61.80s (0:01:01)

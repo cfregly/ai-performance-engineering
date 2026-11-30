@@ -31,7 +31,7 @@ rank=0 phase=balanced_world single=False backward
 rank=1 phase=balanced_world single=False backward
 rank=3 phase=balanced_world single=False backward
 .s......s...................................................  [100%]
-- generated xml file: /Users/admin/dev/ai-perf/ai-performance-engineering/docs/audits/2026-08-30/evidence/integration/curated-source-gates/validator-after.xml -
+- generated xml file: <repo>/docs/audits/2026-08-30/evidence/integration/curated-source-gates/validator-after.xml -
 =========================== short test summary info ============================
 SKIPPED [1] tests/test_audit_wave1_hybrid_ep.py:349: Actual four CUDA devices and NCCL required; CPU Gloo is not CUDA acceptance
 SKIPPED [1] tests/test_audit_wave1_zero2_parity_cuda.py:358: HOLD: Explicit opt-in required after allocating exactly two CUDA devices.

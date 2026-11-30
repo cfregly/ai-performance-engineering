@@ -17,5 +17,5 @@ E        +  where ['python', '-m', 'pip', 'install', '--upgrade', 'pip', ...] = 
 E        +    where <built-in method split of str object at 0x11c3be960> = 'python -m pip install --upgrade pip\npython -m pip install \\\n  pytest==8.3.4 \\\n  pytest-cov==7.1.0 \\\n  coverage...nai==2.44.0 \\\n  triton==3.5.1\npython -m pip install torch==2.9.1 --index-url https://download.pytorch.org/whl/cpu\n'.split
 
 tests/test_repository_configuration.py:501: AssertionError
-- generated xml file: /Users/admin/dev/ai-perf/ai-performance-engineering/docs/audits/2026-08-30/evidence/integration/pinned-linux-readiness/host-after.xml -
+- generated xml file: <repo>/docs/audits/2026-08-30/evidence/integration/pinned-linux-readiness/host-after.xml -
 1 failed, 35 passed in 0.71s

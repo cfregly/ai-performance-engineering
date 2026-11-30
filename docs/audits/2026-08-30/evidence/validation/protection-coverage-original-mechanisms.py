@@ -3,7 +3,7 @@ import torch
 from core.harness import validity_checks as vc
 from core.benchmark import verify_runner as vr
 from tests.protection_test_utils import TensorWork,make_runner,preserve_rng_state
-REPO=pathlib.Path('/Users/admin/dev/ai-perf/ai-performance-engineering')
+REPO=pathlib.Path('<repo>')
 BASE='b57e4c6a9e261c09ac09208705d040c81b03d35e'
 def original_function(relative,name,namespace):
  text=subprocess.check_output(['git','show',BASE+':'+relative],cwd=REPO,text=True)

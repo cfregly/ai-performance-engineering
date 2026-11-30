@@ -507,7 +507,7 @@
   "source_trace": {
     "bytes": 51855,
     "mapping_event_count": 216,
-    "path": "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/profile-nested_break_depth8-seed0-flag1-no-cudagraph/profile.chrome.json",
+    "path": "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/profile-nested_break_depth8-seed0-flag1-no-cudagraph/profile.chrome.json",
     "raw_event_count": 216,
     "sha256": "34113b484bbd9e829e6d35ae432b9917d1c112cc90c26c688695ba1a25220f26"
   },

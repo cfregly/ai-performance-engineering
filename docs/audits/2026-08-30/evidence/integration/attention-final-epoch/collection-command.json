@@ -12,7 +12,7 @@
     "-k",
     "test_real_"
   ],
-  "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering/code",
+  "cwd": "<repo>/code",
   "environment": {
     "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
   },

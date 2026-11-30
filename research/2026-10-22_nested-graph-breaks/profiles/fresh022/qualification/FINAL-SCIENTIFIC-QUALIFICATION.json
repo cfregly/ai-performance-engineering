@@ -24,7 +24,7 @@
     "inode": 217379846,
     "mode": 256,
     "mtime_ns": 1792964049275605913,
-    "path": "/opt/piq-campaigns/root41002512-pr41-research-custody-20261025/retained022-strict-reader026-adjudication-001/RETAINED-PARSER-AUTHORITY.json",
+    "path": "<campaign-dir>/root41002512-pr41-research-custody-20261025/retained022-strict-reader026-adjudication-001/RETAINED-PARSER-AUTHORITY.json",
     "sha256": "d4cdfe96e6ef1a1c50e1023b83af4a37f1f90f2f7b1019e0875ad24a70a7e60a"
   },
   "cgroup_removed": true,
@@ -126,7 +126,7 @@
     "inode": 217386992,
     "mode": 256,
     "mtime_ns": 1792963840234212867,
-    "path": "/opt/piq-campaigns/root41002512-pr41-research-custody-20261025/postrun022-qualification-001/SCIENTIFIC-QUALIFICATION-RESULT.json",
+    "path": "<campaign-dir>/root41002512-pr41-research-custody-20261025/postrun022-qualification-001/SCIENTIFIC-QUALIFICATION-RESULT.json",
     "sha256": "6c261082f94353f56178ab2ec4d8d1690811667abbf28ba34a124d30950b7a83"
   },
   "owner_acknowledgements": [
@@ -397,7 +397,7 @@
     "inode": 217379847,
     "mode": 256,
     "mtime_ns": 1792964049285605788,
-    "path": "/opt/piq-campaigns/root41002512-pr41-research-custody-20261025/retained022-strict-reader026-adjudication-001/STRICT-PROFILER-QUALIFICATION.json",
+    "path": "<campaign-dir>/root41002512-pr41-research-custody-20261025/retained022-strict-reader026-adjudication-001/STRICT-PROFILER-QUALIFICATION.json",
     "sha256": "6c2ec3215b144b06f771e0dfa2e2b90898c0c7744c0504e57d3a9c1a399fc538"
   },
   "timing24_profiler4": true,

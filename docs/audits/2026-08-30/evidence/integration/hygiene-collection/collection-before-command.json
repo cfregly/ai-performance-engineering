@@ -9,7 +9,7 @@
     "no:cacheprovider",
     "tests/test_benchmark_hygiene_regressions.py"
   ],
-  "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering/code",
+  "cwd": "<repo>/code",
   "exit_code": 2,
   "original_sha256": "f8b484c65d74cc9a6f0069ae7772d483340789a79cee38ceb8e8bade8b11f74c"
 }

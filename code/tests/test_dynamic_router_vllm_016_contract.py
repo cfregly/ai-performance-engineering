@@ -220,8 +220,8 @@ def test_uuid_cuda_visibility_fails_before_cuda_or_engine_construction(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     visible = (
-        "GPU-7f4a68da-6dbf-a5df-0493-5f3f6e7786fd,"
-        "GPU-b4de3d1a-a4fd-27e2-688b-dd8bfb31bfbb"
+        "GPU-00000000-0000-0000-0000-000000000001,"
+        "GPU-00000000-0000-0000-0000-000000000002"
     )
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", visible)
     monkeypatch.setattr(
@@ -252,7 +252,7 @@ def test_mig_cuda_visibility_rejects_parent_gpu_substitution(
     pinned_vllm_api: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    visible = "MIG-GPU-7f4a68da-6dbf-a5df-0493-5f3f6e7786fd/1/0"
+    visible = "MIG-GPU-00000000-0000-0000-0000-000000000001/1/0"
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", visible)
     monkeypatch.setattr(
         vllm_runner.torch.cuda,

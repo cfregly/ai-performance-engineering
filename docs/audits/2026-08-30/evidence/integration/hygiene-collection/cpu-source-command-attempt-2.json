@@ -15,7 +15,7 @@
     "tests/test_benchmark_hygiene_regressions.py::test_real_world_model_entrypoints_return_harness_benchmarks",
     "tests/test_benchmark_hygiene_regressions.py::test_flexattention_metrics_use_attention_formula_and_hot_paths_skip_clone"
   ],
-  "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering/code",
+  "cwd": "<repo>/code",
   "exit_code": 0,
   "source_before": {
     "code/tests/test_benchmark_hygiene_regressions.py": "ebd05f7bf7fe3fe7d016f72343918680e81115ee527534f7bb90c9865d98a5fc",

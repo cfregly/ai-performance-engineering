@@ -38,8 +38,8 @@
       "log": "protections-focused-after.txt"
     },
     {
-      "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering",
-      "command": "PYTHONPATH=/Users/admin/dev/ai-perf/ai-performance-engineering/code PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 /opt/miniconda3/bin/python -m pytest /tmp/aisp-wave1-original-protections -q -p no:cacheprovider",
+      "cwd": "<repo>",
+      "command": "PYTHONPATH=<repo>/code PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 /opt/miniconda3/bin/python -m pytest /tmp/aisp-wave1-original-protections -q -p no:cacheprovider",
       "result": "143 skipped in0.82s; original files copied byte-for-byte from git show b57e4c6a9",
       "log": "protections-original-cpu-baseline.txt"
     },
@@ -49,7 +49,7 @@
       "result": "All checks passed"
     },
     {
-      "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering",
+      "cwd": "<repo>",
       "command": "git diff --check -- code/core/benchmark/comparison.py code/core/benchmark/verify_runner.py code/tests/test_anti_cheat_protections.py code/tests/test_protection_effectiveness.py",
       "result": "passed"
     }

@@ -16,9 +16,9 @@
     "-q",
     "-p",
     "no:cacheprovider",
-    "--junitxml=/Users/admin/dev/ai-perf/ai-performance-engineering/docs/audits/2026-08-30/evidence/integration/full-dependency-graph/isolated-cli-regressions-final.xml"
+    "--junitxml=<repo>/docs/audits/2026-08-30/evidence/integration/full-dependency-graph/isolated-cli-regressions-final.xml"
   ],
-  "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering/code",
+  "cwd": "<repo>/code",
   "exit_code": 0,
   "elapsed_seconds": 22.950045347213745,
   "environment": "Task venv with final aligned package versions in isolated-installed-final.json; realDarwinTorch2.9.1, notCUDAwheel."

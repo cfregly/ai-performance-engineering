@@ -9,9 +9,9 @@
     "tests/test_setup_bootstrap.py::test_pinned_stable_stack_uses_compatible_published_stable_sources",
     "tests/test_setup_bootstrap.py::test_missing_requirements_retains_the_compatible_stable_defaults",
     "tests/test_repository_configuration.py::test_cpu_ci_installs_direct_http_test_dependency",
-    "--junitxml=/Users/admin/dev/ai-perf/ai-performance-engineering/docs/audits/2026-08-30/evidence/integration/pinned-linux-readiness/host-before.xml"
+    "--junitxml=<repo>/docs/audits/2026-08-30/evidence/integration/pinned-linux-readiness/host-before.xml"
   ],
-  "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering/code",
+  "cwd": "<repo>/code",
   "env": {
     "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
   },

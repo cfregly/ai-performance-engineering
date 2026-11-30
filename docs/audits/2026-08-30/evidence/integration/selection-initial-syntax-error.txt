@@ -24,7 +24,7 @@ ________ ERROR collecting tests/test_validate_benchmark_pairs_tools.py _________
            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 /opt/miniconda3/lib/python3.12/ast.py:52: in parse
     return compile(source, filename, mode, flags,
-E     File "/Users/admin/dev/ai-perf/ai-performance-engineering/code/tests/test_validate_benchmark_pairs_tools.py", line 182
+E     File "<repo>/code/tests/test_validate_benchmark_pairs_tools.py", line 182
 E       elif result.skipped:
 E       ^^^^
 E   SyntaxError: invalid syntax

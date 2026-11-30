@@ -46,10 +46,10 @@ Adding a name alone does not establish that parent relationship.
 
 | Reader | Topic | Current prepared state | Typefully backup |
 | --- | --- | --- | --- |
-| Abhik Sarkar | Is the result B200-specific? | Native Reply to his exact comment, real person mention, one profile image, unsent | [Copy bank](https://typefully.com/?a=337207&d=11481014) |
-| Devayush Rout | Compilation break-even | Native Reply to his exact comment, real person mention, one profile image, unsent | [Copy bank](https://typefully.com/?a=337207&d=11481015) |
-| Abbas Ali Aloc | Memory footprint | Native Reply to his exact comment, real person mention, one profile image, unsent | [Copy bank](https://typefully.com/?a=337207&d=11481016) |
-| Fuad Munzerin H. | Training/defaults assertion | Native Reply to his exact comment, real person mention, one profile image, unsent | [Copy bank](https://typefully.com/?a=337207&d=11481017) |
+| Abhik Sarkar | Is the result B200-specific? | Native Reply to his exact comment, real person mention, one profile image, unsent | [Copy bank](<redacted-typefully-draft-url>) |
+| Devayush Rout | Compilation break-even | Native Reply to his exact comment, real person mention, one profile image, unsent | [Copy bank](<redacted-typefully-draft-url>) |
+| Abbas Ali Aloc | Memory footprint | Native Reply to his exact comment, real person mention, one profile image, unsent | [Copy bank](<redacted-typefully-draft-url>) |
+| Fuad Munzerin H. | Training/defaults assertion | Native Reply to his exact comment, real person mention, one profile image, unsent | [Copy bank](<redacted-typefully-draft-url>) |
 
 Keep the prepared LinkedIn tab open. Native comment composers may not survive
 reload. The concise text is backed up in Typefully and in
@@ -64,14 +64,14 @@ or sent.
 
 ## The new standalone update is a different item
 
-[NEW UPDATE · Oct 26 Zymtrace · Standalone X + LinkedIn](https://typefully.com/?a=337207&d=11497664)
+[NEW UPDATE · Oct 26 Zymtrace · Standalone X + LinkedIn](<redacted-typefully-draft-url>)
 is an unpublished standalone update. It does not reply to any one person and
 does not replace the Oct 21 posts. Its X version is a short thread and its
 LinkedIn version is a post. It credits the verified accounts **@zymtrace** and
 **@verdacloud** on X, and the resolved zymtrace and Verda company mentions on
 LinkedIn. These credits identify the profiler and B200 provider.
 
-[MING REPLY · X · Profiler question · UNSCHEDULED](https://typefully.com/?a=337207&d=11481018)
+[MING REPLY · X · Profiler question · UNSCHEDULED](<redacted-typefully-draft-url>)
 is the direct answer to **@ming85GG**, with the actual question as its reply
 target. The person’s handle is in the text and the image tag is retained.
 
@@ -113,8 +113,7 @@ connected, or purchased.
 6. Keep exact draft backups. Do not send, schedule, or edit public posts without publication authorization.
 
 The [conversation ledger](conversation-ledger.json) records identities and
-parent IDs. The [current snapshot](current-conversation-snapshot.json) records
-exact Typefully text and media for this audit. Existing benchmark files and
+parent IDs. The private Typefully conversation snapshot was removed from this public repository. Existing benchmark files and
 older draft snapshots are preserved.
 
 ## October 26 image correction, still unsent

@@ -9,9 +9,9 @@
     "no:cacheprovider",
     "tests/test_setup_bootstrap.py",
     "tests/test_repository_configuration.py",
-    "--junitxml=/Users/admin/dev/ai-perf/ai-performance-engineering/docs/audits/2026-08-30/evidence/integration/pinned-linux-readiness/host-after.xml"
+    "--junitxml=<repo>/docs/audits/2026-08-30/evidence/integration/pinned-linux-readiness/host-after.xml"
   ],
-  "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering/code",
+  "cwd": "<repo>/code",
   "env": {
     "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
   },

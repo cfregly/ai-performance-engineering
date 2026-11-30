@@ -8,9 +8,9 @@
     "-p",
     "no:cacheprovider",
     "tests/test_audit_wave1_prefill_full_output.py",
-    "--junitxml=/Users/admin/dev/ai-perf/ai-performance-engineering/docs/audits/2026-08-30/evidence/integration/prefill-full-output/pytest-first.xml"
+    "--junitxml=<repo>/docs/audits/2026-08-30/evidence/integration/prefill-full-output/pytest-first.xml"
   ],
-  "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering/code",
+  "cwd": "<repo>/code",
   "environment": {
     "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
   },

@@ -1,6 +1,6 @@
 # Social copy
 
-The current update is Typefully draft 11497664, titled **NEW UPDATE · Oct 26 Zymtrace · Standalone X + LinkedIn**. It has six X posts with one image per illustrated post and one LinkedIn post with a four-page profile PDF. The copies under `typefully/` and `social/` match the saved final readback. All remain unscheduled. Reader-specific replies are separate drafts.
+The current update is the standalone Typefully draft, titled **NEW UPDATE · Oct 26 Zymtrace · Standalone X + LinkedIn**. It has six X posts with one image per illustrated post and one LinkedIn post with a four-page profile PDF. The copies under `typefully/` and `social/` match the saved final readback. All remain unscheduled. Reader-specific replies are separate drafts.
 
 ## X
 
@@ -76,11 +76,11 @@ Profiles PDF (one per page): https://github.com/cfregly/ai-performance-engineeri
 These five drafts remain separate and unscheduled. Each now includes the new
 Zymtrace profile images and capture links alongside Nsys and NCU:
 
-- LinkedIn portability response: https://typefully.com/?d=11481014&a=337207
-- LinkedIn break-even response: https://typefully.com/?d=11481015&a=337207
-- LinkedIn memory response: https://typefully.com/?d=11481016&a=337207
-- LinkedIn training-default response: https://typefully.com/?d=11481017&a=337207
-- X profiler-attribution response: https://typefully.com/?d=11481018&a=337207
+- LinkedIn portability response: <redacted-typefully-draft-url>
+- LinkedIn break-even response: <redacted-typefully-draft-url>
+- LinkedIn memory response: <redacted-typefully-draft-url>
+- LinkedIn training-default response: <redacted-typefully-draft-url>
+- X profiler-attribution response: <redacted-typefully-draft-url>
 
 Their retained final readbacks and guards are indexed in
-`evidence/existing-typefully-drafts.json`.
+the private draft inventory (removed from public repository).

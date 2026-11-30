@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="1" failures="0" skipped="0" tests="1" time="6.282" timestamp="2026-08-30T19:23:50.775238-04:00" hostname="Mac"><testcase classname="" name="tests.test_benchmark_hygiene_regressions" time="0.000"><error message="collection failure">ImportError while importing test module '/Users/admin/dev/ai-perf/ai-performance-engineering/code/tests/test_benchmark_hygiene_regressions.py'.
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="1" failures="0" skipped="0" tests="1" time="6.282" timestamp="2026-08-30T19:23:50.775238-04:00" hostname="Mac"><testcase classname="" name="tests.test_benchmark_hygiene_regressions" time="0.000"><error message="collection failure">ImportError while importing test module '<repo>/code/tests/test_benchmark_hygiene_regressions.py'.
 Hint: make sure your test modules/packages have valid Python names.
 Traceback:
 /opt/miniconda3/lib/python3.12/importlib/__init__.py:90: in import_module

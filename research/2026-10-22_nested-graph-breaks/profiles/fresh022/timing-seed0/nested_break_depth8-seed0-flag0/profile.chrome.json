@@ -6,7 +6,7 @@
       "cuda_driver_version": 13000,
       "cuda_runtime_version": 13000,
       "cupti_version": 130001,
-      "host_name": "fregly-dev",
+      "host_name": "<gpu-host>",
     "displayTimeUnit": "ms",
     "baseTimeNanoseconds": 1790857026000000000,
     "traceEvents": [

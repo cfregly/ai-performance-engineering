@@ -143,7 +143,7 @@ E            +    where poll = <Popen: returncode: None args: ['python', '-c', '
 tests/test_benchmark_hygiene_regressions.py:24988: AssertionError
 =============================== warnings summary ===============================
 tests/test_benchmark_hygiene_regressions.py::test_ch15_placement_sim_batches_session_rng_samples
-  /Users/admin/dev/ai-perf/ai-performance-engineering/code/ch15/placement_sim.py:35: RuntimeWarning: [ch15] placement_sim expects torch>=2.10 with CUDA 13 for Blackwell (B200/B300, GB200/GB300); falling back to compatibility mode.
+  <repo>/code/ch15/placement_sim.py:35: RuntimeWarning: [ch15] placement_sim expects torch>=2.10 with CUDA 13 for Blackwell (B200/B300, GB200/GB300); falling back to compatibility mode.
     warnings.warn(
 
 -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html

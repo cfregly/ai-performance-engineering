@@ -7,7 +7,7 @@
       "labs.occupancy_tuning.sweep_schedules",
       "--list"
     ],
-    "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering/code",
+    "cwd": "<repo>/code",
     "environment": {
       "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
     },
@@ -22,7 +22,7 @@
       "labs.blackwell_gemm_optimizations.compare_blackwell_grouped_gemm_matrix",
       "--help"
     ],
-    "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering/code",
+    "cwd": "<repo>/code",
     "environment": {
       "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
     },
@@ -45,7 +45,7 @@
       "tests/test_min_speedup_contracts.py",
       "tests/test_occupancy_tuning.py"
     ],
-    "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering/code",
+    "cwd": "<repo>/code",
     "environment": {
       "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
     },

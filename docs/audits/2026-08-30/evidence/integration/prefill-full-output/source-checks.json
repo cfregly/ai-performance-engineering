@@ -14,7 +14,7 @@
       "code/labs/persistent_decode/persistent_decode_common.py",
       "code/tests/test_audit_wave1_prefill_full_output.py"
     ],
-    "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering",
+    "cwd": "<repo>",
     "exit_code": 0,
     "output": ""
   },

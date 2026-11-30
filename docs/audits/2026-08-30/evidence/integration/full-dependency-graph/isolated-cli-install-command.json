@@ -10,7 +10,7 @@
     "--index-url",
     "https://pypi.org/simple",
     "--report",
-    "/Users/admin/dev/ai-perf/ai-performance-engineering/docs/audits/2026-08-30/evidence/integration/full-dependency-graph/isolated-cli-pip-report.json",
+    "<repo>/docs/audits/2026-08-30/evidence/integration/full-dependency-graph/isolated-cli-pip-report.json",
     "typer==0.15.4",
     "typer-slim[standard]==0.15.4",
     "rich==13.7.1",

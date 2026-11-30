@@ -5,7 +5,7 @@
     "--root",
     "code"
   ],
-  "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering",
+  "cwd": "<repo>",
   "captured_at": "2026-08-31T01:12:37.582513+00:00",
   "exit_code": 1,
   "stdout_line_count": 1,

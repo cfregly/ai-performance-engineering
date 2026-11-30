@@ -21,7 +21,7 @@ reason = 'real CUDA device required'
 E           Failed: Attested Tier-1 runner requires clock locking: real CUDA device required
 
 tests/test_anti_cheat_protections.py:542: Failed
-- generated xml file: /Users/admin/dev/ai-perf/ai-performance-engineering/docs/audits/2026-08-30/evidence/validation/clock-lock-followup/attested-cpu-negative-final.xml -
+- generated xml file: <repo>/docs/audits/2026-08-30/evidence/validation/clock-lock-followup/attested-cpu-negative-final.xml -
 =========================== short test summary info ============================
 FAILED tests/test_anti_cheat_protections.py::TestEnvironmentProtections::test_frequency_boost_clock_locking
 1 failed in 1.32s

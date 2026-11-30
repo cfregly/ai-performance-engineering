@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "captured_at": "2026-08-31T02:38:32.946808+00:00",
-  "repository": "/Users/admin/dev/ai-perf/ai-performance-engineering",
+  "repository": "<repo>",
   "head": "b57e4c6a9e261c09ac09208705d040c81b03d35e",
   "branch": "codex/audit-remediation-20260830",
   "selection": {

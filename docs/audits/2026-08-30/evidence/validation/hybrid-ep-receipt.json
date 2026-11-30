@@ -32,7 +32,7 @@
     "World-stream work must be synchronized before switching to the local NCCL process group."
   ],
   "stable_test_command": "PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 /opt/miniconda3/bin/python -m pytest -q -s -rs -p no:cacheprovider tests/test_audit_wave1_hybrid_ep.py tests/test_fullstack_cluster_shared_benchmark_wrappers.py --basetemp=/tmp/aisp-hybrid-stable-ranks-20260830 --junitxml=/tmp/aisp-hybrid-stable.xml > /tmp/aisp-hybrid-stable.txt 2>&1",
-  "stable_test_cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering/code",
+  "stable_test_cwd": "<repo>/code",
   "stable_result": {
     "passed": 14,
     "skipped": 9,

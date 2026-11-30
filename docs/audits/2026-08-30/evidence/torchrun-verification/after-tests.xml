@@ -24,11 +24,11 @@ core/harness/benchmark_harness.py:2591: in _benchmark_with_torchrun
 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
 
 command = ['/opt/miniconda3/bin/python', '-m', 'torch.distributed.run', '--nproc_per_node', '1', '--nnodes', ...]
-kwargs = {'env': {'AISP_BENCHMARK_OWNER_PID': '35376', 'AISP_BENCHMARK_OWNER_RUN_ID': '35376', 'BUN_INSTALL': '/Users/admin/.bu...b21d04b.sock', ...}, 'preexec_fn': &lt;function _benchmark_child_preexec at 0x346a1dbc0&gt;, 'stderr': -1, 'stdout': -1, ...}
+kwargs = {'env': {'AISP_BENCHMARK_OWNER_PID': '35376', 'AISP_BENCHMARK_OWNER_RUN_ID': '35376', 'BUN_INSTALL': '<home>/.bu...b21d04b.sock', ...}, 'preexec_fn': &lt;function _benchmark_child_preexec at 0x346a1dbc0&gt;, 'stderr': -1, 'stdout': -1, ...}
 
     def unavailable_launcher(command, **kwargs):
         launches.append(command)
 &gt;       raise OSError("LOCAL019 launcher unavailable control")
 E       OSError: LOCAL019 launcher unavailable control
 
-tests/test_audit_wave1_torchrun_verification.py:165: OSError</failure></testcase><testcase classname="tests.test_audit_wave1_torchrun_verification" name="test_real_direct_child_wrapper_still_executes_cpu_script" time="2.229" /><testcase classname="tests.test_audit_wave1_torchrun_verification" name="test_explicit_none_spec_retains_real_cpu_module_launch" time="0.000"><skipped type="pytest.skip" message="real torchrun launcher integration requires supported Linux host">/Users/admin/dev/ai-perf/ai-performance-engineering/code/tests/test_audit_wave1_torchrun_verification.py:195: real torchrun launcher integration requires supported Linux host</skipped></testcase></testsuite></testsuites>
+tests/test_audit_wave1_torchrun_verification.py:165: OSError</failure></testcase><testcase classname="tests.test_audit_wave1_torchrun_verification" name="test_real_direct_child_wrapper_still_executes_cpu_script" time="2.229" /><testcase classname="tests.test_audit_wave1_torchrun_verification" name="test_explicit_none_spec_retains_real_cpu_module_launch" time="0.000"><skipped type="pytest.skip" message="real torchrun launcher integration requires supported Linux host"><repo>/code/tests/test_audit_wave1_torchrun_verification.py:195: real torchrun launcher integration requires supported Linux host</skipped></testcase></testsuite></testsuites>

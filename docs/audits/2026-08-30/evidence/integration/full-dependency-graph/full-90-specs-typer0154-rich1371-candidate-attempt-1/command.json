@@ -1,6 +1,6 @@
 {
   "argv": [
-    "/Users/admin/.local/bin/uv",
+    "<home>/.local/bin/uv",
     "pip",
     "compile",
     "--verbose",
@@ -15,7 +15,7 @@
     "--no-binary",
     "gputil",
     "--build-constraints",
-    "/Users/admin/dev/ai-perf/ai-performance-engineering/docs/audits/2026-08-30/evidence/integration/full-dependency-graph/build-constraints.txt",
+    "<repo>/docs/audits/2026-08-30/evidence/integration/full-dependency-graph/build-constraints.txt",
     "--no-python-downloads",
     "--no-config",
     "--keyring-provider",
@@ -34,8 +34,8 @@
     "--emit-index-url",
     "--emit-build-options",
     "--output-file",
-    "/Users/admin/dev/ai-perf/ai-performance-engineering/docs/audits/2026-08-30/evidence/integration/full-dependency-graph/full-90-specs-typer0154-rich1371-candidate-attempt-1/resolved-requirements.txt",
-    "/Users/admin/dev/ai-perf/ai-performance-engineering/docs/audits/2026-08-30/evidence/integration/full-dependency-graph/full-90-specs-typer0154-rich1371-candidate-attempt-1/requirements.in"
+    "<repo>/docs/audits/2026-08-30/evidence/integration/full-dependency-graph/full-90-specs-typer0154-rich1371-candidate-attempt-1/resolved-requirements.txt",
+    "<repo>/docs/audits/2026-08-30/evidence/integration/full-dependency-graph/full-90-specs-typer0154-rich1371-candidate-attempt-1/requirements.in"
   ],
   "cwd": "/var/folders/tn/kptc2mn55wlclhrzlvg316tw0000gn/T/aisp-full-dependency-zsyj1rh8",
   "started_utc": "2026-08-31T00:48:56.603238+00:00",

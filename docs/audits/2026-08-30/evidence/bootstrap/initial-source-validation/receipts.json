@@ -10,7 +10,7 @@
       "no:cacheprovider",
       "tests/test_setup_bootstrap.py"
     ],
-    "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering/code",
+    "cwd": "<repo>/code",
     "exit_code": 0,
     "output_log": "pytest.txt",
     "original_output_log": "/var/folders/tn/kptc2mn55wlclhrzlvg316tw0000gn/T/aisp-audit-bootstrap-q7obf5nb/pytest.log"
@@ -22,7 +22,7 @@
       "-n",
       "code/setup.sh"
     ],
-    "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering",
+    "cwd": "<repo>",
     "exit_code": 0,
     "output_log": "bash-syntax.txt",
     "original_output_log": "/var/folders/tn/kptc2mn55wlclhrzlvg316tw0000gn/T/aisp-audit-bootstrap-q7obf5nb/bash-syntax.log"
@@ -38,7 +38,7 @@
       "code/requirements_latest.txt",
       "code/tests/test_setup_bootstrap.py"
     ],
-    "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering",
+    "cwd": "<repo>",
     "exit_code": 0,
     "output_log": "diff-check.txt",
     "original_output_log": "/var/folders/tn/kptc2mn55wlclhrzlvg316tw0000gn/T/aisp-audit-bootstrap-q7obf5nb/diff-check.log"
@@ -65,7 +65,7 @@
       "--no-cache-dir",
       "--disable-pip-version-check"
     ],
-    "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering",
+    "cwd": "<repo>",
     "exit_code": 0,
     "output_log": "index-torch.txt",
     "original_output_log": "/var/folders/tn/kptc2mn55wlclhrzlvg316tw0000gn/T/aisp-audit-bootstrap-q7obf5nb/index-torch.log"
@@ -92,7 +92,7 @@
       "--no-cache-dir",
       "--disable-pip-version-check"
     ],
-    "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering",
+    "cwd": "<repo>",
     "exit_code": 0,
     "output_log": "index-torchaudio.txt",
     "original_output_log": "/var/folders/tn/kptc2mn55wlclhrzlvg316tw0000gn/T/aisp-audit-bootstrap-q7obf5nb/index-torchaudio.log"
@@ -119,7 +119,7 @@
       "--no-cache-dir",
       "--disable-pip-version-check"
     ],
-    "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering",
+    "cwd": "<repo>",
     "exit_code": 0,
     "output_log": "index-triton.txt",
     "original_output_log": "/var/folders/tn/kptc2mn55wlclhrzlvg316tw0000gn/T/aisp-audit-bootstrap-q7obf5nb/index-triton.log"
@@ -147,7 +147,7 @@
       "--disable-pip-version-check",
       "--pre"
     ],
-    "cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering",
+    "cwd": "<repo>",
     "exit_code": 0,
     "output_log": "index-torchao.txt",
     "original_output_log": "/var/folders/tn/kptc2mn55wlclhrzlvg316tw0000gn/T/aisp-audit-bootstrap-q7obf5nb/index-torchao.log"

@@ -384,7 +384,7 @@
       "inode": 217332732,
       "mode": 256,
       "mtime_ns": 1792963838921229236,
-      "path": "/opt/piq-campaigns/root41002512-pr41-research-custody-20261025/postrun022-qualification-001/POSTRUN-AUTHORITY.json",
+      "path": "<campaign-dir>/root41002512-pr41-research-custody-20261025/postrun022-qualification-001/POSTRUN-AUTHORITY.json",
       "sha256": "14bee1c74c4017b749a5c46bc05e8ab54e3c337e0ab028b2ef80fb0826a6c2e3"
     },
     "raw_capture_binding": "Actual022controller child artifact receipts, not historical literal bindings in recipe.",

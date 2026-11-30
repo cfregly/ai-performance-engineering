@@ -99,7 +99,7 @@ It reads retained public JSON files, asserts every displayed result, and does
 not execute the workload. Run it with the Codex bundled Python environment:
 
 ```text
-/Users/admin/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3 \
+<local-runtime-cache>/codex-primary-runtime/dependencies/python/bin/python3 \
   images/render_whiteboard_visuals.py
 ```
 

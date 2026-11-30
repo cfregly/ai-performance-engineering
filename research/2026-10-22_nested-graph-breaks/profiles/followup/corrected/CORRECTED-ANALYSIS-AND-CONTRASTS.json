@@ -5,12 +5,12 @@
         "/usr/bin/python3",
         "-I",
         "-B",
-        "/opt/piq-campaigns/ngb-followup-corrected-reader-001-20261026/retained_trace_reader.py",
+        "<campaign-dir>/ngb-followup-corrected-reader-001-20261026/retained_trace_reader.py",
         "parse",
         "--trace",
-        "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/profile-nested_break_depth8-seed0-flag0-original/profile.chrome.json",
+        "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/profile-nested_break_depth8-seed0-flag0-original/profile.chrome.json",
         "--out",
-        "/opt/piq-campaigns/ngb-followup-corrected-reader-001-20261026/original-flag0.corrected-profile.json",
+        "<campaign-dir>/ngb-followup-corrected-reader-001-20261026/original-flag0.corrected-profile.json",
         "--expected-invocations",
         "5"
       ],
@@ -22,7 +22,7 @@
         "inode": 223102589,
         "mode": 420,
         "mtime_ns": 1792988392191392022,
-        "path": "/opt/piq-campaigns/ngb-followup-corrected-reader-001-20261026/original-flag0.corrected-profile.json",
+        "path": "<campaign-dir>/ngb-followup-corrected-reader-001-20261026/original-flag0.corrected-profile.json",
         "sha256": "a72f05c53438b7e8c4507df567d7159dbedf817f3ac0ea4d10d6508553526d93"
       },
       "parsed": {
@@ -1759,7 +1759,7 @@
         "source_trace": {
           "bytes": 424220,
           "mapping_event_count": 1326,
-          "path": "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/profile-nested_break_depth8-seed0-flag0-original/profile.chrome.json",
+          "path": "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/profile-nested_break_depth8-seed0-flag0-original/profile.chrome.json",
           "raw_event_count": 1326,
           "sha256": "36decead907c0a96ca81b5df856d3467f807bbc6466d0cf167efe6c7d5cffe2f"
         },
@@ -1772,7 +1772,7 @@
         "inode": 223102588,
         "mode": 420,
         "mtime_ns": 1792988392156392450,
-        "path": "/opt/piq-campaigns/ngb-followup-corrected-reader-001-20261026/original-flag0.stderr.txt",
+        "path": "<campaign-dir>/ngb-followup-corrected-reader-001-20261026/original-flag0.stderr.txt",
         "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
       },
       "stdout": {
@@ -1781,7 +1781,7 @@
         "inode": 223102587,
         "mode": 420,
         "mtime_ns": 1792988392194391985,
-        "path": "/opt/piq-campaigns/ngb-followup-corrected-reader-001-20261026/original-flag0.stdout.txt",
+        "path": "<campaign-dir>/ngb-followup-corrected-reader-001-20261026/original-flag0.stdout.txt",
         "sha256": "b83a19b819158c9c361f4d8ed70dda89bde892e25496ad947bb2b8294f722cb2"
       },
       "trace": {
@@ -1790,7 +1790,7 @@
         "inode": 223105048,
         "mode": 420,
         "mtime_ns": 1792987472246491699,
-        "path": "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/profile-nested_break_depth8-seed0-flag0-original/profile.chrome.json",
+        "path": "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/profile-nested_break_depth8-seed0-flag0-original/profile.chrome.json",
         "sha256": "36decead907c0a96ca81b5df856d3467f807bbc6466d0cf167efe6c7d5cffe2f"
       },
       "variant": "original"
@@ -1800,12 +1800,12 @@
         "/usr/bin/python3",
         "-I",
         "-B",
-        "/opt/piq-campaigns/ngb-followup-corrected-reader-001-20261026/retained_trace_reader.py",
+        "<campaign-dir>/ngb-followup-corrected-reader-001-20261026/retained_trace_reader.py",
         "parse",
         "--trace",
-        "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/profile-nested_break_depth8-seed0-flag1-original/profile.chrome.json",
+        "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/profile-nested_break_depth8-seed0-flag1-original/profile.chrome.json",
         "--out",
-        "/opt/piq-campaigns/ngb-followup-corrected-reader-001-20261026/original-flag1.corrected-profile.json",
+        "<campaign-dir>/ngb-followup-corrected-reader-001-20261026/original-flag1.corrected-profile.json",
         "--expected-invocations",
         "5"
       ],
@@ -1817,7 +1817,7 @@
         "inode": 223102592,
         "mode": 420,
         "mtime_ns": 1792988392249391312,
-        "path": "/opt/piq-campaigns/ngb-followup-corrected-reader-001-20261026/original-flag1.corrected-profile.json",
+        "path": "<campaign-dir>/ngb-followup-corrected-reader-001-20261026/original-flag1.corrected-profile.json",
         "sha256": "931ab8d0f6fd3dd7ecd3d776ac50329745514126fafdf564135a9f580e73299a"
       },
       "parsed": {
@@ -2419,7 +2419,7 @@
         "source_trace": {
           "bytes": 71888,
           "mapping_event_count": 266,
-          "path": "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/profile-nested_break_depth8-seed0-flag1-original/profile.chrome.json",
+          "path": "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/profile-nested_break_depth8-seed0-flag1-original/profile.chrome.json",
           "raw_event_count": 266,
           "sha256": "b53d52a5e1ca6772c48a6f0c62b205d13621de008d451816eec8cc254318cd71"
         },
@@ -2432,7 +2432,7 @@
         "inode": 223102591,
         "mode": 420,
         "mtime_ns": 1792988392221391655,
-        "path": "/opt/piq-campaigns/ngb-followup-corrected-reader-001-20261026/original-flag1.stderr.txt",
+        "path": "<campaign-dir>/ngb-followup-corrected-reader-001-20261026/original-flag1.stderr.txt",
         "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
       },
       "stdout": {
@@ -2441,7 +2441,7 @@
         "inode": 223102590,
         "mode": 420,
         "mtime_ns": 1792988392252391275,
-        "path": "/opt/piq-campaigns/ngb-followup-corrected-reader-001-20261026/original-flag1.stdout.txt",
+        "path": "<campaign-dir>/ngb-followup-corrected-reader-001-20261026/original-flag1.stdout.txt",
         "sha256": "8d2a95c382d2fd5ae6d2b2e5f88feab6fed442a120a88eb7bbb2297a1df3a466"
       },
       "trace": {
@@ -2450,7 +2450,7 @@
         "inode": 223102041,
         "mode": 420,
         "mtime_ns": 1792987479099411102,
-        "path": "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/profile-nested_break_depth8-seed0-flag1-original/profile.chrome.json",
+        "path": "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/profile-nested_break_depth8-seed0-flag1-original/profile.chrome.json",
         "sha256": "b53d52a5e1ca6772c48a6f0c62b205d13621de008d451816eec8cc254318cd71"
       },
       "variant": "original"
@@ -2460,12 +2460,12 @@
         "/usr/bin/python3",
         "-I",
         "-B",
-        "/opt/piq-campaigns/ngb-followup-corrected-reader-001-20261026/retained_trace_reader.py",
+        "<campaign-dir>/ngb-followup-corrected-reader-001-20261026/retained_trace_reader.py",
         "parse",
         "--trace",
-        "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/profile-nested_break_depth8-seed0-flag0-no-cudagraph/profile.chrome.json",
+        "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/profile-nested_break_depth8-seed0-flag0-no-cudagraph/profile.chrome.json",
         "--out",
-        "/opt/piq-campaigns/ngb-followup-corrected-reader-001-20261026/no-cudagraph-flag0.corrected-profile.json",
+        "<campaign-dir>/ngb-followup-corrected-reader-001-20261026/no-cudagraph-flag0.corrected-profile.json",
         "--expected-invocations",
         "5"
       ],
@@ -2477,7 +2477,7 @@
         "inode": 223102595,
         "mode": 420,
         "mtime_ns": 1792988392319390455,
-        "path": "/opt/piq-campaigns/ngb-followup-corrected-reader-001-20261026/no-cudagraph-flag0.corrected-profile.json",
+        "path": "<campaign-dir>/ngb-followup-corrected-reader-001-20261026/no-cudagraph-flag0.corrected-profile.json",
         "sha256": "4c4bf43f9757ad98b8f1be843f39bb772de2979bad2b61ddf55966ff17112892"
       },
       "parsed": {
@@ -3494,7 +3494,7 @@
         "source_trace": {
           "bytes": 263608,
           "mapping_event_count": 926,
-          "path": "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/profile-nested_break_depth8-seed0-flag0-no-cudagraph/profile.chrome.json",
+          "path": "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/profile-nested_break_depth8-seed0-flag0-no-cudagraph/profile.chrome.json",
           "raw_event_count": 926,
           "sha256": "3c0184961d37713e573d838e6cb0a85a4d3eab3864db1859be0a8c9fbaf3fe9d"
         },
@@ -3507,7 +3507,7 @@
         "inode": 223102594,
         "mode": 420,
         "mtime_ns": 1792988392288390835,
-        "path": "/opt/piq-campaigns/ngb-followup-corrected-reader-001-20261026/no-cudagraph-flag0.stderr.txt",
+        "path": "<campaign-dir>/ngb-followup-corrected-reader-001-20261026/no-cudagraph-flag0.stderr.txt",
         "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
       },
       "stdout": {
@@ -3516,7 +3516,7 @@
         "inode": 223102593,
         "mode": 420,
         "mtime_ns": 1792988392322390419,
-        "path": "/opt/piq-campaigns/ngb-followup-corrected-reader-001-20261026/no-cudagraph-flag0.stdout.txt",
+        "path": "<campaign-dir>/ngb-followup-corrected-reader-001-20261026/no-cudagraph-flag0.stdout.txt",
         "sha256": "bc2ceb2437ad7008e0710a53a94a42d42baaf9fbdda5778b4d2f0c80dd07a22a"
       },
       "trace": {
@@ -3525,7 +3525,7 @@
         "inode": 223104057,
         "mode": 420,
         "mtime_ns": 1792987811144454823,
-        "path": "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/profile-nested_break_depth8-seed0-flag0-no-cudagraph/profile.chrome.json",
+        "path": "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/profile-nested_break_depth8-seed0-flag0-no-cudagraph/profile.chrome.json",
         "sha256": "3c0184961d37713e573d838e6cb0a85a4d3eab3864db1859be0a8c9fbaf3fe9d"
       },
       "variant": "no-cudagraph"
@@ -3535,12 +3535,12 @@
         "/usr/bin/python3",
         "-I",
         "-B",
-        "/opt/piq-campaigns/ngb-followup-corrected-reader-001-20261026/retained_trace_reader.py",
+        "<campaign-dir>/ngb-followup-corrected-reader-001-20261026/retained_trace_reader.py",
         "parse",
         "--trace",
-        "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/profile-nested_break_depth8-seed0-flag1-no-cudagraph/profile.chrome.json",
+        "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/profile-nested_break_depth8-seed0-flag1-no-cudagraph/profile.chrome.json",
         "--out",
-        "/opt/piq-campaigns/ngb-followup-corrected-reader-001-20261026/no-cudagraph-flag1.corrected-profile.json",
+        "<campaign-dir>/ngb-followup-corrected-reader-001-20261026/no-cudagraph-flag1.corrected-profile.json",
         "--expected-invocations",
         "5"
       ],
@@ -3552,7 +3552,7 @@
         "inode": 223103693,
         "mode": 420,
         "mtime_ns": 1792988392381389697,
-        "path": "/opt/piq-campaigns/ngb-followup-corrected-reader-001-20261026/no-cudagraph-flag1.corrected-profile.json",
+        "path": "<campaign-dir>/ngb-followup-corrected-reader-001-20261026/no-cudagraph-flag1.corrected-profile.json",
         "sha256": "27738640b9b59a4c86d5b094c838221d4c859c12e73c659e178c7c8bd87d8103"
       },
       "parsed": {
@@ -4064,7 +4064,7 @@
         "source_trace": {
           "bytes": 51855,
           "mapping_event_count": 216,
-          "path": "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/profile-nested_break_depth8-seed0-flag1-no-cudagraph/profile.chrome.json",
+          "path": "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/profile-nested_break_depth8-seed0-flag1-no-cudagraph/profile.chrome.json",
           "raw_event_count": 216,
           "sha256": "34113b484bbd9e829e6d35ae432b9917d1c112cc90c26c688695ba1a25220f26"
         },
@@ -4077,7 +4077,7 @@
         "inode": 223102597,
         "mode": 420,
         "mtime_ns": 1792988392352390051,
-        "path": "/opt/piq-campaigns/ngb-followup-corrected-reader-001-20261026/no-cudagraph-flag1.stderr.txt",
+        "path": "<campaign-dir>/ngb-followup-corrected-reader-001-20261026/no-cudagraph-flag1.stderr.txt",
         "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
       },
       "stdout": {
@@ -4086,7 +4086,7 @@
         "inode": 223102596,
         "mode": 420,
         "mtime_ns": 1792988392383389672,
-        "path": "/opt/piq-campaigns/ngb-followup-corrected-reader-001-20261026/no-cudagraph-flag1.stdout.txt",
+        "path": "<campaign-dir>/ngb-followup-corrected-reader-001-20261026/no-cudagraph-flag1.stdout.txt",
         "sha256": "bb816ced8b4094d9f4a37fb6e4e99e7adf4c0677305f7595e8d366901ea2cf23"
       },
       "trace": {
@@ -4095,7 +4095,7 @@
         "inode": 223103773,
         "mode": 420,
         "mtime_ns": 1792987817623376831,
-        "path": "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/profile-nested_break_depth8-seed0-flag1-no-cudagraph/profile.chrome.json",
+        "path": "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/profile-nested_break_depth8-seed0-flag1-no-cudagraph/profile.chrome.json",
         "sha256": "34113b484bbd9e829e6d35ae432b9917d1c112cc90c26c688695ba1a25220f26"
       },
       "variant": "no-cudagraph"
@@ -4393,7 +4393,7 @@
         "inode": 223104815,
         "mode": 420,
         "mtime_ns": 1792987459635639877,
-        "path": "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/memory-nested_break_depth8-seed0-flag0-original/result.json",
+        "path": "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/memory-nested_break_depth8-seed0-flag0-original/result.json",
         "sha256": "2c7110e048ba1c20e78cbd85c654926f2e077eab861532f1f95a2bdcfa688f61"
       },
       "seed": 0,
@@ -4681,7 +4681,7 @@
         "inode": 223103857,
         "mode": 420,
         "mtime_ns": 1792987466413560259,
-        "path": "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/memory-nested_break_depth8-seed0-flag1-original/result.json",
+        "path": "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/memory-nested_break_depth8-seed0-flag1-original/result.json",
         "sha256": "f259e5a574cc76e41d711180adfc086fae3e4a9d1c692e19c5011ab4a975fb8a"
       },
       "seed": 0,
@@ -4969,7 +4969,7 @@
         "inode": 223103835,
         "mode": 420,
         "mtime_ns": 1792987798912602001,
-        "path": "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/memory-nested_break_depth8-seed0-flag0-no-cudagraph/result.json",
+        "path": "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/memory-nested_break_depth8-seed0-flag0-no-cudagraph/result.json",
         "sha256": "0761c9d0dca8f6f198567f72cd8d7c26b6ff1ae722eba4f17ca4a2c2347f2b2d"
       },
       "seed": 0,
@@ -5257,7 +5257,7 @@
         "inode": 223102024,
         "mode": 420,
         "mtime_ns": 1792987805568521925,
-        "path": "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/memory-nested_break_depth8-seed0-flag1-no-cudagraph/result.json",
+        "path": "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/memory-nested_break_depth8-seed0-flag1-no-cudagraph/result.json",
         "sha256": "db227ff0321c52be1d4c75be0d9b6d204a4cb141207b75a9164b3d37c0d20b26"
       },
       "seed": 0,
@@ -5267,366 +5267,366 @@
   "no_gpu_work_or_torch_import": true,
   "numerical_analysis_host": "B200",
   "raw_inputs_after": {
-    "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/memory-nested_break_depth8-seed0-flag0-original/result.json": {
+    "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/memory-nested_break_depth8-seed0-flag0-original/result.json": {
       "bytes": 11388,
       "device": 64772,
       "inode": 223104815,
       "mode": 420,
       "mtime_ns": 1792987459635639877,
-      "path": "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/memory-nested_break_depth8-seed0-flag0-original/result.json",
+      "path": "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/memory-nested_break_depth8-seed0-flag0-original/result.json",
       "sha256": "2c7110e048ba1c20e78cbd85c654926f2e077eab861532f1f95a2bdcfa688f61"
     },
-    "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/memory-nested_break_depth8-seed0-flag1-original/result.json": {
+    "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/memory-nested_break_depth8-seed0-flag1-original/result.json": {
       "bytes": 11386,
       "device": 64772,
       "inode": 223103857,
       "mode": 420,
       "mtime_ns": 1792987466413560259,
-      "path": "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/memory-nested_break_depth8-seed0-flag1-original/result.json",
+      "path": "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/memory-nested_break_depth8-seed0-flag1-original/result.json",
       "sha256": "f259e5a574cc76e41d711180adfc086fae3e4a9d1c692e19c5011ab4a975fb8a"
     },
-    "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/profile-nested_break_depth8-seed0-flag0-original/profile.chrome.json": {
+    "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/profile-nested_break_depth8-seed0-flag0-original/profile.chrome.json": {
       "bytes": 424220,
       "device": 64772,
       "inode": 223105048,
       "mode": 420,
       "mtime_ns": 1792987472246491699,
-      "path": "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/profile-nested_break_depth8-seed0-flag0-original/profile.chrome.json",
+      "path": "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/profile-nested_break_depth8-seed0-flag0-original/profile.chrome.json",
       "sha256": "36decead907c0a96ca81b5df856d3467f807bbc6466d0cf167efe6c7d5cffe2f"
     },
-    "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/profile-nested_break_depth8-seed0-flag0-original/result.json": {
+    "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/profile-nested_break_depth8-seed0-flag0-original/result.json": {
       "bytes": 19578,
       "device": 64772,
       "inode": 223105049,
       "mode": 420,
       "mtime_ns": 1792987472253491617,
-      "path": "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/profile-nested_break_depth8-seed0-flag0-original/result.json",
+      "path": "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/profile-nested_break_depth8-seed0-flag0-original/result.json",
       "sha256": "779510fc15cbc836e4779693901e26145ab40d7fcc992aa04406d76eb09a1c9e"
     },
-    "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/profile-nested_break_depth8-seed0-flag1-original/profile.chrome.json": {
+    "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/profile-nested_break_depth8-seed0-flag1-original/profile.chrome.json": {
       "bytes": 71888,
       "device": 64772,
       "inode": 223102041,
       "mode": 420,
       "mtime_ns": 1792987479099411102,
-      "path": "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/profile-nested_break_depth8-seed0-flag1-original/profile.chrome.json",
+      "path": "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/profile-nested_break_depth8-seed0-flag1-original/profile.chrome.json",
       "sha256": "b53d52a5e1ca6772c48a6f0c62b205d13621de008d451816eec8cc254318cd71"
     },
-    "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/profile-nested_break_depth8-seed0-flag1-original/result.json": {
+    "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/profile-nested_break_depth8-seed0-flag1-original/result.json": {
       "bytes": 19483,
       "device": 64772,
       "inode": 223102042,
       "mode": 420,
       "mtime_ns": 1792987479101411079,
-      "path": "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/profile-nested_break_depth8-seed0-flag1-original/result.json",
+      "path": "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/profile-nested_break_depth8-seed0-flag1-original/result.json",
       "sha256": "9a2997c44ab9b0beaa0dbab827ec22020eaed8c7be1ab5e526ba772fe28a5a04"
     },
-    "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/timeline-nested_break_depth8-seed0-flag0-original/result.json": {
+    "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/timeline-nested_break_depth8-seed0-flag0-original/result.json": {
       "bytes": 208174,
       "device": 64772,
       "inode": 223104771,
       "mode": 420,
       "mtime_ns": 1792987430322983586,
-      "path": "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/timeline-nested_break_depth8-seed0-flag0-original/result.json",
+      "path": "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/timeline-nested_break_depth8-seed0-flag0-original/result.json",
       "sha256": "c01578ee2f60b58caa38250be924d2837a81d2588177d581a56e6004a9eecab2"
     },
-    "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/timeline-nested_break_depth8-seed0-flag1-original/result.json": {
+    "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/timeline-nested_break_depth8-seed0-flag1-original/result.json": {
       "bytes": 204182,
       "device": 64772,
       "inode": 223103811,
       "mode": 420,
       "mtime_ns": 1792987438025893363,
-      "path": "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/timeline-nested_break_depth8-seed0-flag1-original/result.json",
+      "path": "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/timeline-nested_break_depth8-seed0-flag1-original/result.json",
       "sha256": "990303416956c8dfe2f956bf415e3d344a3241b24dd08eac91a15a45f1e97bc7"
     },
-    "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/timeline-nested_break_depth8-seed1-flag0-original/result.json": {
+    "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/timeline-nested_break_depth8-seed1-flag0-original/result.json": {
       "bytes": 208177,
       "device": 64772,
       "inode": 223104785,
       "mode": 420,
       "mtime_ns": 1792987452270726330,
-      "path": "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/timeline-nested_break_depth8-seed1-flag0-original/result.json",
+      "path": "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/timeline-nested_break_depth8-seed1-flag0-original/result.json",
       "sha256": "40bfd87775752e84ce1dadc6703cbd79a8fc9363f3f063f5ecfcd17d83bf897d"
     },
-    "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/timeline-nested_break_depth8-seed1-flag1-original/result.json": {
+    "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/timeline-nested_break_depth8-seed1-flag1-original/result.json": {
       "bytes": 204187,
       "device": 64772,
       "inode": 223103816,
       "mode": 420,
       "mtime_ns": 1792987445044811090,
-      "path": "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/timeline-nested_break_depth8-seed1-flag1-original/result.json",
+      "path": "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/timeline-nested_break_depth8-seed1-flag1-original/result.json",
       "sha256": "1b69ad9867633f95b474718e69c7d16b6d6ba75e02f490eed0309c348ce19862"
     },
-    "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/memory-nested_break_depth8-seed0-flag0-no-cudagraph/result.json": {
+    "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/memory-nested_break_depth8-seed0-flag0-no-cudagraph/result.json": {
       "bytes": 11490,
       "device": 64772,
       "inode": 223103835,
       "mode": 420,
       "mtime_ns": 1792987798912602001,
-      "path": "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/memory-nested_break_depth8-seed0-flag0-no-cudagraph/result.json",
+      "path": "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/memory-nested_break_depth8-seed0-flag0-no-cudagraph/result.json",
       "sha256": "0761c9d0dca8f6f198567f72cd8d7c26b6ff1ae722eba4f17ca4a2c2347f2b2d"
     },
-    "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/memory-nested_break_depth8-seed0-flag1-no-cudagraph/result.json": {
+    "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/memory-nested_break_depth8-seed0-flag1-no-cudagraph/result.json": {
       "bytes": 11488,
       "device": 64772,
       "inode": 223102024,
       "mode": 420,
       "mtime_ns": 1792987805568521925,
-      "path": "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/memory-nested_break_depth8-seed0-flag1-no-cudagraph/result.json",
+      "path": "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/memory-nested_break_depth8-seed0-flag1-no-cudagraph/result.json",
       "sha256": "db227ff0321c52be1d4c75be0d9b6d204a4cb141207b75a9164b3d37c0d20b26"
     },
-    "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/profile-nested_break_depth8-seed0-flag0-no-cudagraph/profile.chrome.json": {
+    "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/profile-nested_break_depth8-seed0-flag0-no-cudagraph/profile.chrome.json": {
       "bytes": 263608,
       "device": 64772,
       "inode": 223104057,
       "mode": 420,
       "mtime_ns": 1792987811144454823,
-      "path": "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/profile-nested_break_depth8-seed0-flag0-no-cudagraph/profile.chrome.json",
+      "path": "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/profile-nested_break_depth8-seed0-flag0-no-cudagraph/profile.chrome.json",
       "sha256": "3c0184961d37713e573d838e6cb0a85a4d3eab3864db1859be0a8c9fbaf3fe9d"
     },
-    "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/profile-nested_break_depth8-seed0-flag0-no-cudagraph/result.json": {
+    "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/profile-nested_break_depth8-seed0-flag0-no-cudagraph/result.json": {
       "bytes": 19325,
       "device": 64772,
       "inode": 223104058,
       "mode": 420,
       "mtime_ns": 1792987811149454763,
-      "path": "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/profile-nested_break_depth8-seed0-flag0-no-cudagraph/result.json",
+      "path": "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/profile-nested_break_depth8-seed0-flag0-no-cudagraph/result.json",
       "sha256": "0ccd7bafd6a58261c449e08a0e08660f7a3543ee63fefeaa4ae949ca4b0a1a61"
     },
-    "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/profile-nested_break_depth8-seed0-flag1-no-cudagraph/profile.chrome.json": {
+    "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/profile-nested_break_depth8-seed0-flag1-no-cudagraph/profile.chrome.json": {
       "bytes": 51855,
       "device": 64772,
       "inode": 223103773,
       "mode": 420,
       "mtime_ns": 1792987817623376831,
-      "path": "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/profile-nested_break_depth8-seed0-flag1-no-cudagraph/profile.chrome.json",
+      "path": "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/profile-nested_break_depth8-seed0-flag1-no-cudagraph/profile.chrome.json",
       "sha256": "34113b484bbd9e829e6d35ae432b9917d1c112cc90c26c688695ba1a25220f26"
     },
-    "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/profile-nested_break_depth8-seed0-flag1-no-cudagraph/result.json": {
+    "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/profile-nested_break_depth8-seed0-flag1-no-cudagraph/result.json": {
       "bytes": 19236,
       "device": 64772,
       "inode": 223103774,
       "mode": 420,
       "mtime_ns": 1792987817624376819,
-      "path": "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/profile-nested_break_depth8-seed0-flag1-no-cudagraph/result.json",
+      "path": "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/profile-nested_break_depth8-seed0-flag1-no-cudagraph/result.json",
       "sha256": "648ff416194cba8b588b2cbcbda9f4515a58a3c6a9750ba55f0787fe2593c7e6"
     },
-    "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/timeline-nested_break_depth8-seed0-flag0-no-cudagraph/result.json": {
+    "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/timeline-nested_break_depth8-seed0-flag0-no-cudagraph/result.json": {
       "bytes": 208271,
       "device": 64772,
       "inode": 223104791,
       "mode": 420,
       "mtime_ns": 1792987772901914672,
-      "path": "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/timeline-nested_break_depth8-seed0-flag0-no-cudagraph/result.json",
+      "path": "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/timeline-nested_break_depth8-seed0-flag0-no-cudagraph/result.json",
       "sha256": "bc8b25a5ef800655ba3f28cc1e243bf034dea8b1fa5242f3e2beb1d49132ab62"
     },
-    "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/timeline-nested_break_depth8-seed0-flag1-no-cudagraph/result.json": {
+    "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/timeline-nested_break_depth8-seed0-flag1-no-cudagraph/result.json": {
       "bytes": 204271,
       "device": 64772,
       "inode": 223103716,
       "mode": 420,
       "mtime_ns": 1792987779512835243,
-      "path": "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/timeline-nested_break_depth8-seed0-flag1-no-cudagraph/result.json",
+      "path": "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/timeline-nested_break_depth8-seed0-flag1-no-cudagraph/result.json",
       "sha256": "dafb19ab6f578133b5a917f19fb55caa46fa37ca209980eb787d7676f0cc9258"
     },
-    "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/timeline-nested_break_depth8-seed1-flag0-no-cudagraph/result.json": {
+    "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/timeline-nested_break_depth8-seed1-flag0-no-cudagraph/result.json": {
       "bytes": 208273,
       "device": 64772,
       "inode": 223103807,
       "mode": 420,
       "mtime_ns": 1792987792575678214,
-      "path": "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/timeline-nested_break_depth8-seed1-flag0-no-cudagraph/result.json",
+      "path": "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/timeline-nested_break_depth8-seed1-flag0-no-cudagraph/result.json",
       "sha256": "7c0cb3c2df2cf18e815f53fe2c6e1a94074c509014aec428e7a15e29a2c039aa"
     },
-    "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/timeline-nested_break_depth8-seed1-flag1-no-cudagraph/result.json": {
+    "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/timeline-nested_break_depth8-seed1-flag1-no-cudagraph/result.json": {
       "bytes": 204274,
       "device": 64772,
       "inode": 223101902,
       "mode": 420,
       "mtime_ns": 1792987786268754043,
-      "path": "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/timeline-nested_break_depth8-seed1-flag1-no-cudagraph/result.json",
+      "path": "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/timeline-nested_break_depth8-seed1-flag1-no-cudagraph/result.json",
       "sha256": "a3ff20171e96a427b5948ba9fdfd92be2e32e6a97552d11115910d7eb16c3a7d"
     }
   },
   "raw_inputs_before": {
-    "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/memory-nested_break_depth8-seed0-flag0-original/result.json": {
+    "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/memory-nested_break_depth8-seed0-flag0-original/result.json": {
       "bytes": 11388,
       "device": 64772,
       "inode": 223104815,
       "mode": 420,
       "mtime_ns": 1792987459635639877,
-      "path": "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/memory-nested_break_depth8-seed0-flag0-original/result.json",
+      "path": "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/memory-nested_break_depth8-seed0-flag0-original/result.json",
       "sha256": "2c7110e048ba1c20e78cbd85c654926f2e077eab861532f1f95a2bdcfa688f61"
     },
-    "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/memory-nested_break_depth8-seed0-flag1-original/result.json": {
+    "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/memory-nested_break_depth8-seed0-flag1-original/result.json": {
       "bytes": 11386,
       "device": 64772,
       "inode": 223103857,
       "mode": 420,
       "mtime_ns": 1792987466413560259,
-      "path": "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/memory-nested_break_depth8-seed0-flag1-original/result.json",
+      "path": "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/memory-nested_break_depth8-seed0-flag1-original/result.json",
       "sha256": "f259e5a574cc76e41d711180adfc086fae3e4a9d1c692e19c5011ab4a975fb8a"
     },
-    "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/profile-nested_break_depth8-seed0-flag0-original/profile.chrome.json": {
+    "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/profile-nested_break_depth8-seed0-flag0-original/profile.chrome.json": {
       "bytes": 424220,
       "device": 64772,
       "inode": 223105048,
       "mode": 420,
       "mtime_ns": 1792987472246491699,
-      "path": "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/profile-nested_break_depth8-seed0-flag0-original/profile.chrome.json",
+      "path": "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/profile-nested_break_depth8-seed0-flag0-original/profile.chrome.json",
       "sha256": "36decead907c0a96ca81b5df856d3467f807bbc6466d0cf167efe6c7d5cffe2f"
     },
-    "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/profile-nested_break_depth8-seed0-flag0-original/result.json": {
+    "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/profile-nested_break_depth8-seed0-flag0-original/result.json": {
       "bytes": 19578,
       "device": 64772,
       "inode": 223105049,
       "mode": 420,
       "mtime_ns": 1792987472253491617,
-      "path": "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/profile-nested_break_depth8-seed0-flag0-original/result.json",
+      "path": "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/profile-nested_break_depth8-seed0-flag0-original/result.json",
       "sha256": "779510fc15cbc836e4779693901e26145ab40d7fcc992aa04406d76eb09a1c9e"
     },
-    "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/profile-nested_break_depth8-seed0-flag1-original/profile.chrome.json": {
+    "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/profile-nested_break_depth8-seed0-flag1-original/profile.chrome.json": {
       "bytes": 71888,
       "device": 64772,
       "inode": 223102041,
       "mode": 420,
       "mtime_ns": 1792987479099411102,
-      "path": "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/profile-nested_break_depth8-seed0-flag1-original/profile.chrome.json",
+      "path": "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/profile-nested_break_depth8-seed0-flag1-original/profile.chrome.json",
       "sha256": "b53d52a5e1ca6772c48a6f0c62b205d13621de008d451816eec8cc254318cd71"
     },
-    "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/profile-nested_break_depth8-seed0-flag1-original/result.json": {
+    "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/profile-nested_break_depth8-seed0-flag1-original/result.json": {
       "bytes": 19483,
       "device": 64772,
       "inode": 223102042,
       "mode": 420,
       "mtime_ns": 1792987479101411079,
-      "path": "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/profile-nested_break_depth8-seed0-flag1-original/result.json",
+      "path": "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/profile-nested_break_depth8-seed0-flag1-original/result.json",
       "sha256": "9a2997c44ab9b0beaa0dbab827ec22020eaed8c7be1ab5e526ba772fe28a5a04"
     },
-    "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/timeline-nested_break_depth8-seed0-flag0-original/result.json": {
+    "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/timeline-nested_break_depth8-seed0-flag0-original/result.json": {
       "bytes": 208174,
       "device": 64772,
       "inode": 223104771,
       "mode": 420,
       "mtime_ns": 1792987430322983586,
-      "path": "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/timeline-nested_break_depth8-seed0-flag0-original/result.json",
+      "path": "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/timeline-nested_break_depth8-seed0-flag0-original/result.json",
       "sha256": "c01578ee2f60b58caa38250be924d2837a81d2588177d581a56e6004a9eecab2"
     },
-    "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/timeline-nested_break_depth8-seed0-flag1-original/result.json": {
+    "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/timeline-nested_break_depth8-seed0-flag1-original/result.json": {
       "bytes": 204182,
       "device": 64772,
       "inode": 223103811,
       "mode": 420,
       "mtime_ns": 1792987438025893363,
-      "path": "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/timeline-nested_break_depth8-seed0-flag1-original/result.json",
+      "path": "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/timeline-nested_break_depth8-seed0-flag1-original/result.json",
       "sha256": "990303416956c8dfe2f956bf415e3d344a3241b24dd08eac91a15a45f1e97bc7"
     },
-    "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/timeline-nested_break_depth8-seed1-flag0-original/result.json": {
+    "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/timeline-nested_break_depth8-seed1-flag0-original/result.json": {
       "bytes": 208177,
       "device": 64772,
       "inode": 223104785,
       "mode": 420,
       "mtime_ns": 1792987452270726330,
-      "path": "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/timeline-nested_break_depth8-seed1-flag0-original/result.json",
+      "path": "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/timeline-nested_break_depth8-seed1-flag0-original/result.json",
       "sha256": "40bfd87775752e84ce1dadc6703cbd79a8fc9363f3f063f5ecfcd17d83bf897d"
     },
-    "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/timeline-nested_break_depth8-seed1-flag1-original/result.json": {
+    "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/timeline-nested_break_depth8-seed1-flag1-original/result.json": {
       "bytes": 204187,
       "device": 64772,
       "inode": 223103816,
       "mode": 420,
       "mtime_ns": 1792987445044811090,
-      "path": "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/timeline-nested_break_depth8-seed1-flag1-original/result.json",
+      "path": "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/timeline-nested_break_depth8-seed1-flag1-original/result.json",
       "sha256": "1b69ad9867633f95b474718e69c7d16b6d6ba75e02f490eed0309c348ce19862"
     },
-    "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/memory-nested_break_depth8-seed0-flag0-no-cudagraph/result.json": {
+    "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/memory-nested_break_depth8-seed0-flag0-no-cudagraph/result.json": {
       "bytes": 11490,
       "device": 64772,
       "inode": 223103835,
       "mode": 420,
       "mtime_ns": 1792987798912602001,
-      "path": "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/memory-nested_break_depth8-seed0-flag0-no-cudagraph/result.json",
+      "path": "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/memory-nested_break_depth8-seed0-flag0-no-cudagraph/result.json",
       "sha256": "0761c9d0dca8f6f198567f72cd8d7c26b6ff1ae722eba4f17ca4a2c2347f2b2d"
     },
-    "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/memory-nested_break_depth8-seed0-flag1-no-cudagraph/result.json": {
+    "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/memory-nested_break_depth8-seed0-flag1-no-cudagraph/result.json": {
       "bytes": 11488,
       "device": 64772,
       "inode": 223102024,
       "mode": 420,
       "mtime_ns": 1792987805568521925,
-      "path": "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/memory-nested_break_depth8-seed0-flag1-no-cudagraph/result.json",
+      "path": "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/memory-nested_break_depth8-seed0-flag1-no-cudagraph/result.json",
       "sha256": "db227ff0321c52be1d4c75be0d9b6d204a4cb141207b75a9164b3d37c0d20b26"
     },
-    "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/profile-nested_break_depth8-seed0-flag0-no-cudagraph/profile.chrome.json": {
+    "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/profile-nested_break_depth8-seed0-flag0-no-cudagraph/profile.chrome.json": {
       "bytes": 263608,
       "device": 64772,
       "inode": 223104057,
       "mode": 420,
       "mtime_ns": 1792987811144454823,
-      "path": "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/profile-nested_break_depth8-seed0-flag0-no-cudagraph/profile.chrome.json",
+      "path": "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/profile-nested_break_depth8-seed0-flag0-no-cudagraph/profile.chrome.json",
       "sha256": "3c0184961d37713e573d838e6cb0a85a4d3eab3864db1859be0a8c9fbaf3fe9d"
     },
-    "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/profile-nested_break_depth8-seed0-flag0-no-cudagraph/result.json": {
+    "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/profile-nested_break_depth8-seed0-flag0-no-cudagraph/result.json": {
       "bytes": 19325,
       "device": 64772,
       "inode": 223104058,
       "mode": 420,
       "mtime_ns": 1792987811149454763,
-      "path": "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/profile-nested_break_depth8-seed0-flag0-no-cudagraph/result.json",
+      "path": "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/profile-nested_break_depth8-seed0-flag0-no-cudagraph/result.json",
       "sha256": "0ccd7bafd6a58261c449e08a0e08660f7a3543ee63fefeaa4ae949ca4b0a1a61"
     },
-    "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/profile-nested_break_depth8-seed0-flag1-no-cudagraph/profile.chrome.json": {
+    "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/profile-nested_break_depth8-seed0-flag1-no-cudagraph/profile.chrome.json": {
       "bytes": 51855,
       "device": 64772,
       "inode": 223103773,
       "mode": 420,
       "mtime_ns": 1792987817623376831,
-      "path": "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/profile-nested_break_depth8-seed0-flag1-no-cudagraph/profile.chrome.json",
+      "path": "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/profile-nested_break_depth8-seed0-flag1-no-cudagraph/profile.chrome.json",
       "sha256": "34113b484bbd9e829e6d35ae432b9917d1c112cc90c26c688695ba1a25220f26"
     },
-    "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/profile-nested_break_depth8-seed0-flag1-no-cudagraph/result.json": {
+    "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/profile-nested_break_depth8-seed0-flag1-no-cudagraph/result.json": {
       "bytes": 19236,
       "device": 64772,
       "inode": 223103774,
       "mode": 420,
       "mtime_ns": 1792987817624376819,
-      "path": "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/profile-nested_break_depth8-seed0-flag1-no-cudagraph/result.json",
+      "path": "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/profile-nested_break_depth8-seed0-flag1-no-cudagraph/result.json",
       "sha256": "648ff416194cba8b588b2cbcbda9f4515a58a3c6a9750ba55f0787fe2593c7e6"
     },
-    "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/timeline-nested_break_depth8-seed0-flag0-no-cudagraph/result.json": {
+    "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/timeline-nested_break_depth8-seed0-flag0-no-cudagraph/result.json": {
       "bytes": 208271,
       "device": 64772,
       "inode": 223104791,
       "mode": 420,
       "mtime_ns": 1792987772901914672,
-      "path": "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/timeline-nested_break_depth8-seed0-flag0-no-cudagraph/result.json",
+      "path": "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/timeline-nested_break_depth8-seed0-flag0-no-cudagraph/result.json",
       "sha256": "bc8b25a5ef800655ba3f28cc1e243bf034dea8b1fa5242f3e2beb1d49132ab62"
     },
-    "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/timeline-nested_break_depth8-seed0-flag1-no-cudagraph/result.json": {
+    "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/timeline-nested_break_depth8-seed0-flag1-no-cudagraph/result.json": {
       "bytes": 204271,
       "device": 64772,
       "inode": 223103716,
       "mode": 420,
       "mtime_ns": 1792987779512835243,
-      "path": "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/timeline-nested_break_depth8-seed0-flag1-no-cudagraph/result.json",
+      "path": "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/timeline-nested_break_depth8-seed0-flag1-no-cudagraph/result.json",
       "sha256": "dafb19ab6f578133b5a917f19fb55caa46fa37ca209980eb787d7676f0cc9258"
     },
-    "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/timeline-nested_break_depth8-seed1-flag0-no-cudagraph/result.json": {
+    "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/timeline-nested_break_depth8-seed1-flag0-no-cudagraph/result.json": {
       "bytes": 208273,
       "device": 64772,
       "inode": 223103807,
       "mode": 420,
       "mtime_ns": 1792987792575678214,
-      "path": "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/timeline-nested_break_depth8-seed1-flag0-no-cudagraph/result.json",
+      "path": "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/timeline-nested_break_depth8-seed1-flag0-no-cudagraph/result.json",
       "sha256": "7c0cb3c2df2cf18e815f53fe2c6e1a94074c509014aec428e7a15e29a2c039aa"
     },
-    "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/timeline-nested_break_depth8-seed1-flag1-no-cudagraph/result.json": {
+    "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/timeline-nested_break_depth8-seed1-flag1-no-cudagraph/result.json": {
       "bytes": 204274,
       "device": 64772,
       "inode": 223101902,
       "mode": 420,
       "mtime_ns": 1792987786268754043,
-      "path": "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/timeline-nested_break_depth8-seed1-flag1-no-cudagraph/result.json",
+      "path": "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/timeline-nested_break_depth8-seed1-flag1-no-cudagraph/result.json",
       "sha256": "a3ff20171e96a427b5948ba9fdfd92be2e32e6a97552d11115910d7eb16c3a7d"
     }
   },
@@ -5638,7 +5638,7 @@
       "inode": 223102575,
       "mode": 256,
       "mtime_ns": 1792988392144392597,
-      "path": "/opt/piq-campaigns/ngb-followup-corrected-reader-001-20261026/retained_trace_reader.py",
+      "path": "<campaign-dir>/ngb-followup-corrected-reader-001-20261026/retained_trace_reader.py",
       "sha256": "dbeefdf49794b75364cca7b6aa28d1297062416b17d757d0ac713aaaa24e09f4"
     },
     {
@@ -5647,7 +5647,7 @@
       "inode": 223102586,
       "mode": 256,
       "mtime_ns": 1792988392153392487,
-      "path": "/opt/piq-campaigns/ngb-followup-corrected-reader-001-20261026/test_retained_trace_reader.py",
+      "path": "<campaign-dir>/ngb-followup-corrected-reader-001-20261026/test_retained_trace_reader.py",
       "sha256": "8fdb91c8e3bb9c4fe48e221c4c67d22e4082c3b91bd8e6c254594198013b8914"
     }
   ],
@@ -5672,7 +5672,7 @@
         "inode": 223104771,
         "mode": 420,
         "mtime_ns": 1792987430322983586,
-        "path": "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/timeline-nested_break_depth8-seed0-flag0-original/result.json",
+        "path": "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/timeline-nested_break_depth8-seed0-flag0-original/result.json",
         "sha256": "c01578ee2f60b58caa38250be924d2837a81d2588177d581a56e6004a9eecab2"
       },
       "seed": 0,
@@ -5691,7 +5691,7 @@
         "inode": 223103811,
         "mode": 420,
         "mtime_ns": 1792987438025893363,
-        "path": "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/timeline-nested_break_depth8-seed0-flag1-original/result.json",
+        "path": "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/timeline-nested_break_depth8-seed0-flag1-original/result.json",
         "sha256": "990303416956c8dfe2f956bf415e3d344a3241b24dd08eac91a15a45f1e97bc7"
       },
       "seed": 0,
@@ -5710,7 +5710,7 @@
         "inode": 223104785,
         "mode": 420,
         "mtime_ns": 1792987452270726330,
-        "path": "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/timeline-nested_break_depth8-seed1-flag0-original/result.json",
+        "path": "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/timeline-nested_break_depth8-seed1-flag0-original/result.json",
         "sha256": "40bfd87775752e84ce1dadc6703cbd79a8fc9363f3f063f5ecfcd17d83bf897d"
       },
       "seed": 1,
@@ -5729,7 +5729,7 @@
         "inode": 223103816,
         "mode": 420,
         "mtime_ns": 1792987445044811090,
-        "path": "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/timeline-nested_break_depth8-seed1-flag1-original/result.json",
+        "path": "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/timeline-nested_break_depth8-seed1-flag1-original/result.json",
         "sha256": "1b69ad9867633f95b474718e69c7d16b6d6ba75e02f490eed0309c348ce19862"
       },
       "seed": 1,
@@ -5748,7 +5748,7 @@
         "inode": 223104791,
         "mode": 420,
         "mtime_ns": 1792987772901914672,
-        "path": "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/timeline-nested_break_depth8-seed0-flag0-no-cudagraph/result.json",
+        "path": "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/timeline-nested_break_depth8-seed0-flag0-no-cudagraph/result.json",
         "sha256": "bc8b25a5ef800655ba3f28cc1e243bf034dea8b1fa5242f3e2beb1d49132ab62"
       },
       "seed": 0,
@@ -5767,7 +5767,7 @@
         "inode": 223103716,
         "mode": 420,
         "mtime_ns": 1792987779512835243,
-        "path": "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/timeline-nested_break_depth8-seed0-flag1-no-cudagraph/result.json",
+        "path": "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/timeline-nested_break_depth8-seed0-flag1-no-cudagraph/result.json",
         "sha256": "dafb19ab6f578133b5a917f19fb55caa46fa37ca209980eb787d7676f0cc9258"
       },
       "seed": 0,
@@ -5786,7 +5786,7 @@
         "inode": 223103807,
         "mode": 420,
         "mtime_ns": 1792987792575678214,
-        "path": "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/timeline-nested_break_depth8-seed1-flag0-no-cudagraph/result.json",
+        "path": "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/timeline-nested_break_depth8-seed1-flag0-no-cudagraph/result.json",
         "sha256": "7c0cb3c2df2cf18e815f53fe2c6e1a94074c509014aec428e7a15e29a2c039aa"
       },
       "seed": 1,
@@ -5805,7 +5805,7 @@
         "inode": 223101902,
         "mode": 420,
         "mtime_ns": 1792987786268754043,
-        "path": "/opt/piq-campaigns/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/timeline-nested_break_depth8-seed1-flag1-no-cudagraph/result.json",
+        "path": "<campaign-dir>/ngb-followup-root41002602-ablation-001-20261026/ablation-output-001/cells/timeline-nested_break_depth8-seed1-flag1-no-cudagraph/result.json",
         "sha256": "a3ff20171e96a427b5948ba9fdfd92be2e32e6a97552d11115910d7eb16c3a7d"
       },
       "seed": 1,

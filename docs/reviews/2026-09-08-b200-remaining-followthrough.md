@@ -269,7 +269,7 @@ remaining inventory rather than treating every skipped declaration as a bug.
 
 Raw timing results, full outputs, profiler binaries, failed attempts, supervision,
 source/tool manifests, and reviewed analyses are retained privately in
-`/Users/admin/.codex/artifacts/ai-perf-followthrough2-20260908/`.
+`<local-artifacts>/ai-perf-followthrough2-20260908/`.
 The final remote transfer verification covers **399 files / 1,179,540,870 bytes**
 with zero size or SHA-256 mismatches; inventory digest is
 `28ff674a32e882756f6877535cee1afcf4ffc759b83aa81a444d06edaf9c616a`.

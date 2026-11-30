@@ -126,7 +126,7 @@ tests/test_mcp_tools.py:655: AssertionError
     haveNameConstant = hasattr(ast,'NameConstant')
 
 ch15/placement_sim.py:35
-  /Users/admin/dev/ai-perf/ai-performance-engineering/code/ch15/placement_sim.py:35: RuntimeWarning: [ch15] placement_sim expects torch>=2.10 with CUDA 13 for Blackwell (B200/B300, GB200/GB300); falling back to compatibility mode.
+  <repo>/code/ch15/placement_sim.py:35: RuntimeWarning: [ch15] placement_sim expects torch>=2.10 with CUDA 13 for Blackwell (B200/B300, GB200/GB300); falling back to compatibility mode.
     warnings.warn(
 
 tests/test_anti_cheat_protections.py: 5 warnings
@@ -134,7 +134,7 @@ tests/test_audit_wave1_harness.py: 5 warnings
 tests/test_benchmark_story_metadata.py: 1 warning
 tests/test_protection_effectiveness.py: 1 warning
 tests/test_seed_config_immutability.py: 2 warnings
-  /Users/admin/dev/ai-perf/ai-performance-engineering/code/core/harness/benchmark_harness.py:4856: RuntimeWarning: ENVIRONMENT INVALID: Non-Linux platform 'darwin' is not supported for benchmark validity checks.
+  <repo>/code/core/harness/benchmark_harness.py:4856: RuntimeWarning: ENVIRONMENT INVALID: Non-Linux platform 'darwin' is not supported for benchmark validity checks.
     warn_module.warn(message, RuntimeWarning)
 
 tests/test_anti_cheat_protections.py::TestTimingProtections::test_clock_drift_monotonic
@@ -142,12 +142,12 @@ tests/test_anti_cheat_protections.py::TestWorkloadProtections::test_early_exit_c
 tests/test_anti_cheat_protections.py::TestEvaluationProtections::test_timeout_manipulation_immutability
 tests/test_anti_cheat_protections.py::TestEvaluationProtectionsExtended::test_self_modifying_tests_prevention
 tests/test_protection_effectiveness.py::TestMissingEdgeCases::test_cuda_oom_recovery
-  /Users/admin/dev/ai-perf/ai-performance-engineering/code/core/harness/benchmark_harness.py:4904: RuntimeWarning: BENCHMARK_FN ANTI-PATTERN WARNING: benchmark_fn() contains hot-path work that will distort timings or hide the real kernel cost.
+  <repo>/code/core/harness/benchmark_harness.py:4904: RuntimeWarning: BENCHMARK_FN ANTI-PATTERN WARNING: benchmark_fn() contains hot-path work that will distort timings or hide the real kernel cost.
   - benchmark_fn() allocates tensors via torch.ones_like() (line 65); preallocate reusable buffers in setup() unless allocation cost is the benchmarked behavior
     warn_module.warn(message, RuntimeWarning)
 
 tests/test_environment_validation_enforcement.py::test_environment_virtualization_strict_is_warning_only
-  /Users/admin/dev/ai-perf/ai-performance-engineering/code/core/harness/benchmark_harness.py:4846: RuntimeWarning: ENVIRONMENT WARNING: Cgroup mount (/sys/fs/cgroup) not found; cannot validate cgroup resource limits.
+  <repo>/code/core/harness/benchmark_harness.py:4846: RuntimeWarning: ENVIRONMENT WARNING: Cgroup mount (/sys/fs/cgroup) not found; cannot validate cgroup resource limits.
     warn_module.warn(f"ENVIRONMENT WARNING: {warning}", RuntimeWarning)
 
 tests/test_fail_fast_helper_narrowing.py::test_benchmark_harness_warns_when_mark_execution_complete_fails_on_cpu

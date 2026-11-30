@@ -111,7 +111,7 @@
           "bytes": 85780
         },
         "zymtrace-without-nested-graph-breaks-x.stacks.json": {
-          "sha256": "da858ef29d1e92e6d12f78616acc2529e5c49dbe3a5bdce1cf3d5f19b03dd172",
+          "sha256": "fafd2609e393b7606769181696a25f595e60969449527b5a9766a2bafa0b3791",
           "bytes": 385668
         }
       }
@@ -145,7 +145,7 @@
           "bytes": 122432
         },
         "zymtrace-with-nested-graph-breaks-x.stacks.json": {
-          "sha256": "9d95d9c11adf5adc5de259af1e76e6dd207af2f8e9a8ebb708a71aec643f7364",
+          "sha256": "37a83ecb6f0f3ac8cb7691471e550ab5c7c568c791c4f1d9aa02b22fce55a1ff",
           "bytes": 704650
         }
       }

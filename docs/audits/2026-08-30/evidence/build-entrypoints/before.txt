@@ -638,42 +638,42 @@ tests/test_build_entrypoints.py:94: in test_tma_build_helper_dry_run_uses_existi
 E   AssertionError: Unknown option: --dry-run
 E     
 E   assert 1 == 0
-E    +  where 1 = CompletedProcess(args=['bash', '/Users/admin/dev/ai-perf/ai-performance-engineering/code/core/scripts/build_tma_demos.sh', '--arch', 'sm_100', '--dry-run'], returncode=1, stdout='', stderr='Unknown option: --dry-run\n').returncode
+E    +  where 1 = CompletedProcess(args=['bash', '<repo>/code/core/scripts/build_tma_demos.sh', '--arch', 'sm_100', '--dry-run'], returncode=1, stdout='', stderr='Unknown option: --dry-run\n').returncode
 _____ test_tma_build_helper_dry_run_uses_existing_suffixed_targets[sm_103] _____
 tests/test_build_entrypoints.py:94: in test_tma_build_helper_dry_run_uses_existing_suffixed_targets
     assert result.returncode == 0, result.stdout + result.stderr
 E   AssertionError: Unknown option: --dry-run
 E     
 E   assert 1 == 0
-E    +  where 1 = CompletedProcess(args=['bash', '/Users/admin/dev/ai-perf/ai-performance-engineering/code/core/scripts/build_tma_demos.sh', '--arch', 'sm_103', '--dry-run'], returncode=1, stdout='', stderr='Unknown option: --dry-run\n').returncode
+E    +  where 1 = CompletedProcess(args=['bash', '<repo>/code/core/scripts/build_tma_demos.sh', '--arch', 'sm_103', '--dry-run'], returncode=1, stdout='', stderr='Unknown option: --dry-run\n').returncode
 _____ test_tma_build_helper_dry_run_uses_existing_suffixed_targets[sm_120] _____
 tests/test_build_entrypoints.py:94: in test_tma_build_helper_dry_run_uses_existing_suffixed_targets
     assert result.returncode == 0, result.stdout + result.stderr
 E   AssertionError: Unknown option: --dry-run
 E     
 E   assert 1 == 0
-E    +  where 1 = CompletedProcess(args=['bash', '/Users/admin/dev/ai-perf/ai-performance-engineering/code/core/scripts/build_tma_demos.sh', '--arch', 'sm_120', '--dry-run'], returncode=1, stdout='', stderr='Unknown option: --dry-run\n').returncode
+E    +  where 1 = CompletedProcess(args=['bash', '<repo>/code/core/scripts/build_tma_demos.sh', '--arch', 'sm_120', '--dry-run'], returncode=1, stdout='', stderr='Unknown option: --dry-run\n').returncode
 _____ test_tma_build_helper_dry_run_uses_existing_suffixed_targets[sm_121] _____
 tests/test_build_entrypoints.py:94: in test_tma_build_helper_dry_run_uses_existing_suffixed_targets
     assert result.returncode == 0, result.stdout + result.stderr
 E   AssertionError: Unknown option: --dry-run
 E     
 E   assert 1 == 0
-E    +  where 1 = CompletedProcess(args=['bash', '/Users/admin/dev/ai-perf/ai-performance-engineering/code/core/scripts/build_tma_demos.sh', '--arch', 'sm_121', '--dry-run'], returncode=1, stdout='', stderr='Unknown option: --dry-run\n').returncode
+E    +  where 1 = CompletedProcess(args=['bash', '<repo>/code/core/scripts/build_tma_demos.sh', '--arch', 'sm_121', '--dry-run'], returncode=1, stdout='', stderr='Unknown option: --dry-run\n').returncode
 ___________ test_warp_ci_wrapper_reaches_real_help_from_outside_code ___________
 tests/test_build_entrypoints.py:108: in test_warp_ci_wrapper_reaches_real_help_from_outside_code
     assert result.returncode == 0, result.stdout + result.stderr
-E   AssertionError: /opt/miniconda3/bin/python: can't open file '/Users/admin/dev/ai-perf/ai-performance-engineering/code/core/tests/test_warp_specialization.py': [Errno 2] No such file or directory
+E   AssertionError: /opt/miniconda3/bin/python: can't open file '<repo>/code/core/tests/test_warp_specialization.py': [Errno 2] No such file or directory
 E     
 E   assert 2 == 0
-E    +  where 2 = CompletedProcess(args=['bash', '/Users/admin/dev/ai-perf/ai-performance-engineering/code/core/scripts/run_warp_special...i-perf/ai-performance-engineering/code/core/tests/test_warp_specialization.py': [Errno 2] No such file or directory\n").returncode
+E    +  where 2 = CompletedProcess(args=['bash', '<repo>/code/core/scripts/run_warp_special...i-perf/ai-performance-engineering/code/core/tests/test_warp_specialization.py': [Errno 2] No such file or directory\n").returncode
 ______ test_cmake_architecture_policy_preserves_supported_override[100a] _______
 tests/test_build_entrypoints.py:133: in test_cmake_architecture_policy_preserves_supported_override
     assert result.returncode == 0, result.stdout + result.stderr
 E   AssertionError: CMake Error at /private/var/folders/tn/kptc2mn55wlclhrzlvg316tw0000gn/T/pytest-of-admin/pytest-1556/test_cmake_architecture_policy0/policy.cmake:1 (include):
 E       include could not find requested file:
 E     
-E         /Users/admin/dev/ai-perf/ai-performance-engineering/code/labs/custom_vs_cublas/cutlass_gemm/BlackwellBuildConfig.cmake
+E         <repo>/code/labs/custom_vs_cublas/cutlass_gemm/BlackwellBuildConfig.cmake
 E     
 E     
 E     
@@ -685,7 +685,7 @@ tests/test_build_entrypoints.py:133: in test_cmake_architecture_policy_preserves
 E   AssertionError: CMake Error at /private/var/folders/tn/kptc2mn55wlclhrzlvg316tw0000gn/T/pytest-of-admin/pytest-1556/test_cmake_architecture_policy1/policy.cmake:1 (include):
 E       include could not find requested file:
 E     
-E         /Users/admin/dev/ai-perf/ai-performance-engineering/code/labs/custom_vs_cublas/cutlass_gemm/BlackwellBuildConfig.cmake
+E         <repo>/code/labs/custom_vs_cublas/cutlass_gemm/BlackwellBuildConfig.cmake
 E     
 E     
 E     
@@ -697,7 +697,7 @@ tests/test_build_entrypoints.py:133: in test_cmake_architecture_policy_preserves
 E   AssertionError: CMake Error at /private/var/folders/tn/kptc2mn55wlclhrzlvg316tw0000gn/T/pytest-of-admin/pytest-1556/test_cmake_architecture_policy2/policy.cmake:1 (include):
 E       include could not find requested file:
 E     
-E         /Users/admin/dev/ai-perf/ai-performance-engineering/code/labs/custom_vs_cublas/cutlass_gemm/BlackwellBuildConfig.cmake
+E         <repo>/code/labs/custom_vs_cublas/cutlass_gemm/BlackwellBuildConfig.cmake
 E     
 E     
 E     
@@ -744,7 +744,7 @@ tests/test_build_entrypoints.py:147: in test_cmake_reads_abi_from_the_actual_sel
 E   AssertionError: CMake Error at /private/var/folders/tn/kptc2mn55wlclhrzlvg316tw0000gn/T/pytest-of-admin/pytest-1556/test_cmake_reads_abi_from_the_0/policy.cmake:1 (include):
 E       include could not find requested file:
 E     
-E         /Users/admin/dev/ai-perf/ai-performance-engineering/code/labs/custom_vs_cublas/cutlass_gemm/BlackwellBuildConfig.cmake
+E         <repo>/code/labs/custom_vs_cublas/cutlass_gemm/BlackwellBuildConfig.cmake
 E     
 E     
 E     

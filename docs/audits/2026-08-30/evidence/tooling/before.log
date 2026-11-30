@@ -124,10 +124,10 @@ Traceback (most recent call last):
     self.handle_one_request()
   File "/opt/miniconda3/lib/python3.12/http/server.py", line 424, in handle_one_request
     method()
-  File "/Users/admin/dev/ai-perf/ai-performance-engineering/code/monitoring/prometheus_exporter.py", line 162, in do_GET
+  File "<repo>/code/monitoring/prometheus_exporter.py", line 162, in do_GET
     metrics = self.collector.format_prometheus()
               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  File "/Users/admin/dev/ai-perf/ai-performance-engineering/code/tests/test_audit_wave1_tooling_regressions.py", line 61, in format_prometheus
+  File "<repo>/code/tests/test_audit_wave1_tooling_regressions.py", line 61, in format_prometheus
     return exporter.format_prometheus_metrics(gpu_series(8))
            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 AttributeError: module 'monitoring.prometheus_exporter' has no attribute 'format_prometheus_metrics'

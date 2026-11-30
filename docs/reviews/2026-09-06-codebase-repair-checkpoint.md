@@ -1566,7 +1566,7 @@ numerical discrepancy. Actual source factories, normal harness verification,
 and profiling must still be rerun after implementation.
 
 Compact reports, logs, CSV tables, and scripts for Waves35–40 are retained at
-`/Users/admin/.codex/artifacts/ai-perf-remaining-20260906/`. Large raw captures
+`<local-artifacts>/ai-perf-remaining-20260906/`. Large raw captures
 and output dumps remain in the corresponding direct-host wave directories.
 The Llama compiler also logged the existing CUTLASS generator/DSL namespace
 incompatibility; the measured run does not demonstrate CUTLASS backend coverage.
@@ -1671,7 +1671,7 @@ CUDA generator controls remain intact. Thirty worker resets across 15 files
 need explicit parent-to-worker seed transport and are being repaired separately.
 
 Compact Wave44 receipts are retained under
-`/Users/admin/.codex/artifacts/ai-perf-remaining-20260906/wave44-validation-20260907T074913Z`.
+`<local-artifacts>/ai-perf-remaining-20260906/wave44-validation-20260907T074913Z`.
 These remain practical portable B200 checks; they do not qualify unavailable
 hardware or supply canonical locked-clock performance evidence.
 
@@ -1751,7 +1751,7 @@ initialization, which fails before the model workload runs. An unredirected
 source invocation is queued to retain the engine's underlying diagnostic.
 Neither failed router attempt counts as execution coverage. Compact reports
 and logs are retained under
-`/Users/admin/.codex/artifacts/ai-perf-remaining-20260906/wave46`;
+`<local-artifacts>/ai-perf-remaining-20260906/wave46`;
 large tensor and profiler captures remain on the B200 host.
 
 ### Waves47–49: compiler-state reproduction and training repairs

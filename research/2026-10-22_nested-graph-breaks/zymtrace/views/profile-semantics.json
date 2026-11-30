@@ -28,10 +28,10 @@
   "arms": {
     "disabled": {
       "expected_pid": 632510,
-      "gpu_uuid": "GPU-7f4a68da-6dbf-a5df-0493-5f3f6e7786fd",
+      "gpu_uuid": "GPU-00000000-0000-0000-0000-000000000001",
       "events": {
         "path": "zymtrace/captures/torch2141-b200-20261026/disabled/zymtrace-export/cuda-events.raw.json",
-        "sha256": "29bf27a908c16899b21fde3eaf458644e16b3c29e97b042514bd3bf26572667f"
+        "sha256": "5ea20981b033524a8410096ae1e0788ec6685331c9825cfe3d74af5557c94c8c"
       },
       "accepted_records": 104,
       "excluded_records": 0,
@@ -45,10 +45,10 @@
     },
     "enabled": {
       "expected_pid": 632770,
-      "gpu_uuid": "GPU-7f4a68da-6dbf-a5df-0493-5f3f6e7786fd",
+      "gpu_uuid": "GPU-00000000-0000-0000-0000-000000000001",
       "events": {
         "path": "zymtrace/captures/torch2141-b200-20261026/enabled/zymtrace-export/cuda-events.raw.json",
-        "sha256": "9e734975e97702399966d5c5d95454f256affb6b763db7d237b1503a678d1185"
+        "sha256": "9eb5fe5c699e2da50781451c9206a81f7a9f07708688c67936e04755ca0b2337"
       },
       "accepted_records": 188,
       "excluded_records": 104,

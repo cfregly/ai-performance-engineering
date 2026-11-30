@@ -16,16 +16,16 @@
       "TORCHINDUCTOR_CACHE_DIR": {
         "initial_entries": [],
         "initially_empty": true,
-        "path": "/opt/piq-campaigns/ngb-zymtrace-root161-20261026-004/attempt/enabled/torchinductor-cache"
+        "path": "<campaign-dir>/ngb-zymtrace-root161-20261026-004/attempt/enabled/torchinductor-cache"
       },
       "TRITON_CACHE_DIR": {
         "initial_entries": [],
         "initially_empty": true,
-        "path": "/opt/piq-campaigns/ngb-zymtrace-root161-20261026-004/attempt/enabled/triton-cache"
+        "path": "<campaign-dir>/ngb-zymtrace-root161-20261026-004/attempt/enabled/triton-cache"
       }
     },
-    "cuda_visible_devices": "GPU-7f4a68da-6dbf-a5df-0493-5f3f6e7786fd",
-    "expected_gpu_uuid": "GPU-7f4a68da-6dbf-a5df-0493-5f3f6e7786fd"
+    "cuda_visible_devices": "GPU-00000000-0000-0000-0000-000000000001",
+    "expected_gpu_uuid": "GPU-00000000-0000-0000-0000-000000000001"
   },
   "correctness": {
     "first_compiled_call": {
@@ -247,10 +247,10 @@
       10,
       0
     ],
-    "cuda_visible_devices": "GPU-7f4a68da-6dbf-a5df-0493-5f3f6e7786fd",
-    "expected_gpu_uuid": "GPU-7f4a68da-6dbf-a5df-0493-5f3f6e7786fd",
+    "cuda_visible_devices": "GPU-00000000-0000-0000-0000-000000000001",
+    "expected_gpu_uuid": "GPU-00000000-0000-0000-0000-000000000001",
     "logical_index": 0,
-    "observed_uuid": "GPU-7f4a68da-6dbf-a5df-0493-5f3f6e7786fd",
+    "observed_uuid": "GPU-00000000-0000-0000-0000-000000000001",
     "observed_uuid_source": "controller-bound CUDA_VISIBLE_DEVICES",
     "optional_torch_device_uuid": "<torch._C._CUuuid object at 0x722e75ff38b0>",
     "torch_name": "NVIDIA B200",
@@ -322,7 +322,7 @@
   "profile_requested": false,
   "provenance": {
     "argv": [
-      "/opt/piq-campaigns/ngb-zymtrace-root161-20261026-004/source/research/2026-10-22_nested-graph-breaks/benchmark.py",
+      "<campaign-dir>/ngb-zymtrace-root161-20261026-004/source/research/2026-10-22_nested-graph-breaks/benchmark.py",
       "--case",
       "nested_break_depth8",
       "--enabled",
@@ -330,16 +330,16 @@
       "--seed",
       "0",
       "--out",
-      "/opt/piq-campaigns/ngb-zymtrace-root161-20261026-004/attempt/enabled/benchmark-result",
+      "<campaign-dir>/ngb-zymtrace-root161-20261026-004/attempt/enabled/benchmark-result",
       "--expected-gpu-uuid",
-      "GPU-7f4a68da-6dbf-a5df-0493-5f3f6e7786fd"
+      "GPU-00000000-0000-0000-0000-000000000001"
     ],
     "flag_source_snapshot_line": 587,
-    "flag_source_snapshot_path": "/opt/piq-campaigns/ngb-zymtrace-root161-20261026-004/source/research/2026-10-22_nested-graph-breaks/pytorch-main-dynamo-config.py",
+    "flag_source_snapshot_path": "<campaign-dir>/ngb-zymtrace-root161-20261026-004/source/research/2026-10-22_nested-graph-breaks/pytorch-main-dynamo-config.py",
     "flag_source_snapshot_sha256": null,
     "stderr_capture_owner": "controller",
     "timing_clock": "time.perf_counter_ns",
-    "worker_source_path": "/opt/piq-campaigns/ngb-zymtrace-root161-20261026-004/source/research/2026-10-22_nested-graph-breaks/benchmark.py",
+    "worker_source_path": "<campaign-dir>/ngb-zymtrace-root161-20261026-004/source/research/2026-10-22_nested-graph-breaks/benchmark.py",
     "worker_source_sha256": "4c7a5a8dcef474405be19a87d22cfdeb7ea564c76f19acc67ddcd1125d247689"
   },
   "runtime": {
@@ -364,7 +364,7 @@
       "enable_autograd_cache": false,
       "enable_remote_autograd_cache": false
     },
-    "hostname": "fregly-dev",
+    "hostname": "<gpu-host>",
     "inductor_options": {
       "autotune_remote_cache": false,
       "bundled_autotune_remote_cache": false,

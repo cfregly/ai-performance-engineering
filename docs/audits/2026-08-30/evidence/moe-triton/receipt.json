@@ -85,7 +85,7 @@
     "triton_inference"
   ],
   "final_test_command": "PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 /opt/miniconda3/bin/python -m pytest -q -rs -p no:cacheprovider tests/test_audit_wave1_moe_triton.py tests/test_moe_journey_runtime_hotpath.py --junitxml=/tmp/aisp-moe-triton-final.xml > /tmp/aisp-moe-triton-final.txt 2>&1",
-  "final_test_cwd": "/Users/admin/dev/ai-perf/ai-performance-engineering/code",
+  "final_test_cwd": "<repo>/code",
   "final_result": {
     "passed": 27,
     "skipped": 32,

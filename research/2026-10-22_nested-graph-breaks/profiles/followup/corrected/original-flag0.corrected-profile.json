@@ -1732,7 +1732,7 @@
   "source_trace": {
     "bytes": 424220,
     "mapping_event_count": 1326,
-    "path": "/opt/piq-campaigns/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/profile-nested_break_depth8-seed0-flag0-original/profile.chrome.json",
+    "path": "<campaign-dir>/ngb-followup-root41002601-primary-001-20261026/primary-output-001/cells/profile-nested_break_depth8-seed0-flag0-original/profile.chrome.json",
     "raw_event_count": 1326,
     "sha256": "36decead907c0a96ca81b5df856d3467f807bbc6466d0cf167efe6c7d5cffe2f"
   },

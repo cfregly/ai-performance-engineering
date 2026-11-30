@@ -1,6 +1,6 @@
 {
   "created_at_utc": "2026-08-30T23:20:37Z",
-  "repo": "/Users/admin/dev/ai-perf/ai-performance-engineering",
+  "repo": "<repo>",
   "head": "b57e4c6a9e261c09ac09208705d040c81b03d35e",
   "branch": "codex/audit-remediation-20260830",
   "source_inventory_sha256": "474779ab49b67c5c888e5f689b2400204b6d0f46f304219cedd0773694b6e1ba",
@@ -102,7 +102,7 @@
           "--arch",
           "sm_100a",
           "--output-dir",
-          "/Users/admin/dev/ai-perf/ai-performance-engineering/docs/audits/2026-08-30/evidence/feature-cuda/standalone-sm100a-attempt-1"
+          "<repo>/docs/audits/2026-08-30/evidence/feature-cuda/standalone-sm100a-attempt-1"
         ],
         "exit_code": 3,
         "log": "preflight-1.txt",
@@ -115,7 +115,7 @@
           "--arch",
           "sm_90",
           "--output-dir",
-          "/Users/admin/dev/ai-perf/ai-performance-engineering/docs/audits/2026-08-30/evidence/feature-cuda/standalone-sm90-attempt-1"
+          "<repo>/docs/audits/2026-08-30/evidence/feature-cuda/standalone-sm90-attempt-1"
         ],
         "exit_code": 3,
         "log": "preflight-2.txt",
@@ -130,7 +130,7 @@
           "--arch",
           "sm_100a",
           "--output-dir",
-          "/Users/admin/dev/ai-perf/ai-performance-engineering/docs/audits/2026-08-30/evidence/feature-cuda/bias-sm100a-attempt-1"
+          "<repo>/docs/audits/2026-08-30/evidence/feature-cuda/bias-sm100a-attempt-1"
         ],
         "exit_code": 3,
         "log": "preflight-3.txt",
@@ -145,7 +145,7 @@
           "--arch",
           "sm_90",
           "--output-dir",
-          "/Users/admin/dev/ai-perf/ai-performance-engineering/docs/audits/2026-08-30/evidence/feature-cuda/grace-sm90-attempt-1"
+          "<repo>/docs/audits/2026-08-30/evidence/feature-cuda/grace-sm90-attempt-1"
         ],
         "exit_code": 3,
         "log": "preflight-4.txt",
@@ -172,7 +172,7 @@
           "--arch",
           "sm_100a",
           "--output-dir",
-          "/Users/admin/dev/ai-perf/ai-performance-engineering/docs/audits/2026-08-30/evidence/feature-cuda/standalone-sm100a-attempt-2"
+          "<repo>/docs/audits/2026-08-30/evidence/feature-cuda/standalone-sm100a-attempt-2"
         ],
         "exit_code": 3,
         "log": "preflight-final-1.txt",
@@ -185,7 +185,7 @@
           "--arch",
           "sm_90",
           "--output-dir",
-          "/Users/admin/dev/ai-perf/ai-performance-engineering/docs/audits/2026-08-30/evidence/feature-cuda/standalone-sm90-attempt-2"
+          "<repo>/docs/audits/2026-08-30/evidence/feature-cuda/standalone-sm90-attempt-2"
         ],
         "exit_code": 3,
         "log": "preflight-final-2.txt",
@@ -200,7 +200,7 @@
           "--arch",
           "sm_100a",
           "--output-dir",
-          "/Users/admin/dev/ai-perf/ai-performance-engineering/docs/audits/2026-08-30/evidence/feature-cuda/bias-sm100a-attempt-2"
+          "<repo>/docs/audits/2026-08-30/evidence/feature-cuda/bias-sm100a-attempt-2"
         ],
         "exit_code": 3,
         "log": "preflight-final-3.txt",
@@ -215,7 +215,7 @@
           "--arch",
           "sm_90",
           "--output-dir",
-          "/Users/admin/dev/ai-perf/ai-performance-engineering/docs/audits/2026-08-30/evidence/feature-cuda/grace-sm90-attempt-2"
+          "<repo>/docs/audits/2026-08-30/evidence/feature-cuda/grace-sm90-attempt-2"
         ],
         "exit_code": 3,
         "log": "preflight-final-4.txt",

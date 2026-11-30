@@ -3,7 +3,7 @@
     {
       "path": "flag0.chrome.json",
       "bytes": 422226,
-      "sha256": "f178bdaca37b059b3f33356542ae8d20c31d511b737d853fef867fa52bef5290",
+      "sha256": "b5177861f253a80d59f0f2b0550234198532dbe2d4c4cb1843abec8f649cca8e",
       "flag": false,
       "tool": "PyTorch Chrome trace",
       "cohort": "historical002"
@@ -11,7 +11,7 @@
     {
       "path": "flag1.chrome.json",
       "bytes": 71482,
-      "sha256": "9457b012d1c3970f46b1d0fe025b6ac63bfff45d52fb85fee5e01c4bf4f1bb2f",
+      "sha256": "ba88f45487bc42c8c67f256457f3455464eeee9684a767f7be8f1c33642341a0",
       "flag": true,
       "tool": "PyTorch Chrome trace",
       "cohort": "historical002"

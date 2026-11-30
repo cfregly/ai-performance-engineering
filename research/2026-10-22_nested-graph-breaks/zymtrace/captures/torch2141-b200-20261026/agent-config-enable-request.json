@@ -4,7 +4,7 @@
       "entries": [
         {
           "expires_at": "2026-10-26T20:30:10.484404Z",
-          "expression": "host.name == \"fregly-dev\"",
+          "expression": "host.name == \"<gpu-host>\"",
           "project": "01a179e0-0117-7811-bf59-2c5f4e850e1c",
           "settings": [
             {
