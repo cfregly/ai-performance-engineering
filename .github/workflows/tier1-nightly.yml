@@ -545,7 +545,7 @@ jobs:
         run: python -m pip install pyyaml==6.0.2
 
       - name: Download immutable Tier-1 candidate history
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           artifact-ids: ${{ env.TIER1_CANDIDATE_HISTORY_ARTIFACT_ID }}
           merge-multiple: true
@@ -622,14 +622,14 @@ jobs:
         run: python -m pip install pyyaml==6.0.2
 
       - name: Download immutable Tier-1 candidate history
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           artifact-ids: ${{ env.TIER1_CANDIDATE_HISTORY_ARTIFACT_ID }}
           merge-multiple: true
           path: /tmp/tier1-candidate
 
       - name: Download immutable Tier-1 benchmark evidence
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           artifact-ids: ${{ env.TIER1_EVIDENCE_ARTIFACT_ID }}
           merge-multiple: true
