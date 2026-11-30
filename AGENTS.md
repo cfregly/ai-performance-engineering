@@ -20,6 +20,8 @@ Repository skills live under `.agents/skills/` (also linked at `.claude/skills/`
 - [`benchmark-pair-authoring`](.agents/skills/benchmark-pair-authoring/SKILL.md): authoring and repairing `BaseBenchmark`/`VerificationPayloadMixin` pairs, deterministic seeds, and discriminating tolerances
 - [`blackwell-kernel-profiling`](.agents/skills/blackwell-kernel-profiling/SKILL.md): SM100/SM103/SM120/SM121 architecture discipline, cold-cache abort attribution, and Nsys/NCU/Torch profiling
 - [`mcp-and-cluster-ops`](.agents/skills/mcp-and-cluster-ops/SKILL.md): 120-tool MCP server maintenance, CLI/Engine parity, cluster evals, and public identifier hygiene
+- [`pytorch-upgrade-and-lab-audit`](.agents/skills/pytorch-upgrade-and-lab-audit/SKILL.md): PyTorch/CUDA version pin upgrades, standalone lab pins, parallel all-labs concept audits, and live Blackwell verification
+- [`public-repo-privacy-scrub`](.agents/skills/public-repo-privacy-scrub/SKILL.md): public-repo privacy scanning, safe text/JSON redaction, bottom-up SHA-256 manifest resync, and binary Nsight boundaries
 
 ### Issue tracker
 
