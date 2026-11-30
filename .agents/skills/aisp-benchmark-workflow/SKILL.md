@@ -24,9 +24,15 @@ python -m cli.aisp bench run --targets labs/flashattention4:flashattention4_alib
 # Verify correctness only (output tolerance, signature, jitter, fresh input)
 python -m cli.aisp bench verify --targets ch01:performance
 
-# Run canonical Tier-1 suite
+# Run canonical Tier-1 suite (captures and auto-evaluates nsys + ncu minimal metrics)
 python -m cli.aisp bench run-tier1 --single-gpu --profile minimal
+
+# Deep-dive profiler explanation from any run JSON, pair dir, .nsys-rep, or .ncu-rep
+python -m cli.aisp profile explain artifacts/runs/<run_id>/results/benchmark_test_results.json --format md
+python -m cli.aisp profile explain artifacts/runs/<run_id>/profiles/<pair_dir> --include-source
 ```
+
+Use `--profile none` during fast kernel edit-and-verify loops (`VerifyRunner` + CUDA-Event timing), then promote to `--profile minimal` or `--profile deep_dive` plus `aisp profile explain` (or MCP `profile_explain`) whenever you need `nsys`/`ncu` bottleneck classification, baseline-vs-optimized metric deltas, or source/SASS hotspots to drive the next optimization hypothesis.
 
 Never bypass the CLI with direct `python chXX/baseline_*.py` runs for benchmark
 claims. Discoverable benchmark modules expose `get_benchmark()` and must be run

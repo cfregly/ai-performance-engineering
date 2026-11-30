@@ -52,7 +52,22 @@ python -m cli.aisp profile nsys \
 # Nsight Compute 2026.2.1 kernel metrics (discover real metric names first)
 ncu --list-sections
 ncu --set basic --export kernel_run_01 python <script>
+
+# Deep-dive nsys/ncu explanation for human engineers or AI coding agents
+python -m cli.aisp profile explain artifacts/runs/<run_id>/profiles/<pair_dir> --format md
+python -m cli.aisp profile explain path/to/report.ncu-rep --include-source --format json
+python -m cli.aisp profile compare-nsys artifacts/runs/<run_id>/profiles/<pair_dir>
+python -m cli.aisp profile compare-ncu artifacts/runs/<run_id>/profiles/<pair_dir> --include-ncu-details
 ```
+
+## Two-tier agent optimization loop (CLI + MCP)
+
+Keep the inner edit loop fast and gate deeper profiling deliberately so `ncu` kernel replay (`10x-100x` overhead and exclusive GPU profiler lock) never blocks iteration:
+
+1. **Fast inner loop (`<10s`, `--profile none`)**: Run `python -m cli.aisp bench run --targets <target> --profile none` (or MCP `benchmark_verify` + `run_benchmarks`) to check `VerifyRunner` numerical parity and CUDA-Event speedup. Inspect `-Xptxas=-v` during CUDA extension builds for zero register spills.
+2. **Timeline & hotspot triage (`nsys`)**: Capture with `--profile minimal` (default in `tier1-nightly.yml`) or `aisp profile nsys` / MCP `profile_nsys`, then call `aisp profile explain <report.nsys-rep>` (or MCP `profile_explain` / `compare_nsys`) to separate micro-kernel launch storms, host sync stalls, H2D copies, and dominant GPU kernels.
+3. **Kernel roofline deep dive (`ncu`)**: Filter directly to the hotspot kernel with `aisp profile ncu <script> --kernel-filter <name> --metric-set roofline --launch-count 5` (or MCP `profile_ncu`), then run `aisp profile explain <report.ncu-rep> --include-source --include-disassembly` (or MCP `profile_explain` / `compare_ncu`) to classify DRAM vs SM/Tensor Core vs L2 vs occupancy/register-spill bottlenecks and feed concrete next-step hypotheses back into the agent.
+4. **Automated CI/harness evaluation**: Every `--profile minimal|roofline|deep_dive` run automatically attaches `profile_evaluation` (`PASS`/`WARN`/`INFO`, regime shift, metric deltas, and warnings) to `benchmark_test_results.json`, `benchmark_test_results.md`, and the Tier-1 nightly GitHub Step Summary.
 
 For multi-rank NCCL or distributed captures that deadlock under default NCU process-tree
 replay, follow the rank-local TCP workflow in `docs/tooling-and-profiling.md` and

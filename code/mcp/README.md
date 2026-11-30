@@ -83,15 +83,16 @@ Portable compatibility example:
 2. Run: `run_benchmarks` with `profile=\"deep_dive\"` and an `artifacts_dir`
 3. If async: poll with `job_status`
 4. Analyze benchmark results: `benchmark_triage` using the returned `results_json`
-5. Compare profiles: `profile_compare`, `compare_nsys`, `compare_ncu`
+5. Compare & explain profiles: `profile_compare`, `compare_nsys`, `compare_ncu`, `profile_explain`
 
 Profiling tools return JSON metrics in their result payloads:
 - `profile_nsys` -> `nsys_metrics`
 - `profile_ncu` -> `ncu_metrics`
 - `profile_torch` -> `torch_metrics` (plus `report` alias)
 - `profile_hta` -> `nsys_metrics`
+- `profile_explain` -> `mode`, `summary`, `nsys_diagnosis` / `ncu_diagnosis`, `profile_evaluation`, `next_steps`, `markdown_summary`
 
-Compare tools always attach `nsys_comparison` and `ncu_comparison` when profiles are captured; use these metrics to explain regressions and speedups.
+Compare tools attach `nsys_comparison`, `ncu_comparison`, `profile_evaluation`, and `next_steps` when profiles are captured so agents can explain regressions, classify bottlenecks, and pick the next optimization lever.
 
 ### Client
 

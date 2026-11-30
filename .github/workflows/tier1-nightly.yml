@@ -490,6 +490,32 @@ jobs:
           lines.append("")
           if regression_path.exists():
               lines.extend(["### Regression Summary", "", regression_path.read_text(encoding="utf-8")])
+          result_json_path = Path(os.environ["GITHUB_WORKSPACE"]) / "code" / "artifacts/runs" / run_id / "results" / "benchmark_test_results.json"
+          if result_json_path.exists():
+              try:
+                  raw_res = json.loads(result_json_path.read_text(encoding="utf-8"))
+                  eval_rows = []
+                  for chap in raw_res.get("results", []):
+                      chap_name = chap.get("chapter", "")
+                      for bench in chap.get("benchmarks", []):
+                          for opt in bench.get("optimizations", []):
+                              ev = opt.get("profile_evaluation")
+                              if isinstance(ev, dict) and ev.get("summary"):
+                                  eval_rows.append(
+                                      f"| `{chap_name}:{bench.get('example')}` | `{opt.get('file')}` | {ev['summary']} |"
+                                  )
+                  if eval_rows:
+                      lines.extend([
+                          "",
+                          "### Profiler Evaluation (`nsys` / `ncu`)",
+                          "",
+                          "| Target | Variant | Evaluation |",
+                          "| --- | --- | --- |",
+                          *eval_rows,
+                          "",
+                      ])
+              except Exception:
+                  pass
           with step_summary.open("a", encoding="utf-8") as handle:
               handle.write("\n".join(lines) + "\n")
           PY

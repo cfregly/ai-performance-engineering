@@ -57,7 +57,7 @@ explicit skip.
 | FlashInfer Python | 0.7.2 | Exact package pin in `requirements_latest.txt`, the Linux hash lock, and the pinned `vllm 0.33.0.dev0` source build contract (`pip check` enforces the match) |
 | FlashAttention | `flash-attn-4[cu13]` 4.0.0b36 | Shared default. FA2 2.8.3.post2 uses the same Python/native namespace and is built only in a separate validation environment |
 | Transformer Engine | 2.20.2 | Meta-package and CUDA 13 core are hash locked. The PyTorch binding is rebuilt from its verified sdist against the installed Torch 2.14.1 ABI |
-| vLLM | 0.33.0.dev0+cu130.torch2141 source build | Source commit and build contract in `vllm_source_build.json`. Built against the installed PyTorch 2.14.1 stack because no published stable vLLM wheel matches this ABI |
+| vLLM | 0.33.0.dev0+cu130.torch2141 source build | Source commit and build contract in `vllm_source_build.json`. Built against `torch==2.14.1+cu130`. Note: `vllm 0.34.0` requires `huggingface-hub>=2.0.0` (and `flashinfer-python==0.7.3`), which conflicts with `torchtitan` (`0.3.0`/`0.4.0` -> `datasets<4.8.0` -> `huggingface-hub<2.0`) in a single `pip check`-clean lockfile. Dedicated serving-only venvs without `torchtitan` can run `vllm 0.34.0` + `flashinfer-python 0.7.3` on the same `torch 2.14.1+cu130` wheel |
 | CMake | 4.4.4 | pip wheel pin in the dependency source and Linux hash lock. Must be at least the newest first-party `cmake_minimum_required` (3.31.8 in `labs/custom_vs_cublas/cutlass_gemm`) |
 | Ninja | 1.13.2 | pip wheel pin in the dependency source and Linux hash lock |
 | Nsight Systems | 2026.5.1 | Exact CLI-only package `nsight-systems-cli-2026.5.1=2026.5.1.161-265138896106v0` from NVIDIA's signed DEVTOOLS repository. Supports drivers from 450 on for CUDA 11+ |

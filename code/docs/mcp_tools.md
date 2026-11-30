@@ -166,13 +166,14 @@ Generated from `mcp.mcp_server.TOOLS`. Run `python -m scripts.generate_mcp_docs`
 - `system_parameters`: Inspect kernel parameters that commonly affect performance (swappiness, dirty ratios, NUMA balancing, net buffers)
 - `system_software`: Get software stack versions: PyTorch, CUDA toolkit, cuDNN, Python, NVIDIA driver
 
-### Profiling (15)
+### Profiling (16)
 - `compare_ncu`: Compare baseline vs optimized Nsight Compute kernel metrics
 - `compare_nsys`: Compare baseline vs optimized Nsight Systems reports
 - `ncu_summary`: Summarize an existing Nsight Compute report, returning the top-N kernels with key utilization metrics
 - `nsys_summary`: Quick Nsight Systems summary stats without full profile capture
 - `profile_compare`: Generate visual flame graph comparison showing WHY optimized code is faster
 - `profile_compile_analysis`: Summarize torch.compile behavior from the latest benchmark results (graphs, breaks, time in compile)
+- `profile_explain`: Deep-dive an Nsight Systems (.nsys-rep), Nsight Compute (.ncu-rep or .csv), baseline/optimized profile pair directory, or benchmark_test_results.json into structured bottleneck classification, metric deltas, optional source/SASS hotspots, and concrete next optimization hypotheses for an AI agent loop
 - `profile_flame`: Get flame graph data showing execution time breakdown by function/operation
 - `profile_hta`: Run Nsight Systems capture with HTA (Holistic Trace Analysis) for automated bottleneck detection
 - `profile_kernels`: Get CUDA kernel execution breakdown: time per kernel, launch counts, occupancy hints

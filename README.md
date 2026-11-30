@@ -28,9 +28,39 @@ python -m cli.aisp bench list-targets --chapter labs/nvfp4_quantization
 # Run and verify a baseline/optimized pair through the harness
 python -m cli.aisp bench run --targets ch01:performance --profile minimal
 
-# Start the 120-tool MCP server for AI coding agents
+# Start the 121-tool MCP server for AI coding agents
 python -m cli.aisp mcp serve
 ```
+
+## Agent-Driven Optimization Loop (`nsys` & `ncu` Deep Dives)
+
+This repository is built to run inside a closed-loop AI coding agent workflow (Claude Code, Codex, Cursor, Antigravity) where the agent measures real hardware, inspects **Nsight Systems (`nsys`)** and **Nsight Compute (`ncu`)** diagnostics, forms a concrete kernel hypothesis, patches code, and verifies parity before moving on.
+
+```text
+  Edit Kernel ──▶ VerifyRunner + CUDA Events (--profile none, <10s)
+       ▲                                    │
+       │                                    ▼ (when profiling or validating wins)
+  Next Lever  ◀── profile explain / MCP ◀── nsys + ncu capture (--profile minimal|deep_dive)
+  (fusion, FP4,    (regime, metric deltas,   (timeline, API overhead, SM/DRAM/L2,
+   CUDA Graphs,     warnings, source/SASS)    occupancy, registers, spills)
+   TMA, overlap)
+```
+
+- **Always-on profiler evaluation in harness & CI:** Every `--profile minimal`, `--profile roofline`, or `--profile deep_dive` benchmark run (including nightly Tier-1 CI) automatically evaluates baseline vs optimized `nsys` and `ncu` deltas into `profile_evaluation` inside `benchmark_test_results.json`, renders verdicts and warnings directly in `benchmark_test_results.md`, and publishes a summary table in GitHub Actions. Fast dev iterations (`--profile none`) stay lightweight without `ncu` replay overhead.
+- **Deep-dive CLI commands (for humans and shell agents):**
+  ```bash
+  # Explain any .nsys-rep, .ncu-rep, NCU CSV, profile pair dir, or benchmark_test_results.json
+  python -m cli.aisp profile explain artifacts/runs/<run_id>/results/benchmark_test_results.json --format md
+  python -m cli.aisp profile explain artifacts/runs/<run_id>/profiles/<pair_dir> --include-source --format json
+
+  # Targeted nsys/ncu summaries and side-by-side diffs
+  python -m cli.aisp profile nsys-summary path/to/capture.nsys-rep
+  python -m cli.aisp profile ncu-summary path/to/capture.ncu-rep
+  python -m cli.aisp profile compare-nsys artifacts/runs/<run_id>/profiles/<pair_dir>
+  python -m cli.aisp profile compare-ncu artifacts/runs/<run_id>/profiles/<pair_dir> --include-ncu-details
+  ```
+- **MCP tools for autonomous coding agents ([code/docs/mcp_tools.md](code/docs/mcp_tools.md)):** Connect any MCP client via `python -m cli.aisp mcp serve` and chain `run_benchmarks` / `benchmark_deep_dive_compare` -> `profile_nsys` / `profile_ncu` -> **`profile_explain`** / `compare_nsys` / `compare_ncu` -> `benchmark_verify`. `profile_explain` returns structured bottleneck regimes (`launch_latency_bound`, `memory_bandwidth_bound`, `compute_or_tensor_core_bound`, `l2_cache_bound`, `occupancy_or_register_bound`, `register_spill_bound`), optional source/SASS hotspot lines, and ranked Blackwell-aware next steps.
+- **Built-in agent skills:** Point your agent at [`.agents/skills/blackwell-kernel-profiling/SKILL.md`](.agents/skills/blackwell-kernel-profiling/SKILL.md) and [`.agents/skills/aisp-benchmark-workflow/SKILL.md`](.agents/skills/aisp-benchmark-workflow/SKILL.md) (also symlinked at `.claude/skills/`) so it follows the exact 2-tier profiling discipline, cold-cache attribution, and `VerifyRunner` parity rules automatically.
 
 ## What Is Inside
 
@@ -38,7 +68,7 @@ python -m cli.aisp mcp serve
 | :--- | :--- | :--- |
 | **20 Book Chapters** | End-to-end PyTorch, CUDA C++, Triton, NCCL, and Blackwell `sm_100a` pairs | [code/README.md](code/README.md) |
 | **53 Hands-on GPU Labs** | NVFP4/MXFP4, FlashAttention-4, MoE CUDA, persistent decode, KV compression, disaggregated serving | [code/labs/README.md](code/labs/README.md) |
-| **Unified `aisp` CLI & 120-Tool MCP Server** | Strict benchmark harness, Nsight/Torch profiling, roofline & cluster evaluation | [code/docs/mcp_tools.md](code/docs/mcp_tools.md) |
+| **Unified `aisp` CLI & 121-Tool MCP Server** | Strict benchmark harness, deep-dive `nsys`/`ncu` explainer (`profile_explain`), roofline & cluster evaluation | [code/docs/mcp_tools.md](code/docs/mcp_tools.md) |
 | **7 Built-in Coding Agent Skills** | Ready-to-use workflows in `.agents/skills/` (linked at `.claude/skills/`) for benchmarks, Blackwell profiling, MCP/cluster ops, PyTorch upgrades, and privacy hygiene | [AGENTS.md](AGENTS.md) |
 | **Blackwell `tcgen05` Engineering Guide** | Field-tested B200 rules for NVFP4 outlier calibration, MXFP4 (`W4A8`) MoE, NVLink 5 P2P `.cv` loads, and hybrid Gated DeltaNet fusion | [code/docs/blackwell_tcgen05_nvfp4_guide.md](code/docs/blackwell_tcgen05_nvfp4_guide.md) |
 | **Reproducible Research Companions** | Verified evidence bundles, scripts, tests, and profiler captures backing technical posts | [research/](research/) |

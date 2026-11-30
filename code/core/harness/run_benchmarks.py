@@ -8381,6 +8381,22 @@ def _test_chapter_impl(
                                 technique=technique,
                                 metrics=optimized_metrics,
                             )
+                        base_prof_metrics = result_entry.get("baseline_profiler_metrics")
+                        if base_prof_metrics or optimized_metrics:
+                            try:
+                                from core.profile_insights import evaluate_benchmark_profile_metrics
+
+                                prof_eval = evaluate_benchmark_profile_metrics(
+                                    base_prof_metrics,
+                                    optimized_metrics,
+                                    baseline_time_ms=_coerce_positive_float(result_entry.get("baseline_time_ms")),
+                                    optimized_time_ms=_coerce_positive_float(opt_result.get("time_ms")),
+                                    speedup=_coerce_positive_float(opt_result.get("speedup")),
+                                )
+                                opt_result["profile_evaluation"] = prof_eval
+                                logger.info(f"        🔍 Profiler Evaluation: {prof_eval['summary']}")
+                            except Exception as eval_exc:
+                                logger.debug(f"Profiler delta evaluation skipped: {eval_exc}")
                     
                     result_entry['optimizations'].append(opt_result)
                     emit_event(
@@ -8965,6 +8981,22 @@ def _test_chapter_impl(
                                     technique=best_key,
                                     metrics=optimized_metrics,
                                 )
+                            base_prof_metrics = result_entry.get("baseline_profiler_metrics")
+                            if base_prof_metrics or optimized_metrics:
+                                try:
+                                    from core.profile_insights import evaluate_benchmark_profile_metrics
+
+                                    prof_eval = evaluate_benchmark_profile_metrics(
+                                        base_prof_metrics,
+                                        optimized_metrics,
+                                        baseline_time_ms=_coerce_positive_float(result_entry.get("baseline_time_ms")),
+                                        optimized_time_ms=_coerce_positive_float(best_opt.get("time_ms")),
+                                        speedup=_coerce_positive_float(best_opt.get("speedup")),
+                                    )
+                                    best_opt["profile_evaluation"] = prof_eval
+                                    logger.info(f"        🔍 Profiler Evaluation: {prof_eval['summary']}")
+                                except Exception as eval_exc:
+                                    logger.debug(f"Profiler delta evaluation skipped: {eval_exc}")
                         except Exception:
                             logger.warning("    WARNING: Best-only profiling failed", exc_info=True)
                 if best_opt:
@@ -11461,6 +11493,26 @@ def generate_markdown_report(
                             if profiler_links:
                                 f.write(f" | {' | '.join(profiler_links)}")
                             f.write("\n")
+                            prof_eval = opt.get("profile_evaluation")
+                            if not isinstance(prof_eval, dict) and (
+                                bench.get("baseline_profiler_metrics") or opt.get("optimized_profiler_metrics")
+                            ):
+                                try:
+                                    from core.profile_insights import evaluate_benchmark_profile_metrics
+
+                                    prof_eval = evaluate_benchmark_profile_metrics(
+                                        bench.get("baseline_profiler_metrics"),
+                                        opt.get("optimized_profiler_metrics"),
+                                        baseline_time_ms=_coerce_positive_float(bench.get("baseline_time_ms")),
+                                        optimized_time_ms=_coerce_positive_float(opt.get("time_ms")),
+                                        speedup=_coerce_positive_float(opt.get("speedup")),
+                                    )
+                                except Exception:
+                                    prof_eval = None
+                            if isinstance(prof_eval, dict) and prof_eval.get("summary"):
+                                f.write(f"  - Profiler evaluation (`nsys`/`ncu`): {prof_eval['summary']}\n")
+                                for warn_msg in prof_eval.get("warnings") or []:
+                                    f.write(f"  - Profiler warning: {warn_msg}\n")
                         elif status == 'skipped':
                             f.write(f"- `{opt_file}`: WARNING: **SKIPPED** - {opt.get('skip_reason', opt.get('error', 'Hardware/software limitation'))}\n")
                         else:

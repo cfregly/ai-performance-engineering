@@ -471,6 +471,9 @@ _SELECTION_HINTS: Dict[str, str] = {
     "compare_ncu": (
         "Kernel metric comparison; use compare_nsys for timeline and profile_compare for narrative+flamegraph."
     ),
+    "profile_explain": (
+        "Deep-dive nsys/ncu bottleneck diagnosis and agent next-step recommendations from a single report, pair directory, or benchmark_test_results.json."
+    ),
     "ask": ("Conceptual performance Q&A; use explain to interpret existing tool outputs."),
     "explain": ("Interpret tool outputs/results; use ask for general performance questions."),
     "export_csv": (
@@ -9674,12 +9677,22 @@ def tool_ncu_summary(params: Dict[str, Any]) -> Dict[str, Any]:
         metrics_list = [str(x) for x in metrics if str(x).strip()]
 
     try:
+        from core import profile_insights
+
         result = get_engine().profile.ncu_summary(
             str(report_path),
             top_k=int(params.get("top_k", 10) or 10),
             metrics=metrics_list,
             timeout_seconds=int(params.get("timeout_seconds", 60) or 60),
         )
+        if isinstance(result, dict) and result.get("success", False):
+            agg_metrics: Dict[str, Any] = {}
+            if result.get("result_scope") == "range":
+                agg_metrics = dict((result.get("range_summary") or {}).get("metrics") or {})
+            elif result.get("kernels"):
+                agg_metrics = dict((result["kernels"][0] or {}).get("metrics") or {})
+            if agg_metrics:
+                result["bottleneck_diagnosis"] = profile_insights.classify_ncu_bottleneck(agg_metrics)
         return attach_context_if_requested(result, include_context, context_level)
     except Exception as e:
         return make_error(f"ncu summary failed: {e}", include_context, context_level)
@@ -9854,6 +9867,10 @@ def tool_compare_nsys(params: Dict[str, Any]) -> Dict[str, Any]:
         result["side_by_side_report"] = side_by_side_report
         if not side_by_side_report.get("success"):
             result["side_by_side_error"] = side_by_side_report.get("error", "side_by_side_failed")
+        explained = profile_insights.explain_profile_artifact(profiles_dir, pair_key=pair_key)
+        if explained.get("success"):
+            result["profile_evaluation"] = explained.get("profile_evaluation")
+            result["next_steps"] = explained.get("next_steps")
         return attach_context_if_requested(result, include_context, context_level)
     except Exception as e:
         return make_error(
@@ -9936,6 +9953,10 @@ def tool_compare_ncu(params: Dict[str, Any]) -> Dict[str, Any]:
         result["side_by_side_report"] = side_by_side_report
         if not side_by_side_report.get("success"):
             result["side_by_side_error"] = side_by_side_report.get("error", "side_by_side_failed")
+        explained = profile_insights.explain_profile_artifact(profiles_dir, pair_key=pair_key)
+        if explained.get("success"):
+            result["profile_evaluation"] = explained.get("profile_evaluation")
+            result["next_steps"] = explained.get("next_steps")
         return attach_context_if_requested(result, include_context, context_level)
     except Exception as e:
         return make_error(
@@ -9944,6 +9965,76 @@ def tool_compare_ncu(params: Dict[str, Any]) -> Dict[str, Any]:
             context_level,
             pair_health=pair_health,
         )
+
+
+@register_tool(
+    "profile_explain",
+    "Tags: profile, explain, deep-dive, nsys, ncu, bottleneck, optimization-loop, sass, source. "
+    "Deep-dive an Nsight Systems (.nsys-rep), Nsight Compute (.ncu-rep or .csv), baseline/optimized profile pair directory, "
+    "or benchmark_test_results.json into structured bottleneck classification, metric deltas, optional source/SASS hotspots, "
+    "and concrete next optimization hypotheses for an AI agent loop. "
+    "Returns: {mode, summary, nsys_diagnosis?, ncu_diagnosis?, profile_evaluation?, next_steps, markdown_summary}. "
+    "FAST/MEDIUM (~1-5s). USE when: Feeding profiler evidence into the next optimization iteration. "
+    "WORKFLOW: run_benchmarks (--profile minimal) or profile_nsys/profile_ncu -> profile_explain -> edit kernel -> benchmark_verify.",
+    {
+        "type": "object",
+        "properties": with_context_params(
+            {
+                "path": {
+                    "type": "string",
+                    "description": "Path to .nsys-rep, .ncu-rep, NCU .csv, profile pair directory, or benchmark_test_results.json",
+                },
+                "pair": {
+                    "type": "string",
+                    "description": "Optional pair key when path is a directory with multiple profile pairs",
+                },
+                "include_source": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Extract NCU/NSYS source-line hotspots (slower on large .ncu-rep files)",
+                },
+                "include_disassembly": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Extract NCU SASS disassembly hotspots from .ncu-rep (slower)",
+                },
+                "top_k": {
+                    "type": "integer",
+                    "default": 8,
+                    "description": "Maximum number of top kernels to inspect",
+                },
+            }
+        ),
+        "required": ["path"],
+    },
+)
+def tool_profile_explain(params: Dict[str, Any]) -> Dict[str, Any]:
+    """Deep-dive nsys/ncu reports or benchmark results into bottleneck diagnoses and next optimization steps."""
+    from pathlib import Path
+    from core import profile_insights
+
+    include_context, context_level = extract_context_opts(params)
+    raw_path = params.get("path")
+    if not raw_path:
+        return make_error("path is required", include_context, context_level)
+
+    target_path = Path(str(raw_path)).expanduser()
+    if not target_path.is_absolute():
+        candidate = (CODE_ROOT / target_path).resolve()
+        if candidate.exists():
+            target_path = candidate
+
+    try:
+        result = profile_insights.explain_profile_artifact(
+            target_path,
+            pair_key=params.get("pair"),
+            include_source=bool(params.get("include_source", False)),
+            include_disassembly=bool(params.get("include_disassembly", False)),
+            top_k=int(params.get("top_k", 8) or 8),
+        )
+        return attach_context_if_requested(result, include_context, context_level)
+    except Exception as e:
+        return make_error(f"profile explain failed: {e}", include_context, context_level)
 
 
 @register_tool(

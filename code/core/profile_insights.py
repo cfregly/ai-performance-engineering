@@ -2712,10 +2712,818 @@ def generate_recommendations_from_profiles(result: Dict[str, Any]) -> List[str]:
 
     if not recommendations and isinstance(ncu, dict) and ncu.get("result_scope") == "range":
         recommendations.append(
-            "NCU metrics cover the selected range; collect a kernel-scoped report "
+            "NCU metrics cover the selected range, collect a kernel-scoped report "
             "before making per-kernel tuning recommendations"
         )
     elif not recommendations:
         recommendations.append("Profile both baseline and optimized to get detailed recommendations")
 
     return recommendations
+
+
+def _pick_metric_value(metrics: Dict[str, Any], candidates: Tuple[str, ...]) -> Optional[float]:
+    """Return the first numeric metric matching any candidate key (case-insensitive)."""
+    if not isinstance(metrics, dict):
+        return None
+    lower_map = {str(k).lower(): v for k, v in metrics.items()}
+    for key in candidates:
+        raw = lower_map.get(key.lower())
+        if raw is None:
+            continue
+        val = _safe_float(raw)
+        if val is not None:
+            return val
+    return None
+
+
+def classify_ncu_bottleneck(metrics: Dict[str, Any]) -> Dict[str, Any]:
+    """Classify an Nsight Compute metric dictionary into a concrete GPU bottleneck regime."""
+    sm = _pick_metric_value(
+        metrics,
+        (
+            "sm_throughput_percent",
+            "sm_throughput_pct",
+            "sm__throughput.avg.pct_of_peak_sustained_elapsed",
+            "compute_throughput_pct",
+        ),
+    )
+    dram = _pick_metric_value(
+        metrics,
+        (
+            "dram_throughput_percent",
+            "dram_throughput_pct",
+            "gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed",
+            "memory_throughput_pct",
+        ),
+    )
+    l2 = _pick_metric_value(
+        metrics,
+        (
+            "l2_throughput_percent",
+            "l2_throughput_pct",
+            "lts__throughput.avg.pct_of_peak_sustained_elapsed",
+        ),
+    )
+    occ = _pick_metric_value(
+        metrics,
+        (
+            "occupancy",
+            "occupancy_pct",
+            "achieved_occupancy_pct",
+            "sm__warps_active.avg.pct_of_peak_sustained_active",
+        ),
+    )
+    tc = _pick_metric_value(
+        metrics,
+        (
+            "tensor_core_utilization",
+            "tensor_core_pct",
+            "sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_active",
+            "sm__inst_executed_pipe_tensor.avg.pct_of_peak_sustained_active",
+        ),
+    )
+    regs = _pick_metric_value(
+        metrics,
+        ("registers_per_thread", "launch__registers_per_thread"),
+    )
+    local_spill = _pick_metric_value(
+        metrics,
+        (
+            "local_mem_spill_bytes",
+            "l1tex__t_sectors_pipe_lsu_mem_local_op_st.sum",
+            "l1tex__t_sectors_pipe_lsu_mem_local_op_ld.sum",
+        ),
+    )
+    kernel_ms = _pick_metric_value(
+        metrics,
+        ("kernel_time_ms", "range_time_ms", "gpu__time_duration.avg"),
+    )
+
+    normalized = {
+        "kernel_time_ms": kernel_ms,
+        "sm_throughput_pct": sm,
+        "dram_throughput_pct": dram,
+        "l2_throughput_pct": l2,
+        "occupancy_pct": occ,
+        "tensor_core_pct": tc,
+        "registers_per_thread": regs,
+        "local_mem_spill": local_spill,
+    }
+
+    evidence: List[str] = []
+    recommendations: List[str] = []
+    regime = "insufficient_metrics"
+
+    if any(v is not None for v in (sm, dram, l2, occ, tc)):
+        if sm is not None:
+            evidence.append(f"SM throughput {sm:.1f}%")
+        if dram is not None:
+            evidence.append(f"DRAM throughput {dram:.1f}%")
+        if l2 is not None:
+            evidence.append(f"L2 throughput {l2:.1f}%")
+        if occ is not None:
+            evidence.append(f"achieved occupancy {occ:.1f}%")
+        if tc is not None:
+            evidence.append(f"Tensor Core utilization {tc:.1f}%")
+        if regs is not None:
+            evidence.append(f"registers/thread {regs:.0f}")
+        if local_spill is not None and local_spill > 0:
+            evidence.append(f"local memory spills detected ({local_spill:.0f})")
+
+        sm_v = sm or 0.0
+        dram_v = dram or 0.0
+        l2_v = l2 or 0.0
+        tc_v = tc or 0.0
+
+        if local_spill is not None and local_spill > 0:
+            regime = "register_spill_bound"
+            recommendations.extend(
+                [
+                    "Eliminate local memory register spills first (check -Xptxas=-v, shrink tile size, or split live ranges)",
+                    "Cap register pressure or rebalance shared memory staging before tuning instruction schedules",
+                ]
+            )
+        elif dram is not None and (dram_v >= 60.0 and (sm is None or dram_v >= sm_v + 10.0)):
+            regime = "memory_bandwidth_bound"
+            recommendations.extend(
+                [
+                    "Reduce HBM bytes moved: fuse adjacent elementwise/norm/epilogue ops into one pass",
+                    "Increase arithmetic intensity via lower-precision weights/KV (MXFP4 W4A8, NVFP4 W4A4, FP8) or MLA latent absorption",
+                    "Use vectorized 128-bit loads, TMA async bulk copies, and coalesced inner-dimension layouts",
+                ]
+            )
+        elif (sm is not None and sm_v >= 65.0 and (dram is None or sm_v >= dram_v + 10.0)) or tc_v >= 60.0:
+            regime = "compute_or_tensor_core_bound"
+            recommendations.extend(
+                [
+                    "Move GEMM/attention hot loops onto native Tensor Core paths (tcgen05 FP4/FP8 via CUTLASS, CuTe-DSL, or FlashInfer)",
+                    "Verify K/N tile alignment to 16/32 bytes and inspect warp stalls for pipeline bubbles between MMA and TMA",
+                ]
+            )
+        elif l2 is not None and l2_v >= 65.0 and dram_v < 55.0 and sm_v < 55.0:
+            regime = "l2_cache_bound"
+            recommendations.extend(
+                [
+                    "Improve L2 persistence and CTA swizzling (group tiles in 2D swizzle order to share weights in L2)",
+                    "Stage reused tiles in shared memory (SMEM/TMEM) to cut repeated L2 traffic",
+                ]
+            )
+        elif occ is not None and occ < 30.0 and sm_v < 50.0 and dram_v < 50.0:
+            regime = "occupancy_or_register_bound"
+            recommendations.extend(
+                [
+                    f"Achieved occupancy is low ({occ:.1f}%): inspect registers/thread, SMEM/CTA, and grid wave quantization",
+                    "Consider smaller block tiles, split-K for small M, or persistent kernels that hide latency with software pipelining",
+                ]
+            )
+        elif sm_v < 35.0 and dram_v < 35.0 and l2_v < 35.0:
+            regime = "latency_or_underutilized"
+            recommendations.extend(
+                [
+                    "Both SM and DRAM utilization are low: check Nsight Systems for tiny-kernel launch overhead, host syncs, or small grid sizes",
+                    "Capture the decode/step loop in a CUDA Graph or fuse micro-kernels in Triton/CUDA to saturate all SMs",
+                ]
+            )
+        else:
+            regime = "balanced_or_mixed"
+            recommendations.extend(
+                [
+                    "Kernel is near the roofline knee: capture NCU --metric-set roofline with warp stall breakdown to pick the next lever",
+                    "Check whether overlapping independent work on a second CUDA stream (e.g. shared expert || routed MoE) hides tail latency",
+                ]
+            )
+
+        if occ is not None and occ < 25.0 and regime != "occupancy_or_register_bound":
+            recommendations.append(
+                f"Low occupancy advisory ({occ:.1f}%): verify register count and shared memory per CTA are intentional"
+            )
+    else:
+        recommendations.append(
+            "Capture Nsight Compute with --metric-set minimal or roofline to classify SM, DRAM, L2, and occupancy bottlenecks"
+        )
+
+    return {
+        "regime": regime,
+        "metrics": normalized,
+        "evidence": evidence,
+        "recommendations": recommendations,
+    }
+
+
+def classify_nsys_bottleneck(
+    kernel_stats: Dict[str, Any],
+    api_stats: Dict[str, Any],
+    *,
+    total_gpu_time_ms: Optional[float] = None,
+    top_k: int = 5,
+) -> Dict[str, Any]:
+    """Classify an Nsight Systems timeline into launch, sync, transfer, or hotspot-kernel bottlenecks."""
+    kernels = sorted(
+        (
+            {
+                **row,
+                "name": str(row.get("name") or k_name),
+            }
+            for k_name, row in kernel_stats.items()
+            if isinstance(row, dict)
+        ),
+        key=lambda item: float(item.get("total_time_ns") or 0.0),
+        reverse=True,
+    )
+    total_kernel_ns = sum(float(k.get("total_time_ns") or 0.0) for k in kernels)
+    total_instances = sum(int(k.get("instances") or 0) for k in kernels)
+    gpu_ms = (total_kernel_ns / 1e6) if total_kernel_ns > 0 else total_gpu_time_ms
+    avg_kernel_us = (
+        (total_kernel_ns / total_instances / 1e3)
+        if total_instances > 0 and total_kernel_ns > 0
+        else None
+    )
+
+    top_kernels: List[Dict[str, Any]] = []
+    for row in kernels[: max(1, top_k)]:
+        t_ns = float(row.get("total_time_ns") or 0.0)
+        inst = int(row.get("instances") or 0)
+        share_pct = (t_ns / total_kernel_ns * 100.0) if total_kernel_ns > 0 else 0.0
+        top_kernels.append(
+            {
+                "name": str(row.get("name") or ""),
+                "total_time_ms": round(t_ns / 1e6, 4),
+                "share_pct": round(share_pct, 2),
+                "instances": inst,
+                "avg_us": round((t_ns / inst / 1e3), 2) if inst > 0 else None,
+            }
+        )
+
+    def _api_ns(names: Tuple[str, ...]) -> float:
+        return sum(float((api_stats.get(n) or {}).get("total_time_ns") or 0.0) for n in names)
+
+    def _api_calls(names: Tuple[str, ...]) -> int:
+        return sum(int((api_stats.get(n) or {}).get("num_calls") or 0) for n in names)
+
+    launch_ns = _api_ns(("cudaLaunchKernel", "cudaLaunchKernelExC", "cuLaunchKernel"))
+    launch_calls = _api_calls(("cudaLaunchKernel", "cudaLaunchKernelExC", "cuLaunchKernel"))
+    sync_ns = _api_ns(("cudaStreamSynchronize", "cudaDeviceSynchronize", "cudaEventSynchronize"))
+    sync_calls = _api_calls(("cudaStreamSynchronize", "cudaDeviceSynchronize", "cudaEventSynchronize"))
+    memcpy_ns = _api_ns(("cudaMemcpy", "cudaMemcpyAsync"))
+    memcpy_calls = _api_calls(("cudaMemcpy", "cudaMemcpyAsync"))
+    alloc_calls = _api_calls(("cudaMalloc", "cudaFree", "cudaHostAlloc"))
+
+    evidence: List[str] = []
+    recommendations: List[str] = []
+    regime = "insufficient_metrics"
+
+    if gpu_ms is not None:
+        evidence.append(f"total GPU kernel time {gpu_ms:.3f} ms")
+    if total_instances > 0:
+        evidence.append(f"{total_instances} kernel launches")
+    if avg_kernel_us is not None:
+        evidence.append(f"avg kernel {avg_kernel_us:.2f} us")
+    if top_kernels:
+        top0 = top_kernels[0]
+        evidence.append(f"top kernel {top0['share_pct']:.1f}% ({top0['name'][:64]})")
+    if sync_calls > 0:
+        evidence.append(f"{sync_calls} host sync API calls ({sync_ns / 1e6:.2f} ms)")
+    if memcpy_calls > 0:
+        evidence.append(f"{memcpy_calls} memcpy API calls ({memcpy_ns / 1e6:.2f} ms)")
+
+    gpu_ns_ref = total_kernel_ns if total_kernel_ns > 0 else ((gpu_ms or 0.0) * 1e6)
+
+    if total_instances == 0 and gpu_ms is None:
+        regime = "no_gpu_activity"
+        recommendations.append(
+            "Verify the workload actually launches GPU kernels inside the captured NVTX or cudaProfilerStart range"
+        )
+    elif avg_kernel_us is not None and avg_kernel_us < 15.0 and total_instances >= 20:
+        regime = "launch_latency_bound"
+        recommendations.extend(
+            [
+                f"Micro-kernel launch storm detected ({total_instances} launches averaging {avg_kernel_us:.1f} us): fuse small ops in Triton/CUDA or capture a CUDA Graph",
+                "Check for Python loops over tiny tensors (such as eager Sinkhorn-Knopp or per-head loops) that belong in a single register-resident kernel",
+            ]
+        )
+    elif gpu_ns_ref > 0 and launch_ns > 0.25 * gpu_ns_ref and launch_calls >= 20:
+        regime = "launch_latency_bound"
+        recommendations.extend(
+            [
+                f"cudaLaunchKernel API overhead ({launch_ns / 1e6:.2f} ms across {launch_calls} launches) exceeds 25% of GPU kernel time",
+                "Use CUDA Graphs, torch.compile reduce-overhead, or persistent kernels to cut CPU launch tax",
+            ]
+        )
+    elif gpu_ns_ref > 0 and sync_ns > 0.35 * gpu_ns_ref and sync_calls > 0:
+        regime = "sync_or_host_overhead_bound"
+        recommendations.extend(
+            [
+                f"Host synchronization dominates ({sync_ns / 1e6:.2f} ms across {sync_calls} calls): remove per-step .item()/CPU sync barriers",
+                "Batch EOS polling or switch to async CUDA events and device-resident buffers",
+            ]
+        )
+    elif gpu_ns_ref > 0 and memcpy_ns > 0.25 * gpu_ns_ref and memcpy_calls > 0:
+        regime = "data_transfer_bound"
+        recommendations.extend(
+            [
+                f"Host/device copies consume {memcpy_ns / 1e6:.2f} ms across {memcpy_calls} calls: use pinned memory and overlap copy/compute streams",
+                "Keep static prompts, KV state, and workspace buffers device-resident across iterations",
+            ]
+        )
+    elif top_kernels and top_kernels[0]["share_pct"] >= 45.0:
+        regime = "dominant_kernel_hotspot"
+        top_name = top_kernels[0]["name"]
+        short_filter = re.sub(r"[^A-Za-z0-9_]+", " ", top_name).strip().split()[0] if top_name else "kernel"
+        recommendations.extend(
+            [
+                f"Single kernel accounts for {top_kernels[0]['share_pct']:.1f}% of GPU time: deep-dive it with Nsight Compute",
+                f"Run `python -m cli.aisp profile ncu <script> --kernel-filter {short_filter} --metric-set roofline --launch-count 5` (or MCP `profile_ncu`)",
+            ]
+        )
+    else:
+        regime = "distributed_multi_kernel"
+        recommendations.append(
+            "GPU time is spread across multiple kernels: profile top kernels with NCU roofline and inspect fusion/stream-overlap opportunities"
+        )
+
+    if alloc_calls >= 10:
+        recommendations.append(
+            f"Observed {alloc_calls} dynamic cudaMalloc/cudaFree calls: pre-allocate reusable buffers during setup()"
+        )
+
+    return {
+        "regime": regime,
+        "total_gpu_time_ms": round(gpu_ms, 4) if gpu_ms is not None else None,
+        "total_kernel_launches": total_instances,
+        "avg_kernel_us": round(avg_kernel_us, 3) if avg_kernel_us is not None else None,
+        "top_kernels": top_kernels,
+        "api_summary": {
+            "launch_calls": launch_calls,
+            "launch_ms": round(launch_ns / 1e6, 4),
+            "sync_calls": sync_calls,
+            "sync_ms": round(sync_ns / 1e6, 4),
+            "memcpy_calls": memcpy_calls,
+            "memcpy_ms": round(memcpy_ns / 1e6, 4),
+            "alloc_calls": alloc_calls,
+        },
+        "evidence": evidence,
+        "recommendations": recommendations,
+    }
+
+
+def evaluate_benchmark_profile_metrics(
+    baseline_metrics: Optional[Dict[str, Any]],
+    optimized_metrics: Optional[Dict[str, Any]],
+    *,
+    baseline_time_ms: Optional[float] = None,
+    optimized_time_ms: Optional[float] = None,
+    speedup: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Evaluate baseline vs optimized nsys/ncu metrics into a structured verdict for CI and agents."""
+    base_nsys = (baseline_metrics or {}).get("nsys") or {}
+    opt_nsys = (optimized_metrics or {}).get("nsys") or {}
+    base_ncu = (baseline_metrics or {}).get("ncu") or {}
+    opt_ncu = (optimized_metrics or {}).get("ncu") or {}
+
+    base_diag = classify_ncu_bottleneck(base_ncu)
+    opt_diag = classify_ncu_bottleneck(opt_ncu)
+
+    def _pct_delta(before: Optional[float], after: Optional[float]) -> Optional[float]:
+        if before is None or after is None or before == 0:
+            return None
+        return round((after - before) / before * 100.0, 2)
+
+    def _pp_delta(before: Optional[float], after: Optional[float]) -> Optional[float]:
+        if before is None or after is None:
+            return None
+        return round(after - before, 2)
+
+    base_gpu_ms = _pick_metric_value(base_nsys, ("total_gpu_time_ms",))
+    opt_gpu_ms = _pick_metric_value(opt_nsys, ("total_gpu_time_ms",))
+
+    bm = base_diag["metrics"]
+    om = opt_diag["metrics"]
+
+    deltas = {
+        "nsys_gpu_time_delta_pct": _pct_delta(base_gpu_ms, opt_gpu_ms),
+        "ncu_kernel_time_delta_pct": _pct_delta(bm["kernel_time_ms"], om["kernel_time_ms"]),
+        "sm_throughput_delta_pp": _pp_delta(bm["sm_throughput_pct"], om["sm_throughput_pct"]),
+        "dram_throughput_delta_pp": _pp_delta(bm["dram_throughput_pct"], om["dram_throughput_pct"]),
+        "l2_throughput_delta_pp": _pp_delta(bm["l2_throughput_pct"], om["l2_throughput_pct"]),
+        "occupancy_delta_pp": _pp_delta(bm["occupancy_pct"], om["occupancy_pct"]),
+    }
+
+    warnings: List[str] = []
+    if speedup is not None and speedup > 1.15 and deltas["nsys_gpu_time_delta_pct"] is not None:
+        if deltas["nsys_gpu_time_delta_pct"] > 15.0:
+            warnings.append(
+                f"Timing speedup is {speedup:.2f}x but nsys total_gpu_time_ms increased by "
+                f"{deltas['nsys_gpu_time_delta_pct']:+.1f}% (verify capture range alignment)"
+            )
+    if om["local_mem_spill"] is not None and om["local_mem_spill"] > 0:
+        warnings.append(
+            f"Optimized kernel has local memory register spills ({om['local_mem_spill']:.0f})"
+        )
+    if (
+        om["occupancy_pct"] is not None
+        and om["occupancy_pct"] < 25.0
+        and deltas["occupancy_delta_pp"] is not None
+        and deltas["occupancy_delta_pp"] < -15.0
+        and (speedup is None or speedup < 1.25)
+    ):
+        warnings.append(
+            f"Optimized occupancy dropped to {om['occupancy_pct']:.1f}% ({deltas['occupancy_delta_pp']:+.1f} pp) without a clear speedup"
+        )
+    if (
+        deltas["ncu_kernel_time_delta_pct"] is not None
+        and deltas["ncu_kernel_time_delta_pct"] > 15.0
+        and (speedup is None or speedup < 1.05)
+    ):
+        warnings.append(
+            f"NCU kernel duration regressed by {deltas['ncu_kernel_time_delta_pct']:+.1f}%"
+        )
+
+    has_any_profiler = bool(base_nsys or opt_nsys or base_ncu or opt_ncu)
+    if not has_any_profiler:
+        status = "INFO"
+    elif warnings:
+        status = "WARN"
+    else:
+        status = "PASS"
+
+    summary_parts = [status]
+    if base_diag["regime"] != "insufficient_metrics" or opt_diag["regime"] != "insufficient_metrics":
+        if base_diag["regime"] == opt_diag["regime"]:
+            summary_parts.append(f"regime: {opt_diag['regime']}")
+        else:
+            summary_parts.append(f"regime: {base_diag['regime']} -> {opt_diag['regime']}")
+    if deltas["nsys_gpu_time_delta_pct"] is not None:
+        summary_parts.append(f"nsys GPU {deltas['nsys_gpu_time_delta_pct']:+.1f}%")
+    ncu_bits: List[str] = []
+    if deltas["sm_throughput_delta_pp"] is not None:
+        ncu_bits.append(f"SM {deltas['sm_throughput_delta_pp']:+.1f}pp")
+    if deltas["dram_throughput_delta_pp"] is not None:
+        ncu_bits.append(f"DRAM {deltas['dram_throughput_delta_pp']:+.1f}pp")
+    if om["occupancy_pct"] is not None:
+        ncu_bits.append(f"occ {om['occupancy_pct']:.1f}%")
+    if ncu_bits:
+        summary_parts.append("ncu " + ", ".join(ncu_bits))
+    if warnings:
+        summary_parts.append(f"{len(warnings)} warning(s)")
+
+    next_steps = list(opt_diag["recommendations"])
+    if not has_any_profiler:
+        next_steps = [
+            "Run with `--profile minimal` (or `--profile deep_dive`) to capture and evaluate nsys + ncu hardware metrics"
+        ]
+
+    return {
+        "status": status,
+        "summary": " | ".join(summary_parts),
+        "timing": {
+            "baseline_time_ms": baseline_time_ms,
+            "optimized_time_ms": optimized_time_ms,
+            "speedup": speedup,
+        },
+        "baseline_diagnosis": base_diag,
+        "optimized_diagnosis": opt_diag,
+        "deltas": deltas,
+        "warnings": warnings,
+        "next_steps": next_steps,
+    }
+
+
+def _render_explain_markdown(payload: Dict[str, Any]) -> str:
+    """Format a deep-dive profiler explanation payload as concise Markdown for humans and agents."""
+    lines = [f"## Profiler Deep-Dive (`{payload.get('mode', 'unknown')}`)"]
+    if payload.get("target_path"):
+        lines.append(f"- Target: `{payload['target_path']}`")
+    if payload.get("summary"):
+        lines.append(f"- Summary: {payload['summary']}")
+
+    nsys_diag = payload.get("nsys_diagnosis")
+    if isinstance(nsys_diag, dict):
+        lines.append("")
+        lines.append("### Nsight Systems (`nsys`)")
+        lines.append(f"- Bottleneck regime: `{nsys_diag.get('regime')}`")
+        if nsys_diag.get("evidence"):
+            lines.append(f"- Evidence: {', '.join(nsys_diag['evidence'])}")
+        for row in (nsys_diag.get("top_kernels") or [])[:5]:
+            avg_s = f", avg {row['avg_us']:.2f} us" if row.get("avg_us") is not None else ""
+            lines.append(
+                f"  - `{row['name']}`: {row['total_time_ms']:.3f} ms ({row['share_pct']:.1f}%, "
+                f"{row['instances']} launches{avg_s})"
+            )
+
+    ncu_diag = payload.get("ncu_diagnosis")
+    if isinstance(ncu_diag, dict):
+        lines.append("")
+        lines.append("### Nsight Compute (`ncu`)")
+        lines.append(f"- Bottleneck regime: `{ncu_diag.get('regime')}`")
+        if ncu_diag.get("evidence"):
+            lines.append(f"- Evidence: {', '.join(ncu_diag['evidence'])}")
+
+    evaluation = payload.get("profile_evaluation")
+    if isinstance(evaluation, dict):
+        lines.append("")
+        lines.append("### Baseline vs Optimized Evaluation")
+        lines.append(f"- Verdict: {evaluation.get('summary')}")
+        for warn in evaluation.get("warnings") or []:
+            lines.append(f"- Warning: {warn}")
+
+    benchmarks = payload.get("benchmarks")
+    if isinstance(benchmarks, list) and benchmarks:
+        lines.append("")
+        lines.append("### Profiled Benchmarks")
+        for row in benchmarks:
+            lines.append(
+                f"- `{row.get('chapter')}:{row.get('example')}` ({row.get('optimization_file')}): "
+                f"{row.get('evaluation', {}).get('summary', 'INFO')}"
+            )
+
+    recs = payload.get("next_steps") or []
+    if recs:
+        lines.append("")
+        lines.append("### Recommended Next Optimization Loop Steps")
+        for rec in recs:
+            lines.append(f"- {rec}")
+
+    return "\n".join(lines)
+
+
+def explain_profile_artifact(
+    path: Path,
+    *,
+    pair_key: Optional[str] = None,
+    include_source: bool = False,
+    include_disassembly: bool = False,
+    top_k: int = 8,
+) -> Dict[str, Any]:
+    """Deep-dive an .nsys-rep, .ncu-rep, NCU CSV, profile pair dir, or benchmark_test_results.json."""
+    target = Path(path).expanduser()
+    if not target.exists():
+        return {"success": False, "error": f"Path not found: {target}"}
+
+    suffix = target.suffix.lower()
+
+    # 1. Single Nsight Systems report
+    if target.is_file() and suffix in {".nsys-rep", ".qdrep", ".sqlite"}:
+        kernel_stats = _extract_nsys_kernel_stats(target)
+        api_stats = _extract_nsys_cuda_api_stats(target)
+        nsys_diag = classify_nsys_bottleneck(kernel_stats, api_stats, top_k=top_k)
+        payload: Dict[str, Any] = {
+            "success": True,
+            "mode": "nsys_single",
+            "target_path": str(target),
+            "summary": f"nsys regime={nsys_diag['regime']} | {', '.join(nsys_diag['evidence'][:4])}",
+            "nsys_diagnosis": nsys_diag,
+            "next_steps": list(nsys_diag["recommendations"]),
+        }
+        if include_source:
+            payload["nsys_sources"] = _extract_nsys_sources(target, limit=12)
+        payload["markdown_summary"] = _render_explain_markdown(payload)
+        return payload
+
+    # 2. Single Nsight Compute report or exported raw CSV
+    if target.is_file() and suffix in {".ncu-rep", ".csv"}:
+        from core.profiling.ncu_summary import summarize_ncu_report
+
+        summary = summarize_ncu_report(target, top_k=top_k)
+        if not summary.get("success", False):
+            return {
+                "success": False,
+                "mode": "ncu_single",
+                "target_path": str(target),
+                "error": summary.get("error") or "Failed to summarize NCU report",
+                "raw_summary": summary,
+            }
+
+        agg_metrics: Dict[str, Any] = {}
+        per_kernel_diag: List[Dict[str, Any]] = []
+        if summary.get("result_scope") == "range":
+            range_info = summary.get("range_summary") or {}
+            agg_metrics = dict(range_info.get("metrics") or {})
+            if range_info.get("range_time_ms") is not None:
+                agg_metrics.setdefault("range_time_ms", range_info["range_time_ms"])
+        else:
+            kernels = summary.get("kernels") or []
+            if kernels:
+                top_kernel = kernels[0]
+                agg_metrics = dict(top_kernel.get("metrics") or {})
+                if top_kernel.get("avg_time_ms") is not None:
+                    agg_metrics.setdefault("kernel_time_ms", top_kernel["avg_time_ms"])
+                for row in kernels[:top_k]:
+                    k_metrics = dict(row.get("metrics") or {})
+                    if row.get("avg_time_ms") is not None:
+                        k_metrics.setdefault("kernel_time_ms", row["avg_time_ms"])
+                    k_diag = classify_ncu_bottleneck(k_metrics)
+                    per_kernel_diag.append(
+                        {
+                            "kernel": row.get("kernel") or row.get("name"),
+                            "launches": row.get("launches"),
+                            "total_time_ms": row.get("total_time_ms"),
+                            "avg_time_ms": row.get("avg_time_ms"),
+                            "regime": k_diag["regime"],
+                            "metrics": k_diag["metrics"],
+                            "recommendations": k_diag["recommendations"][:2],
+                        }
+                    )
+
+        ncu_diag = classify_ncu_bottleneck(agg_metrics)
+        payload = {
+            "success": True,
+            "mode": "ncu_single",
+            "target_path": str(target),
+            "result_scope": summary.get("result_scope", "kernel"),
+            "summary": f"ncu regime={ncu_diag['regime']} | {', '.join(ncu_diag['evidence'][:4])}",
+            "ncu_diagnosis": ncu_diag,
+            "per_kernel_diagnosis": per_kernel_diag,
+            "next_steps": list(ncu_diag["recommendations"]),
+        }
+        if include_source and suffix == ".ncu-rep":
+            payload["ncu_sources"] = _extract_ncu_sources(target, limit=12)
+        if include_disassembly and suffix == ".ncu-rep":
+            payload["ncu_disassembly"] = _extract_ncu_disassembly(target, limit=40)
+        payload["markdown_summary"] = _render_explain_markdown(payload)
+        return payload
+
+    # 3. Benchmark results JSON (evaluate all profiled benchmarks in one pass)
+    if target.is_file() and suffix == ".json":
+        try:
+            raw_json = json.loads(target.read_text(encoding="utf-8"))
+        except Exception as exc:
+            return {"success": False, "error": f"Failed to parse JSON {target}: {exc}"}
+
+        results_list = raw_json.get("results") if isinstance(raw_json, dict) else None
+        if not isinstance(results_list, list):
+            return {
+                "success": False,
+                "error": f"Expected benchmark_test_results.json with a top-level 'results' list: {target}",
+            }
+
+        evaluated: List[Dict[str, Any]] = []
+        all_recs: List[str] = []
+        warn_count = 0
+        for chap in results_list:
+            chapter_name = chap.get("chapter", "unknown")
+            for bench in chap.get("benchmarks", []) or []:
+                base_m = bench.get("baseline_profiler_metrics")
+                base_t = _safe_float(bench.get("baseline_time_ms"))
+                for opt in bench.get("optimizations", []) or []:
+                    opt_m = opt.get("optimized_profiler_metrics")
+                    if not base_m and not opt_m:
+                        continue
+                    ev = opt.get("profile_evaluation") or evaluate_benchmark_profile_metrics(
+                        base_m,
+                        opt_m,
+                        baseline_time_ms=base_t,
+                        optimized_time_ms=_safe_float(opt.get("time_ms")),
+                        speedup=_safe_float(opt.get("speedup")),
+                    )
+                    if ev.get("status") == "WARN":
+                        warn_count += 1
+                    evaluated.append(
+                        {
+                            "chapter": chapter_name,
+                            "example": bench.get("example"),
+                            "optimization_file": opt.get("file"),
+                            "evaluation": ev,
+                        }
+                    )
+                    for step in ev.get("next_steps") or []:
+                        if step not in all_recs:
+                            all_recs.append(step)
+
+        payload = {
+            "success": True,
+            "mode": "benchmark_results_json",
+            "target_path": str(target),
+            "profiled_benchmarks": len(evaluated),
+            "warnings_count": warn_count,
+            "summary": (
+                f"Evaluated {len(evaluated)} profiled benchmark(s), {warn_count} warning(s)"
+                if evaluated
+                else "No profiler metrics found in benchmark results (re-run with --profile minimal or deep_dive)"
+            ),
+            "benchmarks": evaluated,
+            "next_steps": all_recs[:6]
+            or [
+                "Run `python -m cli.aisp bench run --targets <target> --profile minimal` to capture nsys and ncu metrics"
+            ],
+        }
+        payload["markdown_summary"] = _render_explain_markdown(payload)
+        return payload
+
+    # 4. Directory of baseline/optimized profile artifacts
+    if target.is_dir():
+        pair_health = assess_profile_pair_health(target, pair_key=pair_key)
+        nsys_comp = compare_nsys_files(target, pair_key=pair_key)
+        ncu_comp = compare_ncu_files(target, pair_key=pair_key)
+        side_by_side = generate_side_by_side_report(target, pair_key=pair_key, ncu_comparison=ncu_comp)
+
+        base_nsys_diag = None
+        opt_nsys_diag = None
+        if isinstance(nsys_comp, dict) and nsys_comp.get("baseline_path") and nsys_comp.get("optimized_path"):
+            b_p = Path(nsys_comp["baseline_path"])
+            o_p = Path(nsys_comp["optimized_path"])
+            if b_p.exists() and o_p.exists():
+                base_nsys_diag = classify_nsys_bottleneck(
+                    _extract_nsys_kernel_stats(b_p),
+                    _extract_nsys_cuda_api_stats(b_p),
+                    top_k=top_k,
+                )
+                opt_nsys_diag = classify_nsys_bottleneck(
+                    _extract_nsys_kernel_stats(o_p),
+                    _extract_nsys_cuda_api_stats(o_p),
+                    top_k=top_k,
+                )
+
+        base_m_dict: Dict[str, Any] = {}
+        opt_m_dict: Dict[str, Any] = {}
+        if base_nsys_diag and base_nsys_diag.get("total_gpu_time_ms") is not None:
+            base_m_dict["nsys"] = {"total_gpu_time_ms": base_nsys_diag["total_gpu_time_ms"]}
+        if opt_nsys_diag and opt_nsys_diag.get("total_gpu_time_ms") is not None:
+            opt_m_dict["nsys"] = {"total_gpu_time_ms": opt_nsys_diag["total_gpu_time_ms"]}
+
+        if isinstance(ncu_comp, dict):
+            b_ncu: Dict[str, float] = {}
+            o_ncu: Dict[str, float] = {}
+            agg = ncu_comp.get("aggregate")
+            if isinstance(agg, dict):
+                b_wm = (agg.get("baseline") or {}).get("weighted_metrics") or {}
+                o_wm = (agg.get("optimized") or {}).get("weighted_metrics") or {}
+                for k, v in b_wm.items():
+                    fv = _safe_float(v)
+                    if fv is not None:
+                        b_ncu[str(k)] = fv
+                for k, v in o_wm.items():
+                    fv = _safe_float(v)
+                    if fv is not None:
+                        o_ncu[str(k)] = fv
+                t_info = agg.get("total_gpu_time_ms") or {}
+                bt = _safe_float(t_info.get("baseline"))
+                ot = _safe_float(t_info.get("optimized"))
+                if bt is not None:
+                    b_ncu.setdefault("kernel_time_ms", bt)
+                if ot is not None:
+                    o_ncu.setdefault("kernel_time_ms", ot)
+            if isinstance(ncu_comp.get("metrics"), list):
+                for row in ncu_comp["metrics"]:
+                    name = str(row.get("name") or "")
+                    bv = _safe_float(row.get("baseline"))
+                    ov = _safe_float(row.get("optimized"))
+                    if name and bv is not None:
+                        b_ncu.setdefault(name, bv)
+                    if name and ov is not None:
+                        o_ncu.setdefault(name, ov)
+            if b_ncu:
+                base_m_dict["ncu"] = b_ncu
+            if o_ncu:
+                opt_m_dict["ncu"] = o_ncu
+
+        evaluation = evaluate_benchmark_profile_metrics(base_m_dict, opt_m_dict)
+        next_steps: List[str] = []
+        for src in (
+            evaluation.get("next_steps") or [],
+            (opt_nsys_diag or {}).get("recommendations") or [],
+        ):
+            for step in src:
+                if step and step not in next_steps:
+                    next_steps.append(step)
+        if not next_steps:
+            next_steps.extend(
+                generate_recommendations_from_profiles(
+                    {"nsys_comparison": nsys_comp or {}, "ncu_comparison": ncu_comp or {}}
+                )
+            )
+
+        payload = {
+            "success": bool(nsys_comp or ncu_comp),
+            "mode": "profile_pair_dir",
+            "target_path": str(target),
+            "pair_key": pair_key,
+            "pair_health": pair_health,
+            "summary": evaluation["summary"],
+            "profile_evaluation": evaluation,
+            "nsys_diagnosis": opt_nsys_diag or base_nsys_diag,
+            "baseline_nsys_diagnosis": base_nsys_diag,
+            "optimized_nsys_diagnosis": opt_nsys_diag,
+            "ncu_diagnosis": evaluation["optimized_diagnosis"],
+            "nsys_comparison": nsys_comp,
+            "ncu_comparison": ncu_comp,
+            "side_by_side_report": side_by_side,
+            "next_steps": next_steps[:6],
+        }
+        if include_source and isinstance(ncu_comp, dict) and ncu_comp.get("optimized_path"):
+            opt_ncu_p = Path(ncu_comp["optimized_path"])
+            if opt_ncu_p.exists() and opt_ncu_p.suffix.lower() == ".ncu-rep":
+                payload["optimized_ncu_sources"] = _extract_ncu_sources(opt_ncu_p, limit=12)
+        if include_disassembly and isinstance(ncu_comp, dict) and ncu_comp.get("optimized_path"):
+            opt_ncu_p = Path(ncu_comp["optimized_path"])
+            if opt_ncu_p.exists() and opt_ncu_p.suffix.lower() == ".ncu-rep":
+                payload["optimized_ncu_disassembly"] = _extract_ncu_disassembly(opt_ncu_p, limit=40)
+        payload["markdown_summary"] = _render_explain_markdown(payload)
+        return payload
+
+    return {
+        "success": False,
+        "error": (
+            f"Unsupported profile path '{target}'. Pass an .nsys-rep, .ncu-rep, NCU .csv, "
+            "profile pair directory, or benchmark_test_results.json."
+        ),
+    }

@@ -145,6 +145,7 @@ CATEGORY_TOOLS: Dict[str, List[str]] = {
         "compare_ncu",
         "nsys_summary",
         "ncu_summary",
+        "profile_explain",
         "profile_list_profiles",
         "profile_compile_analysis",
     ],
@@ -507,6 +508,7 @@ TOOL_PARAMS: Dict[str, Dict[str, Any]] = {
         "cadence": "nightly",
     },
     "ai_troubleshoot": {"issue": "NCCL timeout", "symptoms": ["timeout"], "config": {"gpus": 4}},
+    "profile_explain": {"path": str(PROFILE_FIXTURE_DIR / "baseline_nvlink_baseline.ncu-raw.csv")},
 }
 
 
@@ -719,7 +721,7 @@ def test_expected_tool_registration_matches_catalog():
     expected = {case.name for case in ALL_TOOL_CASES}
     registered = set(mcp_server.TOOLS.keys())
     assert expected == registered, "Tool catalog must mirror MCP server registry"
-    assert 100 <= len(expected) <= 120
+    assert 100 <= len(expected) <= 125
 
 
 def test_generic_cluster_promotion_case_cannot_publish(server: mcp_server.MCPServer) -> None:

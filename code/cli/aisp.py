@@ -832,6 +832,99 @@ if typer and profile_app is not None:
         emit_json(result)
         raise typer.Exit(0)
 
+    @profile_app.command("nsys-summary", help="Summarize an NSYS report (top CUDA kernels + API overhead)")
+    def profile_nsys_summary(
+        ctx: typer.Context,
+        report_path: Path = typer.Argument(..., help="Path to .nsys-rep or .sqlite file"),
+        top_k: int = typer.Option(10, "--top-k", help="Number of top CUDA kernels to include"),
+    ) -> None:
+        from core import profile_insights
+
+        result = profile_insights.explain_profile_artifact(report_path, top_k=top_k)
+        emit_json(result)
+        raise typer.Exit(0 if result.get("success") else 1)
+
+    @profile_app.command("compare-nsys", help="Compare baseline vs optimized Nsight Systems reports with bottleneck explanation")
+    def profile_compare_nsys(
+        ctx: typer.Context,
+        profiles_dir: Path = typer.Argument(..., help="Directory containing baseline and optimized .nsys-rep files"),
+        pair: Optional[str] = typer.Option(None, "--pair", help="Profile pair key to select when multiple exist"),
+    ) -> None:
+        from core import profile_insights
+
+        result = profile_insights.compare_nsys_files(profiles_dir, pair_key=pair)
+        if result is None:
+            result = {"success": False, "error": f"No comparable .nsys-rep files found in {profiles_dir}"}
+        elif isinstance(result, dict) and not result.get("error"):
+            explained = profile_insights.explain_profile_artifact(profiles_dir, pair_key=pair)
+            result["profile_evaluation"] = explained.get("profile_evaluation")
+            result["next_steps"] = explained.get("next_steps")
+            result["markdown_summary"] = explained.get("markdown_summary")
+        emit_json(result)
+        raise typer.Exit(0 if isinstance(result, dict) and not result.get("error") else 1)
+
+    @profile_app.command("compare-ncu", help="Compare baseline vs optimized Nsight Compute reports with bottleneck explanation")
+    def profile_compare_ncu(
+        ctx: typer.Context,
+        profiles_dir: Path = typer.Argument(..., help="Directory containing baseline and optimized .ncu-rep or .csv files"),
+        pair: Optional[str] = typer.Option(None, "--pair", help="Profile pair key to select when multiple exist"),
+        include_ncu_details: bool = typer.Option(
+            False,
+            "--include-ncu-details",
+            help="Include NCU source and SASS disassembly details (slower)",
+        ),
+    ) -> None:
+        from core import profile_insights
+
+        result = profile_insights.compare_ncu_files(
+            profiles_dir, pair_key=pair, include_ncu_details=include_ncu_details
+        )
+        if result is None:
+            result = {"success": False, "error": f"No comparable .ncu-rep files found in {profiles_dir}"}
+        elif isinstance(result, dict) and not result.get("error"):
+            explained = profile_insights.explain_profile_artifact(
+                profiles_dir,
+                pair_key=pair,
+                include_source=include_ncu_details,
+                include_disassembly=include_ncu_details,
+            )
+            result["profile_evaluation"] = explained.get("profile_evaluation")
+            result["next_steps"] = explained.get("next_steps")
+            result["markdown_summary"] = explained.get("markdown_summary")
+        emit_json(result)
+        raise typer.Exit(0 if isinstance(result, dict) and not result.get("error") else 1)
+
+    @profile_app.command(
+        "explain",
+        help="Deep-dive an .nsys-rep, .ncu-rep, NCU CSV, profile pair dir, or benchmark_test_results.json",
+    )
+    def profile_explain(
+        ctx: typer.Context,
+        path: Path = typer.Argument(
+            ...,
+            help="Path to .nsys-rep, .ncu-rep, NCU .csv, profile pair directory, or benchmark_test_results.json",
+        ),
+        pair: Optional[str] = typer.Option(None, "--pair", help="Profile pair key when path is a multi-pair directory"),
+        include_source: bool = typer.Option(False, "--include-source", help="Extract NCU/NSYS source-line hotspots"),
+        include_disassembly: bool = typer.Option(False, "--include-disassembly", help="Extract NCU SASS disassembly hotspots"),
+        top_k: int = typer.Option(8, "--top-k", help="Number of top kernels to inspect"),
+        output_format: str = typer.Option("md", "--format", "-f", help="Output format: md or json"),
+    ) -> None:
+        from core import profile_insights
+
+        result = profile_insights.explain_profile_artifact(
+            path,
+            pair_key=pair,
+            include_source=include_source,
+            include_disassembly=include_disassembly,
+            top_k=top_k,
+        )
+        if output_format.strip().lower() == "json" or not result.get("success"):
+            emit_json(result)
+        else:
+            typer.echo(result.get("markdown_summary") or "")
+        raise typer.Exit(0 if result.get("success") else 1)
+
     @profile_app.command("torch", help="Run torch.profiler capture (Chrome trace + summary)")
     def profile_torch_profiler(
         ctx: typer.Context,
