@@ -92,6 +92,9 @@ CATEGORY_TOOLS: Dict[str, List[str]] = {
         "benchmark_history",
         "benchmark_trends",
         "benchmark_compare",
+        "benchmark_tier1",
+        "benchmark_verify",
+        "benchmark_coverage",
     ],
     "analysis": [
         "analyze_bottlenecks",
@@ -278,6 +281,19 @@ TOOL_PARAMS: Dict[str, Dict[str, Any]] = {
     "benchmark_opportunities": {
         "data_file": str(BENCH_FILE),
         "top": 3,
+        "include_context": False,
+    },
+    "benchmark_tier1": {
+        "action": "history",
+        "include_context": False,
+    },
+    "benchmark_verify": {
+        "action": "quarantine",
+        "dry_run": True,
+        "include_context": False,
+    },
+    "benchmark_coverage": {
+        "scope": "summary",
         "include_context": False,
     },
     "benchmark_e2e_sweep": {
@@ -1185,3 +1201,24 @@ def test_queue_active_run_filter_ignores_queue_helpers():
     active = mcp_server._active_run_processes(records, ignore_pids=set())  # type: ignore[attr-defined]
     assert len(active) == 1
     assert active[0]["pid"] == 104
+
+
+def test_new_benchmark_mcp_tools_succeed(server: mcp_server.MCPServer):
+    coverage_payload = _payload_from_result(
+        server.call_tool("benchmark_coverage", {"scope": "summary", "include_context": False})
+    )
+    assert coverage_payload["result"]["success"] is True
+    assert coverage_payload["result"]["summary"]["total_chapters"] >= 20
+    assert coverage_payload["result"]["summary"]["total_labs"] >= 50
+
+    tier1_payload = _payload_from_result(
+        server.call_tool("benchmark_tier1", {"action": "run", "dry_run": True, "include_context": False})
+    )
+    assert tier1_payload["result"]["success"] is True
+    assert tier1_payload["result"]["dry_run"] is True
+
+    verify_payload = _payload_from_result(
+        server.call_tool("benchmark_verify", {"action": "quarantine", "dry_run": True, "include_context": False})
+    )
+    assert verify_payload["result"]["success"] is True
+    assert verify_payload["result"]["dry_run"] is True

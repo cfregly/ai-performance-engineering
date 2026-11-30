@@ -250,8 +250,16 @@ class GPUDomain:
         return _get_handler().get_nvlink_status()
     
     def control(self) -> Dict[str, Any]:
-        """Get GPU control state: clock settings, persistence mode."""
-        return _safe_call(_get_handler().get_gpu_control_state)
+        """Get GPU control state: clock settings, persistence mode, and power limit."""
+        from core.benchmark.run_manifest import get_gpu_state
+
+        gpu_info = _get_handler().get_gpu_info()
+        state = _safe_call(get_gpu_state, allow_telemetry_failures=True)
+        return {
+            "gpu_name": gpu_info.get("name"),
+            "available": gpu_info.get("available", False),
+            **(state if isinstance(state, dict) else {}),
+        }
     
     def topology_matrix(self) -> Dict[str, Any]:
         """Get raw nvidia-smi topo -m output."""
@@ -734,15 +742,35 @@ class OptimizeDomain:
     
     def compound(self, techniques: List[str]) -> Dict[str, Any]:
         """Analyze compound effects of multiple techniques together."""
-        return _safe_call(_get_handler().get_compound_effect, {"techniques": techniques})
-    
+        from core.analysis.advanced_analysis import CompoundOptimizationCalculator
+
+        calculator = CompoundOptimizationCalculator()
+        result = calculator.calculate_compound(list(techniques or []))
+        return {"success": True, **asdict(result)}
+
     def playbooks(self) -> Dict[str, Any]:
         """Get optimization playbooks for common scenarios."""
-        return _safe_call(_get_handler().get_optimization_playbooks)
-    
+        from core.analysis.advanced_analysis import get_all_playbooks
+
+        items = get_all_playbooks()
+        return {"success": True, "playbooks": items, "count": len(items)}
+
     def details(self, technique: str) -> Dict[str, Any]:
         """Get detailed information about a specific technique."""
-        return _safe_call(_get_handler().get_optimization_details, technique)
+        from core.analysis.advanced_analysis import get_all_optimizations
+
+        needle = (technique or "").strip().lower().replace("-", "_").replace(" ", "_")
+        if not needle:
+            return {"success": False, "error": "technique is required"}
+        for item in get_all_optimizations():
+            name = str(item.get("name", ""))
+            norm = name.lower().replace("-", "_").replace(" ", "_")
+            if norm == needle or needle in norm:
+                return {"success": True, "technique": item}
+        return {
+            "success": False,
+            "error": f"Unknown optimization technique: {technique}",
+        }
 
 
 # =============================================================================
@@ -796,17 +824,47 @@ class DistributedDomain:
         """
         return _get_handler().get_nccl_recommendations(nodes, gpus, diagnose)
     
-    def fsdp(self, model: str = "7b") -> Dict[str, Any]:
-        """Get FSDP configuration for a model."""
-        return _safe_call(_get_handler().get_fsdp_config, model)
-    
-    def tensor_parallel(self, model: str = "70b") -> Dict[str, Any]:
-        """Get tensor parallelism configuration."""
-        return _safe_call(_get_handler().get_tensor_parallel_config, model)
-    
-    def pipeline(self, model: str = "70b") -> Dict[str, Any]:
-        """Get pipeline parallelism configuration."""
-        return _safe_call(_get_handler().get_pipeline_parallel_config, model)
+    @staticmethod
+    def _parse_model_size_b(model: str, default: float = 7.0) -> float:
+        import re
+
+        match = re.search(r"(\d+(?:\.\d+)?)\s*[bB]\b", str(model or ""))
+        if match:
+            return float(match.group(1))
+        try:
+            return float(model)
+        except (TypeError, ValueError):
+            return default
+
+    def fsdp(self, model: str = "7b", gpus: int = 8) -> Dict[str, Any]:
+        """Get FSDP/ZeRO sharding recommendations for a model."""
+        from core.optimization.parallelism_planner import ModelAnalyzer
+        from core.optimization.parallelism_planner.sharding_strategies import ShardingOptimizer
+
+        size_b = self._parse_model_size_b(model, default=7.0)
+        known = {7.0: "llama-7b", 8.0: "llama-3.1-8b", 13.0: "llama-13b", 70.0: "llama-70b", 405.0: "llama-3.1-405b"}
+        preset = known[min(known, key=lambda c: abs(c - size_b))]
+        analyzed = ModelAnalyzer().analyze(preset)
+        recs = ShardingOptimizer().recommend(model=analyzed, dp_size=gpus, gpu_memory_gb=80.0)
+        return {
+            "success": True,
+            "model": model,
+            "model_preset": preset,
+            "gpus": gpus,
+            "recommendations": [item.to_dict() for item in recs],
+        }
+
+    def tensor_parallel(self, model: str = "70b", gpus: int = 8) -> Dict[str, Any]:
+        """Get tensor parallelism recommendations."""
+        size_b = self._parse_model_size_b(model, default=70.0)
+        plan = self.plan(model_size=size_b, gpus=gpus, nodes=1)
+        return {"success": True, "strategy": "tensor_parallel", "model": model, "plan": plan}
+
+    def pipeline(self, model: str = "70b", gpus: int = 8, nodes: int = 1) -> Dict[str, Any]:
+        """Get pipeline parallelism recommendations."""
+        size_b = self._parse_model_size_b(model, default=70.0)
+        plan = self.plan(model_size=size_b, gpus=gpus, nodes=nodes)
+        return {"success": True, "strategy": "pipeline_parallel", "model": model, "plan": plan}
     
     def slurm(
         self, 
@@ -841,7 +899,14 @@ class DistributedDomain:
     
     def topology(self) -> Dict[str, Any]:
         """Get parallelism topology info."""
-        return _safe_call(_get_handler().get_parallelism_topology)
+        from core.optimization.parallelism_planner import TopologyDetector
+
+        def _detect() -> Dict[str, Any]:
+            result = TopologyDetector().detect().to_dict()
+            result["available"] = True
+            return result
+
+        return _safe_call(_detect)
 
 
 # =============================================================================
@@ -897,17 +962,45 @@ class InferenceDomain:
             compare=compare,
         )
     
-    def quantization(self, model_size: Optional[float] = None) -> Dict[str, Any]:
+    def quantization(
+        self,
+        model_size: Optional[float] = None,
+        target_memory: Optional[float] = None,
+    ) -> Dict[str, Any]:
         """
-        Get quantization recommendations (FP8, INT8, INT4).
-        
+        Get quantization recommendations (FP8, INT8, INT4, FP4).
+
         Args:
             model_size: Model size in billions of parameters
+            target_memory: Optional VRAM budget per GPU in GB
         """
-        params = {}
+        params: Dict[str, Any] = {}
         if model_size is not None:
             params["params"] = model_size * 1e9
-        return _get_handler().get_quantization_comparison(params)
+        result = _get_handler().get_quantization_comparison(params)
+        if target_memory is not None and isinstance(result, dict):
+            result = dict(result)
+            result["target_memory_gb"] = float(target_memory)
+            precisions = result.get("precisions") or result.get("formats") or result.get("comparison")
+            if isinstance(precisions, dict):
+                fitting = [
+                    name
+                    for name, info in precisions.items()
+                    if isinstance(info, dict)
+                    and isinstance(info.get("memory_gb"), (int, float))
+                    and float(info["memory_gb"]) <= float(target_memory)
+                ]
+                result["fits_target_memory"] = fitting
+            elif isinstance(precisions, list):
+                fitting = [
+                    item.get("name") or item.get("precision")
+                    for item in precisions
+                    if isinstance(item, dict)
+                    and isinstance(item.get("memory_gb"), (int, float))
+                    and float(item["memory_gb"]) <= float(target_memory)
+                ]
+                result["fits_target_memory"] = [name for name in fitting if name]
+        return result
     
     def deploy(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """Generate deployment configuration."""
@@ -941,20 +1034,20 @@ class BenchmarkDomain:
         self._parent = parent
     
     def run(
-        self, 
+        self,
         targets: List[str],
         profile: str = "minimal",
         llm_analysis: bool = True,
         dry_run: bool = False
     ) -> Dict[str, Any]:
         """
-        Run benchmarks on specified targets.
-        
+        Build or preview a benchmark run command for specified targets.
+
         Args:
             targets: List of targets (e.g., ["ch07", "ch11:streams"])
-            profile: Profile level: "minimal", "standard", "full"
+            profile: Profile preset: "none", "minimal", "deep_dive", or "roofline"
             llm_analysis: Whether to include LLM analysis
-            dry_run: If True, just show what would run
+            dry_run: If True, return the preview command
         """
         if dry_run:
             return {
@@ -964,22 +1057,44 @@ class BenchmarkDomain:
                 "llm_analysis": llm_analysis,
                 "command": f"aisp bench run -t {' -t '.join(targets)} --profile {profile}",
             }
-        
-        # Actual execution would be handled by CLI or subprocess
+
         return {
             "targets": targets,
             "profile": profile,
-            "note": "Use CLI for actual benchmark execution: aisp bench run -t <target>",
+            "note": "Use CLI or MCP run_benchmarks for subprocess execution: aisp bench run -t <target>",
         }
-    
+
     def targets(self, chapter: Optional[str] = None) -> Dict[str, Any]:
         """
         List available benchmark targets.
-        
+
         Args:
-            chapter: Optional chapter filter
+            chapter: Optional chapter or lab filter (e.g. "ch10", "labs/flashattention4")
         """
-        return _get_handler().list_benchmark_targets()
+        result = _get_handler().list_benchmark_targets()
+        if not chapter or not isinstance(result, dict):
+            return result
+        needle = chapter.strip().lower()
+        targets_list = result.get("targets")
+        if isinstance(targets_list, list):
+            filtered = [
+                item
+                for item in targets_list
+                if (
+                    isinstance(item, str)
+                    and (item.lower().startswith(f"{needle}:") or item.lower() == needle)
+                )
+                or (
+                    isinstance(item, dict)
+                    and str(item.get("chapter", "")).lower() == needle
+                )
+            ]
+            out = dict(result)
+            out["targets"] = filtered
+            out["count"] = len(filtered)
+            out["filter"] = chapter
+            return out
+        return result
     
     def history(self) -> Dict[str, Any]:
         """Get historical benchmark runs with trends."""
@@ -1030,8 +1145,13 @@ class BenchmarkDomain:
         return _get_handler().get_available_benchmarks()
     
     def speed_test(self) -> Dict[str, Any]:
-        """Run quick speed tests (GEMM, memory, attention)."""
-        return _safe_call(_get_handler().run_speed_tests)
+        """Run quick speed tests (memory bandwidth and tensor-core GEMM)."""
+        from core.diagnostics import microbench
+
+        return {
+            "memory_bandwidth": _safe_call(microbench.gpu_memory_bandwidth_test),
+            "tensor_core": _safe_call(microbench.tensor_core_bench),
+        }
     
     def network_test(self) -> Dict[str, Any]:
         """Run a localhost TCP loopback throughput diagnostic."""
@@ -1102,12 +1222,13 @@ class AIDomain:
         
         return result
     
-    def explain(self, concept: str) -> Dict[str, Any]:
+    def explain(self, concept: str, include_citations: bool = True) -> Dict[str, Any]:
         """
-        Explain a GPU/AI performance concept with book citations.
-        
+        Explain a GPU/AI performance concept with optional book citations.
+
         Args:
             concept: The concept to explain (e.g., "flash-attention", "tensor parallelism")
+            include_citations: Whether to include book citations in the response
         """
         if not concept or not concept.strip():
             return {"success": False, "error": "concept is required"}
@@ -1151,17 +1272,21 @@ class AIDomain:
                     related_concepts.append(technique)
             related_concepts = related_concepts[:6]
 
-            citation_payload = [
-                {
-                    "chapter": citation.chapter,
-                    "chapter_title": citation.chapter_title,
-                    "section": citation.section,
-                    "content": citation.content,
-                    "relevance_score": citation.relevance_score,
-                    "line_number": citation.line_number,
-                }
-                for citation in citations
-            ]
+            citation_payload = (
+                [
+                    {
+                        "chapter": citation.chapter,
+                        "chapter_title": citation.chapter_title,
+                        "section": citation.section,
+                        "content": citation.content,
+                        "relevance_score": citation.relevance_score,
+                        "line_number": citation.line_number,
+                    }
+                    for citation in citations
+                ]
+                if include_citations
+                else []
+            )
 
             return {
                 "success": True,
@@ -1173,15 +1298,34 @@ class AIDomain:
             }
         except _EXPECTED_SAFE_CALL_EXCEPTIONS as exc:
             return _error_result(exc, concept=concept)
-    
+
     def analyze_kernel(self, code: str) -> Dict[str, Any]:
         """
         Analyze CUDA kernel code with AI.
-        
+
         Args:
             code: CUDA kernel code to analyze
         """
-        return _safe_call(_get_handler().analyze_kernel_with_llm, {"code": code})
+        if not code or not code.strip():
+            return {"success": False, "error": "code is required"}
+        try:
+            from core.llm import PERF_EXPERT_SYSTEM, is_available, llm_call
+
+            if not is_available():
+                return {
+                    "success": False,
+                    "error": "LLM not configured. Set OPENAI_API_KEY or ANTHROPIC_API_KEY.",
+                    "error_type": "llm_unavailable",
+                }
+            prompt = (
+                "Analyze this CUDA kernel for memory coalescing, shared-memory bank conflicts, "
+                "occupancy, warp divergence, and Blackwell SM100 optimization opportunities.\n\n"
+                f"```cuda\n{code}\n```"
+            )
+            analysis = llm_call(prompt, system=PERF_EXPERT_SYSTEM)
+            return {"success": True, "analysis": analysis}
+        except _EXPECTED_SAFE_CALL_EXCEPTIONS as exc:
+            return _error_result(exc)
     
     def suggest_tools(
         self,
@@ -1302,22 +1446,118 @@ class ExportDomain:
         return self.csv(detailed=True)
     
     def pdf(self) -> bytes:
-        """Generate PDF report."""
-        try:
-            return _get_handler().generate_pdf_report()
-        except AttributeError:
+        """Generate PDF report bytes from the current benchmark data."""
+        import tempfile
+
+        from core.analysis.reporting.generator import ReportGenerator, load_benchmark_data
+
+        generator = ReportGenerator()
+        if not generator.pdf_method:
             return b""
-    
+        data = _get_handler().load_benchmark_data()
+        benchmarks = load_benchmark_data(data) if isinstance(data, dict) else []
+        with tempfile.TemporaryDirectory(prefix="aisp-pdf-") as tmpdir:
+            out_path = Path(tmpdir) / "report.pdf"
+            generator.generate_pdf(benchmarks, str(out_path))
+            return out_path.read_bytes() if out_path.exists() else b""
+
     def html(self) -> str:
         """Generate HTML report."""
         try:
             return _get_handler().generate_html_report()
         except AttributeError:
             return "<html><body>Report not available</body></html>"
-    
+
     def report(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """Generate custom report with specified parameters."""
-        return _safe_call(_get_handler().generate_report, params)
+        import base64
+
+        fmt = str((params or {}).get("format", "html")).strip().lower()
+        if fmt == "csv":
+            detailed = bool((params or {}).get("detailed", False))
+            return {"success": True, "format": "csv", "content": self.csv(detailed=detailed)}
+        if fmt == "pdf":
+            pdf_bytes = self.pdf()
+            if not pdf_bytes:
+                return {
+                    "success": False,
+                    "format": "pdf",
+                    "error": "PDF backend unavailable (install reportlab or weasyprint).",
+                }
+            return {
+                "success": True,
+                "format": "pdf",
+                "pdf_base64": base64.b64encode(pdf_bytes).decode("ascii"),
+                "size_bytes": len(pdf_bytes),
+            }
+        return {"success": True, "format": "html", "content": self.html()}
+
+
+class HuggingFaceDomain:
+    """HuggingFace Hub search, trending, and download helpers."""
+
+    def __init__(self, parent: 'PerformanceEngine'):
+        self._parent = parent
+
+    @staticmethod
+    def _api():
+        try:
+            from huggingface_hub import HfApi
+        except ImportError as exc:
+            raise ValueError(
+                "huggingface_hub is required for HuggingFace Hub operations."
+            ) from exc
+        return HfApi()
+
+    def search(self, query: str = "", limit: int = 10) -> Dict[str, Any]:
+        """Search models on HuggingFace Hub."""
+        api = self._api()
+        models = list(api.list_models(search=query or None, sort="downloads", direction=-1, limit=int(limit)))
+        return {
+            "success": True,
+            "query": query,
+            "count": len(models),
+            "models": [
+                {
+                    "id": getattr(m, "id", None),
+                    "downloads": getattr(m, "downloads", None),
+                    "likes": getattr(m, "likes", None),
+                    "pipeline_tag": getattr(m, "pipeline_tag", None),
+                }
+                for m in models
+            ],
+        }
+
+    def trending(self, limit: int = 10) -> Dict[str, Any]:
+        """Return trending models on HuggingFace Hub."""
+        api = self._api()
+        models = list(api.list_models(sort="trendingScore", direction=-1, limit=int(limit)))
+        return {
+            "success": True,
+            "count": len(models),
+            "models": [
+                {
+                    "id": getattr(m, "id", None),
+                    "downloads": getattr(m, "downloads", None),
+                    "likes": getattr(m, "likes", None),
+                    "pipeline_tag": getattr(m, "pipeline_tag", None),
+                }
+                for m in models
+            ],
+        }
+
+    def download(self, repo_id: str) -> Dict[str, Any]:
+        """Download a model repository snapshot from HuggingFace Hub."""
+        if not repo_id or not str(repo_id).strip():
+            return {"success": False, "error": "repo_id is required"}
+        try:
+            from huggingface_hub import snapshot_download
+        except ImportError as exc:
+            raise ValueError(
+                "huggingface_hub is required for HuggingFace Hub downloads."
+            ) from exc
+        local_dir = snapshot_download(repo_id=str(repo_id).strip())
+        return {"success": True, "repo_id": repo_id, "local_dir": str(local_dir)}
 
 
 # =============================================================================
@@ -1382,6 +1622,7 @@ class PerformanceEngine:
         self._benchmark = None
         self._ai = None
         self._export = None
+        self._hf = None
     
     # -------------------------------------------------------------------------
     # Domain Properties (10 clean domains)
@@ -1456,6 +1697,13 @@ class PerformanceEngine:
         if self._export is None:
             self._export = ExportDomain(self)
         return self._export
+
+    @property
+    def hf(self) -> HuggingFaceDomain:
+        """HuggingFace Hub search, trending, and snapshot download helpers."""
+        if self._hf is None:
+            self._hf = HuggingFaceDomain(self)
+        return self._hf
     
     # -------------------------------------------------------------------------
     # Convenience Methods

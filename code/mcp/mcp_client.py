@@ -98,6 +98,7 @@ class RobustMCPClient:
         self._cleanup_thread: Optional[threading.Thread] = None
         self._running = False
         self._stderr_tail: deque[str] = deque(maxlen=100)
+        self._write_lock = threading.Lock()
         
         # Response queue
         self._response_queue: Queue = Queue()
@@ -247,12 +248,11 @@ class RobustMCPClient:
                 logger.error(f"Error reading server stderr: {e}")
     
     def _response_handler_loop(self):
-        """Process responses from queue."""
-        while self._running:
+        """Process responses from queue, draining buffered messages on shutdown."""
+        while self._running or not self._response_queue.empty():
             try:
-                # Get response with timeout to allow checking _running flag
                 try:
-                    response_data = self._response_queue.get(timeout=1.0)
+                    response_data = self._response_queue.get(timeout=0.1)
                 except Empty:
                     continue
                 
@@ -328,6 +328,7 @@ class RobustMCPClient:
             response = self.initialize()
             if response.error:
                 raise RuntimeError("MCP initialization failed")
+            self._send_notification("notifications/initialized", {})
         except Exception as exc:
             self.stop()
             if isinstance(exc, RuntimeError) and str(exc) == "MCP initialization failed":
@@ -354,20 +355,37 @@ class RobustMCPClient:
                     request.future.set_result(error_response)
             self._pending_requests.clear()
         
-        # Terminate process
+        # Terminate process and close stdio handles
         if self._process:
             try:
                 self._process.terminate()
                 self._process.wait(timeout=5.0)
             except subprocess.TimeoutExpired:
                 self._process.kill()
+                self._process.wait(timeout=2.0)
             except Exception as e:
                 logger.error(f"Error stopping process: {e}")
+            for stream in (self._process.stdin, self._process.stdout, self._process.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
 
-        if self._stderr_thread is not None:
-            self._stderr_thread.join(timeout=1.0)
+        for thread in (self._reader_thread, self._stderr_thread, self._response_handler_thread):
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=1.0)
         
         logger.info("MCP client stopped")
+
+    def _send_notification(self, method: str, params: Dict[str, Any]) -> None:
+        """Send a JSON-RPC notification without expecting a response."""
+        if not self._process or self._process.stdin is None:
+            return
+        payload = json.dumps({"jsonrpc": "2.0", "method": method, "params": params}) + "\n"
+        with self._write_lock:
+            self._process.stdin.write(payload)
+            self._process.stdin.flush()
     
     def initialize(self) -> MCPResponse:
         """Initialize the MCP connection."""
@@ -407,10 +425,11 @@ class RobustMCPClient:
         pending = self._track_request(msg_id, method, params, timeout)
         
         try:
-            # Send request
+            # Send request under write lock so concurrent callers cannot interleave lines
             request_json = json.dumps(request) + "\n"
-            self._process.stdin.write(request_json)
-            self._process.stdin.flush()
+            with self._write_lock:
+                self._process.stdin.write(request_json)
+                self._process.stdin.flush()
             
             self._log_debug(f"Sent request: ID={msg_id}, method={method}")
             
@@ -438,6 +457,8 @@ class RobustMCPClient:
         response = self._send_request("tools/list", {})
         if response.error:
             raise RuntimeError(f"Failed to list tools: {response.error}")
+        if not isinstance(response.result, dict):
+            raise RuntimeError("Invalid tools/list response payload")
         return response.result.get("tools", [])
     
     def call_tool(self, name: str, arguments: Dict[str, Any], timeout: Optional[float] = None) -> Dict[str, Any]:
@@ -459,23 +480,35 @@ class RobustMCPClient:
         
         if response.error:
             raise RuntimeError(f"Tool call failed: {response.error}")
+        if not isinstance(response.result, dict):
+            raise RuntimeError("Empty or invalid tool response payload")
         
         # Extract content from result
         content = response.result.get("content", [])
         if not content:
             raise RuntimeError("Empty response content")
         
-        # Parse JSON from text content
+        parsed: Optional[Dict[str, Any]] = None
         for entry in content:
             if entry.get("type") == "text":
                 try:
-                    return json.loads(entry.get("text", "{}"))
+                    parsed = json.loads(entry.get("text", "{}"))
+                    break
                 except json.JSONDecodeError:
                     continue
             elif entry.get("type") == "application/json":
-                return entry.get("json", {})
-        
-        raise RuntimeError("Could not parse response content")
+                parsed = entry.get("json", {})
+                break
+        if parsed is None:
+            raise RuntimeError("Could not parse response content")
+        if response.result.get("isError"):
+            err_msg = (
+                parsed.get("result", {}).get("error")
+                if isinstance(parsed.get("result"), dict)
+                else None
+            ) or parsed.get("error") or f"Tool {name!r} returned an error"
+            raise RuntimeError(str(err_msg))
+        return parsed
     
     def __enter__(self):
         """Context manager entry."""

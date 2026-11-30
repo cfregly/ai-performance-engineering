@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from core.analysis.performance_analyzer import load_benchmark_data, benchmark_triage_fields
+from core.api.redaction import redact_sensitive_data
 from core.benchmark.target_overrides import normalize_target_label
 from core.engine import get_engine
 from core.jobs import JobStore
@@ -310,11 +311,11 @@ def _parse_optional_int_param(
     try:
         value = int(raw)
     except (TypeError, ValueError) as exc:
-        raise ValueError(f"{name} must be an integer") from exc
+        raise BenchmarkRequestError(f"{name} must be an integer") from exc
     if minimum is not None and value < minimum:
-        raise ValueError(f"{name} must be >= {minimum}")
+        raise BenchmarkRequestError(f"{name} must be >= {minimum}")
     if maximum is not None and value > maximum:
-        raise ValueError(f"{name} must be <= {maximum}")
+        raise BenchmarkRequestError(f"{name} must be <= {maximum}")
     return value
 
 
@@ -1139,7 +1140,7 @@ def benchmark_e2e_sweep(params: Dict[str, Any]) -> Dict[str, Any]:
                 job_store=job_store,
                 expected_run_id=resolved_run_id,
             ),
-            arguments=params,
+            arguments=redact_sensitive_data(params),
             run_metadata={
                 "run_id": resolved_run_id,
                 "run_dir": str(run_dir),

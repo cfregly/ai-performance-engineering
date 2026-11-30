@@ -37,14 +37,31 @@ import time
 out_path = sys.argv[1]
 label = sys.argv[2] if len(sys.argv) > 2 else ""
 
-def run(cmd: str):
-    proc = subprocess.run(cmd, shell=True, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    return {
-        "cmd": cmd,
-        "rc": proc.returncode,
-        "stdout": proc.stdout.strip(),
-        "stderr": proc.stderr.strip(),
-    }
+def run(cmd: str, timeout_s: float = 10.0):
+    try:
+        proc = subprocess.run(
+            cmd,
+            shell=True,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout_s,
+        )
+        return {
+            "cmd": cmd,
+            "rc": proc.returncode,
+            "stdout": proc.stdout.strip(),
+            "stderr": proc.stderr.strip(),
+        }
+    except subprocess.TimeoutExpired as exc:
+        out = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        err = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        return {
+            "cmd": cmd,
+            "rc": 124,
+            "stdout": out.strip(),
+            "stderr": (err.strip() + f"\nTimed out after {timeout_s:g}s").strip(),
+        }
 
 cmds = [
     ("date", "date -Iseconds"),

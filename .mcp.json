@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "aisp": {
+      "command": "python3",
+      "args": ["-m", "mcp.mcp_server", "--serve"],
+      "cwd": "${workspaceFolder}/code",
+      "env": {
+        "PYTHONPATH": "${workspaceFolder}/code",
+        "PYTHONUNBUFFERED": "1"
+      }
+    }
+  }
+}

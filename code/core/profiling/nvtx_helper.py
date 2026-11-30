@@ -11,7 +11,10 @@ from typing import Any, Generator, Optional, TextIO, cast
 
 import io
 
-import torch
+try:
+    import torch
+except ImportError:  # pragma: no cover - docs/MCP environments without torch
+    torch = None  # type: ignore[assignment]
 
 _STANDARD_NVTX_PREFIXES = {
     "setup",

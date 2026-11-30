@@ -116,6 +116,8 @@ outcome. In `job_status`, the diagnostic appears in
 
 These tools run registered utilities via `aisp tools <name>`.
 
+- `tools_diagnostics`
+- `tools_trace_replay`
 - `tools_kv_cache`
 - `tools_cost_per_token`
 - `tools_compare_precision`
@@ -150,8 +152,9 @@ Generated from `mcp.mcp_server.TOOLS`. Run `python -m scripts.generate_mcp_docs`
 - `gpu_topology`: Get multi-GPU topology: NVLink/PCIe connections, NUMA affinity, P2P capability matrix
 - `gpu_topology_matrix`: Get raw GPU/NUMA topology matrix directly from nvidia-smi topo -m
 
-### System (11)
+### System (12)
 - `clock_lock_check`: Validate GPU clock locking works via the benchmark harness (required for canonical benchmark/profiling runs)
+- `info_features`: GPU feature detection: TMA, thread block clusters, async copy, etc
 - `system_capabilities`: Get hardware capabilities summary: compute capability, tensor cores, supported precisions
 - `system_container`: Inspect container/cgroup limits (CPU quota, memory limit, cgroup version)
 - `system_context`: Get comprehensive system context: GPU info + software stack + hardware capabilities combined
@@ -209,10 +212,11 @@ Generated from `mcp.mcp_server.TOOLS`. Run `python -m scripts.generate_mcp_docs`
 - `inference_quantization`: Get quantization recommendations: precision format, method, expected accuracy/speedup tradeoffs
 - `inference_vllm`: Generate optimized vLLM configuration for inference serving (explicit model size required)
 
-### Benchmark (21)
+### Benchmark (25)
 - `benchmark_compare`: Compare two benchmark run JSON files (baseline vs candidate)
 - `benchmark_compare_runs`: Compare two benchmark runs showing speedup deltas, regressions, and improvements
 - `benchmark_contracts`: Return the repo benchmark methodology, warehouse, and BenchmarkRun contract surfaces
+- `benchmark_coverage`: Scan all 20 chapters and 54 labs for benchmark pair coverage, CUDA examples, and custom-metric adoption
 - `benchmark_data`: Fetch benchmark results with filtering/sorting/pagination (table view)
 - `benchmark_deep_dive_compare`: ONE-SHOT deep-dive workflow: run benchmarks with profile='deep_dive' AND return structured diffs from Nsight Systems + Nsight Compute (+ any available profiler artifacts)
 - `benchmark_e2e_status`: Inspect an end-to-end e2e run package and return one normalized status snapshot
@@ -226,10 +230,13 @@ Generated from `mcp.mcp_server.TOOLS`. Run `python -m scripts.generate_mcp_docs`
 - `benchmark_overview`: Summarize the latest benchmark results (status counts, top speedups, per-chapter stats)
 - `benchmark_report`: Generate PDF/HTML report from benchmark results for sharing and documentation
 - `benchmark_targets`: List benchmark targets in chapter:example format (e.g., 'ch07:flash_attention')
+- `benchmark_tier1`: Inspect canonical Tier-1 suite history, trends, or per-target history, or launch `aisp bench run-tier1` (use dry_run=true to preview)
 - `benchmark_trends`: Compute performance trends over time (avg/max speedup by run)
 - `benchmark_triage`: 🔍 POST-BENCHMARK ANALYSIS: Analyze benchmark results and get actionable recommendations
 - `benchmark_variants`: Shortcut to profile and generate optimized variants via LLM: runs benchmarks with profile='minimal', forces LLM analysis, applies patches, and rebenchmarks patched variants by default
+- `benchmark_verify`: Run verification or read-only audit/quarantine/expectations inspection via `aisp bench`
 - `list_chapters`: List all discoverable chapters and labs from the book curriculum
+- `render_benchmark_run`: Render BenchmarkRun YAML through the shared backend template renderer
 - `run_benchmarks`: Run benchmarks via the bench CLI with optional profiling and LLM analysis
 
 ### AI (5)
@@ -287,9 +294,5 @@ Generated from `mcp.mcp_server.TOOLS`. Run `python -m scripts.generate_mcp_docs`
 - `job_status`: Check status of a background job started with async=true
 - `status`: 🚀 QUICK STATUS CHECK: Fast snapshot of GPU, software, and AI backend health
 - `triage`: 🎯 START HERE: Quick triage = status check + context summary in one call
-
-### Other (2)
-- `info_features`: GPU feature detection: TMA, thread block clusters, async copy, etc
-- `render_benchmark_run`: Render BenchmarkRun YAML through the shared backend template renderer
 
 <!-- END MCP TOOL LIST -->

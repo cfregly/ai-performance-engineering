@@ -300,13 +300,23 @@ if typer:
             emit_json(result)
         else:
             typer.echo(f"\n🖥️  GPU Info")
-            for i, gpu in enumerate(result.get("gpus", [result])):
-                name = gpu.get("name", "Unknown")
-                mem = gpu.get("memory_total_gb", 0)
-                temp = gpu.get("temperature_c", 0)
-                util = gpu.get("utilization_pct", 0)
+            gpus = result.get("gpus") if isinstance(result.get("gpus"), list) else [result]
+            for i, gpu in enumerate(gpus):
+                name = gpu.get("name") or "Unknown"
+                mem_gb = gpu.get("memory_total_gb")
+                if mem_gb is None and gpu.get("memory_total") is not None:
+                    mem_gb = float(gpu["memory_total"]) / 1024.0
+                temp = gpu.get("temperature_c")
+                if temp is None:
+                    temp = gpu.get("temperature")
+                util = gpu.get("utilization_pct")
+                if util is None:
+                    util = gpu.get("utilization")
+                mem_str = f"{float(mem_gb):.1f} GB" if mem_gb is not None else "N/A"
+                temp_str = f"{temp}°C" if temp is not None else "N/A"
+                util_str = f"{util}%" if util is not None else "N/A"
                 typer.echo(f"  GPU {i}: {name}")
-                typer.echo(f"    Memory: {mem:.1f} GB, Temp: {temp}°C, Util: {util}%")
+                typer.echo(f"    Memory: {mem_str}, Temp: {temp_str}, Util: {util_str}")
         raise typer.Exit(0)
 
     @gpu_app.command("topology", help="GPU topology: NVLink, PCIe, P2P matrix")
@@ -393,7 +403,7 @@ if typer:
         typer.echo(f"│ Grace Coherence     │ {grace_status:<34} │")
 
         # Features from list
-        fp8 = "✓" if "FP8" in cap.features or cap.architecture.lower() in ["hopper", "blackwell"] else "✗"
+        fp8 = "✓" if "FP8" in cap.features or cap.architecture.lower() in ["hopper", "blackwell", "blackwell_ultra"] else "✗"
         typer.echo(f"│ FP8                 │ {fp8:<34} │")
 
         hbm3e = "✓ HBM3e" if "HBM3e" in cap.features else "✗"
@@ -577,9 +587,14 @@ if typer:
         ctx: typer.Context,
         max_vram: Optional[float] = typer.Option(None, "--max-vram", help="Max VRAM in GB"),
         max_latency: Optional[float] = typer.Option(None, "--max-latency", help="Max latency in ms"),
+        min_throughput: Optional[float] = typer.Option(None, "--min-throughput", help="Min throughput (tokens/s or samples/s)"),
     ) -> None:
         from core.engine import get_engine
-        result = get_engine().analyze.whatif(max_vram_gb=max_vram, max_latency_ms=max_latency)
+        result = get_engine().analyze.whatif(
+            max_vram_gb=max_vram,
+            max_latency_ms=max_latency,
+            min_throughput=min_throughput,
+        )
         emit_json(result)
         raise typer.Exit(0)
 
@@ -627,6 +642,27 @@ if typer and ai_app is not None:
     def ai_status(ctx: typer.Context) -> None:
         from cli.commands import ai_assistant
         _run(ai_assistant.llm_status, ctx)
+
+    @ai_app.command("suggest", help="Suggest AISP tools for a performance task")
+    def ai_suggest(
+        ctx: typer.Context,
+        query: Optional[List[str]] = typer.Argument(None, help="Goal or symptom to route to tools"),
+        no_llm: bool = typer.Option(False, "--no-llm", help="Use deterministic rule routing only"),
+        max_suggestions: Optional[int] = typer.Option(None, "--max", help="Maximum tool suggestions"),
+    ) -> None:
+        from core.engine import get_engine
+
+        text = " ".join(query or []).strip()
+        if not text:
+            typer.echo("Query is required.", err=True)
+            raise typer.Exit(code=1)
+        result = get_engine().ai.suggest_tools(
+            text,
+            llm_routing=not no_llm,
+            max_suggestions=max_suggestions,
+        )
+        emit_json(result)
+        raise typer.Exit(0 if result.get("success", True) else 1)
 
 
 # =============================================================================
@@ -919,8 +955,26 @@ if typer and profile_app is not None:
         baseline: Optional[Path] = typer.Argument(None, help="Baseline deep profile JSON"),
         optimized: Optional[Path] = typer.Argument(None, help="Optimized deep profile JSON"),
     ) -> None:
-        from cli.commands import analysis
-        _run(analysis.diff_analysis, ctx, baseline=str(baseline) if baseline else None, optimized=str(optimized) if optimized else None)
+        from core.engine import get_engine
+
+        if baseline is None or optimized is None:
+            result = get_engine().profile.list_profiles()
+            emit_json(result)
+            raise typer.Exit(0)
+        result = get_engine().profile.compare(str(baseline), str(optimized))
+        emit_json(result)
+        raise typer.Exit(0 if not result.get("error") else 1)
+
+    @profile_app.command("nsys-summary", help="Summarize an Nsight Systems (.nsys-rep) report")
+    def profile_nsys_summary(
+        ctx: typer.Context,
+        report: Path = typer.Argument(..., help="Path to .nsys-rep file"),
+    ) -> None:
+        from core.perf_core_base import PerformanceCoreBase
+
+        result = PerformanceCoreBase().summarize_nsys_report(str(report))
+        emit_json(result)
+        raise typer.Exit(0 if not result.get("error") else 1)
 
     # --- Analysis commands (merged from analyze) ---
 
@@ -938,13 +992,16 @@ if typer and profile_app is not None:
             show_choices=True,
         ),
     ) -> None:
-        from cli.commands import analysis
-        _run(analysis.run_profile, ctx, targets=targets, profile=profile)
+        from core.benchmark.bench_commands import run as bench_run_cmd
+
+        bench_run_cmd(targets=targets, profile=profile.value)
 
     @profile_app.command("roofline", help="Roofline model analysis")
     def profile_roofline(ctx: typer.Context) -> None:
-        from cli.commands import analysis
-        _run(analysis.roofline, ctx)
+        from core.engine import get_engine
+
+        emit_json(get_engine().profile.roofline())
+        raise typer.Exit(0)
 
     @profile_app.command("bottleneck", help="Identify performance bottlenecks")
     def profile_bottleneck(
@@ -957,8 +1014,13 @@ if typer and profile_app is not None:
         ),
         limit: int = typer.Option(5, "--limit", help="Limit number of bottlenecks shown"),
     ) -> None:
-        from cli.commands import analysis
-        _run(analysis.bottleneck, ctx, mode=mode, limit=limit)
+        from core.engine import get_engine
+
+        result = get_engine().analyze.bottlenecks(mode=mode.value)
+        if isinstance(result, dict):
+            result = {**result, "limit": limit}
+        emit_json(result)
+        raise typer.Exit(0)
 
     # --- Advanced analysis commands ---
 
@@ -1110,9 +1172,9 @@ if typer and profile_app is not None:
         model: str = typer.Option("llama-3.1-70b", "--model", "-m", help="Model name"),
     ) -> None:
         """Analyze communication/computation overlap opportunities."""
-        from core.perf_core_base import PerformanceCore
-        
-        core = PerformanceCore()
+        from core.perf_core_base import PerformanceCoreBase
+
+        core = PerformanceCoreBase()
         result = core.get_comm_overlap_analysis(model)
         
         if result.get("success"):
@@ -1144,9 +1206,9 @@ if typer and profile_app is not None:
     @profile_app.command("energy", help="Energy efficiency analysis")
     def profile_energy(ctx: typer.Context) -> None:
         """Analyze GPU energy efficiency and power characteristics."""
-        from core.perf_core_base import PerformanceCore
-        
-        core = PerformanceCore()
+        from core.perf_core_base import PerformanceCoreBase
+
+        core = PerformanceCoreBase()
         result = core.get_energy_analysis()
         
         if result.get("success"):
@@ -1238,7 +1300,7 @@ if typer and optimize_app is not None:
     @optimize_app.command("recommend", help="Get optimization recommendations")
     def optimize_recommend(
         ctx: typer.Context,
-        model_size: Optional[float] = typer.Option(None, "--model-size", help="Model size in billions"),
+        model_size: float = typer.Option(7.0, "--model-size", help="Model size in billions"),
         gpus: int = typer.Option(1, "--gpus", help="Number of GPUs"),
         goal: GoalChoice = typer.Option(
             GoalChoice.throughput,
@@ -1247,31 +1309,93 @@ if typer and optimize_app is not None:
             show_choices=True,
         ),
     ) -> None:
-        from cli.commands import optimization
-        _run(optimization.recommend, ctx, model_size=model_size, gpus=gpus, goal=goal)
+        from core.engine import get_engine
 
-    @optimize_app.command("auto", help="Auto-optimization with LLM guidance")
-    def optimize_auto(ctx: typer.Context) -> None:
-        from cli.commands import optimization
-        _run(optimization.auto_optimize, ctx)
+        result = get_engine().optimize.recommend(model_size=model_size, gpus=gpus, goal=goal.value)
+        emit_json(result)
+        raise typer.Exit(0 if result.get("success", True) else 1)
+
+    @optimize_app.command("techniques", help="List available optimization techniques")
+    def optimize_techniques(ctx: typer.Context) -> None:
+        from core.engine import get_engine
+
+        emit_json(get_engine().optimize.techniques())
+        raise typer.Exit(0)
+
+    @optimize_app.command("roi", help="Calculate ROI for optimization techniques")
+    def optimize_roi(ctx: typer.Context) -> None:
+        from core.engine import get_engine
+
+        emit_json(get_engine().optimize.roi())
+        raise typer.Exit(0)
+
+    @optimize_app.command("compound", help="Analyze compound effects of stacked optimizations")
+    def optimize_compound(
+        ctx: typer.Context,
+        techniques: List[str] = typer.Argument(..., help="Technique names to combine"),
+    ) -> None:
+        from core.engine import get_engine
+
+        emit_json(get_engine().optimize.compound(techniques))
+        raise typer.Exit(0)
+
+    @optimize_app.command("auto", help="Show optimization opportunities and next steps")
+    def optimize_auto(
+        ctx: typer.Context,
+        limit: int = typer.Option(10, "--limit", help="Maximum opportunities to show"),
+    ) -> None:
+        from core.engine import get_engine
+
+        emit_json(get_engine().benchmark.opportunities({"limit": limit}))
+        raise typer.Exit(0)
 
     @optimize_app.command("whatif", help="What-if analysis for optimizations")
-    def optimize_whatif(ctx: typer.Context) -> None:
-        from cli.commands import optimization
-        _run(optimization.whatif, ctx)
+    def optimize_whatif(
+        ctx: typer.Context,
+        max_vram: Optional[float] = typer.Option(None, "--max-vram", help="Max VRAM in GB"),
+        max_latency: Optional[float] = typer.Option(None, "--max-latency", help="Max latency in ms"),
+        min_throughput: Optional[float] = typer.Option(None, "--min-throughput", help="Min throughput"),
+    ) -> None:
+        from core.engine import get_engine
+
+        emit_json(
+            get_engine().analyze.whatif(
+                max_vram_gb=max_vram,
+                max_latency_ms=max_latency,
+                min_throughput=min_throughput,
+            )
+        )
+        raise typer.Exit(0)
 
     @optimize_app.command("stacking", help="Compound optimization stacking")
     def optimize_stacking(ctx: typer.Context) -> None:
-        from cli.commands import optimization
-        _run(optimization.stacking, ctx)
+        from core.engine import get_engine
+
+        emit_json(get_engine().analyze.stacking())
+        raise typer.Exit(0)
 
     @optimize_app.command("playbook", help="Pre-built optimization playbooks")
     def optimize_playbook(
         ctx: typer.Context,
         action: str = typer.Argument("list", help='Playbook name or "list"'),
     ) -> None:
-        from cli.commands import optimization
-        _run(optimization.playbook, ctx, action=action)
+        from core.engine import get_engine
+
+        data = get_engine().optimize.playbooks()
+        if action.strip().lower() == "list":
+            emit_json(data)
+            raise typer.Exit(0)
+        needle = action.strip().lower()
+        matches = [
+            item
+            for item in data.get("playbooks", [])
+            if needle in str(item.get("name", "")).lower()
+        ]
+        if not matches:
+            emit_json({"success": False, "error": f"Unknown playbook: {action}", "available": [p.get("name") for p in data.get("playbooks", [])]})
+            raise typer.Exit(1)
+        emit_json({"success": True, "playbooks": matches})
+        raise typer.Exit(0)
 
 
 # =============================================================================
@@ -1283,7 +1407,7 @@ if typer and distributed_app is not None:
     @distributed_app.command("plan", help="Plan parallelism strategy (TP/PP/DP)")
     def distributed_plan(
         ctx: typer.Context,
-        model_size: Optional[float] = typer.Option(None, "--model-size", help="Model size in billions"),
+        model_size: float = typer.Option(7.0, "--model-size", help="Model size in billions"),
         gpus: int = typer.Option(8, "--gpus", help="Number of GPUs"),
         nodes: int = typer.Option(1, "--nodes", help="Number of nodes"),
     ) -> None:
@@ -1434,11 +1558,16 @@ if typer and inference_app is not None:
     @inference_app.command("deploy", help="Deployment configuration (explicit model size required)")
     def inference_deploy(
         ctx: typer.Context,
-        model: str = typer.Option("meta-llama/Llama-2-70b-hf", "--model", help="Model name"),
+        model: str = typer.Option("meta-llama/Llama-3.1-70B-Instruct", "--model", help="Model name"),
         model_size: Optional[float] = typer.Option(None, "--model-size", help="Model size in billions (required)"),
         gpus: int = typer.Option(1, "--gpus", help="Number of GPUs"),
         gpu_memory_gb: float = typer.Option(80.0, "--gpu-memory-gb", help="VRAM per GPU (GB)"),
-        goal: str = typer.Option("throughput", "--goal", help="Optimization goal (throughput/latency/memory)"),
+        goal: GoalChoice = typer.Option(
+            GoalChoice.throughput,
+            "--goal",
+            help="Optimization goal (throughput/latency/memory)",
+            show_choices=True,
+        ),
         max_seq_length: int = typer.Option(8192, "--max-seq-length", help="Max sequence length"),
     ) -> None:
         from cli.commands import inference
@@ -1456,11 +1585,16 @@ if typer and inference_app is not None:
     @inference_app.command("serve", help="Generate (and optionally run) inference server command")
     def inference_serve(
         ctx: typer.Context,
-        model: str = typer.Option("meta-llama/Llama-2-70b-hf", "--model", help="Model name"),
+        model: str = typer.Option("meta-llama/Llama-3.1-70B-Instruct", "--model", help="Model name"),
         model_size: Optional[float] = typer.Option(None, "--model-size", help="Model size in billions (required)"),
         gpus: int = typer.Option(1, "--gpus", help="Number of GPUs"),
         gpu_memory_gb: float = typer.Option(80.0, "--gpu-memory-gb", help="VRAM per GPU (GB)"),
-        goal: str = typer.Option("throughput", "--goal", help="Optimization goal (throughput/latency/memory)"),
+        goal: GoalChoice = typer.Option(
+            GoalChoice.throughput,
+            "--goal",
+            help="Optimization goal (throughput/latency/memory)",
+            show_choices=True,
+        ),
         max_seq_length: int = typer.Option(8192, "--max-seq-length", help="Max sequence length"),
         run: bool = typer.Option(
             False,
@@ -1484,11 +1618,16 @@ if typer and inference_app is not None:
     @inference_app.command("estimate", help="Estimate inference throughput/latency")
     def inference_estimate(
         ctx: typer.Context,
-        model: str = typer.Option("meta-llama/Llama-2-70b-hf", "--model", help="Model name"),
+        model: str = typer.Option("meta-llama/Llama-3.1-70B-Instruct", "--model", help="Model name"),
         model_size: Optional[float] = typer.Option(None, "--model-size", help="Model size in billions (required)"),
         gpus: int = typer.Option(1, "--gpus", help="Number of GPUs"),
         gpu_memory_gb: float = typer.Option(80.0, "--gpu-memory-gb", help="VRAM per GPU (GB)"),
-        goal: str = typer.Option("throughput", "--goal", help="Optimization goal (throughput/latency/memory)"),
+        goal: GoalChoice = typer.Option(
+            GoalChoice.throughput,
+            "--goal",
+            help="Optimization goal (throughput/latency/memory)",
+            show_choices=True,
+        ),
         max_seq_length: int = typer.Option(8192, "--max-seq-length", help="Max sequence length"),
     ) -> None:
         from cli.commands import inference
@@ -1680,43 +1819,79 @@ if typer:
         
         size_bytes = size_mb * 1024 * 1024
         
-        # Test P2P between all pairs
+        # Test P2P between pairs
         typer.echo("GPU Pair    │ P2P Enabled │ Bandwidth (GB/s)")
         typer.echo("────────────┼─────────────┼─────────────────")
-        
-        for i in range(num_gpus):
-            for j in range(num_gpus):
-                if i == j:
-                    continue
-                
-                can_access = torch.cuda.can_device_access_peer(i, j)
-                
-                # Allocate tensors
-                with torch.cuda.device(i):
-                    src = torch.empty(size_bytes // 4, dtype=torch.float32, device=f"cuda:{i}")
-                with torch.cuda.device(j):
-                    dst = torch.empty(size_bytes // 4, dtype=torch.float32, device=f"cuda:{j}")
-                
-                # Warmup
-                dst.copy_(src)
-                torch.cuda.synchronize()
-                
-                # Benchmark
-                start = torch.cuda.Event(enable_timing=True)
-                end = torch.cuda.Event(enable_timing=True)
-                
-                iters = 10
-                start.record()
-                for _ in range(iters):
+
+        import time
+
+        iters = 10
+        if bidirectional:
+            for i in range(num_gpus):
+                for j in range(i + 1, num_gpus):
+                    can_access = (
+                        torch.cuda.can_device_access_peer(i, j)
+                        and torch.cuda.can_device_access_peer(j, i)
+                    )
+                    with torch.cuda.device(i):
+                        src_i = torch.empty(size_bytes // 4, dtype=torch.float32, device=f"cuda:{i}")
+                        dst_i = torch.empty(size_bytes // 4, dtype=torch.float32, device=f"cuda:{i}")
+                        stream_ij = torch.cuda.Stream(device=i)
+                    with torch.cuda.device(j):
+                        src_j = torch.empty(size_bytes // 4, dtype=torch.float32, device=f"cuda:{j}")
+                        dst_j = torch.empty(size_bytes // 4, dtype=torch.float32, device=f"cuda:{j}")
+                        stream_ji = torch.cuda.Stream(device=j)
+
+                    with torch.cuda.stream(stream_ij):
+                        dst_j.copy_(src_i, non_blocking=True)
+                    with torch.cuda.stream(stream_ji):
+                        dst_i.copy_(src_j, non_blocking=True)
+                    torch.cuda.synchronize(i)
+                    torch.cuda.synchronize(j)
+
+                    t0 = time.perf_counter()
+                    for _ in range(iters):
+                        with torch.cuda.stream(stream_ij):
+                            dst_j.copy_(src_i, non_blocking=True)
+                        with torch.cuda.stream(stream_ji):
+                            dst_i.copy_(src_j, non_blocking=True)
+                    torch.cuda.synchronize(i)
+                    torch.cuda.synchronize(j)
+                    elapsed_s = max(time.perf_counter() - t0, 1e-9)
+                    bw_gbps = (2 * size_bytes * iters / elapsed_s) / 1e9
+
+                    p2p_str = "✓" if can_access else "✗"
+                    typer.echo(f"GPU {i}↔{j}    │ {p2p_str:^11} │ {bw_gbps:>8.2f}")
+        else:
+            for i in range(num_gpus):
+                for j in range(num_gpus):
+                    if i == j:
+                        continue
+
+                    can_access = torch.cuda.can_device_access_peer(i, j)
+
+                    with torch.cuda.device(i):
+                        src = torch.empty(size_bytes // 4, dtype=torch.float32, device=f"cuda:{i}")
+                    with torch.cuda.device(j):
+                        dst = torch.empty(size_bytes // 4, dtype=torch.float32, device=f"cuda:{j}")
+
                     dst.copy_(src)
-                end.record()
-                torch.cuda.synchronize()
-                
-                elapsed_ms = start.elapsed_time(end)
-                bw_gbps = (size_bytes * iters / (elapsed_ms / 1000)) / 1e9
-                
-                p2p_str = "✓" if can_access else "✗"
-                typer.echo(f"GPU {i}→{j}    │ {p2p_str:^11} │ {bw_gbps:>8.2f}")
+                    torch.cuda.synchronize()
+
+                    start = torch.cuda.Event(enable_timing=True)
+                    end = torch.cuda.Event(enable_timing=True)
+
+                    start.record()
+                    for _ in range(iters):
+                        dst.copy_(src)
+                    end.record()
+                    torch.cuda.synchronize()
+
+                    elapsed_ms = start.elapsed_time(end)
+                    bw_gbps = (size_bytes * iters / (elapsed_ms / 1000)) / 1e9
+
+                    p2p_str = "✓" if can_access else "✗"
+                    typer.echo(f"GPU {i}→{j}    │ {p2p_str:^11} │ {bw_gbps:>8.2f}")
         
         typer.echo()
 
@@ -2109,6 +2284,56 @@ if typer:
             typer.echo("Bench CLI unavailable (typer not installed or import failed).")
             raise typer.Exit(code=1)
 
+    # Domain 10: Export commands
+    @export_app.command("csv", help="Export benchmark results as CSV")
+    def export_csv_cmd(
+        ctx: typer.Context,
+        detailed: bool = typer.Option(False, "--detailed", help="Include all available metrics"),
+        output: Optional[Path] = typer.Option(None, "--output", "-o", help="Write CSV to file instead of stdout"),
+    ) -> None:
+        from core.engine import get_engine
+
+        csv_text = get_engine().export.csv(detailed=detailed)
+        if output is not None:
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(csv_text, encoding="utf-8")
+            typer.echo(f"Wrote CSV report to {output}")
+        else:
+            typer.echo(csv_text, nl=False)
+        raise typer.Exit(0)
+
+    @export_app.command("html", help="Export benchmark results as an HTML report")
+    def export_html_cmd(
+        ctx: typer.Context,
+        output: Optional[Path] = typer.Option(None, "--output", "-o", help="Write HTML to file instead of stdout"),
+    ) -> None:
+        from core.engine import get_engine
+
+        html_text = get_engine().export.html()
+        if output is not None:
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(html_text, encoding="utf-8")
+            typer.echo(f"Wrote HTML report to {output}")
+        else:
+            typer.echo(html_text, nl=False)
+        raise typer.Exit(0)
+
+    @export_app.command("pdf", help="Export benchmark results as a PDF report")
+    def export_pdf_cmd(
+        ctx: typer.Context,
+        output: Path = typer.Option(Path("benchmark_report.pdf"), "--output", "-o", help="Output PDF path"),
+    ) -> None:
+        from core.engine import get_engine
+
+        pdf_bytes = get_engine().export.pdf()
+        if not pdf_bytes:
+            typer.echo("PDF export backend unavailable (install reportlab or weasyprint).", err=True)
+            raise typer.Exit(1)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_bytes(pdf_bytes)
+        typer.echo(f"Wrote PDF report ({len(pdf_bytes)} bytes) to {output}")
+        raise typer.Exit(0)
+
     # Top-level utility commands
     @app.command("tui", help="Launch interactive benchmark analysis menu")
     def tui_command(
@@ -2120,11 +2345,23 @@ if typer:
     @app.command("mcp", help="Start MCP server for AI chat integration")
     def mcp_command(
         ctx: typer.Context,
+        action: Optional[str] = typer.Argument(None, help="Optional action: serve or list"),
         list_tools: bool = typer.Option(False, "--list", help="List available tools"),
         test: Optional[str] = typer.Option(None, "--test", help="Test a specific tool"),
+        test_args: Optional[str] = typer.Option(None, "--args", help="JSON object of arguments for --test"),
         serve: bool = typer.Option(False, "--serve", help="Start MCP server (stdio)"),
     ) -> None:
         import mcp.mcp_server as server
+
+        if action is not None:
+            normalized_action = action.strip().lower()
+            if normalized_action == "serve":
+                serve = True
+            elif normalized_action == "list":
+                list_tools = True
+            else:
+                typer.echo(f"Unknown mcp action: {action}. Expected 'serve' or 'list'.", err=True)
+                raise typer.Exit(code=2)
 
         old_argv = sys.argv
         new_argv = [old_argv[0]]
@@ -2132,6 +2369,8 @@ if typer:
             new_argv.append("--list")
         if test:
             new_argv.extend(["--test", test])
+        if test_args:
+            new_argv.extend(["--args", test_args])
         if serve:
             new_argv.append("--serve")
         sys.argv = new_argv

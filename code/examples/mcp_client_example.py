@@ -28,7 +28,8 @@ def example_basic_usage():
         
         # Call a simple tool
         result = client.call_tool("status", {})
-        print(f"✓ Status check: {result.get('status', {}).get('summary', 'OK')}")
+        inner = result.get("result", {}) if isinstance(result.get("result"), dict) else {}
+        print(f"✓ Status check: {result.get('status', 'ok')} (timestamp={inner.get('timestamp', 'n/a')})")
         
     except Exception as e:
         print(f"✗ Error: {e}")

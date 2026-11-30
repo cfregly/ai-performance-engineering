@@ -50,8 +50,10 @@ def _detect_gpu_memory_gb(default: float = 80.0) -> float:
 
 def plan_parallelism(args: Any) -> int:
     """Plan TP/PP/DP strategy for a model size and cluster shape."""
+    raw_model_size = getattr(args, "model_size", None)
+    model_size = 7.0 if raw_model_size is None else float(raw_model_size)
     result = get_engine().distributed.plan(
-        model_size=float(getattr(args, "model_size", 7.0)),
+        model_size=model_size,
         gpus=int(getattr(args, "gpus", 8)),
         nodes=int(getattr(args, "nodes", 1)),
     )

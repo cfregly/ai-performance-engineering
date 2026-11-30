@@ -1,9 +1,24 @@
-# Python project configuration for code quality tools
-# Used by black, isort, ruff, mypy, and other tools
+# Python project configuration for code quality tools and CLI entrypoints
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ai-performance-engineering"
+version = "2.0.0"
+description = "AI Systems Performance Engineering benchmarks, CLI, and MCP tools"
+requires-python = ">=3.11"
+
+[project.scripts]
+aisp = "cli.aisp:main"
+
+[tool.setuptools]
+packages = ["cli", "core", "mcp"]
 
 [tool.black]
 line-length = 100
-target-version = ['py310', 'py311']
+target-version = ['py311', 'py312']
 include = '\.pyi?$'
 extend-exclude = '''
 /(
@@ -36,7 +51,7 @@ skip_glob = ["*/__pycache__/*", "*/venv/*", "*/vendor/*", "*/book/*", "*/third_p
 
 [tool.ruff]
 line-length = 100
-target-version = "py310"
+target-version = "py312"
 exclude = [
     ".git",
     "__pycache__",
@@ -78,7 +93,7 @@ skip-magic-trailing-comma = false
 line-ending = "auto"
 
 [tool.mypy]
-python_version = "3.10"
+python_version = "3.12"
 warn_return_any = true
 warn_unused_configs = true
 disallow_untyped_defs = false
@@ -90,7 +105,6 @@ warn_unused_ignores = true
 warn_no_return = true
 ignore_missing_imports = true
 # Disable cache to work around TypeGuardedType serialization bug in mypy 1.18.2
-# See: https://github.com/python/mypy/issues/XXXXX
 cache_dir = "/dev/null"
 exclude = [
     "tests/",

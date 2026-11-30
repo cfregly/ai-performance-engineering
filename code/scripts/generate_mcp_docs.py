@@ -48,9 +48,7 @@ def _short_desc(description: str) -> str:
 def _classify(name: str) -> str:
     if name.startswith("gpu_"):
         return "GPU"
-    if name.startswith("system_"):
-        return "System"
-    if name == "clock_lock_check":
+    if name.startswith("system_") or name in {"clock_lock_check", "info_features"}:
         return "System"
     if name.startswith("profile_") or name in {"compare_nsys", "compare_ncu", "nsys_summary", "ncu_summary"}:
         return "Profiling"
@@ -64,7 +62,7 @@ def _classify(name: str) -> str:
         return "Cluster/Cost"
     if name.startswith("inference_"):
         return "Inference"
-    if name.startswith("benchmark_") or name in {"run_benchmarks", "list_chapters"}:
+    if name.startswith("benchmark_") or name in {"run_benchmarks", "list_chapters", "render_benchmark_run"}:
         return "Benchmark"
     if name in {"ask", "explain", "ai_status", "ai_troubleshoot", "suggest_tools"}:
         return "AI"

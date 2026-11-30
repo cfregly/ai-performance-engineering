@@ -70,7 +70,11 @@ def vllm_config(args: Any) -> int:
 def quantize(args: Any) -> int:
     """Quantization recommendations."""
     model_size = getattr(args, "model_size", None)
-    result = get_engine().inference.quantization(model_size=model_size)
+    target_memory = getattr(args, "target_memory", None)
+    result = get_engine().inference.quantization(
+        model_size=model_size,
+        target_memory=target_memory,
+    )
     _print_result(result, getattr(args, "json", False))
     return 0 if result.get("success", True) else 1
 

@@ -45,7 +45,8 @@ def explain_concept(args: Any) -> int:
     if not concept.strip():
         print("Concept is required.")
         return 1
-    result = get_engine().ai.explain(concept)
+    include_citations = not getattr(args, "no_book", False)
+    result = get_engine().ai.explain(concept, include_citations=include_citations)
     if getattr(args, "json", False):
         print(json.dumps(result, indent=2))
         return 0

@@ -5,6 +5,22 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 MCP_JSON="${PROJECT_ROOT}/mcp.json"
 CODEX_BIN_ARG=""
+PYTHON_BIN_ARG=""
+FORCE_RECONFIG=0
+
+usage() {
+    cat <<'EOF'
+Usage: setup_mcp.sh [OPTIONS]
+
+Configure and validate the Codex MCP registration for the local `aisp` server.
+
+Options:
+  --codex-bin PATH   Explicit path to the codex CLI binary
+  --python PATH      Override the python command registered in Codex MCP
+  --force            Remove and re-add the existing `aisp` MCP registration
+  -h, --help         Show this help message and exit
+EOF
+}
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -16,8 +32,25 @@ while [ $# -gt 0 ]; do
             CODEX_BIN_ARG="$2"
             shift 2
             ;;
+        --python)
+            if [ $# -lt 2 ]; then
+                echo "ERROR: --python requires a value" >&2
+                exit 1
+            fi
+            PYTHON_BIN_ARG="$2"
+            shift 2
+            ;;
+        --force)
+            FORCE_RECONFIG=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
         *)
             echo "ERROR: Unknown argument: $1" >&2
+            usage >&2
             exit 1
             ;;
     esac
@@ -25,6 +58,12 @@ done
 
 if [ ! -f "${MCP_JSON}" ]; then
     echo "ERROR: mcp.json not found at ${MCP_JSON}" >&2
+    exit 1
+fi
+
+PYTHON_BIN="${PYTHON_BIN_ARG:-python3}"
+if ! command -v "${PYTHON_BIN}" >/dev/null 2>&1 && [ ! -x "${PYTHON_BIN}" ]; then
+    echo "ERROR: python interpreter not found: ${PYTHON_BIN}" >&2
     exit 1
 fi
 
@@ -36,7 +75,12 @@ elif [ -n "${CODEX_BIN:-}" ]; then
 elif command -v codex >/dev/null 2>&1; then
     CODEX_CMD="codex"
 elif [ -n "${SUDO_USER:-}" ]; then
-    user_home="$(getent passwd "${SUDO_USER}" | cut -d: -f6)"
+    user_home=""
+    if command -v getent >/dev/null 2>&1; then
+        user_home="$(getent passwd "${SUDO_USER}" | cut -d: -f6 || true)"
+    else
+        user_home="$("${PYTHON_BIN}" -c 'import pwd, sys; print(pwd.getpwnam(sys.argv[1]).pw_dir)' "${SUDO_USER}" 2>/dev/null || true)"
+    fi
     if [ -n "${user_home}" ] && [ -x "${user_home}/.local/bin/codex" ]; then
         CODEX_CMD="${user_home}/.local/bin/codex"
     fi
@@ -57,13 +101,26 @@ if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root"
     RUN_PREFIX=(sudo -H -u "${SUDO_USER}")
 fi
 
-mapfile -t CONFIG_LINES < <(MCP_JSON="${MCP_JSON}" PROJECT_ROOT="${PROJECT_ROOT}" python3 - <<'PY'
+EXPECTED_CMD=""
+EXPECTED_ARGS=()
+EXPECTED_ENVS=()
+while IFS= read -r line; do
+    [ -z "${line}" ] && continue
+    kind="${line%%$'\t'*}"
+    value="${line#*$'\t'}"
+    case "${kind}" in
+        cmd) EXPECTED_CMD="${value}" ;;
+        arg) EXPECTED_ARGS+=("${value}") ;;
+        env) EXPECTED_ENVS+=("${value}") ;;
+    esac
+done < <(MCP_JSON="${MCP_JSON}" PROJECT_ROOT="${PROJECT_ROOT}" PYTHON_BIN_ARG="${PYTHON_BIN_ARG}" "${PYTHON_BIN}" - <<'PY'
 import json
 import os
 import sys
 
 path = os.environ["MCP_JSON"]
 root = os.path.abspath(os.environ["PROJECT_ROOT"])
+python_override = os.environ.get("PYTHON_BIN_ARG", "").strip()
 
 with open(path, "r", encoding="utf-8") as handle:
     data = json.load(handle)
@@ -90,7 +147,7 @@ if cwd:
         )
         sys.exit(1)
 
-command = substitute(cfg.get("command"))
+command = python_override or substitute(cfg.get("command"))
 if not command:
     print("ERROR: mcp.json missing mcpServers.aisp.command", file=sys.stderr)
     sys.exit(1)
@@ -107,29 +164,15 @@ for key in sorted(env.keys()):
 PY
 )
 
-EXPECTED_CMD=""
-EXPECTED_ARGS=()
-EXPECTED_ENVS=()
-for line in "${CONFIG_LINES[@]}"; do
-    kind="${line%%$'\t'*}"
-    value="${line#*$'\t'}"
-    case "${kind}" in
-        cmd) EXPECTED_CMD="${value}" ;;
-        arg) EXPECTED_ARGS+=("${value}") ;;
-        env) EXPECTED_ENVS+=("${value}") ;;
-    esac
-done
-
 if [ -z "${EXPECTED_CMD}" ]; then
     echo "ERROR: Failed to read command from mcp.json" >&2
     exit 1
 fi
 
 LIST_JSON="$("${RUN_PREFIX[@]}" "${CODEX_CMD}" mcp list --json)"
-HAS_AISP="$(LIST_JSON="${LIST_JSON}" python3 - <<'PY'
+HAS_AISP="$(LIST_JSON="${LIST_JSON}" "${PYTHON_BIN}" - <<'PY'
 import json
 import os
-import sys
 
 data = json.loads(os.environ["LIST_JSON"])
 names = []
@@ -141,6 +184,12 @@ print("1" if "aisp" in names else "0")
 PY
 )"
 
+if [ "${HAS_AISP}" -eq 1 ] && [ "${FORCE_RECONFIG}" -eq 1 ]; then
+    echo "Removing existing Codex MCP server 'aisp' (--force)..."
+    "${RUN_PREFIX[@]}" "${CODEX_CMD}" mcp remove aisp
+    HAS_AISP=0
+fi
+
 if [ "${HAS_AISP}" -eq 0 ]; then
     echo "Configuring Codex MCP server 'aisp'..."
     add_cmd=("${RUN_PREFIX[@]}" "${CODEX_CMD}" mcp add aisp)
@@ -151,17 +200,18 @@ if [ "${HAS_AISP}" -eq 0 ]; then
     add_cmd+=("${EXPECTED_ARGS[@]}")
     "${add_cmd[@]}"
 else
-    echo "Codex MCP server 'aisp' already configured; validating..."
+    echo "Codex MCP server 'aisp' already configured. Validating..."
 fi
 
 ACTUAL_JSON="$("${RUN_PREFIX[@]}" "${CODEX_CMD}" mcp get aisp --json)"
-EXPECTED_JSON="$(MCP_JSON="${MCP_JSON}" PROJECT_ROOT="${PROJECT_ROOT}" python3 - <<'PY'
+EXPECTED_JSON="$(MCP_JSON="${MCP_JSON}" PROJECT_ROOT="${PROJECT_ROOT}" PYTHON_BIN_ARG="${PYTHON_BIN_ARG}" "${PYTHON_BIN}" - <<'PY'
 import json
 import os
 import sys
 
 path = os.environ["MCP_JSON"]
 root = os.path.abspath(os.environ["PROJECT_ROOT"])
+python_override = os.environ.get("PYTHON_BIN_ARG", "").strip()
 
 with open(path, "r", encoding="utf-8") as handle:
     data = json.load(handle)
@@ -177,7 +227,7 @@ def substitute(value):
     return value
 
 expected = {
-    "command": substitute(cfg.get("command")),
+    "command": python_override or substitute(cfg.get("command")),
     "args": [substitute(a) for a in cfg.get("args", [])],
     "env": {k: substitute(v) for k, v in (cfg.get("env") or {}).items()},
 }
@@ -186,7 +236,7 @@ print(json.dumps(expected))
 PY
 )"
 
-EXPECTED_JSON="${EXPECTED_JSON}" ACTUAL_JSON="${ACTUAL_JSON}" python3 - <<'PY'
+EXPECTED_JSON="${EXPECTED_JSON}" ACTUAL_JSON="${ACTUAL_JSON}" "${PYTHON_BIN}" - <<'PY'
 import json
 import os
 import shlex
@@ -236,7 +286,7 @@ if mismatches:
         *expected["args"],
     ]
 
-    print("Guidance:", file=sys.stderr)
+    print("Guidance (or re-run with --force):", file=sys.stderr)
     print("  codex mcp remove aisp", file=sys.stderr)
     print(f"  {' '.join(shlex.quote(part) for part in add_cmd)}", file=sys.stderr)
     sys.exit(1)

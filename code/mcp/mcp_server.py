@@ -202,6 +202,67 @@ class ToolDefinition:
     name: str
     description: str
     input_schema: Dict[str, Any]
+    annotations: Dict[str, Any] = field(default_factory=dict)
+
+
+_MUTATING_OR_ACTIVE_TOOLS = frozenset(
+    {
+        "run_benchmarks",
+        "benchmark_e2e_sweep",
+        "benchmark_e2e_watch",
+        "benchmark_variants",
+        "benchmark_llm_patch",
+        "benchmark_tier1",
+        "benchmark_verify",
+        "optimize",
+        "profile_nsys",
+        "profile_ncu",
+        "profile_torch",
+        "profile_hta",
+        "cluster_promote_run",
+        "cluster_watch_promote",
+        "cluster_common_eval",
+        "cluster_eval_suite",
+        "cluster_raw_suite",
+        "cluster_fabric_eval",
+        "cluster_build_canonical_package",
+        "cluster_nmx_partition_lab",
+        "hf",
+    }
+)
+_DESTRUCTIVE_TOOLS = frozenset(
+    {
+        "cluster_promote_run",
+        "cluster_watch_promote",
+        "benchmark_llm_patch",
+    }
+)
+_OPEN_WORLD_TOOLS = frozenset(
+    {
+        "ask",
+        "hf",
+        "system_updates",
+        "cluster_common_eval",
+        "cluster_eval_suite",
+        "cluster_raw_suite",
+        "cluster_fabric_eval",
+    }
+)
+
+
+def _infer_tool_annotations(name: str) -> Dict[str, Any]:
+    """Return MCP tool annotations indicating side effects and idempotency."""
+    is_active = (
+        name in _MUTATING_OR_ACTIVE_TOOLS
+        or name.startswith("tools_")
+        or name.startswith("hw_")
+    )
+    return {
+        "readOnlyHint": not is_active,
+        "destructiveHint": name in _DESTRUCTIVE_TOOLS,
+        "idempotentHint": not is_active,
+        "openWorldHint": name in _OPEN_WORLD_TOOLS,
+    }
 
 
 @dataclass
@@ -566,14 +627,25 @@ def _unavailable_context(exc: Exception) -> Dict[str, str]:
     return {"context_error": "Context snapshot failed."}
 
 
-def register_tool(name: str, description: str, schema: Dict[str, Any] = None):
+def register_tool(
+    name: str,
+    description: str,
+    schema: Dict[str, Any] = None,
+    annotations: Optional[Dict[str, Any]] = None,
+):
     """Decorator to register an MCP tool."""
 
     def decorator(func):
         tool_schema = schema or {"type": "object", "properties": {}}
         enriched_description = _enrich_description(name, description, tool_schema)
+        resolved_annotations = dict(_infer_tool_annotations(name))
+        if annotations:
+            resolved_annotations.update(annotations)
         TOOLS[name] = ToolDefinition(
-            name=name, description=enriched_description, input_schema=tool_schema
+            name=name,
+            description=enriched_description,
+            input_schema=tool_schema,
+            annotations=resolved_annotations,
         )
 
         def wrapper(*args, **kwargs):
@@ -2712,7 +2784,7 @@ def tool_clock_lock_check(params: Dict[str, Any]) -> Dict[str, Any]:
                     "type": "integer",
                     "description": (
                         "Lock the SM application clock (MHz) for this run (recommended for SOL comparisons). "
-                        "Example: 1500 for B200/B200. Requires clock locking to be enabled in the harness."
+                        "Example: 1500 for B200/GB200. Requires clock locking to be enabled in the harness."
                     ),
                 },
                 "gpu_mem_clock_mhz": {
@@ -2727,7 +2799,11 @@ def tool_clock_lock_check(params: Dict[str, Any]) -> Dict[str, Any]:
                     "description": "Enable LLM-powered analysis for benchmarks with <1.1x speedup. DISABLED BY DEFAULT (false) to avoid API costs. Only set to true when user explicitly requests: 'with LLM analysis', 'use AI insights', 'analyze with AI', 'get AI recommendations', or similar phrases. If user doesn't mention LLM/AI analysis, leave this false.",
                     "default": False,
                 },
-                "apply_patches": {"type": "boolean"},
+                "apply_patches": {
+                    "type": "boolean",
+                    "description": "Apply LLM-generated optimization patches to candidate files.",
+                    "default": False,
+                },
                 "force_llm": {
                     "type": "boolean",
                     "description": "Force LLM analysis on all benchmarks regardless of speedup (costs API credits).",
@@ -2771,12 +2847,10 @@ def tool_clock_lock_check(params: Dict[str, Any]) -> Dict[str, Any]:
                 "nsys_timeout_seconds": {
                     "type": "integer",
                     "description": "Override Nsight Systems timeout in seconds (default from BenchmarkDefaults).",
-                    "default": None,
                 },
                 "ncu_timeout_seconds": {
                     "type": "integer",
                     "description": "Override Nsight Compute timeout in seconds (default from BenchmarkDefaults).",
-                    "default": None,
                 },
                 "ncu_metric_set": {
                     "type": "string",
@@ -5054,7 +5128,7 @@ def tool_benchmark_llm_patch_loop(params: Dict[str, Any]) -> Dict[str, Any]:
     "Returns: {gpu, software, dependencies, capabilities} - all system info in one call. "
     "USE when: Need complete environment dump for analysis, sharing system state with others. "
     'Example: "Provide full context for LLM analysis" or "Dump entire system state". '
-    "PREFER triage or context_summary for quick checks; this is heavier. 🕐 SLOW (2-30+ min). NOT FOR: Quick GPU health (use hw_speed). ⚡ FAST (~2s). WORKFLOW: system_dependencies → fix broken → retry.",
+    "PREFER triage or context_summary for quick checks. ⚡ FAST (~2s). WORKFLOW: system_dependencies → fix broken → retry. NOT FOR: Quick GPU microbench health (use hw_speed).",
     {"type": "object", "properties": with_context_params({})},
 )
 def tool_system_context(params: Dict[str, Any]) -> ContextResult:
@@ -6373,7 +6447,11 @@ def tool_analyze_whatif(params: Dict[str, Any]) -> Dict[str, Any]:
     from core.engine import get_engine
 
     include_context, context_level = extract_context_opts(params)
-    result = get_engine().analyze.whatif(params)
+    result = get_engine().analyze.whatif(
+        max_vram_gb=params.get("max_vram_gb"),
+        max_latency_ms=params.get("max_latency_ms"),
+        min_throughput=params.get("min_throughput"),
+    )
     return attach_context_if_requested(result, include_context, context_level)
 
 
@@ -7197,7 +7275,6 @@ def tool_profile_roofline(params: Dict[str, Any]) -> Dict[str, Any]:
                 "output_html": {
                     "type": "string",
                     "description": "Path to write interactive HTML comparison (optional, great for sharing)",
-                    "default": None,
                 },
                 "pair": {
                     "type": "string",
@@ -7745,7 +7822,6 @@ def tool_profile_nsys(params: Dict[str, Any]) -> Dict[str, Any]:
                     "type": "string",
                     "description": "NCU profiling gate: on/off. Use off to gate capture until cudaProfilerStart.",
                     "enum": ["on", "off"],
-                    "default": None,
                 },
                 "force_lineinfo": {
                     "type": "boolean",
@@ -7775,7 +7851,6 @@ def tool_profile_nsys(params: Dict[str, Any]) -> Dict[str, Any]:
                 "pm_sampling_interval": {
                     "type": "integer",
                     "description": "Nsight Compute pm-sampling-interval (cycles). Increase to reduce overhead; omit for default.",
-                    "default": None,
                 },
                 "metric_set": {
                     "type": "string",
@@ -7786,12 +7861,10 @@ def tool_profile_nsys(params: Dict[str, Any]) -> Dict[str, Any]:
                 "launch_skip": {
                     "type": "integer",
                     "description": "Number of kernel launches to skip before profiling (prevents timeout on many-launch benchmarks).",
-                    "default": None,
                 },
                 "launch_count": {
                     "type": "integer",
-                    "description": "Number of kernel launches to profile (None = all remaining).",
-                    "default": None,
+                    "description": "Number of kernel launches to profile (omit for all remaining).",
                 },
                 "replay_mode": {
                     "type": "string",
@@ -8346,7 +8419,7 @@ def tool_profile_torch(params: Dict[str, Any]) -> Dict[str, Any]:
     "Returns: {nsys_rep_path, trace_json_path, hta_report_path, analysis_summary, nsys_metrics}. "
     "USE when: Want automated analysis of trace data, finding GPU idle time, communication bottlenecks. "
     'Example: "Profile and analyze with HTA" or "Get holistic trace analysis for my script". '
-    "Produces .nsys-rep + trace.json + hta_report.json with actionable insights. 🕐 MEDIUM (~30s). WORKFLOW: profile_torch → operators → optimize. NOT FOR: CUDA-level (use profile_nsys). "
+    "Produces .nsys-rep + trace.json + hta_report.json with actionable insights. 🕐 MEDIUM (~30s). WORKFLOW: profile_hta → inspect idle/comm gaps → profile_ncu for kernel details. NOT FOR: Per-kernel hardware counters (use profile_ncu). "
     "Analyze nsys_metrics alongside analysis_summary to pinpoint idle gaps and API overhead.",
     {
         "type": "object",
@@ -8587,7 +8660,7 @@ def tool_profile_hta(params: Dict[str, Any]) -> Dict[str, Any]:
     "Returns: {csv: <csv_string>, detailed: bool}. "
     "USE when: Importing benchmark data into Excel/Sheets, sharing raw numbers. "
     'Example: "Export benchmarks to CSV" or "Get CSV of all results". '
-    "detailed=true includes all metrics; false gives summary columns only. 🕐 SLOW (varies). WORKFLOW: run_benchmarks → benchmark_export or export_csv. NOT FOR: PDF/HTML reports (use benchmark_report).",
+    "detailed=true includes all metrics and false gives summary columns only. ⚡ FAST (<1s). WORKFLOW: run_benchmarks → benchmark_export or export_csv. NOT FOR: PDF/HTML reports (use benchmark_report).",
     {
         "type": "object",
         "properties": with_context_params(
@@ -8624,11 +8697,23 @@ def tool_export_csv(params: Dict[str, Any]) -> Dict[str, Any]:
 )
 def tool_export_pdf(params: Dict[str, Any]) -> Dict[str, Any]:
     """Export benchmarks to PDF."""
+    import base64
     from core.engine import get_engine
 
     include_context, context_level = extract_context_opts(params)
     pdf_bytes = get_engine().export.pdf()
-    result = {"pdf_base64": pdf_bytes if isinstance(pdf_bytes, str) else str(pdf_bytes)}
+    if not pdf_bytes:
+        return make_error(
+            "PDF export backend unavailable (install reportlab or weasyprint).",
+            include_context,
+            context_level,
+        )
+    encoded = (
+        pdf_bytes
+        if isinstance(pdf_bytes, str)
+        else base64.b64encode(pdf_bytes).decode("ascii")
+    )
+    result = {"pdf_base64": encoded, "size_bytes": len(pdf_bytes)}
     return attach_context_if_requested(result, include_context, context_level)
 
 
@@ -8897,9 +8982,20 @@ def tool_hw_roofline(params: Dict[str, Any]) -> Dict[str, Any]:
         "type": "object",
         "properties": with_context_params(
             {
-                "file_size_mb": {"type": "integer", "default": 256},
-                "block_size_kb": {"type": "integer", "default": 1024},
-                "tmp_dir": {"type": "string"},
+                "file_size_mb": {
+                    "type": "integer",
+                    "description": "Temporary test file size in MB.",
+                    "default": 256,
+                },
+                "block_size_kb": {
+                    "type": "integer",
+                    "description": "Sequential read/write block size in KB.",
+                    "default": 1024,
+                },
+                "tmp_dir": {
+                    "type": "string",
+                    "description": "Optional directory where the temporary I/O file is written.",
+                },
                 "precheck_only": {
                     "type": "boolean",
                     "description": "Return prerequisites and paths without running",
@@ -8978,8 +9074,16 @@ def tool_test_disk(params: Dict[str, Any]) -> Dict[str, Any]:
         "type": "object",
         "properties": with_context_params(
             {
-                "size_mb": {"type": "integer", "default": 256},
-                "iters": {"type": "integer", "default": 10},
+                "size_mb": {
+                    "type": "integer",
+                    "description": "Transfer buffer size in MB.",
+                    "default": 256,
+                },
+                "iters": {
+                    "type": "integer",
+                    "description": "Number of timed transfer iterations.",
+                    "default": 10,
+                },
                 "precheck_only": {
                     "type": "boolean",
                     "description": "Return prerequisites without running",
@@ -9048,8 +9152,16 @@ def tool_test_pcie(params: Dict[str, Any]) -> Dict[str, Any]:
         "type": "object",
         "properties": with_context_params(
             {
-                "size_mb": {"type": "integer", "default": 256},
-                "stride": {"type": "integer", "default": 128},
+                "size_mb": {
+                    "type": "integer",
+                    "description": "Working-set size in MB.",
+                    "default": 256,
+                },
+                "stride": {
+                    "type": "integer",
+                    "description": "Memory access stride in bytes.",
+                    "default": 128,
+                },
                 "precheck_only": {
                     "type": "boolean",
                     "description": "Return prerequisites without running",
@@ -9118,9 +9230,14 @@ def tool_test_mem_hierarchy(params: Dict[str, Any]) -> Dict[str, Any]:
         "type": "object",
         "properties": with_context_params(
             {
-                "size": {"type": "integer", "default": 4096},
+                "size": {
+                    "type": "integer",
+                    "description": "Square matrix dimension (M=N=K).",
+                    "default": 4096,
+                },
                 "precision": {
                     "type": "string",
+                    "description": "Matrix multiplication precision (fp16, bf16, tf32, fp32, or fp8).",
                     "enum": ["fp16", "bf16", "tf32", "fp32", "fp8"],
                     "default": "fp16",
                 },
@@ -10909,11 +11026,16 @@ def tool_job_status(params: Dict[str, Any]) -> Dict[str, Any]:
     _cleanup_job_store()
     record = JOB_STORE.get_status(job_id)
     if not record:
-        return {
-            "job_id": job_id,
-            "status": "not_found",
-            "note": "No job with this id; ensure you passed async=true on the original call.",
-        }
+        return attach_context_if_requested(
+            {
+                "success": False,
+                "job_id": job_id,
+                "status": "not_found",
+                "note": "No job with this id. Ensure you passed async=true on the original call.",
+            },
+            include_context,
+            context_level,
+        )
     # Copy so we don't mutate stored record when adding error decoration
     payload = dict(record)
     if payload.get("status") == "error" and "error" not in payload:
@@ -11035,7 +11157,8 @@ def tool_hf(params: Dict[str, Any]) -> Dict[str, Any]:
 
         return attach_context_if_requested(result, include_context, context_level)
     except Exception as e:
-        return make_error(f"HuggingFace operation failed: {e}", include_context, context_level)
+        safe_msg = redact_sensitive_data(str(e))
+        return make_error(f"HuggingFace operation failed: {safe_msg}", include_context, context_level)
 
 
 # =============================================================================
@@ -11420,11 +11543,20 @@ def tool_benchmark_contracts(params: Dict[str, Any]) -> Dict[str, Any]:
                 "name": {"type": "string", "description": "BenchmarkRun metadata.name override."},
                 "benchmarkClass": {
                     "type": "string",
+                    "description": "BenchmarkRun evidence class.",
                     "enum": ["publication_grade", "realism_grade"],
                 },
-                "workloadType": {"type": "string", "enum": ["training", "inference", "mixed"]},
+                "workloadType": {
+                    "type": "string",
+                    "description": "Workload category (training, inference, or mixed).",
+                    "enum": ["training", "inference", "mixed"],
+                },
                 "schedulerPath": {"type": "string", "description": "Scheduler path identifier."},
-                "cadence": {"type": "string", "enum": ["canary", "nightly", "pre_release"]},
+                "cadence": {
+                    "type": "string",
+                    "description": "Execution cadence tier.",
+                    "enum": ["canary", "nightly", "pre_release"],
+                },
                 "model": {"type": "string", "description": "Model identifier."},
                 "precision": {"type": "string", "description": "Precision override."},
                 "batchingPolicy": {"type": "string", "description": "Batching policy override."},
@@ -11434,6 +11566,7 @@ def tool_benchmark_contracts(params: Dict[str, Any]) -> Dict[str, Any]:
                 },
                 "comparisonVariable": {
                     "type": "string",
+                    "description": "Primary axis varied across the BenchmarkRun comparison.",
                     "enum": [
                         "hardware_generation",
                         "runtime_version",
@@ -11552,6 +11685,234 @@ def tool_suggest_tools(params: Dict[str, Any]) -> Dict[str, Any]:
     return attach_context_if_requested(result, include_context, context_level)
 
 
+@register_tool(
+    "benchmark_tier1",
+    "Tags: benchmark, tier1, canonical, suite, history, trends, regression. "
+    "Inspect canonical Tier-1 suite history, trends, or per-target history, or launch `aisp bench run-tier1` (use dry_run=true to preview). "
+    "Returns: Tier-1 history/trend payload or subprocess execution result. "
+    "USE when: Checking canonical B200 Tier-1 regressions, inspecting Tier-1 trend lines, or running the Tier-1 suite. "
+    "Example: action='history' or action='trends' or action='target_history', key='block_scaling'. "
+    "⚡ FAST (<1s) for history/trends/target_history, 🕐 SLOW for action='run'. "
+    "WORKFLOW: benchmark_tier1(action='history') → benchmark_tier1(action='trends') → benchmark_tier1(action='run', dry_run=true).",
+    {
+        "type": "object",
+        "properties": with_context_params(
+            {
+                "action": {
+                    "type": "string",
+                    "enum": ["history", "trends", "target_history", "run"],
+                    "default": "history",
+                    "description": "Operation: history, trends, target_history, or run.",
+                },
+                "key": {
+                    "type": "string",
+                    "description": "Tier-1 target key for action='target_history' (e.g., 'block_scaling').",
+                },
+                "target": {
+                    "type": "string",
+                    "description": "Tier-1 target label for action='target_history' (e.g., 'labs/block_scaling:block_scaling').",
+                },
+                "profile": {
+                    "type": "string",
+                    "enum": ["none", "minimal", "deep_dive", "roofline"],
+                    "default": "minimal",
+                    "description": "Profile preset when action='run'.",
+                },
+                "validity_profile": {
+                    "type": "string",
+                    "enum": ["strict", "portable"],
+                    "default": "strict",
+                    "description": "Validity profile when action='run'.",
+                },
+                "single_gpu": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Pass --single-gpu when action='run'.",
+                },
+                "dry_run": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Preview the Tier-1 command without executing when action='run'.",
+                },
+                "timeout_seconds": {
+                    "type": "integer",
+                    "default": 0,
+                    "description": _BENCH_RUN_DEADLINE_DESCRIPTION,
+                },
+            }
+        ),
+    },
+)
+def tool_benchmark_tier1(params: Dict[str, Any]) -> Dict[str, Any]:
+    """Inspect canonical Tier-1 suite history/trends or execute run-tier1."""
+    from core.engine import get_engine
+
+    include_context, context_level = extract_context_opts(params)
+    action = str(params.get("action") or "history").strip().lower()
+    engine = get_engine()
+    if action == "history":
+        return attach_context_if_requested(engine.benchmark.tier1_history(), include_context, context_level)
+    if action == "trends":
+        return attach_context_if_requested(engine.benchmark.tier1_trends(), include_context, context_level)
+    if action == "target_history":
+        key = params.get("key")
+        target = params.get("target")
+        if not key and not target:
+            return make_error("key or target is required for action='target_history'", include_context, context_level)
+        result = engine.benchmark.tier1_target_history(key=key, target=target)
+        return attach_context_if_requested(result, include_context, context_level)
+    if action == "run":
+        cmd = [
+            "run-tier1",
+            "--profile",
+            str(params.get("profile") or "minimal"),
+            "--validity-profile",
+            str(params.get("validity_profile") or "strict"),
+        ]
+        if params.get("single_gpu", True):
+            cmd.append("--single-gpu")
+        if bool(params.get("dry_run")):
+            return attach_context_if_requested(
+                {"success": True, "dry_run": True, "command": ["python", "-m", "cli.aisp", "bench", *cmd]},
+                include_context,
+                context_level,
+            )
+        timeout = int(params.get("timeout_seconds") or 0)
+        result = _run_bench_cli(cmd, timeout=timeout if timeout > 0 else None)
+        return attach_context_if_requested(result, include_context, context_level)
+    return make_error(f"Unknown action: {action}", include_context, context_level)
+
+
+@register_tool(
+    "benchmark_verify",
+    "Tags: benchmark, verify, audit, quarantine, expectations, validation, contracts. "
+    "Run verification or read-only audit/quarantine/expectations inspection via `aisp bench`. "
+    "Returns: Subprocess verification or audit output payload. "
+    "USE when: Checking benchmark verification contracts, inspecting quarantined benchmarks, or verifying targets. "
+    "Example: action='quarantine' or action='audit' or action='verify', targets=['ch10:atomic_reduction'], dry_run=true. "
+    "⚡ FAST (<2s) for quarantine/audit/expectations, 🕐 MEDIUM for action='verify'. "
+    "WORKFLOW: benchmark_verify(action='quarantine') → benchmark_verify(action='verify', targets=[...]).",
+    {
+        "type": "object",
+        "properties": with_context_params(
+            {
+                "action": {
+                    "type": "string",
+                    "enum": ["verify", "audit", "quarantine", "expectations"],
+                    "default": "quarantine",
+                    "description": "Operation: verify, audit, quarantine, or expectations.",
+                },
+                "targets": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional target list (chapter or chapter:example) for action='verify'.",
+                },
+                "dry_run": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Preview the verification command without executing.",
+                },
+                "timeout_seconds": {
+                    "type": "integer",
+                    "default": 0,
+                    "description": _BENCH_RUN_DEADLINE_DESCRIPTION,
+                },
+            }
+        ),
+    },
+)
+def tool_benchmark_verify(params: Dict[str, Any]) -> Dict[str, Any]:
+    """Run benchmark verification, audit, quarantine report, or expectations inspection."""
+    include_context, context_level = extract_context_opts(params)
+    action = str(params.get("action") or "quarantine").strip().lower()
+    if action == "verify":
+        cmd = ["verify"]
+        for target in params.get("targets") or []:
+            cmd.extend(["--targets", str(target)])
+    elif action == "audit":
+        cmd = ["audit"]
+    elif action == "quarantine":
+        cmd = ["quarantine-report"]
+    elif action == "expectations":
+        cmd = ["expectations"]
+    else:
+        return make_error(f"Unknown action: {action}", include_context, context_level)
+
+    if bool(params.get("dry_run")):
+        return attach_context_if_requested(
+            {"success": True, "dry_run": True, "command": ["python", "-m", "cli.aisp", "bench", *cmd]},
+            include_context,
+            context_level,
+        )
+    timeout = int(params.get("timeout_seconds") or 0)
+    result = _run_bench_cli(cmd, timeout=timeout if timeout > 0 else None)
+    return attach_context_if_requested(result, include_context, context_level)
+
+
+@register_tool(
+    "benchmark_coverage",
+    "Tags: benchmark, coverage, chapters, labs, inventory, audit. "
+    "Scan all 20 chapters and 54 labs for benchmark pair coverage, CUDA examples, and custom-metric adoption. "
+    "Returns: Structured summary plus optional chapter or lab coverage breakdown. "
+    "USE when: Auditing chapter/lab benchmark inventory or verifying paired coverage. "
+    "Example: scope='summary' or scope='labs' or scope='all'. "
+    "⚡ FAST (<1s). WORKFLOW: benchmark_coverage(scope='summary') → benchmark_targets.",
+    {
+        "type": "object",
+        "properties": with_context_params(
+            {
+                "scope": {
+                    "type": "string",
+                    "enum": ["summary", "chapters", "labs", "all"],
+                    "default": "summary",
+                    "description": "Detail scope: summary, chapters, labs, or all.",
+                },
+            }
+        ),
+    },
+)
+def tool_benchmark_coverage(params: Dict[str, Any]) -> Dict[str, Any]:
+    """Return structured benchmark coverage across chapters and labs."""
+    from dataclasses import asdict
+    from core.scripts.benchmark_coverage import generate_report
+
+    include_context, context_level = extract_context_opts(params)
+    scope = str(params.get("scope") or "summary").strip().lower()
+    if scope not in {"summary", "chapters", "labs", "all"}:
+        return make_error(f"Unknown scope: {scope}", include_context, context_level)
+    report = generate_report(CODE_ROOT)
+    chapter_baselines = sum(s.baseline_count for s in report.chapters.values())
+    chapter_optimized = sum(s.optimized_count for s in report.chapters.values())
+    chapter_paired = sum(s.paired_count for s in report.chapters.values())
+    chapter_cuda = sum(s.cuda_count for s in report.chapters.values())
+    lab_baselines = sum(s.baseline_count for s in report.labs.values())
+    lab_optimized = sum(s.optimized_count for s in report.labs.values())
+    payload: Dict[str, Any] = {
+        "success": True,
+        "scope": scope,
+        "summary": {
+            "total_chapters": report.total_chapters,
+            "total_labs": report.total_labs,
+            "total_chapter_python_files": report.total_files,
+            "chapter_baselines": chapter_baselines,
+            "chapter_optimized": chapter_optimized,
+            "chapter_paired": chapter_paired,
+            "chapter_cuda_files": chapter_cuda,
+            "lab_baselines": lab_baselines,
+            "lab_optimized": lab_optimized,
+        },
+    }
+    if scope in {"chapters", "all"}:
+        payload["chapters"] = {
+            f"ch{ch:02d}": asdict(stats) for ch, stats in sorted(report.chapters.items())
+        }
+    if scope in {"labs", "all"}:
+        payload["labs"] = {
+            name: asdict(stats) for name, stats in sorted(report.labs.items())
+        }
+    return attach_context_if_requested(payload, include_context, context_level)
+
+
 # =============================================================================
 # MCP PROTOCOL IMPLEMENTATION
 # =============================================================================
@@ -11597,14 +11958,26 @@ class MCPServer:
         self._request_lock = threading.RLock()
         # Track request timestamps to detect stale requests
         self._request_timeouts: Dict[Any, float] = {}
-        self._timeout_seconds = 300.0  # 5 minutes default timeout
+        raw_timeout = os.environ.get("AISP_MCP_REQUEST_TIMEOUT", "").strip()
+        try:
+            parsed_timeout = float(raw_timeout) if raw_timeout else 300.0
+        except ValueError:
+            parsed_timeout = 300.0
+        self._timeout_seconds = parsed_timeout if parsed_timeout > 0 else 300.0
 
     def get_tool_list(self) -> List[Dict[str, Any]]:
         """Get list of available tools."""
-        return [
-            {"name": tool.name, "description": tool.description, "inputSchema": tool.input_schema}
-            for tool in TOOLS.values()
-        ]
+        tools: List[Dict[str, Any]] = []
+        for tool in TOOLS.values():
+            entry: Dict[str, Any] = {
+                "name": tool.name,
+                "description": tool.description,
+                "inputSchema": tool.input_schema,
+            }
+            if tool.annotations:
+                entry["annotations"] = dict(tool.annotations)
+            tools.append(entry)
+        return tools
 
     def call_tool(self, name: str, arguments: Dict[str, Any]) -> ToolResult:
         """Call a tool by name."""
@@ -11848,17 +12221,32 @@ class MCPServer:
                         }
                         self._request_timeouts[msg_id] = current_timeout
 
+                requested_version = params.get("protocolVersion")
+                supported_versions = ("2024-11-05", "2025-03-26")
+                negotiated_version = (
+                    requested_version
+                    if isinstance(requested_version, str) and requested_version in supported_versions
+                    else "2024-11-05"
+                )
+
                 response = {
                     "jsonrpc": "2.0",
                     "id": msg_id,
                     "result": {
-                        "protocolVersion": "2024-11-05",
+                        "protocolVersion": negotiated_version,
                         "capabilities": {"tools": {}},
                         "serverInfo": {"name": self.name, "version": self.version},
                     },
                 }
                 # Don't complete here - will be completed after sending response
                 return response
+
+            elif method == "ping":
+                return {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {},
+                }
 
             elif method == "tools/list":
                 response = {
@@ -11995,6 +12383,7 @@ class MCPServer:
         print(f"AISP MCP Server v{self.version} - {len(TOOLS)} tools available", file=sys.stderr)
 
         while True:
+            message = None
             try:
                 line = sys.stdin.readline()
                 if not line:
@@ -12072,6 +12461,7 @@ def main():
     parser = argparse.ArgumentParser(description="AISP MCP Server")
     parser.add_argument("--list", action="store_true", help="List available tools")
     parser.add_argument("--test", type=str, help="Test a specific tool")
+    parser.add_argument("--args", type=str, default="{}", help="JSON object of arguments for --test")
     parser.add_argument("--serve", action="store_true", help="Start MCP server (stdio)")
     args = parser.parse_args()
 
@@ -12080,18 +12470,26 @@ def main():
         for name, tool in sorted(TOOLS.items()):
             print(f"  {name}")
             print(f"    {tool.description}\n")
-        return
+        return 0
 
     if args.test:
         tool_name = args.test
         if tool_name not in HANDLERS:
             print(f"Unknown tool: {tool_name}")
             return 1
+        try:
+            parsed_args = json.loads(args.args) if args.args else {}
+        except json.JSONDecodeError as exc:
+            print(f"Invalid --args JSON: {exc}", file=sys.stderr)
+            return 1
+        if not isinstance(parsed_args, dict):
+            print("--args must decode to a JSON object", file=sys.stderr)
+            return 1
 
         print(f"Testing {tool_name}...")
-        result = HANDLERS[tool_name]({})
+        result = HANDLERS[tool_name](parsed_args)
         print(json.dumps(result, indent=2, default=str))
-        return
+        return 0
 
     if args.serve:
         from core.utils.cooperative_subprocess import unwind_on_process_termination
@@ -12100,11 +12498,12 @@ def main():
         # A blocking stdin read needs to unwind before asyncio can clean up.
         with unwind_on_process_termination(include_sigint=True):
             asyncio.run(server.run_stdio())
-        return
+        return 0
 
     # Default: show help
     parser.print_help()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main() or 0)
