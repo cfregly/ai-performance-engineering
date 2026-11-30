@@ -2,13 +2,15 @@
 
 Illustrates three empirical Blackwell decode lessons from Chapter 19:
 1. Why low-batch decode (`B = 1..4`) favors persistent `W4A16` megakernels,
-   high-batch dense (`B >= 8`) favors native `tcgen05` `W4A4` NVFP4 or `W8A8`
-   FP8, and high-batch MoE favors `MXFP4 (W4A8: MXFP8 acts x MXFP4 weights)`
-   because routed experts remain HBM weight-bandwidth bound (`M_eff = B*k/E`).
+   higher-batch dense (`B >= 5`, `cutedsl_low_latency` up to `B = 8` and
+   autotuned `cute-dsl` for `B > 8`) favors native `tcgen05` `W4A4` NVFP4 or
+   `W8A8` FP8, and high-batch MoE favors `MXFP4 (W4A8: MXFP8 acts x MXFP4
+   weights)` because active routed experts remain HBM weight-bandwidth bound
+   (`M_eff = max(1.0, B * top_k / E)`).
 2. Why BF16 KV-cache attention bounds end-to-end dense NVFP4 speedups at high
-   batch sizes (`Amdahl's law` when attention is ~43% of step latency).
-3. Why `FlashInfer 0.7.3` MoE tuning requires clearing `AutoTuner` cache per
-   batch size and seeding real non-zero tokens before warming up routing.
+   batch sizes (Amdahl's law when attention is ~43% of step latency).
+3. Why FlashInfer field runs (`0.7.3`) require clearing `AutoTuner` cache per
+   batch size and seeding real non-zero tokens before warming up MoE routing.
 """
 
 from __future__ import annotations
@@ -29,18 +31,21 @@ class BlackwellRegimeRecommendation:
 def effective_tokens_per_expert(
     batch_size: int, top_k: int, num_experts: int, *, shared_routing: bool = False
 ) -> float:
-    """Compute expected active tokens per routed expert (`M_eff`).
+    """Compute expected tokens per active routed expert (`M_eff`).
 
     Under identical dummy prompts (`shared_routing=True`), every batch item hits
     the exact same `top_k` experts, inflating `M_eff` to `B` and hiding MoE
     weight-bandwidth bottlenecks. Under mixed real users (`shared_routing=False`),
-    tokens spread across all `E` experts so `M_eff = B * top_k / E`.
+    each active expert receives `max(1.0, B * top_k / E)` tokens because unrouted
+    experts stream zero weight bytes.
     """
     if batch_size <= 0 or top_k <= 0 or num_experts <= 0:
         raise ValueError("batch_size, top_k, and num_experts must be positive")
+    if top_k > num_experts:
+        raise ValueError(f"top_k ({top_k}) cannot exceed num_experts ({num_experts})")
     if shared_routing:
         return float(batch_size)
-    return (batch_size * top_k) / float(num_experts)
+    return max(1.0, (batch_size * top_k) / float(num_experts))
 
 
 def gemm_arithmetic_intensity(m_eff: float, bytes_per_weight: float) -> float:
@@ -65,13 +70,24 @@ def select_blackwell_decode_regime(
     strict_zero_calibration: bool = True,
 ) -> BlackwellRegimeRecommendation:
     """Select the recommended Blackwell (`sm_100a`) precision and backend."""
+    if batch_size <= 0:
+        raise ValueError("batch_size must be positive")
+
+    m_eff = (
+        effective_tokens_per_expert(
+            batch_size, top_k, num_experts, shared_routing=shared_routing
+        )
+        if is_moe
+        else float(batch_size)
+    )
+
     if batch_size <= 4:
         return BlackwellRegimeRecommendation(
             regime="low_batch_latency",
             recommended_precision="W4A16_NVFP4_or_W8A8_FP8",
             recommended_backend="persistent_megakernel",
-            effective_tokens_per_gemm=float(batch_size),
-            arithmetic_intensity_flops_per_byte=gemm_arithmetic_intensity(batch_size, 0.5),
+            effective_tokens_per_gemm=m_eff,
+            arithmetic_intensity_flops_per_byte=gemm_arithmetic_intensity(m_eff, 0.5),
             rationale=(
                 "Decode is HBM weight-bandwidth and launch-latency bound at B=1..4. "
                 "Persistent grid-synchronized kernels remove per-layer launches."
@@ -79,9 +95,6 @@ def select_blackwell_decode_regime(
         )
 
     if is_moe:
-        m_eff = effective_tokens_per_expert(
-            batch_size, top_k, num_experts, shared_routing=shared_routing
-        )
         precision = (
             "MXFP4_W4A8_MXFP8_acts_x_MXFP4_weights"
             if strict_zero_calibration
@@ -94,7 +107,7 @@ def select_blackwell_decode_regime(
             effective_tokens_per_gemm=m_eff,
             arithmetic_intensity_flops_per_byte=gemm_arithmetic_intensity(m_eff, 0.5),
             rationale=(
-                "MoE routed experts remain weight-bandwidth bound at high batch "
+                "Active MoE experts remain weight-bandwidth bound at high batch "
                 f"(M_eff={m_eff:.1f}). MXFP4 W4A8 halves expert VRAM and preserves "
                 "E8M0 dynamic range with zero activation calibration."
             ),
@@ -105,10 +118,11 @@ def select_blackwell_decode_regime(
         regime="high_batch_dense",
         recommended_precision="NVFP4_W4A4_calibrated_with_outlier_guard",
         recommended_backend=backend,
-        effective_tokens_per_gemm=float(batch_size),
-        arithmetic_intensity_flops_per_byte=gemm_arithmetic_intensity(batch_size, 0.5),
+        effective_tokens_per_gemm=m_eff,
+        arithmetic_intensity_flops_per_byte=gemm_arithmetic_intensity(m_eff, 0.5),
         rationale=(
-            f"Native tcgen05 W4A4 avoids W4A16 dequant fallbacks at B={batch_size}. "
+            f"Native tcgen05 W4A4 avoids W4A16 dequant fallbacks at B={batch_size} "
+            f"(using {backend} for M <= 8 vs autotuned cute-dsl for M > 8). "
             "Pair with per-layer static activation scales and surgical BF16 outlier guards."
         ),
     )
@@ -162,6 +176,10 @@ def main() -> None:
         ("Dense 8B, B=8", {"batch_size": 8, "is_moe": False}),
         ("Dense 8B, B=128", {"batch_size": 128, "is_moe": False}),
         (
+            "MoE 30B-A3B (128E, top-8), B=8 distinct",
+            {"batch_size": 8, "is_moe": True, "top_k": 8, "num_experts": 128},
+        ),
+        (
             "MoE 30B-A3B (128E, top-8), B=128 distinct",
             {"batch_size": 128, "is_moe": True, "top_k": 8, "num_experts": 128},
         ),
@@ -178,7 +196,6 @@ def main() -> None:
             f"| M_eff={rec.effective_tokens_per_gemm:.1f} | AI={rec.arithmetic_intensity_flops_per_byte:.1f} FLOP/B"
         )
 
-    # Amdahl bound when BF16 KV-cache attention consumes ~43% of step time at B=128
     e2e_gain = amdahls_end_to_end_speedup(gemm_fraction=0.50, gemm_speedup=1.35)
     print(
         f"\nDense B=128 Amdahl check (50% GEMM fraction, 1.35x GEMM speedup -> "

@@ -11,7 +11,7 @@ Execute every step in order. Do not declare an upgrade or audit complete until a
 
 1. Search the whole repository for the outgoing version string (exact, major.minor, and regex-escaped forms like `2\.13\.0\+cu130`).
 2. Update root pins (`code/setup.sh`, `code/requirements_latest.txt`, `code/pyproject.toml`, Dockerfiles, `docs/`).
-3. Inspect standalone per-lab manifests and tests (for example `code/labs/arithmetic_intensity_b200/` has its own `requirements.txt`, runner, README, and regex assertions in `tests/`). Update every standalone pin unless a documented hardware or upstream incompatibility requires keeping a pin.
+3. Inspect standalone per-lab manifests, intake specs, and tests (for example `code/labs/arithmetic_intensity_b200/` has its own `*.yaml` intake files, runner, README, and regex assertions in `tests/`). Update every standalone pin unless a documented hardware or upstream incompatibility requires keeping a pin.
 4. Confirm zero stale outgoing version strings remain outside historical release notes and completed benchmark receipts.
 
 Completion criterion: every active environment spec, standalone lab pin, and version-pin unit test targets the new stack, and all version-pin unit tests pass.
@@ -37,7 +37,7 @@ Completion criterion: every audited lab is accounted for with a pass, verified f
 2. Regenerate and verify all managed READMEs:
    ```bash
    cd code
-   python -m core.scripts.refresh_readmes --write
+   python -m core.scripts.refresh_readmes --write --all
    python -m core.scripts.refresh_readmes --check
    ```
 3. Run the CPU contract and linter suite (`make lint`, `tests/test_get_benchmark_presence.py`, `tests/test_interface_consistency.py`, `tests/test_mcp_tools.py`, `tests/test_refresh_readmes.py`, `tests/test_repository_configuration.py`, `tests/test_agents_policy_regressions.py`).

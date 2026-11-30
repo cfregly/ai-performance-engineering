@@ -11,8 +11,9 @@ hybrid linear-attention + MoE architectures (such as Qwen3.5 / Qwen3.6):
    races on shared `Q`/`K` `conv_state` updates in a single fused kernel.
 3. Distinguish zero-centered `GemmaRMSNorm (1.0 + weight)` (used on layer and
    Q/K norms) from standard `RMSNormGated (weight)` (used on `linear_attn.norm`).
-4. Fuse `[Router(E), SharedExpertGate(1)]` into one `[H, E + 1]` GEMM to remove
-   a separate small GEMM launch per MoE layer.
+4. Pre-pack `[Router(E), SharedExpertGate(1)]` once at weight load time into a
+   single `[E + 1, H]` weight matrix so runtime executes one GEMM instead of
+   two launches.
 """
 
 from __future__ import annotations
@@ -28,13 +29,18 @@ def gemma_rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -> t
     return (x_fp32 * inv_rms * (1.0 + weight.to(torch.float32))).to(x.dtype)
 
 
+def standard_rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """Standard RMSNorm: `x * rsqrt(mean(x^2) + eps) * weight`."""
+    x_fp32 = x.to(torch.float32)
+    inv_rms = torch.rsqrt(x_fp32.pow(2).mean(dim=-1, keepdim=True) + eps)
+    return (x_fp32 * inv_rms * weight.to(torch.float32)).to(x.dtype)
+
+
 def standard_rmsnorm_gated(
     x: torch.Tensor, z: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6
 ) -> torch.Tensor:
     """Standard gated RMSNorm used by `linear_attn.norm`: multiplies by `weight` (not `1 + weight`)."""
-    x_fp32 = x.to(torch.float32)
-    inv_rms = torch.rsqrt(x_fp32.pow(2).mean(dim=-1, keepdim=True) + eps)
-    normed = x_fp32 * inv_rms * weight.to(torch.float32)
+    normed = standard_rmsnorm(x, weight, eps=eps).to(torch.float32)
     return (normed * functional.silu(z.to(torch.float32))).to(x.dtype)
 
 
@@ -47,9 +53,7 @@ def deltanet_step_k_major(
     beta: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Reference DeltaNet recurrence in K-major `[B, H_v, K, V]` layout."""
-    # state_kv: [B, H_v, K, V], q/k: [B, H_v, K], v: [B, H_v, V]
     decayed = state_kv * decay.unsqueeze(-1).unsqueeze(-1)
-    # Predicted value v_hat = S^T @ k -> [B, H_v, V]
     v_hat = torch.einsum("bhkv,bhk->bhv", decayed, k)
     delta = (v - v_hat) * beta.unsqueeze(-1)
     new_state = decayed + torch.einsum("bhk,bhv->bhkv", k, delta)
@@ -78,12 +82,10 @@ def deltanet_step_v_major_paired_heads(
     if state_vk.stride(-1) != 1:
         raise ValueError("V-major state must be contiguous along K (stride(-1) == 1)")
 
-    # Broadcast each key head kh across its two owned value heads (2*kh, 2*kh+1)
     q_hv = q_hk.repeat_interleave(2, dim=1)
     k_hv = k_hk.repeat_interleave(2, dim=1)
 
     decayed = state_vk * decay_hv.unsqueeze(-1).unsqueeze(-1)
-    # Inner dot product runs along contiguous K (stride 1 -> coalesced float4 loads)
     v_hat = (decayed * k_hv.unsqueeze(-2)).sum(dim=-1)
     delta = (v_hv - v_hat) * beta_hv.unsqueeze(-1)
     new_state = decayed + delta.unsqueeze(-1) * k_hv.unsqueeze(-2)
@@ -92,15 +94,24 @@ def deltanet_step_v_major_paired_heads(
     return out, new_state
 
 
+def pack_router_and_shared_gate_weight(
+    router_weight: torch.Tensor, shared_gate_weight: torch.Tensor
+) -> torch.Tensor:
+    """Concatenate `[Router(E), SharedExpertGate(1)]` once at model load time."""
+    if shared_gate_weight.ndim != 2 or shared_gate_weight.shape[0] != 1:
+        raise ValueError("shared_gate_weight must have shape [1, hidden_dim]")
+    if router_weight.ndim != 2 or router_weight.shape[1] != shared_gate_weight.shape[1]:
+        raise ValueError("router_weight and shared_gate_weight must share hidden_dim")
+    return torch.cat([router_weight, shared_gate_weight], dim=0).contiguous()
+
+
 def fused_router_and_shared_gate(
     hidden: torch.Tensor,
-    router_weight: torch.Tensor,
-    shared_gate_weight: torch.Tensor,
+    packed_weight: torch.Tensor,
+    num_experts: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Fuse `[Router(E), SharedExpertGate(1)]` into one `[H, E + 1]` GEMM."""
-    fused_weight = torch.cat([router_weight, shared_gate_weight], dim=0)
-    fused_logits = hidden @ fused_weight.T
-    num_experts = router_weight.shape[0]
+    """Execute one `[B, H] @ [H, E + 1]` GEMM using the load-time packed weight."""
+    fused_logits = hidden @ packed_weight.T
     return fused_logits[..., :num_experts], fused_logits[..., num_experts:]
 
 
@@ -134,27 +145,29 @@ def main() -> None:
     print(f"V-major vs K-major DeltaNet parity: max_out_diff={out_diff:.2e}, max_state_diff={state_diff:.2e}")
     print(f"V-major K-stride={new_state_vk.stride(-1)} (coalesced float4 along K={k_dim})")
 
-    # Demonstrate zero-centered GemmaRMSNorm (1 + w) vs standard RMSNormGated (w)
+    # Demonstrate both symmetric norm bugs cleanly without conflating SiLU gating
     x = torch.randn(b, 64, generator=gen)
     z = torch.randn(b, 64, generator=gen)
-    w_small = torch.randn(64, generator=gen) * 0.05
-    gemma_out = gemma_rmsnorm(x, w_small)
-    std_gated_out = standard_rmsnorm_gated(x, z, torch.ones(64) + w_small)
-    wrong_uncentered = standard_rmsnorm_gated(x, z, w_small)
+    w_zero_centered = torch.randn(64, generator=gen) * 0.05  # layer norm weights ~ 0
+    w_unit_centered = torch.ones(64) + w_zero_centered  # linear_attn.norm weights ~ 1
     print(
-        f"Norm parity check: gemma_rmsnorm norm={gemma_out.norm():.2f}, "
-        f"standard_rmsnorm_gated(w) norm={std_gated_out.norm():.2f}, "
-        f"wrong uncentered small-w norm={wrong_uncentered.norm():.2f}"
+        f"Layer norm (zero-centered w~0): correct (1+w) norm={gemma_rmsnorm(x, w_zero_centered).norm():.2f}, "
+        f"buggy standard (w) norm={standard_rmsnorm(x, w_zero_centered).norm():.2f}"
+    )
+    print(
+        f"linear_attn.norm (unit-centered w~1): correct (w) norm={standard_rmsnorm_gated(x, z, w_unit_centered).norm():.2f}, "
+        f"buggy (1+w) norm={(gemma_rmsnorm(x, w_unit_centered) * functional.silu(z)).norm():.2f}"
     )
 
-    # Demonstrate fused [Router(E), SharedExpertGate(1)] single GEMM
+    # Pre-pack once at load time, execute a single GEMM at runtime
     hidden = torch.randn(b, 256, generator=gen)
     router_w = torch.randn(128, 256, generator=gen)
     shared_w = torch.randn(1, 256, generator=gen)
-    r_fused, s_fused = fused_router_and_shared_gate(hidden, router_w, shared_w)
+    packed_w = pack_router_and_shared_gate_weight(router_w, shared_w)
+    r_fused, s_fused = fused_router_and_shared_gate(hidden, packed_w, num_experts=128)
     r_ref, s_ref = hidden @ router_w.T, hidden @ shared_w.T
     print(
-        f"Fused [Router(128), SharedGate(1)] parity: "
+        f"Fused [Router(128), SharedGate(1)] parity (load-time packed): "
         f"router_diff={(r_fused - r_ref).abs().max().item():.2e}, "
         f"shared_diff={(s_fused - s_ref).abs().max().item():.2e}"
     )

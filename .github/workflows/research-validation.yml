@@ -34,7 +34,7 @@ jobs:
       - name: Install research test dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install pytest==8.3.4 ruff==0.8.4 pillow==13.0.0 matplotlib==3.10.1 numpy==2.1.2 pyyaml==6.0.2
+          python -m pip install pytest==8.3.4 ruff==0.8.4 pillow==13.0.0 matplotlib==3.10.1 numpy==2.1.2 pypdf==5.0.1 reportlab==4.2.2
       - name: Check Python correctness on retained research packages
         working-directory: research/2026-10-22_nested-graph-breaks
         run: ruff check . --select E9,F63,F7,F82,B006,B023

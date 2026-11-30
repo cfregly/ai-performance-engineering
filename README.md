@@ -37,7 +37,7 @@ python -m cli.aisp mcp serve
 | Area | Highlights | Start Here |
 | :--- | :--- | :--- |
 | **20 Book Chapters** | End-to-end PyTorch, CUDA C++, Triton, NCCL, and Blackwell `sm_100a` pairs | [code/README.md](code/README.md) |
-| **54 Hands-on GPU Labs** | NVFP4/MXFP4, FlashAttention-4, MoE CUDA, persistent decode, KV compression, disaggregated serving | [code/labs/README.md](code/labs/README.md) |
+| **53 Hands-on GPU Labs** | NVFP4/MXFP4, FlashAttention-4, MoE CUDA, persistent decode, KV compression, disaggregated serving | [code/labs/README.md](code/labs/README.md) |
 | **Unified `aisp` CLI & 120-Tool MCP Server** | Strict benchmark harness, Nsight/Torch profiling, roofline & cluster evaluation | [code/docs/mcp_tools.md](code/docs/mcp_tools.md) |
 | **7 Built-in Coding Agent Skills** | Ready-to-use workflows in `.agents/skills/` (linked at `.claude/skills/`) for benchmarks, Blackwell profiling, MCP/cluster ops, PyTorch upgrades, and privacy hygiene | [AGENTS.md](AGENTS.md) |
 | **Blackwell `tcgen05` Engineering Guide** | Field-tested B200 rules for NVFP4 outlier calibration, MXFP4 (`W4A8`) MoE, NVLink 5 P2P `.cv` loads, and hybrid Gated DeltaNet fusion | [code/docs/blackwell_tcgen05_nvfp4_guide.md](code/docs/blackwell_tcgen05_nvfp4_guide.md) |

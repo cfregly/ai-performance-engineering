@@ -1,23 +1,26 @@
 """Outlier-safe NVFP4 calibration, MXFP4 (E8M0) comparison, and scale-direction check.
 
 Demonstrates the five practical Blackwell (`sm_100a`) NVFP4 lessons using the
-lab's exact packed E2M1 + E4M3FN reference implementation:
+lab's exact packed E2M1 + E4M3FN reference implementation alongside a real
+32-element E8M0 MXFP4 (`W4A8`) reference:
 
 1. Naive static global scale (`a_gs = 32`, clipping ceiling `2688 / 32 = 84.0`)
-   saturates E4M3FN block scales on outlier channels (`amax ~ 250`) and
-   collapses cosine similarity.
+   clips outlier channels (`amax ~ 250`) relative to unclipped moderate
+   channels, distorting output direction (cosine collapse) and Top-1 parity.
 2. Per-layer disjoint-prompt calibrated static activation scale
    (`a_gs = (6.0 * 448.0) / max(amax * 1.5, 1e-3)`) eliminates clipping with
    zero runtime overhead inside a CUDA Graph.
-3. `MXFP4 (W4A8)` uses `E8M0` power-of-2 block scales covering the full FP32
-   exponent range (`2^-127` to `2^+127`), preventing activation clipping with
-   zero calibration.
+3. `MXFP4 (W4A8: MXFP8 E8M0 activations x MXFP4 E8M0 weights)` uses power-of-2
+   E8M0 scales across 32-element blocks (`2^-127` to `2^+127`), preventing
+   activation clipping with zero calibration.
 4. Extreme SwiGLU `down_proj` spikes (`amax ~ 6,000` paired with small
-   counterbalancing weights, as in Qwen3-8B L6/L35) amplify E2M1 quantization
-   error even without activation clipping, so a surgical BF16 guard on those
-   few projections restores `~1.0` cosine and `100%` top-1 parity.
+   counterbalancing weights, as in Qwen3-8B L6/L35) amplify E2M1 weight
+   quantization error even without activation clipping, so a surgical BF16
+   guard on those few projections restores `~1.0` cosine and `100%` Top-1.
 5. Single-GEMM `mag_ratio` verification catches `global_scale` multiply-vs-divide
-   mismatches before they enter an end-to-end engine.
+   mismatches before they enter an end-to-end engine (for example, in the
+   FlashInfer `0.7.3` field runtime `add_rmsnorm_fp4quant` multiplies by
+   `global_scale` rather than dividing).
 """
 
 from __future__ import annotations
@@ -60,6 +63,10 @@ def quantize_dequantize_nvfp4_satfinite(
     `448.0` instead of emitting `NaN`, creating a hard activation clipping
     ceiling at `(6.0 * 448.0) / global_scale`.
     """
+    if values.ndim != 2 or values.shape[1] % 16 != 0:
+        raise ValueError("values must be a 2D tensor with columns divisible by 16")
+    if global_scale <= 0.0:
+        raise ValueError("global_scale must be positive")
     fp32 = values.to(torch.float32)
     rows, cols = fp32.shape
     blocks = fp32.reshape(rows, cols // 16, 16)
@@ -92,6 +99,26 @@ def simulate_mxfp8_e8m0_quantize_dequantize(
     return (q * e8m0_scale).reshape(orig_shape)
 
 
+def simulate_mxfp4_e8m0_quantize_dequantize(
+    values: torch.Tensor, block_size: int = 32
+) -> torch.Tensor:
+    """Reference MXFP4 weight round-trip (`E2M1` values + power-of-2 `E8M0` scales per 32 elements)."""
+    if values.ndim != 2 or values.shape[-1] % block_size != 0:
+        raise ValueError(f"values must be 2D with last dimension divisible by {block_size}")
+    fp32 = values.to(torch.float32)
+    rows, cols = fp32.shape
+    blocks = fp32.reshape(rows, cols // block_size, block_size)
+    block_amax = blocks.abs().amax(dim=-1, keepdim=True)
+    safe_amax = torch.clamp(block_amax, min=2.0**-126)
+    # Power-of-2 E8M0 scale so max(block) / scale <= 6.0 (E2M1 max)
+    exponent = torch.ceil(torch.log2(safe_amax / 6.0)).clamp(min=-127.0, max=127.0)
+    e8m0_scale = torch.pow(2.0, exponent)
+    normalized = (blocks / e8m0_scale).clamp(min=-6.0, max=6.0)
+    packed = pack_e2m1(normalized.reshape(rows, cols))
+    unpacked = unpack_e2m1(packed).reshape(rows, cols // block_size, block_size)
+    return (unpacked * e8m0_scale).reshape(rows, cols)
+
+
 def verify_gemm_scale_direction(
     a_fp32: torch.Tensor,
     w_fp32: torch.Tensor,
@@ -100,12 +127,7 @@ def verify_gemm_scale_direction(
     *,
     wrong_multiply_alpha: bool = False,
 ) -> float:
-    """Single-GEMM `mag_ratio` check verifying `alpha = 1 / (a_gs * w_gs)`.
-
-    FlashInfer `0.7.3` `add_rmsnorm_fp4quant` multiplies by `global_scale`
-    (matching `fp4_quantize`). Computing `mag_ratio = ||out|| / ||ref||` on one
-    GEMM catches inverted `alpha` immediately.
-    """
+    """Single-GEMM `mag_ratio` check verifying `alpha = 1 / (a_gs * w_gs)`."""
     ref = a_fp32 @ w_fp32.T
     qa = quantize_blocks(
         a_fp32.unsqueeze(0),
@@ -159,27 +181,33 @@ def _score_row(
 
 
 def run_outlier_comparison(seed: int = 42) -> list[QuantComparisonRow]:
-    """Compare naive NVFP4, calibrated NVFP4, MXFP4 (W4A8), and surgical BF16 guard."""
+    """Compare naive NVFP4, calibrated NVFP4, true MXFP4 (W4A8), and surgical BF16 guard."""
     gen = torch.Generator().manual_seed(seed)
     batch, hidden, out_dim = 16, 256, 128
     rows: list[QuantComparisonRow] = []
 
-    # Scenario A: Typical outlier projection (amax ~ 250) where a_gs=32 clips at 84.0
+    # Scenario A: Mixed unclipped moderate channels (~50) + clipped outlier channels (~600)
+    # Clipping only the outlier channels at 84.0 rotates output direction and drops cosine + Top-1
     calib_mod = torch.randn(batch, hidden, generator=gen) * 1.0
     eval_mod = torch.randn(batch, hidden, generator=gen) * 1.0
-    for col in (0, 64, 128):
-        calib_mod[:, col] = torch.randn(batch, generator=gen).sign() * 240.0
-        eval_mod[:, col] = torch.randn(batch, generator=gen).sign() * 250.0
+    for col in range(16, 64, 8):
+        calib_mod[:, col] = torch.randn(batch, generator=gen) * 45.0
+        eval_mod[:, col] = torch.randn(batch, generator=gen) * 45.0
+    for col in (0, 128, 192):
+        calib_mod[:, col] = torch.randn(batch, generator=gen).sign() * 580.0
+        eval_mod[:, col] = torch.randn(batch, generator=gen).sign() * 600.0
+
     weight_mod = torch.randn(out_dim, hidden, generator=gen) / math.sqrt(hidden)
     ref_mod = eval_mod @ weight_mod.T
     w_gs_mod = calibrate_nvfp4_activation_scale(weight_mod, headroom=1.0)
     w_nvfp4_mod = quantize_dequantize_nvfp4_satfinite(weight_mod, w_gs_mod)
+    w_mxfp4_mod = simulate_mxfp4_e8m0_quantize_dequantize(weight_mod, block_size=32)
 
     naive_gs = 32.0
     a_naive = quantize_dequantize_nvfp4_satfinite(eval_mod, naive_gs)
     rows.append(
         _score_row(
-            "typical_outlier_amax250",
+            "mixed_outlier_amax600",
             "naive_nvfp4_w4a4_ags32",
             a_naive @ w_nvfp4_mod.T,
             ref_mod,
@@ -192,7 +220,7 @@ def run_outlier_comparison(seed: int = 42) -> list[QuantComparisonRow]:
     a_cal = quantize_dequantize_nvfp4_satfinite(eval_mod, cal_gs)
     rows.append(
         _score_row(
-            "typical_outlier_amax250",
+            "mixed_outlier_amax600",
             "calibrated_nvfp4_w4a4",
             a_cal @ w_nvfp4_mod.T,
             ref_mod,
@@ -201,12 +229,13 @@ def run_outlier_comparison(seed: int = 42) -> list[QuantComparisonRow]:
         )
     )
 
+    # True MXFP4 (W4A8): MXFP8 E8M0 activations x MXFP4 (32-elem E8M0) weights
     a_mxfp8 = simulate_mxfp8_e8m0_quantize_dequantize(eval_mod, block_size=32)
     rows.append(
         _score_row(
-            "typical_outlier_amax250",
+            "mixed_outlier_amax600",
             "mxfp4_w4a8_e8m0_zero_calib",
-            a_mxfp8 @ w_nvfp4_mod.T,
+            a_mxfp8 @ w_mxfp4_mod.T,
             ref_mod,
             None,
             None,
@@ -270,14 +299,14 @@ def main() -> None:
         )
 
     gen = torch.Generator().manual_seed(7)
-    a = torch.randn(16, 64, generator=gen)
-    w = torch.randn(32, 64, generator=gen)
+    a = torch.randn(16, 1024, generator=gen)
+    w = torch.randn(32, 1024, generator=gen)
     good_ratio = verify_gemm_scale_direction(a, w, a_global_scale=4.0, w_global_scale=8.0)
     bad_ratio = verify_gemm_scale_direction(
         a, w, a_global_scale=4.0, w_global_scale=8.0, wrong_multiply_alpha=True
     )
     print(
-        f"\n1-GEMM mag_ratio check: correct alpha=1/(a_gs*w_gs) -> {good_ratio:.4f}, "
+        f"\n1-GEMM mag_ratio check (K=1024): correct alpha=1/(a_gs*w_gs) -> {good_ratio:.4f}, "
         f"wrong alpha=(a_gs*w_gs) -> {bad_ratio:.1f}"
     )
 
