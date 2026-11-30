@@ -93,7 +93,7 @@ This lab is here to test two different questions cleanly:
 - falls back to compiled FlexAttention + TMA when the backend/toolchain combination cannot lower cleanly
 
 ## Historical Forward and Provider Results
-The **2026-08-17** entry in `HANDOFF.md` records the ALiBi target passing the earlier input/output checks and failing its 1.05x speed gate on B200.
+The **2026-08-17** entry in `docs/audits/2026-08-30/HANDOFF.md` records the ALiBi target passing the earlier input/output checks and failing its 1.05x speed gate on B200.
 
 | Path | Latency | Relative |
 | --- | ---: | ---: |

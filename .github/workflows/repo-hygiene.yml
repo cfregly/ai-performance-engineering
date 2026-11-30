@@ -1,0 +1,35 @@
+name: Repository Hygiene and Privacy
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: repo-hygiene-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hygiene:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Scan tracked files for private identifiers and dumps
+        run: python3 .agents/skills/public-repo-privacy-scrub/scripts/privacy_scan.py --repo .
+
+      - name: Verify generated README parity
+        working-directory: code
+        run: python3 -m core.scripts.refresh_readmes --check

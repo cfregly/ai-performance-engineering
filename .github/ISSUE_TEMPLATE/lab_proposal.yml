@@ -1,0 +1,23 @@
+name: Lab or Benchmark Proposal
+description: Propose a new GPU optimization lab, chapter example, or profiling workflow
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: concept
+    attributes:
+      label: Performance concept and bottleneck
+      description: What hardware or system bottleneck does this benchmark pair demonstrate?
+    validations:
+      required: true
+  - type: textarea
+    id: pair
+    attributes:
+      label: Baseline vs optimized design
+      description: Explain how both arms run equivalent math on identical inputs and what discriminating output tolerance applies.
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: Target hardware
+      placeholder: "e.g., 1x B200 (SM100), 2x B200 NVLink 5, GB200, H100"

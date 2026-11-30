@@ -1,0 +1,35 @@
+name: Bug Report
+description: Report a broken benchmark, lab failure, CLI/MCP bug, or documentation error
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Concise summary of the failure and exact command run.
+    validations:
+      required: true
+  - type: input
+    id: target
+    attributes:
+      label: Chapter, lab, or command
+      placeholder: "e.g., labs/nvfp4_quantization:add_rmsnorm or aisp bench run ..."
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Hardware and software environment
+      description: GPU model, driver, CUDA version, PyTorch version, OS, and validity profile.
+      placeholder: |
+        - GPU: NVIDIA B200 (SM100)
+        - CUDA: 13.0
+        - PyTorch: 2.14.1+cu130
+        - Validity profile: strict / portable
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant output or traceback
+      render: shell

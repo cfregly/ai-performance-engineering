@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security Vulnerability (Private Report)
+    url: https://github.com/cfregly/ai-performance-engineering/security/advisories/new
+    about: Report security issues privately instead of opening a public issue.
+  - name: AI Performance Engineering Meetup
+    url: https://www.meetup.com/ai-performance-engineering
+    about: Join the monthly community meetup and discussions.

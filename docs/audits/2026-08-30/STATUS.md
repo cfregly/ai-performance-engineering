@@ -125,7 +125,8 @@ zero findings.
 
 ## Reviewable artifacts
 
-- [Execution plan](../../../AUDIT_REMEDIATION_PLAN.md)
+- [Execution plan](AUDIT_REMEDIATION_PLAN.md)
+- [B200 autoresearch handoff archive](HANDOFF.md)
 - [Issue ledger](remediation-ledger.json)
 - [Wave 2 source capture](wave-2-source.txt)
 - [Wave 2 parsed inventory](wave-2-source.json)
