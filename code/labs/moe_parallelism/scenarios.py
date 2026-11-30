@@ -5,7 +5,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Dict, Mapping, Tuple
 
-from labs.moe_parallelism.plan import ClusterSpec, ModelSpec, ParallelismPlan, SPEC_PRESETS
+from labs.moe_parallelism.plan import (
+    ClusterSpec,
+    ModelSpec,
+    ParallelismPlan,
+    SPEC_PRESETS,
+    build_frontier_1t_moe_model,
+    build_frontier_gb200_cluster,
+)
 
 
 @dataclass(frozen=True)
@@ -25,7 +32,91 @@ def _deepseek_cluster_model() -> Tuple[ClusterSpec, ModelSpec]:
     return SPEC_PRESETS["deepseek_r1_678b_gb200_ib"]
 
 
-def get_scenario_pairs() -> Mapping[str, ScenarioPair]:
+def build_frontier_moe_gb200_scenario(
+    *,
+    racks: int = 16,
+    interconnect_tier: str = "xdr800",
+    kv_heads: int = 1,
+) -> ScenarioPair:
+    """Build a generalized multi-rack GB200 NVL72 frontier 1T MoE scenario pair."""
+    cluster = build_frontier_gb200_cluster(racks=racks, interconnect_tier=interconnect_tier)
+    attn = "MQA" if kv_heads == 1 else "GQA"
+    model = build_frontier_1t_moe_model(kv_heads=kv_heads, attention_type=attn)
+    gpus = cluster.gpus_total
+
+    # Naive high-PP / high-CP / 1F1B / AdamW / exposed DP plan
+    base_pp = 16
+    base_ep = 24
+    base_dp = max(gpus // (base_pp * base_ep), 1)
+    base_layers = [4] * 13 + [3] * 3  # sum = 61
+
+    # Balanced 2-rack replica (144 GPUs): PP6/EP24/CP4 DualPipeV + ZeRO-1 Muon + bucketed backward RS
+    opt_pp = 6
+    opt_ep = 24
+    opt_dp = max(gpus // (opt_pp * opt_ep), 1)
+    opt_layers = [11, 10, 10, 10, 10, 10]  # sum = 61 (dense layer 0 on stage 0)
+
+    return ScenarioPair(
+        name="frontier_moe_gb200",
+        cluster=cluster,
+        model=model,
+        baseline=ParallelismPlan(
+            name=f"Naive Frontier-1T MoE (DP{base_dp}xPP{base_pp}xEP{base_ep}xCP8, 1F1B, AdamW)",
+            dp=base_dp,
+            pp=base_pp,
+            tp=1,
+            ep=base_ep,
+            microbatch_sequences=1,
+            microbatches=48,
+            experts_per_gpu=model.experts_total // base_ep,
+            capacity_factor=1.25,
+            dense_checkpoint_fraction=0.5,
+            moe_checkpoint_fraction=0.8,
+            stage_layers=base_layers,
+            cross_node_ep=False,
+            cp=8,
+            schedule="1F1B",
+            optimizer="adamw",
+            dp_overlap=False,
+            notes=[
+                "High CP=8 drops routed M_exp to 1,024 -> FP32 beta=1 dW falls to 220.6 FLOP/B (HBM-bound)",
+                "PP=16 x EP=24 = 384 GPUs/replica spans 5.33 fractional NVL72 racks with high cross-rack PP traffic",
+                "1F1B leaves pipeline bubble and NVLink EP dispatch/combine exposed, with AdamW 12 B/param state",
+            ],
+        ),
+        optimized=ParallelismPlan(
+            name=f"Balanced Frontier-1T MoE (DP{opt_dp}xPP{opt_pp}xEP{opt_ep}xCP4, DualPipeV, Muon)",
+            dp=opt_dp,
+            pp=opt_pp,
+            tp=1,
+            ep=opt_ep,
+            microbatch_sequences=1,
+            microbatches=48,
+            experts_per_gpu=model.experts_total // opt_ep,
+            capacity_factor=1.25,
+            dense_checkpoint_fraction=0.5,
+            moe_checkpoint_fraction=0.5,
+            stage_layers=opt_layers,
+            cross_node_ep=False,
+            cp=4,
+            schedule="DualPipeV",
+            optimizer="muon",
+            dp_overlap=True,
+            notes=[
+                "Folded CP=4 inside EP=24 keeps routed M_exp = 2,048 -> FP32 beta=1 dW reaches 387.5 FLOP/B (compute-bound)",
+                "PP=6 x EP=24 = 144 GPUs tiles exactly 2 NVL72 racks/replica with 1 cross-rack PP edge and 16 experts/GPU",
+                "DualPipeV hides NVLink EP dispatch/combine inside F+B overlap while ZeRO-1 Muon cuts optimizer state to 8 B/param",
+            ],
+        ),
+    )
+
+
+def get_scenario_pairs(
+    *,
+    racks: int = 16,
+    interconnect_tier: str = "xdr800",
+    kv_heads: int = 1,
+) -> Mapping[str, ScenarioPair]:
     """Return named baseline/optimized scenario pairs.
 
     These are planning scenarios: baseline and optimized are intentionally
@@ -357,6 +448,12 @@ def get_scenario_pairs() -> Mapping[str, ScenarioPair]:
                 "Stages rebalanced to keep early/late blocks heavier for embeds/head",
             ],
         ),
+    )
+
+    scenarios["frontier_moe_gb200"] = build_frontier_moe_gb200_scenario(
+        racks=racks,
+        interconnect_tier=interconnect_tier,
+        kv_heads=kv_heads,
     )
 
     return scenarios

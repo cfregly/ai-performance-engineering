@@ -61,6 +61,9 @@ python -m cli.aisp bench verify -t labs/moe_cuda:decode_attention
 | `baseline_decode_kernel.py`, `optimized_decode_kernel.py`, `decode_kernels.py`, `kernels/` | CUDA kernels and wrappers for the decode core. |
 | `baseline_kv_transfer.py`, `baseline_kv_transfer_direct.py`, `baseline_kv_transfer_direct_graphs.py`, `optimized_kv_transfer.py`, `optimized_kv_transfer_direct.py`, `optimized_kv_transfer_graphs.py`, `optimized_kv_transfer_direct_graphs.py` | KV-transfer samples comparing eager copies, overlap, direct destination placement, and CUDA Graph orchestration. |
 | `baseline_router.py`, `optimized_router.py`, `optimized_router_vectorized.py` | MoE router logic fit for device execution. |
+| `baseline_moe_wgrad_cliff.py`, `optimized_moe_wgrad_cliff.py`, `moe_wgrad_cliff_common.py` | Single-GPU routed MoE FP32 beta=1 wgrad (dW) arithmetic-intensity cliff comparing split M=1,024 (CP8, HBM-bound) vs fused M=2,048 (CP4, compute-bound) across 16 local experts x 3 matrices. |
+| `baseline_moe_ep_overlap_multigpu.py`, `optimized_moe_ep_overlap_multigpu.py`, `moe_ep_overlap_common.py` | 2-GPU NVLink MoE EP All-to-All + grouped BF16 GEMM overlap comparing serialized 1F1B-style execution vs DualPipeV-style dual-stream comm/compute overlap. |
+| `muon_ns5_microbench.py` | Standalone whole-matrix 5-step Newton-Schulz (NS5) Distributed Muon orthogonality verifier and Blackwell micro-timer. |
 | `expectations_{hardware_key}.json`, `__init__.py` | Metadata and module exports needed by the harness. |
 
 ## Running the Benchmarks

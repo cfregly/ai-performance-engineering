@@ -17,12 +17,36 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Scenario name to run (repeatable). Default: run all scenarios.",
     )
+    parser.add_argument(
+        "--racks",
+        type=int,
+        default=16,
+        help="NVL72 rack count for the configurable frontier_moe_gb200 scenario (default: 16 racks = 1,152 GPUs).",
+    )
+    parser.add_argument(
+        "--interconnect",
+        choices=("ndr400", "xdr800"),
+        default="xdr800",
+        help="InfiniBand tier for frontier_moe_gb200 DP Reduce-Scatter modeling (default: xdr800).",
+    )
+    parser.add_argument(
+        "--kv-heads",
+        type=int,
+        default=1,
+        help="KV head count for frontier_moe_gb200 attention modeling (1=MQA, 8=GQA).",
+    )
     return parser
 
 
 def main() -> None:
     args = _build_parser().parse_args()
-    scenarios = dict(get_scenario_pairs())
+    scenarios = dict(
+        get_scenario_pairs(
+            racks=args.racks,
+            interconnect_tier=args.interconnect,
+            kv_heads=args.kv_heads,
+        )
+    )
     selected = args.scenario or list(scenarios.keys())
 
     for name in selected:
