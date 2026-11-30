@@ -122,7 +122,7 @@ def main():
         native_root = json.loads(native_path.read_text())["fg"]["nodes"][0]["t"]
         if not math.isclose(all_weight, native_root, rel_tol=2e-6, abs_tol=1e-9):
             raise ValueError("Native GPU-time root does not match raw exported time")
-        def decode(index):
+        def decode(index, doc=doc):
             f = doc["frames"][index]
             name, kind = doc["strings"][f["n"]], doc["strings"][f["k"]]
             if kind == "native" and name == "cuda" and "e" in f:

@@ -114,8 +114,12 @@ def _train_worker(rank: int, rendezvous: str, backend: str, output_dir: str) -> 
             "communication": communication,
             "reference": "full-batch AdamW, three steps, two microbatches per step",
         }, indent=2))
+        # Synchronize before teardown so rank 0 does not close the Gloo store
+        # while rank 1 is still finishing its final collective or cleanup.
+        dist.barrier()
     finally:
-        dist.destroy_process_group()
+        if dist.is_initialized():
+            dist.destroy_process_group()
 
 
 def _run_distributed(tmp_path: Path, backend: str) -> None:
