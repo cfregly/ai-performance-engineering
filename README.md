@@ -324,6 +324,7 @@ Recent sessions:
 - [PyTorch Model Optimization](resources/PyTorch_Model_Optimization.pdf)
 
 ### Monthly Meetup Summaries
+- **Nov 30, 2026** - [YouTube](https://www.youtube.com/watch?v=6WgWoOCG5n0): Make Your GPU Earn Its Keep: A Kernel Engineering Deep Dive by Rajat “Raj” Dandekar, Co-founder @ Vizuara
 - **Nov 16, 2026** - [YouTube](https://www.youtube.com/watch?v=F9d8kp7liKs): Wrangling PyTorch Recompiles by Chaim Rand, Machine Learning Algorithm Developer + [YouTube](https://www.youtube.com/watch?v=-JQvG7Hw8N8): Hunting Jev’s GPU Bottlenecks with Zymtrace by Israel Ogbole, Co-founder and CEO @ Zymtrace
 - **Nov 2, 2026** - [YouTube](https://www.youtube.com/watch?v=4SvFszMMI2s): Homa: A Fast Lane for Small Messages by John Ousterhout, Professor Emeritus of Computer Science @ Stanford University
 - **Oct 19, 2026** - [YouTube](https://www.youtube.com/watch?v=oLRBdCTutKY): Why Does Serving More Users Change GPU Utilization? by Rajat “Raj” Dandekar, Co-founder @ Vizuara + From Agent Traces to Agent Training: Closing the Continuous Learning Loop by Rustem Feyzkhanov, Engineering Manager @ Snorkel AI
