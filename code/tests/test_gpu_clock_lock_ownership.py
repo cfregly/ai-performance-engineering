@@ -17,6 +17,10 @@ import pytest
 from core.benchmark import bench_commands
 from core.harness import benchmark_harness
 from core.utils.cooperative_subprocess import unwind_on_process_termination
+from tests.signal_test_utils import (
+    default_signal_dispositions,
+    reset_child_signals_preexec,
+)
 
 
 @dataclass
@@ -379,10 +383,13 @@ def test_first_termination_signal_during_clock_restore_is_delivered_after_persis
         return result
 
     monkeypatch.setattr(benchmark_harness, "_nvidia_smi", interrupt_after_restoring_application_clocks)
-    with pytest.raises(SystemExit) as received:
-        with unwind_on_process_termination(), benchmark_harness.lock_gpu_clocks(0, 1500, 3996):
-            assert control.persistence_enabled
-    assert received.value.code == 128 + signum
+    with default_signal_dispositions(signum):
+        active_handler = signal.getsignal(signum)
+        with pytest.raises(SystemExit) as received:
+            with unwind_on_process_termination(), benchmark_harness.lock_gpu_clocks(0, 1500, 3996):
+                assert control.persistence_enabled
+        assert received.value.code == 128 + signum
+        assert signal.getsignal(signum) == active_handler
     assert signal.getsignal(signum) == original_handler
     assert control.application_clocks == (1965, 3996)
     assert not control.persistence_enabled
@@ -600,12 +607,19 @@ def test_direct_clock_owner_restores_after_signal(tmp_path, signum, phase) -> No
             "CUDA_VISIBLE_DEVICES": "",
         },
         start_new_session=True,
+        preexec_fn=reset_child_signals_preexec(),
         capture_output=True,
         text=True,
     )
-    expected_exit = -signal.SIGINT if signum == signal.SIGINT else 128 + signum
     assert json.loads(state_path.read_text()) == original, child.stderr
-    assert child.returncode == expected_exit, child.stderr
+    if signum == signal.SIGINT:
+        # CPython exits with -SIGINT starting in 3.12.8 (earlier 3.12 releases exit 1).
+        assert (
+            child.returncode == -signal.SIGINT
+            or (child.returncode == 1 and "KeyboardInterrupt" in child.stderr)
+        ), child.stderr
+    else:
+        assert child.returncode == 128 + signum, child.stderr
 
 
 def test_clock_restore_retries_after_a_confirmed_mismatch(monkeypatch, gpu_control_plane) -> None:

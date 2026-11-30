@@ -13,6 +13,7 @@ from pathlib import Path
 
 import psutil
 import pytest
+from tests.signal_test_utils import reset_child_signals_preexec
 
 CODE_ROOT = Path(__file__).resolve().parents[1]
 
@@ -197,6 +198,7 @@ harness._benchmark_with_subprocess(module.CancellationBenchmark(), config)
                 [sys.executable, str(worker)], cwd=CODE_ROOT, env=environment,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                 start_new_session=True,
+                preexec_fn=reset_child_signals_preexec(),
             )
             connection = None
             child_pid = None

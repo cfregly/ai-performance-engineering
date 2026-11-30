@@ -10,6 +10,7 @@ import time
 import pytest
 
 from core.utils import cooperative_subprocess
+from tests.signal_test_utils import default_signal_dispositions
 
 
 def test_interactive_launcher_streams_output_and_preserves_exit_code(capfd) -> None:
@@ -212,10 +213,11 @@ def test_unexpected_owner_error_keeps_shutdown_received_during_cleanup(monkeypat
 
     monkeypatch.setattr(cooperative_subprocess.subprocess, "Popen", spawn)
     try:
-        with pytest.raises(cooperative_subprocess.CooperativeProcessInterrupted) as error:
-            cooperative_subprocess.run_cooperative_process(
-                [sys.executable, "-c", script], cancellation_signal=None,
-            )
+        with default_signal_dispositions(signum):
+            with pytest.raises(cooperative_subprocess.CooperativeProcessInterrupted) as error:
+                cooperative_subprocess.run_cooperative_process(
+                    [sys.executable, "-c", script], cancellation_signal=None,
+                )
         assert error.value.__cause__ is owner_error
         result = error.value.result
         assert result["owner_error"] == {

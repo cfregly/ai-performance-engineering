@@ -18,6 +18,7 @@ from core.utils import cooperative_subprocess
 from core.utils.cooperative_subprocess import CooperativeProcessInterrupted
 from core.jobs.job_store import JobStore
 from mcp import mcp_server
+from tests.signal_test_utils import reset_child_signals_preexec
 
 
 CODE_ROOT = Path(__file__).resolve().parents[1]
@@ -138,6 +139,7 @@ def test_clean_stdio_eof_waits_for_async_owner_without_cancelling(tmp_path: Path
                 stderr=subprocess.PIPE,
                 text=True,
                 start_new_session=True,
+                preexec_fn=reset_child_signals_preexec(),
             )
             try:
                 assert process.stderr is not None
@@ -337,6 +339,7 @@ def test_sync_ncu_reaps_the_profiler_before_stdio_server_exits(
             stderr=stderr,
             text=True,
             start_new_session=True,
+            preexec_fn=reset_child_signals_preexec(),
         )
         try:
             assert process.stdin is not None and process.stdout is not None
@@ -488,6 +491,7 @@ def test_sync_sigterm_finalizes_async_nsys_with_original_shutdown_signal(
                 stderr=subprocess.PIPE,
                 text=True,
                 start_new_session=True,
+                preexec_fn=reset_child_signals_preexec(),
             )
             try:
                 assert process.stderr is not None and process.stdout is not None
@@ -659,6 +663,7 @@ def test_stdio_server_waits_for_async_owner_cleanup(
                 stderr=subprocess.PIPE,
                 text=True,
                 start_new_session=True,
+                preexec_fn=reset_child_signals_preexec(),
             )
             try:
                 assert process.stderr is not None and process.stdout is not None

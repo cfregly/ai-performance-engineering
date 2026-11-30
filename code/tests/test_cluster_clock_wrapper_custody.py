@@ -16,6 +16,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.signal_test_utils import reset_child_signals_preexec
+
 _PERSISTENT_SIGNAL_CASES = (
     signal.SIGINT,
     signal.SIGTERM,
@@ -664,6 +666,7 @@ def _run_synchronized_wrapper_error(
             stdout=log,
             stderr=subprocess.PIPE if close_stderr else log,
             start_new_session=True,
+            preexec_fn=reset_child_signals_preexec(),
             env=environment,
         )
         try:
@@ -760,6 +763,7 @@ def test_clock_wrapper_reaps_the_command_before_restoring(
                 "bash", "-c", '"$@"; exit $?', "bash", *workload,
             ],
             stdout=log, stderr=log, start_new_session=True,
+            preexec_fn=reset_child_signals_preexec(),
             env={
                 **os.environ,
                 "CUDA_VISIBLE_DEVICES": "",
@@ -861,6 +865,7 @@ def test_closed_stderr_cannot_interrupt_live_descendant_drain(
             stdout=log,
             stderr=subprocess.PIPE,
             start_new_session=True,
+            preexec_fn=reset_child_signals_preexec(),
             env={
                 **os.environ,
                 "AISP_TEST_CLOCK_CUSTODY_DIRECTORY": str(tmp_path),
@@ -1005,6 +1010,7 @@ def test_clock_wrapper_normalizes_a_direct_child_signal_status(
             stdout=log,
             stderr=log,
             start_new_session=True,
+            preexec_fn=reset_child_signals_preexec(),
             env={
                 **os.environ,
                 "AISP_TEST_CLOCK_CUSTODY_DIRECTORY": str(tmp_path),
@@ -1093,6 +1099,7 @@ def test_direct_child_exit_reports_and_drains_its_live_workload(
             stdout=log,
             stderr=log,
             start_new_session=True,
+            preexec_fn=reset_child_signals_preexec(),
             env={
                 **os.environ,
                 "AISP_TEST_CLOCK_CUSTODY_DIRECTORY": str(tmp_path),
@@ -1189,6 +1196,7 @@ def test_wrapper_records_signal_before_command_owner_starts(
             stdout=log,
             stderr=log,
             start_new_session=True,
+            preexec_fn=reset_child_signals_preexec(),
             env={
                 **os.environ,
                 "CUDA_VISIBLE_DEVICES": "",
@@ -1275,6 +1283,7 @@ def test_wrapper_finishes_group_drain_after_a_second_signal(
             stdout=log,
             stderr=log,
             start_new_session=True,
+            preexec_fn=reset_child_signals_preexec(),
             env={
                 **os.environ,
                 "CUDA_VISIBLE_DEVICES": "",
@@ -1353,6 +1362,7 @@ def test_wrapper_restores_both_devices_after_signal_during_first_restore(
             stdout=log,
             stderr=log,
             start_new_session=True,
+            preexec_fn=reset_child_signals_preexec(),
             env={
                 **os.environ,
                 "CUDA_VISIBLE_DEVICES": "",
@@ -1409,6 +1419,7 @@ def test_shell_entrypoint_records_acquisition_interruption(
             stdout=log,
             stderr=log,
             start_new_session=True,
+            preexec_fn=reset_child_signals_preexec(),
             env=environment,
         )
         try:
@@ -1460,6 +1471,7 @@ def test_shell_entrypoint_preserves_child_exit_and_restore_receipt(tmp_path: Pat
             stdout=log,
             stderr=log,
             start_new_session=True,
+            preexec_fn=reset_child_signals_preexec(),
             env=environment,
         )
         try:
@@ -1522,6 +1534,7 @@ def test_wrapper_interrupt_receipt_keeps_restore_exception_note(
             stdout=log,
             stderr=log,
             start_new_session=True,
+            preexec_fn=reset_child_signals_preexec(),
             env={
                 **os.environ,
                 "AISP_TEST_RESTORE_NOTE": _RESTORE_FAILURE_NOTE,
@@ -1580,6 +1593,7 @@ def test_wrapper_lock_exception_emits_terminal_receipt(
             stdout=log,
             stderr=log,
             start_new_session=True,
+            preexec_fn=reset_child_signals_preexec(),
             env={
                 **os.environ,
                 "AISP_TEST_RESTORE_NOTE": _RESTORE_FAILURE_NOTE,
@@ -1637,6 +1651,7 @@ def test_wrapper_restore_error_keeps_error_outcome_after_recorded_signal(
             stdout=log,
             stderr=subprocess.STDOUT,
             start_new_session=True,
+            preexec_fn=reset_child_signals_preexec(),
         )
         assert process.wait() == 1
         if wrapper == "lock_and_run":

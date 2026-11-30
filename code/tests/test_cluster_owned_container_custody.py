@@ -13,6 +13,8 @@ import sys
 
 import pytest
 
+from tests.signal_test_utils import reset_child_signals_preexec
+
 
 REPO_CODE = Path(__file__).resolve().parents[1]
 CUSTODY_HELPER = REPO_CODE / "cluster" / "scripts" / "lib_owned_container_custody.sh"
@@ -340,6 +342,7 @@ def test_signal_cleanup_reports_failures_without_replacing_signal(tmp_path: Path
         stderr=subprocess.PIPE,
         text=True,
         start_new_session=True,
+        preexec_fn=reset_child_signals_preexec(),
     )
     assert process.stdout is not None
     assert process.stdout.readline().strip() == "READY"
@@ -398,6 +401,7 @@ def test_repeated_signal_does_not_interrupt_owned_cleanup(
         stderr=subprocess.PIPE,
         text=True,
         start_new_session=True,
+        preexec_fn=reset_child_signals_preexec(),
     )
     assert process.stdout is not None
     assert process.stdout.readline().strip() == "READY"
@@ -768,6 +772,7 @@ def test_signal_cleanup_preserves_first_signal_when_stderr_reader_is_closed(
         stderr=subprocess.PIPE,
         text=True,
         start_new_session=True,
+        preexec_fn=reset_child_signals_preexec(),
     )
     try:
         assert process.stdout is not None
@@ -1093,6 +1098,7 @@ read -r _ < "$RUN_BLOCK"
         stderr=subprocess.PIPE,
         text=True,
         start_new_session=True,
+        preexec_fn=reset_child_signals_preexec(),
     )
     try:
         assert process.stdout is not None

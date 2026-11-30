@@ -21,6 +21,7 @@ import mcp.mcp_server as mcp_server
 from core.api import handlers
 from core.benchmark import bench_commands, e2e_sweep
 from core.utils.cooperative_subprocess import CooperativeProcessInterrupted
+from tests.signal_test_utils import reset_child_signals_preexec
 
 TEST_GIT_COMMIT = "a" * 40
 
@@ -342,6 +343,7 @@ e2e_sweep.run_benchmark_e2e_sweep(
         env=env,
         capture_output=True,
         text=True,
+        preexec_fn=reset_child_signals_preexec() if os.name == "posix" else None,
     )
 
     assert completed.returncode == -int(signum)

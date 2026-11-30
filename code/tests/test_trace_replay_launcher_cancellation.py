@@ -16,6 +16,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.signal_test_utils import reset_child_signals_preexec
+
 CODE_ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -156,6 +158,7 @@ def test_public_launchers_wait_for_owned_cleanup_and_retain_output(tmp_path, sur
                 stdin=subprocess.PIPE if surface == "stdio" else None,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                 start_new_session=True,
+                preexec_fn=reset_child_signals_preexec(),
             )
             try:
                 if surface == "stdio":
@@ -322,6 +325,7 @@ def test_registered_clock_owner_waits_for_restoration_before_signal_exit(
                 stderr=subprocess.PIPE,
                 text=True,
                 start_new_session=True,
+                preexec_fn=reset_child_signals_preexec(),
             )
             try:
                 ready = _ready_or_exit(server, process)
