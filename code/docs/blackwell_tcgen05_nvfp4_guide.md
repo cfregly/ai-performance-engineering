@@ -1,15 +1,16 @@
 # Blackwell (`sm_100a`) `tcgen05` NVFP4, MXFP4, FP8, NVLink 5, and Frontier Hybrid MoE Guide
 
-Field-tested engineering rules and failure modes distilled from custom Blackwell (`sm_100a`, `PyTorch 2.14.1+cu130`, `FlashInfer 0.7.3` field runtime, CUDA `13.0`) decode-engine work on NVIDIA B200 GPUs. Note that `code/requirements_latest.txt` currently pins `flashinfer-python==0.7.2`, so verify exact FlashInfer symbol names and scale contracts against your installed wheel before deploying. Use these rules when designing, quantizing, fusing, or benchmarking high-throughput inference kernels on Blackwell.
+Field-tested engineering rules and failure modes distilled from custom Blackwell (`sm_100a`, `PyTorch 2.14.1+cu130`, `FlashInfer 0.7.3` field runtime, CUDA `13.0`) decode-engine work on NVIDIA B200 GPUs. Note that `code/requirements_latest.txt` and `code/vllm_source_build.json` stay pinned to `flashinfer-python==0.7.2` because the pinned `vllm 0.33.0.dev0` source build declares `Requires-Dist: flashinfer-python==0.7.2` (enforced by Tier-1 nightly `pip check`), while `vllm 0.34.0` field stacks pair with `flashinfer-python==0.7.3` and `nvidia-cudnn-frontend>=1.32.0`. Always verify exact FlashInfer symbol names and scale contracts against your installed wheel before deploying. Use these rules when designing, quantizing, fusing, or benchmarking high-throughput inference kernels on Blackwell.
 
 ## Runnable Examples in This Repository
 
 - **Outlier-safe NVFP4 calibration, MXFP4 `E8M0` comparison, and `mag_ratio` scale verification**: [`code/labs/nvfp4_quantization/nvfp4_outlier_calibration_demo.py`](../labs/nvfp4_quantization/nvfp4_outlier_calibration_demo.py)
 - **Blackwell precision-regime selector (`W4A16` vs `W4A4` vs `MXFP4 W4A8`), MoE `M_eff` roofline, and `AutoTuner` isolation**: [`code/ch19/mxfp4_moe_precision_regime_demo.py`](../ch19/mxfp4_moe_precision_regime_demo.py)
-- **Zero-NCCL NVLink 5 (`TP=2`) double-buffered `PUSH` + `.sys` barrier with mandatory L1-bypassing `.cv` loads**: [`code/ch04/nvlink5_p2p_push_cv_demo.cu`](../ch04/nvlink5_p2p_push_cv_demo.cu)
+- **Zero-NCCL NVLink 5 (`TP=2`) double-buffered `PUSH` + `.sys` barrier with mandatory L1-bypassing `.cv` loads (wired into `make -C code/ch04 nvshmem`)**: [`code/ch04/nvlink5_p2p_push_cv_demo.cu`](../ch04/nvlink5_p2p_push_cv_demo.cu)
 - **Multi-GPU `TP=2` `AutoTuner` Rank-0 tactic broadcast (eliminating asymmetric NVLink barrier skew)**: [`code/ch04/tp_autotuner_tactic_sync_demo.py`](../ch04/tp_autotuner_tactic_sync_demo.py)
 - **Hybrid Gated DeltaNet V-major `[B, H_v, V, K]` layout, paired-V-head ownership, `GemmaRMSNorm (1 + w)` vs `RMSNormGated (w)`, and load-time packed `[Router, SharedGate]` GEMM**: [`code/labs/decode_optimization/gated_deltanet_layout_demo.py`](../labs/decode_optimization/gated_deltanet_layout_demo.py)
 - **Frontier 2026 primitives (`mHC-4` 20-iter Sinkhorn-Knopp, Kimi Delta Attention channel-wise decay, Absorbed NoPE MLA algebraic equivalence + KV compression, and dual-stream Shared-Expert || Routed-MoE overlap)**: [`code/labs/decode_optimization/frontier_mhc4_kda_mla_demo.py`](../labs/decode_optimization/frontier_mhc4_kda_mla_demo.py)
+- **Harness-verified GPU benchmark pairs (`labs/decode_optimization:nope_mla` and `labs/decode_optimization:mhc4`)**: [`code/labs/decode_optimization/frontier_decode_benchmarks.py`](../labs/decode_optimization/frontier_decode_benchmarks.py), [`baseline_nope_mla.py`](../labs/decode_optimization/baseline_nope_mla.py), [`optimized_nope_mla.py`](../labs/decode_optimization/optimized_nope_mla.py), [`baseline_mhc4.py`](../labs/decode_optimization/baseline_mhc4.py), and [`optimized_mhc4.py`](../labs/decode_optimization/optimized_mhc4.py)
 
 ## 1. Precision Regime Selection
 

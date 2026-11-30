@@ -214,6 +214,11 @@ def test_nvlink5_p2p_cu_enforces_double_buffer_cv_warp_reduce_and_guide_links() 
     assert "epoch & 1u" in cu_text
     assert "memcpy(&peer, &raw_peer" in cu_text
     assert "ArgmaxPair" in cu_text
+    assert "int main()" in cu_text
+    assert "cudaFuncGetAttributes(" in cu_text
+
+    makefile_text = (CODE_ROOT / "ch04" / "Makefile").read_text(encoding="utf-8")
+    assert "nvlink5_p2p_push_cv_demo" in makefile_text
 
     guide = CODE_ROOT / "docs" / "blackwell_tcgen05_nvfp4_guide.md"
     guide_text = guide.read_text(encoding="utf-8")
@@ -319,3 +324,35 @@ def test_frontier_mhc4_kda_and_absorbed_nope_mla_parity() -> None:
     assert sched.sequential_us == pytest.approx(120.0)
     assert sched.overlapped_us == pytest.approx(93.5)
     assert sched.saved_us == pytest.approx(26.5)
+
+
+def test_frontier_decode_benchmark_pairs_discoverable_and_contract_clean() -> None:
+    from labs.decode_optimization import (
+        baseline_mhc4,
+        baseline_nope_mla,
+        optimized_mhc4,
+        optimized_nope_mla,
+    )
+    from labs.decode_optimization.frontier_decode_benchmarks import Mhc4SinkhornBenchmark
+
+    base_mla = baseline_nope_mla.get_benchmark()
+    opt_mla = optimized_nope_mla.get_benchmark()
+    assert base_mla.absorbed is False
+    assert opt_mla.absorbed is True
+    assert base_mla.get_workload_metadata() == opt_mla.get_workload_metadata()
+    assert base_mla.get_custom_metrics()["mla_kv_compression_ratio"] == pytest.approx(24.0)
+    assert opt_mla.get_custom_metrics()["mla_kv_compression_ratio"] == pytest.approx(24.0)
+
+    base_mhc = baseline_mhc4.get_benchmark()
+    opt_mhc = optimized_mhc4.get_benchmark()
+    assert base_mhc.fused is False
+    assert opt_mhc.fused is True
+    assert base_mhc.get_workload_metadata() == opt_mhc.get_workload_metadata()
+
+    with pytest.raises(ValueError, match="hc_mult == 4"):
+        Mhc4SinkhornBenchmark(fused=False, hc_mult=2)
+
+    if not torch.cuda.is_available():
+        for bench in (base_mla, opt_mla, base_mhc, opt_mhc):
+            with pytest.raises(RuntimeError, match="SKIPPED:"):
+                bench.setup()

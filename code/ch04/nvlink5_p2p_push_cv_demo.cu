@@ -33,6 +33,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 namespace nvlink5_p2p_demo {
@@ -197,3 +198,44 @@ __global__ void tp2_global_argmax_8b_cv_kernel(
 }
 
 }  // namespace nvlink5_p2p_demo
+
+int main() {
+    int device_count = 0;
+    cudaError_t dev_err = cudaGetDeviceCount(&device_count);
+    if (dev_err != cudaSuccess || device_count <= 0) {
+        printf("nvlink5_p2p_push_cv_demo compiled successfully (no CUDA device attached)\n");
+        return 0;
+    }
+
+    cudaFuncAttributes push_attr{};
+    cudaFuncAttributes argmax_attr{};
+    cudaError_t err1 = cudaFuncGetAttributes(
+        &push_attr, nvlink5_p2p_demo::tp2_nvlink_push_add_rmsnorm_cv_kernel
+    );
+    cudaError_t err2 = cudaFuncGetAttributes(
+        &argmax_attr, nvlink5_p2p_demo::tp2_global_argmax_8b_cv_kernel
+    );
+    if (err1 != cudaSuccess || err2 != cudaSuccess) {
+        fprintf(
+            stderr,
+            "cudaFuncGetAttributes failed: push=%s argmax=%s\n",
+            cudaGetErrorString(err1),
+            cudaGetErrorString(err2)
+        );
+        return 1;
+    }
+
+    printf(
+        "tp2_nvlink_push_add_rmsnorm_cv_kernel: numRegs=%d sharedSizeBytes=%zu maxThreadsPerBlock=%d\n",
+        push_attr.numRegs,
+        push_attr.sharedSizeBytes,
+        push_attr.maxThreadsPerBlock
+    );
+    printf(
+        "tp2_global_argmax_8b_cv_kernel: numRegs=%d sharedSizeBytes=%zu maxThreadsPerBlock=%d\n",
+        argmax_attr.numRegs,
+        argmax_attr.sharedSizeBytes,
+        argmax_attr.maxThreadsPerBlock
+    );
+    return 0;
+}

@@ -54,7 +54,7 @@ explicit skip.
 | TorchAO | 0.18.0+cu130 | Exact stable CUDA 13 wheel pin for the PyTorch 2.14.1 environment |
 | TorchCodec | 0.17.0+cu130 | Exact CUDA 13 wheel pin. Media decoding requires FFmpeg shared libraries from Ubuntu's `ffmpeg` package, which `setup.sh` installs |
 | TorchTitan | 0.3.0 | Exact package pin in `requirements_latest.txt` and the Linux hash lock |
-| FlashInfer Python | 0.7.2 | Exact package pin in `requirements_latest.txt` and the Linux hash lock |
+| FlashInfer Python | 0.7.2 | Exact package pin in `requirements_latest.txt`, the Linux hash lock, and the pinned `vllm 0.33.0.dev0` source build contract (`pip check` enforces the match) |
 | FlashAttention | `flash-attn-4[cu13]` 4.0.0b36 | Shared default. FA2 2.8.3.post2 uses the same Python/native namespace and is built only in a separate validation environment |
 | Transformer Engine | 2.20.2 | Meta-package and CUDA 13 core are hash locked. The PyTorch binding is rebuilt from its verified sdist against the installed Torch 2.14.1 ABI |
 | vLLM | 0.33.0.dev0+cu130.torch2141 source build | Source commit and build contract in `vllm_source_build.json`. Built against the installed PyTorch 2.14.1 stack because no published stable vLLM wheel matches this ABI |

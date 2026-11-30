@@ -12,7 +12,7 @@ NVCC_FLAGS = $(CUDA_NVCC_ARCH_FLAGS) -rdc=true $(CUDA_NVTX_CFLAGS)
 SUFFIX = $(TARGET_SUFFIX)
 
 NVSHMEM_TARGETS = nvshmem_multigpu_examples nvshmem_advanced_multigpu nvshmem_multinode_example \
-                  nvshmem_pipeline_patterns nvshmem_tensor_parallel
+                  nvshmem_pipeline_patterns nvshmem_tensor_parallel nvlink5_p2p_push_cv_demo
 ifeq ($(HAS_NVSHMEM),yes)
 NVSHMEM_TARGETS += nvshmem_ibgda_microbench
 endif
@@ -97,6 +97,10 @@ else
 	@echo "Compiled in educational mode (no NVSHMEM library)"
 	@echo "This version shows API patterns but won't execute communication"
 endif
+
+nvlink5_p2p_push_cv_demo$(SUFFIX): nvlink5_p2p_push_cv_demo.cu $(CUDA_NVTX_DEPS)
+	$(NVCC) $(NVCC_FLAGS) $< -o $@ $(CUDA_NVTX_LDFLAGS)
+	@echo "✓ NVLink 5 P2P PUSH + .sys/.cv demo compiled"
 
 nvshmem_ibgda_microbench$(SUFFIX): nvshmem_ibgda_microbench.cu $(CUDA_NVTX_DEPS)
 ifeq ($(HAS_NVSHMEM),yes)

@@ -1773,6 +1773,7 @@ ENTRIES["ch04"] = chapter_entry(
         ("`ddp_worker.py`, `nvshmem_worker.py`, `disaggregated_multigpu_worker.py`, `disaggregated_multigpu_result.py`", "Dedicated `torchrun` workers and fresh full-rank result transport used by the harness. Harness-discovered baseline/optimized modules stay import-only."),
         ("`baseline_symmetric_memory_multigpu.py`, `optimized_symmetric_memory_multigpu.py`", "Named ring pair: NCCL P2P baseline versus an explicit PyTorch `CUDA` symmetric-memory backend that replays one captured graph containing each peer publication and both fences. The optimized receive is the published local symmetric slot itself, with its final parity slot cloned only after timing for verification. Warmup and graph capture are outside steady-state timing and capture failure is fatal. The public ring helper retains its `NVSHMEM` default and NCCL fences; backend mismatch fails instead of falling back."),
         ("`baseline_symmetric_memory_perf.py`, `optimized_symmetric_memory_perf.py`, `baseline_symmetric_memory_perf_multigpu.py`, `optimized_symmetric_memory_perf_multigpu.py`", "Symmetric memory utilities and perf probes for KV cache and optimizer shards."),
+        ("`nvlink5_p2p_push_cv_demo.cu`, `tp_autotuner_tactic_sync_demo.py`", "Blackwell NVLink 5 double-buffered PUSH + `.sys` barrier + `.cv` load CUDA reference (`make nvshmem`) and `TP=2` `AutoTuner` Rank-0 tactic broadcast demo."),
         ("`compare.py`, `requirements.txt`, `expectations_{hardware_key}.json`, `bandwidth_benchmark_suite_multigpu.py`, `nccl_benchmark.py`", "Harness driver plus standalone NCCL/NVLink sweepers for topology bring-up."),
     ],
     validation=[
@@ -4671,6 +4672,8 @@ ENTRIES["labs/decode_optimization"] = lab_entry(
         ('`baseline_decode_fp8.py`, `optimized_decode_fp8.py`, `baseline_decode_fp4.py`, `optimized_decode_fp4.py`', 'Prefill-focused low-precision decode comparisons on hardware that supports them, including the intentional BF16/nn.Linear versus FP8/Transformer Engine TELinear path.'),
         ('`baseline_decode_warp_specialized.py`, `optimized_decode_warp_specialized.py`', 'Decode-only CUDA Graph replay plus its eager PyTorch reference; filenames retain the legacy target name.'),
         ('`baseline_decode_double_buffer_tma.py`, `optimized_decode_double_buffer_tma.py`, `decode_common.py`, `decode_multigpu_demo.py`', 'CUDA double-buffer/TMA path, shared helpers, and the multi-GPU NVLink-C2C demo.'),
+        ('`baseline_nope_mla.py`, `optimized_nope_mla.py`, `baseline_mhc4.py`, `optimized_mhc4.py`, `frontier_decode_benchmarks.py`', 'Frontier decode benchmark pairs comparing full K/V decompression vs absorbed latent NoPE MLA decode and eager 20-iter Sinkhorn-Knopp vs fused register-resident Triton `mHC-4`.'),
+        ('`gated_deltanet_layout_demo.py`, `frontier_mhc4_kda_mla_demo.py`', 'Standalone Blackwell reference demos for V-major Gated DeltaNet, KDA channel-wise decay, `mHC-4`, Absorbed NoPE MLA, and dual-stream MoE overlap.'),
     ],
     run=RunSection(
         commands=['python -m cli.aisp bench list-targets --chapter labs/decode_optimization', 'python -m cli.aisp bench run --targets labs/decode_optimization --profile minimal'],

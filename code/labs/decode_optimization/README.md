@@ -100,6 +100,8 @@ a supported Linux host. Source: [constrained decoding](https://proceedings.mlr.p
 | `baseline_decode_fp8.py`, `optimized_decode_fp8.py`, `baseline_decode_fp4.py`, `optimized_decode_fp4.py` | Prefill-focused low-precision decode comparisons on hardware that supports them, including the intentional BF16/nn.Linear versus FP8/Transformer Engine TELinear path. |
 | `baseline_decode_warp_specialized.py`, `optimized_decode_warp_specialized.py` | Decode-only CUDA Graph replay plus its eager PyTorch reference; filenames retain the legacy target name. |
 | `baseline_decode_double_buffer_tma.py`, `optimized_decode_double_buffer_tma.py`, `decode_common.py`, `decode_multigpu_demo.py` | CUDA double-buffer/TMA path, shared helpers, and the multi-GPU NVLink-C2C demo. |
+| `baseline_nope_mla.py`, `optimized_nope_mla.py`, `baseline_mhc4.py`, `optimized_mhc4.py`, `frontier_decode_benchmarks.py` | Frontier decode benchmark pairs comparing full K/V decompression vs absorbed latent NoPE MLA decode and eager 20-iter Sinkhorn-Knopp vs fused register-resident Triton `mHC-4`. |
+| `gated_deltanet_layout_demo.py`, `frontier_mhc4_kda_mla_demo.py` | Standalone Blackwell reference demos for V-major Gated DeltaNet, KDA channel-wise decay, `mHC-4`, Absorbed NoPE MLA, and dual-stream MoE overlap. |
 
 ## Running the Benchmarks
 Use the benchmark harness for quick comparisons or drive the Typer CLI when you need repeatable artifact capture.
