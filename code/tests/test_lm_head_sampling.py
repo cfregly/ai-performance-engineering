@@ -1,4 +1,4 @@
-"""CPU sampling contracts for complete vocabulary projection and tiled reduction."""
+"""Sampling contracts for complete vocabulary projection and tiled reduction."""
 
 import math
 
@@ -413,7 +413,7 @@ def test_rejects_overflow_in_transformed_scores(mode, cause):
 
 @pytest.mark.parametrize("mode", ["materialized", "tiled"])
 @pytest.mark.parametrize("field", ["hidden", "weight", "allowed", "bias"])
-def test_cpu_only_contract_rejects_real_meta_tensors(mode, field):
+def test_projection_contract_rejects_real_meta_tensors(mode, field):
     hidden, weight = _inputs()
     kwargs = {}
     if field == "hidden":
@@ -426,3 +426,72 @@ def test_cpu_only_contract_rejects_real_meta_tensors(mode, field):
         kwargs["bias"] = torch.empty(7, device="meta", dtype=torch.float64)
     with pytest.raises((ValueError, TypeError)):
         _sample(mode, hidden, weight, **kwargs)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires a CUDA device")
+@pytest.mark.parametrize("mode", ["materialized", "tiled"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_cuda_sampling_matches_independent_cpu_oracle(mode, dtype):
+    hidden, weight = _inputs(dtype)
+    allowed = torch.tensor(
+        [
+            [True, True, False, False, True, True, False],
+            [False, False, False, False, False, False, True],
+            [False, False, True, True, False, True, False],
+        ]
+    )
+    bias = torch.tensor([0.5, 0, -1, 1, 0, 1.25, 0.25], dtype=dtype)
+    noise = IndexedGumbel(431, draw_id=2)
+    expected_scores, expected_ids = _expected(
+        hidden, weight, noise(3, 0, 7), bias=bias, temperature=0.5, allowed=allowed
+    )
+    result = _sample(
+        mode,
+        hidden.cuda(),
+        weight.cuda(),
+        noise=noise,
+        bias=bias.cuda(),
+        temperature=0.5,
+        allowed=allowed.cuda(),
+    )
+    assert result.token_ids.is_cuda and result.perturbed_scores.is_cuda
+    torch.testing.assert_close(result.token_ids.cpu(), expected_ids, rtol=0, atol=0)
+    torch.testing.assert_close(
+        result.perturbed_scores.cpu(), expected_scores, rtol=1e-12, atol=1e-12
+    )
+    assert (result.largest_projection_elements, result.tiles) == (
+        (21, 1) if mode == "materialized" else (9, 3)
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires a CUDA device")
+def test_cuda_tiled_sampler_keeps_smallest_allowed_id_on_ties():
+    hidden = torch.zeros(2, 3, dtype=torch.float64, device="cuda")
+    weight = torch.ones(7, 3, dtype=torch.float64, device="cuda")
+    allowed = torch.zeros(2, 7, dtype=torch.bool, device="cuda")
+    allowed[0, [1, 4, 6]] = True
+    allowed[1, [4, 6]] = True
+
+    def noise(rows, start, stop):
+        return torch.zeros(rows, stop - start, dtype=torch.float64, device=hidden.device)
+
+    result = tiled_lm_head_sample(hidden, weight, tile_size=3, noise=noise, allowed=allowed)
+    assert result.token_ids.tolist() == [1, 4]
+    assert result.perturbed_scores.tolist() == [0.0, 0.0]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires a CUDA device")
+@pytest.mark.parametrize(
+    "field,error", [("weight", ValueError), ("allowed", TypeError), ("bias", TypeError)]
+)
+def test_cuda_sampler_rejects_mixed_projection_devices(field, error):
+    hidden, weight = _inputs()
+    inputs = {
+        "hidden": hidden.cuda(),
+        "weight": weight.cuda(),
+        "allowed": torch.ones(3, 7, dtype=torch.bool, device="cuda"),
+        "bias": torch.zeros(7, dtype=torch.float64, device="cuda"),
+    }
+    inputs[field] = inputs[field].cpu()
+    with pytest.raises(error, match="device"):
+        tiled_lm_head_sample(**inputs, noise=_zeros, tile_size=3)

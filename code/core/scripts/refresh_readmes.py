@@ -3142,31 +3142,32 @@ ENTRIES["ch15"] = chapter_entry(
                 The materialized reference uses the same weights, temperature, mask, bias, and
                 logical noise. It compares every selected token and winning score.
 
-                This independently written CPU example follows the tiled reduction described by
+                This independently written example follows the tiled reduction described by
                 Tomas Ruiz, Zhen Qin, Yifan Zhang, Xuyang Shen, Yiran Zhong, and Mengdi Wang in
                 [FlashSampling](https://arxiv.org/abs/2603.15854v4). The paper fuses this work into
-                the GPU matmul epilogue. Here, PyTorch writes each temporary tile to host memory.
-                The example establishes the sampling algorithm and records the largest projection
-                tensor, with GPU fusion, process peak memory, model quality, and serving throughput
-                unmeasured. It implements categorical sampling with a supplied mask, rather than
-                top-k or top-p candidate selection.
+                the GPU matmul epilogue. This reference uses separate PyTorch operations on the
+                selected CPU or CUDA device and reports the largest individual projection tensor.
+                It supports categorical sampling with a supplied mask.
 
                 Smaller tiles bound the projection tensor but add Python calls and smaller GEMMs.
-                The reference also generates Philox noise on the CPU. Use it to check the reduction
-                before implementing a fused kernel. The existing greedy sampler is simpler when
+                The reference generates Philox noise on the CPU. On CUDA it copies each noise
+                tile to the device and synchronizes to check scores for overflow. Use it to check
+                correctness before implementing a fused kernel. The existing greedy sampler is simpler when
                 the policy needs only argmax. GEMM rounding can change nearly tied scores across
                 tile shapes. The same `(seed, draw_id)` reproduces one draw, so advance `draw_id`
                 for each new sampling event and preserve logical row identities in comparisons.
 
-                From `code/`, run the example through the existing demo command:
+                From `code/`, run the CPU demo or select CUDA explicitly:
 
                 ```bash
                 python -m cli.aisp demos ch15-lm-head-sampling-cpu -- --vocab-size 1025 --tile-size 128
                 python -m cli.aisp demos ch15-lm-head-sampling-cpu -- --trace /tmp/lm-head-sampling-cpu.json
+                python -m ch15.lm_head_sampling_demo --device cuda --trace /tmp/lm-head-sampling-cuda.json
                 ```
 
-                The optional trace captures both CPU paths and their operation shapes. It does
-                not capture GPU work or report a speedup. The trace path must name a new file.
+                The optional trace records projection and sampling operations and their tensor
+                shapes. CUDA tracing also captures kernel launches and transfers. The trace path
+                must name a new file. The demo checks correctness and tensor sizes.
                 """
             ),
         ),
@@ -3222,7 +3223,7 @@ ENTRIES["ch15"] = chapter_entry(
         ('`baseline_continuous_batching.py`, `optimized_continuous_batching.py`', 'Single-GPU continuous batching scheduler for TTFT-aware queueing.'),
         ('`baseline_continuous_batching_multigpu.py`, `optimized_continuous_batching_multigpu.py`', 'Multi-GPU continuous batching scheduler for scaled queueing throughput.'),
         ('`baseline_greedy_sampler.py`, `optimized_greedy_sampler.py`, `greedy_sampler_common.py`', 'Greedy decode sampler comparison showing that positive-temperature argmax can skip full-vocab softmax materialization.'),
-        ('`lm_head_sampling.py`, `lm_head_sampling_demo.py`', 'CPU algorithm reference for categorical LM-head sampling over vocabulary tiles, with logical-coordinate noise and optional CPU tracing.'),
+        ('`lm_head_sampling.py`, `lm_head_sampling_demo.py`', 'CPU and CUDA reference for categorical LM-head sampling over vocabulary tiles, with indexed noise and optional tracing.'),
         ('`baseline_moe_inference.py`, `optimized_moe_inference.py`', 'Inference-specific MoE workloads that pair router load with communication control.'),
         ('`baseline_moe_comm_exchange.py`, `optimized_moe_comm_exchange_overlap.py`, `optimized_moe_comm_exchange_hierarchical.py`, `moe_comm_exchange_benchmarks.py`, `baseline_moe_overlap.py`, `optimized_moe_overlap_shared_expert.py`, `baseline_moe_overlap_local_route.py`, `optimized_moe_overlap_local_route.py`, `moe_overlap_local_route_common.py`, `baseline_wide_ep.py`, `optimized_wide_ep.py`, `baseline_moe_dispatch.py`, `optimized_moe_dispatch.py`, `baseline_moe_routing_topology_aware.py`, `optimized_moe_routing_topology_aware.py`', 'MoE expert-parallel microbenchmarks that split exchange overlap and hierarchy, dispatch-path optimization, direct local routed placement, and topology-aware routing locality so attribution stays clean.'),
         ('`compare.py`, `requirements.txt`, `expectations_{hardware_key}.json`, `Makefile`', 'Harness entry and dependencies for inference-focused validation.'),

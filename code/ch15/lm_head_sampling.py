@@ -1,9 +1,9 @@
-"""CPU reference for vocabulary-tiled categorical LM-head sampling.
+"""PyTorch reference for vocabulary-tiled categorical LM-head sampling.
 
 Ruiz et al., FlashSampling, https://arxiv.org/abs/2603.15854v4 describes
 projecting vocabulary tiles, adding token-indexed Gumbels, and reducing maxima.
-This independent PyTorch reference materializes each tile in host memory. It
-does not implement the paper's fused GPU epilogue or distributed transport.
+Each projection tile lives on the input device. IndexedGumbel generates noise
+on the CPU, and the CUDA path copies the requested noise tile to the GPU.
 """
 
 from __future__ import annotations
@@ -87,8 +87,9 @@ def _validate_inputs(
     allowed: torch.Tensor | None,
     bias: torch.Tensor | None,
 ) -> tuple[int, int]:
-    if hidden.device.type != "cpu" or weight.device.type != "cpu":
-        raise ValueError("This algorithm reference requires CPU tensors")
+    device = hidden.device
+    if device.type not in ("cpu", "cuda") or weight.device != device:
+        raise ValueError("hidden and weight must be on the same CPU or CUDA device")
     if hidden.ndim != 2 or weight.ndim != 2:
         raise ValueError("hidden and weight must have shapes [batch, hidden] and [vocab, hidden]")
     rows, features = hidden.shape
@@ -109,15 +110,15 @@ def _validate_inputs(
     if not torch.isfinite(hidden).all() or not torch.isfinite(weight).all():
         raise ValueError("hidden and weight must contain finite values")
     if allowed is not None:
-        if allowed.device.type != "cpu" or allowed.dtype != torch.bool:
-            raise TypeError("allowed must be a CPU bool tensor")
+        if allowed.device != device or allowed.dtype != torch.bool:
+            raise TypeError("allowed must be a bool tensor on the projection device")
         if allowed.shape != (rows, vocab):
             raise ValueError("allowed must have shape [batch, vocab]")
         if not allowed.any(dim=1).all():
             raise ValueError("each row must allow at least one token")
     if bias is not None:
-        if bias.device.type != "cpu" or bias.dtype != hidden.dtype:
-            raise TypeError("bias must share the CPU projection dtype")
+        if bias.device != device or bias.dtype != hidden.dtype:
+            raise TypeError("bias must share the projection device and dtype")
         if bias.shape != (vocab,):
             raise ValueError("bias must have shape [vocab]")
         if not torch.isfinite(bias).all():
@@ -138,8 +139,10 @@ def _perturb(
     gumbels = noise(rows, start, stop)
     if not isinstance(gumbels, torch.Tensor):
         raise TypeError("noise must return a tensor")
-    if gumbels.device.type != "cpu" or not gumbels.is_floating_point():
-        raise TypeError("noise must return a floating CPU tensor")
+    if (
+        gumbels.device.type != "cpu" and gumbels.device != logits.device
+    ) or not gumbels.is_floating_point():
+        raise TypeError("noise must return a floating tensor on the CPU or projection device")
     if gumbels.shape != (rows, width):
         raise ValueError("noise must return shape [batch, tile width]")
     if not torch.isfinite(gumbels).all():
@@ -147,7 +150,7 @@ def _perturb(
     scores = logits.to(torch.float64)
     if bias is not None:
         scores = scores + bias[start:stop].to(torch.float64)
-    scores = scores / temperature + gumbels.to(torch.float64)
+    scores = scores / temperature + gumbels.to(device=logits.device, dtype=torch.float64)
     if not torch.isfinite(scores).all():
         raise ValueError("projection or transformed scores overflowed")
     if allowed is not None:
@@ -194,13 +197,13 @@ def tiled_lm_head_sample(
     Ties select the smallest global token ID. Identical logical noise is
     required for a pathwise comparison. GEMM rounding can depend on tile shape,
     so nearly tied finite-precision scores need separate numerical analysis.
-    This CPU reference does not establish GPU fusion, peak process memory,
-    model generation quality, or serving throughput.
+    This reference uses eager PyTorch operations and checks intermediate scores
+    for finiteness. On CUDA these checks synchronize with the host.
     """
     _positive_int(tile_size, "tile_size")
     rows, vocab = _validate_inputs(hidden, weight, temperature, allowed, bias)
-    best = torch.full((rows,), -torch.inf, dtype=torch.float64)
-    ids = torch.zeros(rows, dtype=torch.long)
+    best = torch.full((rows,), -torch.inf, dtype=torch.float64, device=hidden.device)
+    ids = torch.zeros(rows, dtype=torch.long, device=hidden.device)
     largest_projection = 0
     tiles = 0
     for start in range(0, vocab, tile_size):

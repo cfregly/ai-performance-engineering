@@ -1,4 +1,4 @@
-"""Check a CPU tiled categorical sampler against a materialized LM head."""
+"""Check a tiled categorical sampler against a materialized LM head."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ from ch15.lm_head_sampling import (
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--batch-size", type=int, default=2)
     parser.add_argument("--hidden-size", type=int, default=64)
     parser.add_argument("--vocab-size", type=int, default=1025)
@@ -28,12 +29,17 @@ def main() -> None:
     parser.add_argument("--temperature", type=float, default=0.8)
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--draw-id", type=int, default=0)
-    parser.add_argument(
-        "--trace", type=Path, help="Write an optional CPU Chrome trace to a new path"
-    )
+    parser.add_argument("--trace", type=Path, help="Write an optional Chrome trace to a new path")
     args = parser.parse_args()
     if min(args.batch_size, args.hidden_size, args.vocab_size, args.tile_size) < 1:
         parser.error("batch, hidden, vocab, and tile sizes must be positive")
+    if args.device == "cuda" and not torch.cuda.is_available():
+        parser.error("--device cuda requires a visible CUDA device")
+    device = torch.device(args.device)
+    activities = [torch.profiler.ProfilerActivity.CPU]
+    if device.type == "cuda":
+        device = torch.device("cuda", torch.cuda.current_device())
+        activities.append(torch.profiler.ProfilerActivity.CUDA)
     noise = IndexedGumbel(args.seed, args.draw_id)
     if args.trace is not None:
         args.trace.parent.mkdir(parents=True, exist_ok=True)
@@ -44,14 +50,15 @@ def main() -> None:
             parser.error("--trace must name a new file")
     generator = torch.Generator(device="cpu").manual_seed(args.seed)
     hidden = torch.randn(
-        args.batch_size, args.hidden_size, generator=generator, dtype=torch.float64
+        args.batch_size, args.hidden_size, generator=generator, dtype=torch.float64, device="cpu"
     )
     weight = torch.randn(
-        args.vocab_size, args.hidden_size, generator=generator, dtype=torch.float64
+        args.vocab_size, args.hidden_size, generator=generator, dtype=torch.float64, device="cpu"
     )
     hidden /= args.hidden_size**0.5
+    hidden, weight = hidden.to(device), weight.to(device)
     context = (
-        torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU], record_shapes=True)
+        torch.profiler.profile(activities=activities, record_shapes=True)
         if args.trace is not None
         else nullcontext()
     )
@@ -80,7 +87,8 @@ def main() -> None:
 
     module_path = Path(__file__).with_name("lm_head_sampling.py")
     report = {
-        "kind": "cpu_algorithm_reference",
+        "kind": f"{device.type}_algorithm_reference",
+        "device": str(device),
         "shape": {"batch": args.batch_size, "hidden": args.hidden_size, "vocab": args.vocab_size},
         "tile_size": args.tile_size,
         "temperature": args.temperature,
@@ -98,7 +106,9 @@ def main() -> None:
         },
         "vocabulary_tiles": tiled.tiles,
         "trace": str(args.trace) if args.trace is not None else None,
-        "trace_activities": ["CPU"] if args.trace is not None else [],
+        "trace_activities": [activity.name for activity in activities]
+        if args.trace is not None
+        else [],
         "module_sha256": hashlib.sha256(module_path.read_bytes()).hexdigest(),
         "runtime": {
             "torch": torch.__version__,
@@ -109,6 +119,12 @@ def main() -> None:
         "model_quality_measured": False,
         "gpu_fusion_implemented": False,
     }
+    if device.type == "cuda":
+        report["runtime"]["cuda"] = torch.version.cuda
+        report["gpu"] = {
+            "name": torch.cuda.get_device_name(device),
+            "compute_capability": list(torch.cuda.get_device_capability(device)),
+        }
     print(json.dumps(report, indent=2))
 
 
