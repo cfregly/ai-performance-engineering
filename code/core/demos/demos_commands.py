@@ -56,6 +56,13 @@ DEMOS: Dict[str, DemoSpec] = {
         launch_via=LaunchVia.PYTHON,
         module_name="ch15.lm_head_sampling_demo",
     ),
+    "ch15-lm-head-sampling-cpu": DemoSpec(
+        name="ch15-lm-head-sampling-cpu",
+        script_path=REPO_ROOT / "ch15" / "lm_head_sampling_demo.py",
+        description="Original Chapter 15 sampling demo name. Defaults to CPU.",
+        launch_via=LaunchVia.PYTHON,
+        module_name="ch15.lm_head_sampling_demo",
+    ),
     "ch14-recompilation": DemoSpec(
         name="ch14-recompilation",
         script_path=REPO_ROOT / "ch14" / "recompilation_demo.py",

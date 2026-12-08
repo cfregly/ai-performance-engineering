@@ -311,6 +311,14 @@ def test_shared_logit_preserves_noise_order_and_ties(mode, device, logit, temper
             id="adjacent-floats",
         ),
         pytest.param([1e20, 1, 2], [[-1e20, 0, 0]], [2], [2.0], 2, id="cancellation"),
+        pytest.param(
+            [0, 2**-55, 2**-55],
+            [[1, 1, 0], [1, 0, 1]],
+            [1, 2],
+            [1.0, 1.0],
+            2,
+            id="noise-dominates",
+        ),
     ],
 )
 def test_near_ties_and_cancellation_keep_the_correct_winner(

@@ -8,11 +8,12 @@ import sys
 import pytest
 
 
-def test_cpu_lm_head_sampling_demo_keeps_a_cpu_trace(tmp_path):
+@pytest.mark.parametrize("demo", ["ch15-lm-head-sampling", "ch15-lm-head-sampling-cpu"])
+def test_cpu_lm_head_sampling_demo_keeps_a_cpu_trace(tmp_path, demo):
     trace_path = tmp_path / "sampling.json"
     result = subprocess.run(
         [
-            sys.executable, "-m", "cli.aisp", "demos", "ch15-lm-head-sampling", "--",
+            sys.executable, "-m", "cli.aisp", "demos", demo, "--",
             "--batch-size", "3", "--hidden-size", "4", "--vocab-size", "11",
             "--tile-size", "4", "--trace", str(trace_path),
         ],
@@ -43,7 +44,16 @@ def test_cpu_lm_head_sampling_demo_keeps_a_cpu_trace(tmp_path):
     assert not any(event.get("cat") in {"kernel", "gpu_memcpy", "gpu_memset"} for event in events)
 
 
-def test_cpu_sampling_invalid_temperature_leaves_trace_path_available_for_retry(tmp_path):
+@pytest.mark.parametrize(
+    "temperature,exit_code,diagnostic",
+    [
+        ("nan", 2, "temperature must be a positive finite scalar"),
+        ("5e-324", 1, "projection or transformed scores overflowed"),
+    ],
+)
+def test_cpu_sampling_failure_leaves_trace_path_available_for_retry(
+    tmp_path, temperature, exit_code, diagnostic
+):
     trace_path = tmp_path / "sampling.json.gz"
     command = [
         sys.executable, "-m", "ch15.lm_head_sampling_demo", "--batch-size", "1",
@@ -51,12 +61,12 @@ def test_cpu_sampling_invalid_temperature_leaves_trace_path_available_for_retry(
         "--trace", str(trace_path),
     ]
     invalid = subprocess.run(
-        [*command, "--temperature", "nan"],
+        [*command, "--temperature", temperature],
         capture_output=True,
         text=True,
     )
-    assert invalid.returncode == 2
-    assert "temperature must be a positive finite scalar" in invalid.stderr
+    assert invalid.returncode == exit_code
+    assert diagnostic in invalid.stderr
     assert list(tmp_path.iterdir()) == []
 
     retry = subprocess.run(command, capture_output=True, text=True)
