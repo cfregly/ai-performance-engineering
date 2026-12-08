@@ -1,9 +1,122 @@
+import gzip
+import json
 import os
 import shutil
 import subprocess
 import sys
 
 import pytest
+
+
+@pytest.mark.parametrize("demo", ["ch15-lm-head-sampling", "ch15-lm-head-sampling-cpu"])
+def test_cpu_lm_head_sampling_demo_keeps_a_cpu_trace(tmp_path, demo):
+    trace_path = tmp_path / "sampling.json"
+    result = subprocess.run(
+        [
+            sys.executable, "-m", "cli.aisp", "demos", demo, "--",
+            "--batch-size", "3", "--hidden-size", "4", "--vocab-size", "11",
+            "--tile-size", "4", "--trace", str(trace_path),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["all_token_ids_match"] is True
+    assert len(report["token_ids"]) == 3
+    assert report["largest_projection_tensor_elements"] == {"materialized": 33, "tiled": 12}
+    assert report["vocabulary_tiles"] == 3
+    assert report["trace_activities"] == ["CPU"]
+    assert report["performance_measured"] is False
+    assert report["model_quality_measured"] is False
+    assert report["gpu_fusion_implemented"] is False
+    events = json.loads(trace_path.read_text())["traceEvents"]
+    positive_events = {
+        (event.get("cat"), event.get("name"))
+        for event in events
+        if event.get("ph") == "X" and event.get("dur", 0) > 0
+    }
+    assert {
+        ("user_annotation", "lm_head_sampling.materialized"),
+        ("user_annotation", "lm_head_sampling.tiled"),
+        ("cpu_op", "aten::mm"),
+    } <= positive_events
+    assert not any(event.get("cat") in {"kernel", "gpu_memcpy", "gpu_memset"} for event in events)
+
+
+@pytest.mark.parametrize(
+    "temperature,exit_code,diagnostic",
+    [
+        ("nan", 2, "temperature must be a positive finite scalar"),
+        ("5e-324", 1, "projection or transformed scores overflowed"),
+    ],
+)
+def test_cpu_sampling_failure_leaves_trace_path_available_for_retry(
+    tmp_path, temperature, exit_code, diagnostic
+):
+    trace_path = tmp_path / "sampling.json.gz"
+    command = [
+        sys.executable, "-m", "ch15.lm_head_sampling_demo", "--batch-size", "1",
+        "--hidden-size", "4", "--vocab-size", "5", "--tile-size", "2",
+        "--trace", str(trace_path),
+    ]
+    invalid = subprocess.run(
+        [*command, "--temperature", temperature],
+        capture_output=True,
+        text=True,
+    )
+    assert invalid.returncode == exit_code
+    assert diagnostic in invalid.stderr
+    assert list(tmp_path.iterdir()) == []
+
+    retry = subprocess.run(command, capture_output=True, text=True)
+    assert retry.returncode == 0, retry.stderr
+    assert json.loads(retry.stdout)["trace_activities"] == ["CPU"]
+    with gzip.open(trace_path, "rt", encoding="utf-8") as source:
+        events = json.load(source)["traceEvents"]
+    assert any(event.get("name") == "lm_head_sampling.tiled" for event in events)
+    assert list(tmp_path.iterdir()) == [trace_path]
+
+
+@pytest.mark.parametrize("existing_kind", ["file", "dangling_symlink"])
+def test_cpu_sampling_trace_rejects_existing_paths(tmp_path, existing_kind):
+    trace_path = tmp_path / "sampling.json"
+    if existing_kind == "file":
+        trace_path.write_text("preserved evidence")
+    else:
+        trace_path.symlink_to(tmp_path / "missing.json")
+    result = subprocess.run(
+        [sys.executable, "-m", "ch15.lm_head_sampling_demo", "--trace", str(trace_path)],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 2
+    assert "--trace must name a new file" in result.stderr
+    if existing_kind == "file":
+        assert trace_path.read_text() == "preserved evidence"
+    else:
+        assert trace_path.is_symlink()
+        assert not trace_path.exists()
+
+
+def test_cpu_sampling_concurrent_trace_writers_keep_one_complete_capture(tmp_path):
+    trace_path = tmp_path / "sampling.json"
+    command = [
+        sys.executable, "-m", "ch15.lm_head_sampling_demo", "--batch-size", "1",
+        "--hidden-size", "4", "--vocab-size", "5", "--tile-size", "2",
+        "--trace", str(trace_path),
+    ]
+    processes = [
+        subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        for _ in range(2)
+    ]
+    output = [process.communicate() for process in processes]
+    assert sorted(process.returncode for process in processes) == [0, 2]
+    winner = next(stdout for process, (stdout, _) in zip(processes, output, strict=True) if process.returncode == 0)
+    assert json.loads(winner)["all_token_ids_match"] is True
+    events = json.loads(trace_path.read_text())["traceEvents"]
+    assert any(event["name"] == "lm_head_sampling.tiled" for event in events)
+    assert list(tmp_path.iterdir()) == [trace_path]
 
 
 def test_demos_list_exits_cleanly():
