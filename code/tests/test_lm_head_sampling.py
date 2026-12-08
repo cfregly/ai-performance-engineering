@@ -13,6 +13,15 @@ from ch15.lm_head_sampling import (
     tiled_lm_head_sample,
 )
 
+_SAMPLING_DEVICES = [
+    "cpu",
+    pytest.param(
+        "cuda",
+        marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires a CUDA device"),
+    ),
+]
+_NEXT_FLOAT_ABOVE_HALF = math.nextafter(0.5, math.inf)
+
 
 def _zeros(rows, start, stop):
     return torch.zeros(rows, stop - start, dtype=torch.float64)
@@ -35,10 +44,10 @@ def _inputs(dtype=torch.float64):
     return hidden, weight
 
 
-def _sample(mode, hidden, weight, *, noise=_zeros, **kwargs):
+def _sample(mode, hidden, weight, *, noise=_zeros, tile_size=3, **kwargs):
     if mode == "materialized":
         return materialized_lm_head_sample(hidden, weight, noise=noise, **kwargs)
-    return tiled_lm_head_sample(hidden, weight, tile_size=3, noise=noise, **kwargs)
+    return tiled_lm_head_sample(hidden, weight, tile_size=tile_size, noise=noise, **kwargs)
 
 
 def _expected(hidden, weight, perturbations, *, temperature=1.0, allowed=None, bias=None):
@@ -79,6 +88,25 @@ def test_indexed_gumbels_match_the_coordinate_keyed_philox_mapping():
     actual = IndexedGumbel(seed, draw_id)(rows, start, stop)
     assert actual.dtype == torch.float64 and actual.device.type == "cpu"
     torch.testing.assert_close(actual, torch.from_numpy(np.stack(expected)), rtol=0, atol=0)
+
+
+def test_indexed_gumbels_match_a_philox_known_answer():
+    # Independent Philox4x64-10 results for key [0, 0] and counters [1, 0, 0, 0]
+    # and [2, 0, 0, 0], transformed to Gumbels in lane order.
+    expected = [-0.7859067841514997, 0.5586754626449686, 0.3733862877981871, -0.2480733735511867]
+    assert IndexedGumbel(0)(1, 2, 6).tolist()[0] == pytest.approx(expected, rel=0, abs=1e-14)
+
+
+def test_indexed_gumbels_reject_a_range_that_carries_into_the_row_counter():
+    noise = IndexedGumbel(731, draw_id=19)
+    stop = 4 * (2**64 - 1)
+    whole = noise(2, stop - 5, stop)
+    assert whole.shape == (2, 5) and torch.isfinite(whole).all()
+    torch.testing.assert_close(noise(2, stop - 2, stop), whole[:, -2:], rtol=0, atol=0)
+    with pytest.raises(ValueError, match="vocabulary block"):
+        noise(2, stop - 2, stop + 1)
+    with pytest.raises(ValueError, match="vocabulary block"):
+        noise(2, stop, stop + 1)
 
 
 @pytest.mark.parametrize("start,stop,tile_width", [(0, 29, 1), (1, 24, 3), (7, 38, 6)])
@@ -234,6 +262,115 @@ def test_mask_excludes_largest_perturbation_and_zero_projection_uses_noise(mode)
         tiles=1 if mode == "materialized" else 2,
     )
     assert torch.equal(result.token_ids, torch.tensor([2, 1]))
+
+
+@pytest.mark.parametrize("mode", ["materialized", "tiled"])
+@pytest.mark.parametrize("device", _SAMPLING_DEVICES)
+@pytest.mark.parametrize("logit,temperature", [(1e20, 1.0), (3.0, 1e-20)])
+def test_shared_logit_preserves_noise_order_and_ties(mode, device, logit, temperature):
+    hidden = torch.tensor([[1], [1], [1], [-1]], dtype=torch.float64, device=device)
+    weight = torch.full((7, 1), logit, dtype=torch.float64, device=device)
+    perturbations = torch.tensor(
+        [
+            [0, 4, 2, 0, 1, 0, 1000],
+            [0, 4, 2, 0, 6, 0, 1000],
+            [1000, 4, 4, 0, 4, 0, 0],
+            [0, 4, 2, 0, 4, 0, 6],
+        ],
+        dtype=torch.float64,
+    )
+    allowed = torch.ones(4, 7, dtype=torch.bool, device=device)
+    allowed[:2, 6] = False
+    allowed[2, 0] = False
+    result = _sample(
+        mode,
+        hidden,
+        weight,
+        noise=lambda rows, start, stop: perturbations[:, start:stop],
+        temperature=temperature,
+        allowed=allowed,
+    )
+    assert result.token_ids.tolist() == [1, 4, 1, 6]
+    absolute = logit / temperature
+    assert result.perturbed_scores.tolist() == pytest.approx(
+        [absolute] * 3 + [-absolute], rel=1e-15
+    )
+
+
+@pytest.mark.parametrize("mode", ["materialized", "tiled"])
+@pytest.mark.parametrize("device", _SAMPLING_DEVICES)
+@pytest.mark.parametrize(
+    "logits,noise_values,expected_ids,expected_scores,tile_size",
+    [
+        pytest.param(
+            [4, 0, 0, 0],
+            [[-5, 0.5, _NEXT_FLOAT_ABOVE_HALF, -1], [-3.5, -1, -1, _NEXT_FLOAT_ABOVE_HALF]],
+            [2, 3],
+            [_NEXT_FLOAT_ABOVE_HALF] * 2,
+            3,
+            id="adjacent-floats",
+        ),
+        pytest.param([1e20, 1, 2], [[-1e20, 0, 0]], [2], [2.0], 2, id="cancellation"),
+    ],
+)
+def test_near_ties_and_cancellation_keep_the_correct_winner(
+    mode, device, logits, noise_values, expected_ids, expected_scores, tile_size
+):
+    hidden = torch.ones(len(noise_values), 1, dtype=torch.float64, device=device)
+    weight = torch.tensor(logits, dtype=torch.float64, device=device)[:, None]
+    perturbations = torch.tensor(noise_values, dtype=torch.float64)
+    result = _sample(
+        mode,
+        hidden,
+        weight,
+        noise=lambda rows, start, stop: perturbations[:, start:stop],
+        tile_size=tile_size,
+    )
+    assert result.token_ids.tolist() == expected_ids
+    assert result.perturbed_scores.tolist() == expected_scores
+
+
+@pytest.mark.parametrize("mode", ["materialized", "tiled"])
+@pytest.mark.parametrize("device", _SAMPLING_DEVICES)
+@pytest.mark.parametrize("temperature", [1.0, 2.0])
+def test_extreme_opposite_logits_can_have_finite_winning_scores(mode, device, temperature):
+    hidden = torch.ones(2, 1, dtype=torch.float64, device=device)
+    weight = torch.tensor(
+        [[1e308], [-1e308], [0], [-1e308], [1e308]], dtype=torch.float64, device=device
+    )
+    scaled = 1e308 / temperature
+    target = 5e307
+    perturbations = torch.tensor(
+        [
+            [-scaled - target, scaled, 0, scaled + target, -scaled - target],
+            [-scaled - target, scaled, 0, scaled, target - scaled],
+        ],
+        dtype=torch.float64,
+    )
+    result = _sample(
+        mode,
+        hidden,
+        weight,
+        noise=lambda rows, start, stop: perturbations[:, start:stop],
+        temperature=temperature,
+    )
+    assert result.token_ids.tolist() == [3, 4]
+    assert result.perturbed_scores.tolist() == pytest.approx([target, target], rel=1e-15)
+
+
+@pytest.mark.parametrize("mode", ["materialized", "tiled"])
+@pytest.mark.parametrize("device", _SAMPLING_DEVICES)
+def test_active_autocast_preserves_float32_projection(mode, device):
+    hidden = torch.ones(1, 1, dtype=torch.float32, device=device)
+    winning_logit = 1.0 + 2**-12
+    weight = torch.tensor(
+        [[1.0], [0.0], [0.0], [winning_logit]], dtype=torch.float32, device=device
+    )
+    autocast_dtype = torch.float16 if device == "cuda" else torch.bfloat16
+    with torch.autocast(device_type=device, dtype=autocast_dtype):
+        result = _sample(mode, hidden, weight)
+    assert result.token_ids.tolist() == [3]
+    assert result.perturbed_scores.tolist() == [winning_logit]
 
 
 @pytest.mark.parametrize("mode", ["materialized", "tiled"])

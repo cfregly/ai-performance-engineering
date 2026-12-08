@@ -56,8 +56,11 @@ python -m cli.aisp bench run --targets ch15:kv_cache_nvlink_pool --profile deep_
 adds Gumbel noise indexed by draw, row, and vocabulary position, and keeps the
 largest perturbed score per row. With independent standard Gumbels, this selects
 from the full categorical distribution without constructing softmax probabilities.
-The materialized reference uses the same weights, temperature, mask, bias, and
-logical noise. It compares every selected token and winning score.
+Both paths support float32 and float64 inputs and disable ambient autocast
+for the projection. Selection carries the rounding residual from adding the
+Gumbel noise to each scaled logit. When rounded scores tie, the residual
+retains the ordering that ordinary addition can lose. The result reports the
+winning token and its rounded float64 score.
 
 This independently written example follows the tiled reduction described by
 Tomas Ruiz, Zhen Qin, Yifan Zhang, Xuyang Shen, Yiran Zhong, and Mengdi Wang in
@@ -69,22 +72,24 @@ It supports categorical sampling with a supplied mask.
 Smaller tiles bound the projection tensor but add Python calls and smaller GEMMs.
 The reference generates Philox noise on the CPU. On CUDA it copies each noise
 tile to the device and synchronizes to check scores for overflow. Use it to check
-correctness before implementing a fused kernel. The existing greedy sampler is simpler when
-the policy needs only argmax. GEMM rounding can change nearly tied scores across
-tile shapes. The same `(seed, draw_id)` reproduces one draw, so advance `draw_id`
-for each new sampling event and preserve logical row identities in comparisons.
+correctness before implementing a fused kernel. The existing greedy sampler is
+simpler when the policy needs only argmax. Projection, bias addition, and
+temperature scaling can still round nearly tied scores. The same `(seed, draw_id)`
+reproduces one draw. Row numbering starts at zero on each call, so use distinct
+draw IDs when splitting a batch into independent calls.
 
 From `code/`, run the CPU demo or select CUDA explicitly:
 
 ```bash
-python -m cli.aisp demos ch15-lm-head-sampling-cpu -- --vocab-size 1025 --tile-size 128
-python -m cli.aisp demos ch15-lm-head-sampling-cpu -- --trace /tmp/lm-head-sampling-cpu.json
-python -m ch15.lm_head_sampling_demo --device cuda --trace /tmp/lm-head-sampling-cuda.json
+python -m cli.aisp demos ch15-lm-head-sampling -- --vocab-size 1025 --tile-size 128
+python -m cli.aisp demos ch15-lm-head-sampling -- --trace /tmp/lm-head-sampling-cpu.json
+python -m cli.aisp demos ch15-lm-head-sampling -- --device cuda --trace /tmp/lm-head-sampling-cuda.json
 ```
 
-The optional trace records projection and sampling operations and their tensor
-shapes. CUDA tracing also captures kernel launches and transfers. The trace path
-must name a new file. The demo checks correctness and tensor sizes.
+The demo compares both paths on the same unmasked inputs. The sampler tests
+separately exercise bias and masks. The optional trace records operation shapes,
+and CUDA traces must contain GPU kernels. The command saves a complete trace at
+a new path before checking parity, so a mismatch still leaves evidence.
 
 ## Learning Goals
 

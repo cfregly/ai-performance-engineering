@@ -1,3 +1,4 @@
+import gzip
 import json
 import os
 import shutil
@@ -11,7 +12,7 @@ def test_cpu_lm_head_sampling_demo_keeps_a_cpu_trace(tmp_path):
     trace_path = tmp_path / "sampling.json"
     result = subprocess.run(
         [
-            sys.executable, "-m", "cli.aisp", "demos", "ch15-lm-head-sampling-cpu", "--",
+            sys.executable, "-m", "cli.aisp", "demos", "ch15-lm-head-sampling", "--",
             "--batch-size", "3", "--hidden-size", "4", "--vocab-size", "11",
             "--tile-size", "4", "--trace", str(trace_path),
         ],
@@ -29,9 +30,42 @@ def test_cpu_lm_head_sampling_demo_keeps_a_cpu_trace(tmp_path):
     assert report["model_quality_measured"] is False
     assert report["gpu_fusion_implemented"] is False
     events = json.loads(trace_path.read_text())["traceEvents"]
-    names = {event["name"] for event in events}
-    assert {"lm_head_sampling.materialized", "lm_head_sampling.tiled", "aten::mm"} <= names
+    positive_events = {
+        (event.get("cat"), event.get("name"))
+        for event in events
+        if event.get("ph") == "X" and event.get("dur", 0) > 0
+    }
+    assert {
+        ("user_annotation", "lm_head_sampling.materialized"),
+        ("user_annotation", "lm_head_sampling.tiled"),
+        ("cpu_op", "aten::mm"),
+    } <= positive_events
     assert not any(event.get("cat") in {"kernel", "gpu_memcpy", "gpu_memset"} for event in events)
+
+
+def test_cpu_sampling_invalid_temperature_leaves_trace_path_available_for_retry(tmp_path):
+    trace_path = tmp_path / "sampling.json.gz"
+    command = [
+        sys.executable, "-m", "ch15.lm_head_sampling_demo", "--batch-size", "1",
+        "--hidden-size", "4", "--vocab-size", "5", "--tile-size", "2",
+        "--trace", str(trace_path),
+    ]
+    invalid = subprocess.run(
+        [*command, "--temperature", "nan"],
+        capture_output=True,
+        text=True,
+    )
+    assert invalid.returncode == 2
+    assert "temperature must be a positive finite scalar" in invalid.stderr
+    assert list(tmp_path.iterdir()) == []
+
+    retry = subprocess.run(command, capture_output=True, text=True)
+    assert retry.returncode == 0, retry.stderr
+    assert json.loads(retry.stdout)["trace_activities"] == ["CPU"]
+    with gzip.open(trace_path, "rt", encoding="utf-8") as source:
+        events = json.load(source)["traceEvents"]
+    assert any(event.get("name") == "lm_head_sampling.tiled" for event in events)
+    assert list(tmp_path.iterdir()) == [trace_path]
 
 
 @pytest.mark.parametrize("existing_kind", ["file", "dangling_symlink"])
@@ -72,6 +106,7 @@ def test_cpu_sampling_concurrent_trace_writers_keep_one_complete_capture(tmp_pat
     assert json.loads(winner)["all_token_ids_match"] is True
     events = json.loads(trace_path.read_text())["traceEvents"]
     assert any(event["name"] == "lm_head_sampling.tiled" for event in events)
+    assert list(tmp_path.iterdir()) == [trace_path]
 
 
 def test_demos_list_exits_cleanly():

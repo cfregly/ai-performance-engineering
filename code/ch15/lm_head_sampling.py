@@ -35,7 +35,9 @@ class IndexedGumbel:
 
     A repeated call describes the same draw. Advance ``draw_id`` for each new
     token draw and keep logical row identities stable when comparing layouts.
-    NumPy Philox is local to each call and does not advance global RNG state.
+    Each call starts NumPy Philox with counter [start // 4, row, draw, 0].
+    NumPy increments before generating its first four lanes. The position
+    within the block selects the lane. Global RNG state is untouched.
     """
 
     seed: int
@@ -56,8 +58,9 @@ class IndexedGumbel:
             or stop <= start
         ):
             raise ValueError("noise range must satisfy 0 <= start < stop")
+        # Reject a final counter that would carry into the row coordinate.
+        _uint64((stop - 1) // 4 + 1, "vocabulary block")
         block, skip = divmod(start, 4)
-        _uint64(block, "vocabulary block")
         width = stop - start
         values = np.empty((rows, width), dtype=np.float64)
         for row in range(rows):
@@ -74,6 +77,8 @@ class IndexedGumbel:
 
 @dataclass(frozen=True)
 class SamplingResult:
+    """The winning IDs and their unshifted FP64 scores rounded for reporting."""
+
     token_ids: torch.Tensor
     perturbed_scores: torch.Tensor
     largest_projection_elements: int
@@ -126,14 +131,14 @@ def _validate_inputs(
     return rows, vocab
 
 
-def _perturb(
+def _tile_winner(
     logits: torch.Tensor,
     start: int,
     noise: NoiseSource,
     temperature: float,
     allowed: torch.Tensor | None,
     bias: torch.Tensor | None,
-) -> torch.Tensor:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     rows, width = logits.shape
     stop = start + width
     gumbels = noise(rows, start, stop)
@@ -147,15 +152,32 @@ def _perturb(
         raise ValueError("noise must return shape [batch, tile width]")
     if not torch.isfinite(gumbels).all():
         raise ValueError("noise must contain finite values")
-    scores = logits.to(torch.float64)
+    logits = logits.to(torch.float64)
     if bias is not None:
-        scores = scores + bias[start:stop].to(torch.float64)
-    scores = scores / temperature + gumbels.to(device=logits.device, dtype=torch.float64)
+        logits = logits + bias[start:stop].to(torch.float64)
+    gumbels = gumbels.to(device=logits.device, dtype=torch.float64)
+    scaled_logits = logits / temperature
+    scores = scaled_logits + gumbels
     if not torch.isfinite(scores).all():
         raise ValueError("projection or transformed scores overflowed")
+
+    # FastTwoSum recovers the low part of the FP64 sum. Compare it when
+    # rounded scores tie, so a large common logit cannot swallow the noise.
+    logits_are_larger = scaled_logits.abs() >= gumbels.abs()
+    larger = torch.where(logits_are_larger, scaled_logits, gumbels)
+    smaller = torch.where(logits_are_larger, gumbels, scaled_logits)
+    residual = smaller - (scores - larger)
     if allowed is not None:
-        scores = scores.masked_fill(~allowed[:, start:stop], -torch.inf)
-    return scores
+        mask = allowed[:, start:stop]
+        scores = scores.masked_fill(~mask, -torch.inf)
+        residual = residual.masked_fill(~mask, -torch.inf)
+    maxima = scores == scores.amax(dim=1, keepdim=True)
+    ids = residual.masked_fill(~maxima, -torch.inf).argmax(dim=1, keepdim=True)
+    return (
+        ids.squeeze(1) + start,
+        scores.gather(1, ids).squeeze(1),
+        residual.gather(1, ids).squeeze(1),
+    )
 
 
 @torch.inference_mode()
@@ -175,10 +197,10 @@ def materialized_lm_head_sample(
     instead defines a deterministic argmax experiment.
     """
     _validate_inputs(hidden, weight, temperature, allowed, bias)
-    logits = hidden @ weight.T
-    scores = _perturb(logits, 0, noise, temperature, allowed, bias)
-    best, ids = scores.max(dim=1)
-    return SamplingResult(ids, best, logits.numel(), 1)
+    with torch.autocast(device_type=hidden.device.type, enabled=False):
+        logits = hidden @ weight.T
+    ids, scores, _ = _tile_winner(logits, 0, noise, temperature, allowed, bias)
+    return SamplingResult(ids, scores, logits.numel(), 1)
 
 
 @torch.inference_mode()
@@ -195,25 +217,29 @@ def tiled_lm_head_sample(
     """Project and discard each vocabulary tile, keeping one maximum per row.
 
     Ties select the smallest global token ID. Identical logical noise is
-    required for a pathwise comparison. GEMM rounding can depend on tile shape,
-    so nearly tied finite-precision scores need separate numerical analysis.
+    required for a pathwise comparison. Very close scores can still depend on
+    rounding during projection, bias addition, and temperature scaling.
     This reference uses eager PyTorch operations and checks intermediate scores
     for finiteness. On CUDA these checks synchronize with the host.
     """
     _positive_int(tile_size, "tile_size")
     rows, vocab = _validate_inputs(hidden, weight, temperature, allowed, bias)
     best = torch.full((rows,), -torch.inf, dtype=torch.float64, device=hidden.device)
+    best_residual = torch.full_like(best, -torch.inf)
     ids = torch.zeros(rows, dtype=torch.long, device=hidden.device)
     largest_projection = 0
     tiles = 0
     for start in range(0, vocab, tile_size):
         stop = min(start + tile_size, vocab)
-        logits = hidden @ weight[start:stop].T
-        scores = _perturb(logits, start, noise, temperature, allowed, bias)
-        tile_best, tile_ids = scores.max(dim=1)
-        replace = tile_best > best
+        with torch.autocast(device_type=hidden.device.type, enabled=False):
+            logits = hidden @ weight[start:stop].T
+        tile_ids, tile_best, tile_residual = _tile_winner(
+            logits, start, noise, temperature, allowed, bias
+        )
+        replace = (tile_best > best) | ((tile_best == best) & (tile_residual > best_residual))
         best = torch.where(replace, tile_best, best)
-        ids = torch.where(replace, tile_ids + start, ids)
+        best_residual = torch.where(replace, tile_residual, best_residual)
+        ids = torch.where(replace, tile_ids, ids)
         largest_projection = max(largest_projection, logits.numel())
         tiles += 1
     return SamplingResult(ids, best, largest_projection, tiles)
