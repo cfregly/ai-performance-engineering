@@ -7,8 +7,10 @@ NCCL case requires two real GPUs and must not be credited when skipped.
 from __future__ import annotations
 
 import copy
+import gc
 import json
 import time
+import weakref
 from datetime import timedelta
 from pathlib import Path
 
@@ -33,7 +35,8 @@ def _train_worker(rank: int, rendezvous: str, backend: str, output_dir: str) -> 
         backend, init_method=rendezvous, rank=rank, world_size=2,
         timeout=timedelta(seconds=30),
     )
-    try:
+
+    def check_training_steps() -> None:
         torch.manual_seed(20260830)
         model = torch.nn.Sequential(
             torch.nn.Linear(4, 5), torch.nn.Tanh(), torch.nn.Linear(5, 3)
@@ -114,12 +117,19 @@ def _train_worker(rank: int, rendezvous: str, backend: str, output_dir: str) -> 
             "communication": communication,
             "reference": "full-batch AdamW, three steps, two microbatches per step",
         }, indent=2))
-        # Synchronize before teardown so rank 0 does not close the Gloo store
-        # while rank 1 is still finishing its final collective or cleanup.
+
+    try:
+        gloo_group = weakref.ref(dist.group.WORLD) if backend == "gloo" else None
+        # Release DDP, its communication hook and the sharded optimizers
+        # before the final barrier. Each can keep Gloo workers alive.
+        check_training_steps()
         dist.barrier()
     finally:
         if dist.is_initialized():
             dist.destroy_process_group()
+    if gloo_group is not None:
+        gc.collect()
+        assert gloo_group() is None, "The Gloo process group outlived explicit teardown"
 
 
 def _run_distributed(tmp_path: Path, backend: str) -> None:
