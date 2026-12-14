@@ -92,33 +92,47 @@ gb300:
 	$(MAKE) ARCH=sm_103 clean
 	$(MAKE) ARCH=sm_103 all
 
-profile-nsys: $(TARGETS)
+profile-nsys: all
 	@echo "Nsight Systems timeline profiling..."
-	nsys profile --force-overwrite=true -t cuda,nvtx,osrt,cudnn,cublas -o nsys_profile_$(ARCH) ./$(firstword $(TARGETS))
+	@for exe in $(TARGETS); do \
+		echo "Profiling $$exe..."; \
+		nsys profile --force-overwrite=true -t cuda,nvtx,osrt,cudnn,cublas -o nsys_profile_$${exe}_$(ARCH) ./$$exe 2>/dev/null || echo "Profiling $$exe failed"; \
+	done
 
-profile-ncu: $(TARGETS)
+profile-ncu: all
 	@echo "Nsight Compute kernel profiling..."
-	ncu --metrics achieved_occupancy,warp_execution_efficiency,sm__throughput.avg.pct_of_peak_sustained_elapsed,dram_read_throughput,dram_write_throughput -o ncu_profile_$(ARCH) ./$(firstword $(TARGETS))
+	@for exe in $(TARGETS); do \
+		echo "Profiling $$exe..."; \
+		ncu --metrics achieved_occupancy,warp_execution_efficiency,sm__throughput.avg.pct_of_peak_sustained_elapsed,dram_read_throughput,dram_write_throughput -o ncu_profile_$${exe}_$(ARCH) ./$$exe 2>/dev/null || echo "Profiling $$exe failed"; \
+	done
 
-profile-hta: $(TARGETS)
+profile-hta: all
 	@echo "HTA (Holistic Tracing Analysis) profiling..."
-	nsys profile --force-overwrite=true -t cuda,nvtx,osrt,cudnn,cublas,nccl -o hta_profile_$(ARCH) ./$(firstword $(TARGETS))
+	@for exe in $(TARGETS); do \
+		echo "Profiling $$exe..."; \
+		nsys profile --force-overwrite=true -t cuda,nvtx,osrt,cudnn,cublas,nccl -o hta_profile_$${exe}_$(ARCH) ./$$exe 2>/dev/null || echo "Profiling $$exe failed"; \
+	done
 
-profile-perf: $(TARGETS)
+profile-perf: all
 	@echo "Perf system-level profiling..."
-	perf record -g -o perf.data_$(ARCH) ./$(firstword $(TARGETS))
-	perf report -i perf.data_$(ARCH)
+	@for exe in $(TARGETS); do \
+		echo "Profiling $$exe with perf..."; \
+		perf record -g -o perf.data_$(ARCH)_$$exe ./$$exe || echo "perf failed for $$exe"; \
+		perf report -i perf.data_$(ARCH)_$$exe || true; \
+	done
 
-profile-all: $(TARGETS)
+profile-all: all
 	@echo "Comprehensive profiling with all tools..."
-	@echo "1. Nsight Systems timeline..."
-	nsys profile --force-overwrite=true -t cuda,nvtx,osrt -o comprehensive_timeline_$(ARCH) ./$(firstword $(TARGETS))
-	@echo "2. Nsight Compute kernel analysis..."
-	ncu --metrics achieved_occupancy,warp_execution_efficiency,sm__throughput.avg.pct_of_peak_sustained_elapsed,dram_read_throughput,dram_write_throughput -o comprehensive_kernel_$(ARCH) ./$(firstword $(TARGETS))
-	@echo "3. Memory profiling..."
-	nsys profile --force-overwrite=true -t cuda,cudamemcpy -o comprehensive_memory_$(ARCH) ./$(firstword $(TARGETS))
-	@echo "4. HTA analysis..."
-	nsys profile --force-overwrite=true -t cuda,nvtx,osrt,cudnn,cublas,nccl -o comprehensive_hta_$(ARCH) ./$(firstword $(TARGETS))
+	@for exe in $(TARGETS); do \
+		echo "1. Nsight Systems timeline..."; \
+		nsys profile --force-overwrite=true -t cuda,nvtx,osrt -o comprehensive_timeline_$${exe}_$(ARCH) ./$$exe 2>/dev/null || true; \
+		echo "2. Nsight Compute kernel analysis..."; \
+		ncu --metrics achieved_occupancy,warp_execution_efficiency,sm__throughput.avg.pct_of_peak_sustained_elapsed,dram_read_throughput,dram_write_throughput -o comprehensive_kernel_$${exe}_$(ARCH) ./$$exe 2>/dev/null || true; \
+		echo "3. Memory profiling..."; \
+		nsys profile --force-overwrite=true -t cuda,cudamemcpy -o comprehensive_memory_$${exe}_$(ARCH) ./$$exe 2>/dev/null || true; \
+		echo "4. HTA analysis..."; \
+		nsys profile --force-overwrite=true -t cuda,nvtx,osrt,cudnn,cublas,nccl -o comprehensive_hta_$${exe}_$(ARCH) ./$$exe 2>/dev/null || true; \
+	done
 
 clean:
 	rm -f *_sm100 *_sm103 *_sm120 *_sm121 *_sm122 *_sm123 *.o *.so *.a
