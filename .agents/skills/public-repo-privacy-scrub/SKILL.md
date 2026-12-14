@@ -54,7 +54,7 @@ Completion criterion: zero real private text hits, all manifest hashes match dis
 
 ## 4. Report binary capture and git-history boundaries explicitly
 
-Never edit binary NVIDIA Nsight files (`.nsys-rep`, `.ncu-rep`, `.sqlite`) in place because byte substitution corrupts binary captures and breaks pinned native digests. In the final summary, state plainly:
+Never edit binary NVIDIA Nsight files (`.nsys-rep`, `.ncu-rep`, `.ncu-repz`, `.sqlite`) in place because byte substitution corrupts binary captures and breaks pinned native digests. In the final summary, state plainly:
 
 1. Exact list of any binary profiler captures still embedding capture-time host/IP/UUID metadata (so the owner can decide whether to keep or remove the raw captures).
 2. That prior git commits before `HEAD` still contain earlier versions unless the owner requests a `git filter-repo` history rewrite and force-push.

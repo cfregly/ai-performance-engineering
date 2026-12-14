@@ -1,6 +1,6 @@
 ---
 name: aisp-benchmark-workflow
-description: Run, verify, compare, and refresh benchmarks in this repository using `python -m cli.aisp bench`, Tier-1 suites, validity profiles (`strict` vs `portable`), expectation files, and README refreshes. Use when executing benchmarks, diagnosing speedups or regressions, updating expectations, or running queue-managed sweeps.
+description: Run, verify, compare, and refresh benchmarks in this repository using `python -m cli.aisp bench`, Tier-1 suites, validity profiles (`strict` vs `portable`), expectation files, and README refreshes. Use when diagnosing Benchmark Validation CI failures, investigating speedups or regressions, updating expectations, or running queue-managed sweeps.
 ---
 
 # AISP Benchmark Workflow
@@ -67,6 +67,19 @@ through the harness.
   python -m core.scripts.refresh_readmes --write --target README.md
   python -m core.scripts.refresh_readmes --check
   ```
+
+## Diagnose Benchmark Validation CI failures
+
+1. Match the commit, run ID, attempt, job, and failed step. For the full CPU suite,
+   open `pytest-cpu.xml` in `pytest-cpu-<run_id>-<attempt>`. If the run stopped
+   before writing XML, use the verbose pytest log. The last test named in an
+   interrupted run may still have been running.
+2. From `code/`, reproduce each confirmed failure with
+   `python -m pytest -v -ra 'tests/test_file.py::test_name[parameter]'`.
+   Compare the same node on the base commit before attributing a regression.
+3. Keep full collection, live test names, and the JUnit upload in CI. Report
+   focused results separately from the full suite and check whether the shell,
+   fallback, and benchmark audits ran after pytest.
 
 ## Pre-commit verification loop
 

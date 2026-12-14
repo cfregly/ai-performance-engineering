@@ -26,5 +26,5 @@ Scrubbing hostnames, paths, or live GPU UUIDs inside raw JSON exports changes bo
 
 ## Binary Nsight captures and git history
 
-- **Binary `.nsys-rep`, `.ncu-rep`, and `.sqlite` files**: Never run regex replacement over binary profiler captures. Report their exact paths to the repository owner so they can choose between retaining the hash-verified raw captures or deleting them and updating capture tests.
+- **Binary `.nsys-rep`, `.ncu-rep`, `.ncu-repz`, and `.sqlite` files**: Never run regex replacement over binary profiler captures. Report their exact paths to the repository owner so they can choose between retaining the hash-verified raw captures or deleting them and updating capture tests.
 - **Git history**: A commit on `HEAD` removes private files and text from the current tree, while older commits still hold earlier revisions. Only run `git filter-repo` and force-push when the repository owner explicitly authorizes a history rewrite.

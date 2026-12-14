@@ -823,6 +823,7 @@ Standalone entrypoints may explicitly set a documented seed before calling
 
 - Any new functionality (new checks, CLI behavior, verification logic, benchmark validity protections) MUST ship with tests.
 - Exercise the real code path and verify that the test fails without the new behavior. Follow [Test Realism](#test-realism-critical) for narrow orchestration tests. For example, running Make with a profiler stub can verify command arguments and failure handling. Only a real capture can verify profiling.
+- Ask for explicit approval before using a mock outside the narrow orchestration cases above. Never simulate a successful benchmark, verification result or profiler capture.
 
 ## Harness Verification Architecture (IMPORTANT)
 
