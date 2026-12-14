@@ -633,12 +633,16 @@ def test_independent_profile_pauses_measurement_until_delivery_resumes():
 
 @pytest.mark.parametrize("isolated", [False, True])
 def test_unbounded_setup_does_not_spend_the_measurement_budget(tmp_path, isolated, monkeypatch):
-    path = tmp_path / "worker_unbounded_setup.py"
-    _write_worker_probe(path)
+    # Setup alone must outlast the measurement budget. Give real CPU work and
+    # worker shutdown the same budget as the child warmup receipt test.
+    measurement_budget = 5
+    path = tmp_path / "worker_slow_setup.py"
+    _write_worker_probe(path, setup_delay=measurement_budget + 0.25)
     benchmark = load_benchmark(path)
     assert benchmark is not None
     harness, config = _cpu_harness(
         setup_timeout_seconds=None,
+        measurement_timeout_seconds=measurement_budget,
         locked_fields=["setup_timeout_seconds", "measurement_timeout_seconds"],
     )
     # Use the worker's timestamps so queue and pipe delays cannot affect the check.
