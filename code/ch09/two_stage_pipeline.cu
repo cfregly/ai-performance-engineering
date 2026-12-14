@@ -4,20 +4,12 @@
 #include <cuda_runtime.h>
 #include <cstdio>
 #include <vector>
-#include <cmath>
+#include <cstdlib>
 #include "../core/common/nvtx_utils.cuh"
 
 namespace cg = cooperative_groups;
 
-// CUDA 13 + Blackwell: 32-byte aligned type for 256-bit loads
-// Note: This pipeline uses CUDA async copy API which handles alignment automatically
-struct alignas(32) Float8 {
-    float elems[8];
-};
-static_assert(sizeof(Float8) == 32, "Float8 must be 32 bytes");
-static_assert(alignof(Float8) == 32, "Float8 must be 32-byte aligned");
-
-constexpr int TILE_ELEMS = 128 * 32;  // matches float4 alignment requirement (can use Float8 on Blackwell)
+constexpr int TILE_ELEMS = 128 * 32;
 constexpr int THREADS = 256;
 
 extern "C" __global__
@@ -28,7 +20,10 @@ void stage_ab_tiles(const float* __restrict__ globalA,
                     int num_tiles) {
     assert((tile_elems % (32 * 4)) == 0 && "tile_elems must be multiple of 128 floats");
 
-    extern __shared__ float smem[];
+    if (num_tiles <= 0) {
+        return;
+    }
+    extern __shared__ __align__(32) float smem[];
     float* A0 = smem + 0 * tile_elems;
     float* A1 = smem + 1 * tile_elems;
     float* B0 = smem + 2 * tile_elems;
@@ -65,8 +60,8 @@ void stage_ab_tiles(const float* __restrict__ globalA,
         float* a_next = (tile % 2 == 0) ? A1 : A0;
         float* b_next = (tile % 2 == 0) ? B1 : B0;
 
-        // Kick off the next tile's async copy first so it runs in the
-        // background while the compute below uses the current stage.
+        // Queue the opposite buffer before waiting on the oldest stage.
+        // The last iteration only drains the pipeline.
         if (tile + 1 < num_tiles) {
             pipe.producer_acquire();
             cuda::memcpy_async(block,
@@ -100,16 +95,15 @@ static void check(cudaError_t err) {
     }
 }
 
-int main() {
-    NVTX_RANGE("main");
-    printf("Running two_stage_pipeline example\n");
-
-    const int tiles = 8;
+static bool check_pipeline(int tiles) {
     const int elems = tiles * TILE_ELEMS;
 
-    std::vector<float> hA(elems, 1.0f);
-    std::vector<float> hB(elems, 2.0f);
-    std::vector<float> hC(elems, 0.0f);
+    // Exact integer sums distinguish neighboring elements and reused stages.
+    std::vector<float> hA(elems), hB(elems), hC(elems);
+    for (int i = 0; i < elems; ++i) {
+        hA[i] = static_cast<float>(i);
+        hB[i] = static_cast<float>(2 * i + 1);
+    }
 
     float *dA = nullptr, *dB = nullptr, *dC = nullptr;
     check(cudaMalloc(&dA, elems * sizeof(float)));
@@ -119,6 +113,8 @@ int main() {
     check(cudaMemcpy(dA, hA.data(), elems * sizeof(float), cudaMemcpyHostToDevice));
     check(cudaMemcpy(dB, hB.data(), elems * sizeof(float), cudaMemcpyHostToDevice));
 
+    // Unwritten outputs must fail verification, including the last tile.
+    check(cudaMemset(dC, 0xff, elems * sizeof(float)));
     dim3 grid(1);
     dim3 block(THREADS);
     size_t shared_bytes = 4 * TILE_ELEMS * sizeof(float);
@@ -129,19 +125,34 @@ int main() {
                                cudaFuncAttributePreferredSharedMemoryCarveout,
                                100));
     stage_ab_tiles<<<grid, block, shared_bytes>>>(dA, dB, dC, TILE_ELEMS, tiles);
+    check(cudaGetLastError());
     check(cudaDeviceSynchronize());
 
     check(cudaMemcpy(hC.data(), dC, elems * sizeof(float), cudaMemcpyDeviceToHost));
 
-    float max_error = 0.0f;
-    for (float v : hC) {
-        NVTX_RANGE("cleanup");
-        max_error = fmaxf(max_error, fabsf(v - 3.0f));
-    }
-    printf("Max error: %.6f\n", max_error);
+    check(cudaFree(dA));
+    check(cudaFree(dB));
+    check(cudaFree(dC));
 
-    cudaFree(dA);
-    cudaFree(dB);
-    cudaFree(dC);
-    return 0;
+    NVTX_RANGE("verify");
+    for (int i = 0; i < elems; ++i) {
+        const float expected = hA[i] + hB[i];
+        if (hC[i] != expected) {
+            fprintf(stderr, "%d tiles, element %d: expected %g, got %g\n",
+                    tiles, i, expected, hC[i]);
+            return false;
+        }
+    }
+    printf("%d tiles: verified %d sums\n", tiles, elems);
+    return true;
+}
+
+int main() {
+    NVTX_RANGE("main");
+    for (int tiles : {1, 2, 3, 8}) {
+        if (!check_pipeline(tiles)) {
+            return EXIT_FAILURE;
+        }
+    }
+    return EXIT_SUCCESS;
 }
