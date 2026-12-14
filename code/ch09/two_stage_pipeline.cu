@@ -65,15 +65,8 @@ void stage_ab_tiles(const float* __restrict__ globalA,
         float* a_next = (tile % 2 == 0) ? A1 : A0;
         float* b_next = (tile % 2 == 0) ? B1 : B0;
 
-        pipe.consumer_wait();
-        block.sync();  // ensure shared memory is ready
-
-        for (int i = threadIdx.x; i < tile_elems; i += blockDim.x) {
-            outC[tile * tile_elems + i] = a_stage[i] + b_stage[i];
-        }
-
-        pipe.consumer_release();
-
+        // Kick off the next tile's async copy first so it runs in the
+        // background while the compute below uses the current stage.
         if (tile + 1 < num_tiles) {
             pipe.producer_acquire();
             cuda::memcpy_async(block,
@@ -88,6 +81,15 @@ void stage_ab_tiles(const float* __restrict__ globalA,
                                pipe);
             pipe.producer_commit();
         }
+
+        pipe.consumer_wait();
+        block.sync();  // ensure shared memory is ready
+
+        for (int i = threadIdx.x; i < tile_elems; i += blockDim.x) {
+            outC[tile * tile_elems + i] = a_stage[i] + b_stage[i];
+        }
+
+        pipe.consumer_release();
     }
 }
 
