@@ -51,6 +51,46 @@ python -m cli.aisp bench run --targets ch15 --profile minimal
 python -m cli.aisp bench run --targets ch15:kv_cache_nvlink_pool --profile deep_dive --single-gpu
 ```
 
+## Categorical LM-head sampling reference
+[lm_head_sampling.py](lm_head_sampling.py) projects the vocabulary in tiles,
+adds Gumbel noise indexed by draw, row, and vocabulary position, and keeps the
+largest perturbed score per row. With independent standard Gumbels, this selects
+from the full categorical distribution without constructing softmax probabilities.
+Both paths support float32 and float64 inputs and disable ambient autocast
+for the projection. Selection carries the rounding residual from adding the
+Gumbel noise to each scaled logit. When rounded scores tie, the residual
+retains the ordering that ordinary addition can lose. The result reports the
+winning token and its rounded float64 score.
+
+This independently written example follows the tiled reduction described by
+Tomas Ruiz, Zhen Qin, Yifan Zhang, Xuyang Shen, Yiran Zhong, and Mengdi Wang in
+[FlashSampling](https://arxiv.org/abs/2603.15854v4). The paper fuses this work into
+the GPU matmul epilogue. This reference uses separate PyTorch operations on the
+selected CPU or CUDA device and reports the largest individual projection tensor.
+It supports categorical sampling with a supplied mask.
+
+Smaller tiles bound the projection tensor but add Python calls and smaller GEMMs.
+The reference generates Philox noise on the CPU. On CUDA it copies each noise
+tile to the device and synchronizes to check scores for overflow. Use it to check
+correctness before implementing a fused kernel. The existing greedy sampler is
+simpler when the policy needs only argmax. Projection, bias addition, and
+temperature scaling can still round nearly tied scores. The same `(seed, draw_id)`
+reproduces one draw. Row numbering starts at zero on each call, so use distinct
+draw IDs when splitting a batch into independent calls.
+
+From `code/`, run the CPU demo or select CUDA explicitly:
+
+```bash
+python -m cli.aisp demos ch15-lm-head-sampling -- --vocab-size 1025 --tile-size 128
+python -m cli.aisp demos ch15-lm-head-sampling -- --trace /tmp/lm-head-sampling-cpu.json
+python -m cli.aisp demos ch15-lm-head-sampling -- --device cuda --trace /tmp/lm-head-sampling-cuda.json
+```
+
+The demo compares both paths on the same unmasked inputs. The sampler tests
+separately exercise bias and masks. The optional trace records operation shapes,
+and CUDA traces must contain GPU kernels. The command saves a complete trace at
+a new path before checking parity, so a mismatch still leaves evidence.
+
 ## Learning Goals
 
 Use the [serving comparison tool](../labs/serving_comparison/README.md) for fixed
@@ -98,6 +138,7 @@ the inter-GPU transfers separately.
 | `baseline_continuous_batching.py`, `optimized_continuous_batching.py` | Single-GPU continuous batching scheduler for TTFT-aware queueing. |
 | `baseline_continuous_batching_multigpu.py`, `optimized_continuous_batching_multigpu.py` | Multi-GPU continuous batching scheduler for scaled queueing throughput. |
 | `baseline_greedy_sampler.py`, `optimized_greedy_sampler.py`, `greedy_sampler_common.py` | Greedy decode sampler comparison showing that positive-temperature argmax can skip full-vocab softmax materialization. |
+| `lm_head_sampling.py`, `lm_head_sampling_demo.py` | CPU and CUDA reference for categorical LM-head sampling over vocabulary tiles, with indexed noise and optional tracing. |
 | `baseline_moe_inference.py`, `optimized_moe_inference.py` | Inference-specific MoE workloads that pair router load with communication control. |
 | `baseline_moe_comm_exchange.py`, `optimized_moe_comm_exchange_overlap.py`, `optimized_moe_comm_exchange_hierarchical.py`, `moe_comm_exchange_benchmarks.py`, `baseline_moe_overlap.py`, `optimized_moe_overlap_shared_expert.py`, `baseline_moe_overlap_local_route.py`, `optimized_moe_overlap_local_route.py`, `moe_overlap_local_route_common.py`, `baseline_wide_ep.py`, `optimized_wide_ep.py`, `baseline_moe_dispatch.py`, `optimized_moe_dispatch.py`, `baseline_moe_routing_topology_aware.py`, `optimized_moe_routing_topology_aware.py` | MoE expert-parallel microbenchmarks that split exchange overlap and hierarchy, dispatch-path optimization, direct local routed placement, and topology-aware routing locality so attribution stays clean. |
 | `compare.py`, `requirements.txt`, `expectations_{hardware_key}.json`, `Makefile` | Harness entry and dependencies for inference-focused validation. |

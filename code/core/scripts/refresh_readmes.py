@@ -2351,10 +2351,13 @@ ENTRIES["ch09"] = chapter_entry(
         ("`baseline_cublaslt_gemm_fp4.cu`, `baseline_cublaslt_gemm_fp4.py`, `optimized_cublaslt_gemm_fp4.cu`, `optimized_cublaslt_gemm_fp4.py`", "FP4 comparison path: naive block-scaled FP4 baseline vs native cuBLASLt NVFP4 when the driver/toolchain exposes the required heuristic."),
         ("`baseline_fused_l2norm.cu`, `baseline_fused_l2norm.py`, `optimized_fused_l2norm.cu`, `optimized_fused_l2norm.py`, `fusedL2Norm/`", "Fusion examples that merge L2 norm + scaling while staying numerically stable."),
         ("`baseline_triton.py`, `optimized_triton.py`", "Triton counterparts for quick prototyping and verifying compiler-generated PTX on Blackwell."),
-        ("`baseline_tcgen05_tma_pipeline.py`, `optimized_tcgen05_tma_pipeline.py`, `two_stage_pipeline.cu`", "Producer/consumer pipelines emphasizing staged TMA loads and inline PTX hooks."),
+        ("`baseline_tcgen05_tma_pipeline.py`, `optimized_tcgen05_tma_pipeline.py`", "Producer/consumer pipelines emphasizing staged TMA loads and inline PTX hooks."),
+        ("`two_stage_pipeline.cu`", "Queues the next asynchronous copy before consuming the current tile. Checks every sum for 1, 2, 3, and 8 tiles, including buffer reuse and the final drain."),
         ("`compare.py`, `requirements.txt`, `expectations_{hardware_key}.json`", "Harness hooks plus regression thresholds for every example."),
     ],
     validation=[
+        "On B200, run `make -C ch09 ARCH=sm_100 two_stage_pipeline_sm100 && ./ch09/two_stage_pipeline_sm100`. Two stages use twice the shared memory of a single stage. The check verifies the output. It does not measure overlap or speedup.",
+        "Chapter 9's `profile-nsys`, `profile-ncu`, `profile-hta`, `profile-perf`, and `profile-all` Make targets now process every built example. To limit replay cost, select binaries explicitly, for example `make -C ch09 ARCH=sm_100 TARGETS=two_stage_pipeline_sm100 profile-ncu`. Each binary gets separate output. The sweep continues after failures and returns a nonzero status if any step fails.",
         "`python -m cli.aisp bench run --targets ch09:compute_bound ch09:memory_bound --profile minimal` reports `roofline.arithmetic_intensity` of about 1 FLOP/byte for both compute_bound arms, 0.125 for baseline_memory_bound and 16 for the fused optimized_memory_bound. Only the fused memory_bound arm crosses its ridge point, and only on B200 (`roofline.is_compute_bound` = 1).",
         "`python -m cli.aisp bench run --targets ch09:cublaslt_gemm --profile minimal` reruns the repaired pair on the same device. Treat its performance as unpublished until the new result passes the current correctness and timing gates.",
         "`python -m cli.aisp bench verify --targets ch09:fused_l2norm` checks the complete outputs against the pair's numerical contract.",
@@ -3131,6 +3134,51 @@ ENTRIES["ch15"] = chapter_entry(
                 ```"""
             ),
         ),
+        MarkdownSection(
+            "Categorical LM-head sampling reference",
+            dedent(
+                """\
+                [lm_head_sampling.py](lm_head_sampling.py) projects the vocabulary in tiles,
+                adds Gumbel noise indexed by draw, row, and vocabulary position, and keeps the
+                largest perturbed score per row. With independent standard Gumbels, this selects
+                from the full categorical distribution without constructing softmax probabilities.
+                Both paths support float32 and float64 inputs and disable ambient autocast
+                for the projection. Selection carries the rounding residual from adding the
+                Gumbel noise to each scaled logit. When rounded scores tie, the residual
+                retains the ordering that ordinary addition can lose. The result reports the
+                winning token and its rounded float64 score.
+
+                This independently written example follows the tiled reduction described by
+                Tomas Ruiz, Zhen Qin, Yifan Zhang, Xuyang Shen, Yiran Zhong, and Mengdi Wang in
+                [FlashSampling](https://arxiv.org/abs/2603.15854v4). The paper fuses this work into
+                the GPU matmul epilogue. This reference uses separate PyTorch operations on the
+                selected CPU or CUDA device and reports the largest individual projection tensor.
+                It supports categorical sampling with a supplied mask.
+
+                Smaller tiles bound the projection tensor but add Python calls and smaller GEMMs.
+                The reference generates Philox noise on the CPU. On CUDA it copies each noise
+                tile to the device and synchronizes to check scores for overflow. Use it to check
+                correctness before implementing a fused kernel. The existing greedy sampler is
+                simpler when the policy needs only argmax. Projection, bias addition, and
+                temperature scaling can still round nearly tied scores. The same `(seed, draw_id)`
+                reproduces one draw. Row numbering starts at zero on each call, so use distinct
+                draw IDs when splitting a batch into independent calls.
+
+                From `code/`, run the CPU demo or select CUDA explicitly:
+
+                ```bash
+                python -m cli.aisp demos ch15-lm-head-sampling -- --vocab-size 1025 --tile-size 128
+                python -m cli.aisp demos ch15-lm-head-sampling -- --trace /tmp/lm-head-sampling-cpu.json
+                python -m cli.aisp demos ch15-lm-head-sampling -- --device cuda --trace /tmp/lm-head-sampling-cuda.json
+                ```
+
+                The demo compares both paths on the same unmasked inputs. The sampler tests
+                separately exercise bias and masks. The optional trace records operation shapes,
+                and CUDA traces must contain GPU kernels. The command saves a complete trace at
+                a new path before checking parity, so a mismatch still leaves evidence.
+                """
+            ),
+        ),
     ],
     goals_intro=dedent(
         """\
@@ -3183,6 +3231,7 @@ ENTRIES["ch15"] = chapter_entry(
         ('`baseline_continuous_batching.py`, `optimized_continuous_batching.py`', 'Single-GPU continuous batching scheduler for TTFT-aware queueing.'),
         ('`baseline_continuous_batching_multigpu.py`, `optimized_continuous_batching_multigpu.py`', 'Multi-GPU continuous batching scheduler for scaled queueing throughput.'),
         ('`baseline_greedy_sampler.py`, `optimized_greedy_sampler.py`, `greedy_sampler_common.py`', 'Greedy decode sampler comparison showing that positive-temperature argmax can skip full-vocab softmax materialization.'),
+        ('`lm_head_sampling.py`, `lm_head_sampling_demo.py`', 'CPU and CUDA reference for categorical LM-head sampling over vocabulary tiles, with indexed noise and optional tracing.'),
         ('`baseline_moe_inference.py`, `optimized_moe_inference.py`', 'Inference-specific MoE workloads that pair router load with communication control.'),
         ('`baseline_moe_comm_exchange.py`, `optimized_moe_comm_exchange_overlap.py`, `optimized_moe_comm_exchange_hierarchical.py`, `moe_comm_exchange_benchmarks.py`, `baseline_moe_overlap.py`, `optimized_moe_overlap_shared_expert.py`, `baseline_moe_overlap_local_route.py`, `optimized_moe_overlap_local_route.py`, `moe_overlap_local_route_common.py`, `baseline_wide_ep.py`, `optimized_wide_ep.py`, `baseline_moe_dispatch.py`, `optimized_moe_dispatch.py`, `baseline_moe_routing_topology_aware.py`, `optimized_moe_routing_topology_aware.py`', 'MoE expert-parallel microbenchmarks that split exchange overlap and hierarchy, dispatch-path optimization, direct local routed placement, and topology-aware routing locality so attribution stays clean.'),
         ('`compare.py`, `requirements.txt`, `expectations_{hardware_key}.json`, `Makefile`', 'Harness entry and dependencies for inference-focused validation.'),

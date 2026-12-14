@@ -6,7 +6,7 @@ import json
 import os
 import subprocess
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -179,7 +179,7 @@ def _make_bundle(
     workload.write_text("cases: [common, edge]\n", encoding="utf-8")
     environment = root / "environment.json"
     _write_json(environment, {"hardware": "B200", "validity_profile": "strict"})
-    base_time = datetime(2026, 8, 16, 12, 0, tzinfo=timezone.utc)
+    base_time = datetime(2026, 8, 16, 12, 0, tzinfo=UTC)
     cases: list[dict[str, object]] = []
     for case_index, (case_id, candidate_value) in enumerate((("common", 90.0), ("edge", 100.0))):
         pairs: list[dict[str, object]] = []

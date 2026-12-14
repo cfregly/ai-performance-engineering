@@ -124,13 +124,19 @@ class TestEngineDomains:
 class TestMCPToolsConsistency:
     """Verify MCP tools align with Engine domains."""
     
-    def test_mcp_tool_count(self):
-        """MCP should stay within the current consolidated tool budget."""
-        from mcp.mcp_server import TOOLS
-        
-        tool_count = len(TOOLS)
-        assert 90 <= tool_count <= 120, f"Expected 90-120 tools, got {tool_count}"
-    
+    def test_mcp_tool_count(self, monkeypatch, capsys):
+        """The CLI must list each registered tool once and report the actual count."""
+        import sys
+
+        from mcp import mcp_server
+
+        monkeypatch.setattr(sys, "argv", ["mcp_server", "--list"])
+        assert mcp_server.main() == 0
+        lines = capsys.readouterr().out.strip().splitlines()
+        assert f"({len(mcp_server.TOOLS)} available)" in lines[0]
+        names = [line.strip() for line in lines if line.startswith("  ") and not line.startswith("   ")]
+        assert sorted(names) == sorted(mcp_server.TOOLS)
+
     def test_mcp_tools_have_no_prefix(self):
         """All MCP tools should be unprefixed."""
         from mcp.mcp_server import TOOLS

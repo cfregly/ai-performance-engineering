@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 import torch
 
+from core.benchmark.skip_reason import torchrun_skip_record
 from core.harness.benchmark_harness import (
     BaseBenchmark,
     BenchmarkConfig,
@@ -104,9 +105,8 @@ def test_torchrun_skip_reason_propagates_without_generic_exit_error(tmp_path: Pa
 
     script = tmp_path / "skip_script.py"
     script.write_text(
-        "import sys\n"
-        "print('SKIPPED: unit-test torchrun skip path', flush=True)\n"
-        "raise SystemExit(3)\n",
+        "print('SKIPPED: stale setup diagnostic', flush=True)\n"
+        "raise RuntimeError('SKIPPED: unit-test torchrun skip path')\n",
         encoding="utf-8",
     )
 
@@ -128,7 +128,10 @@ def test_torchrun_skip_reason_propagates_without_generic_exit_error(tmp_path: Pa
 
     joined = "\n".join(result.errors)
     assert "SKIPPED: unit-test torchrun skip path" in joined
+    assert "stale setup diagnostic" not in joined
     assert "torchrun exited with code" not in joined
     logs = list((tmp_path / "worker-logs").glob("*_subprocess.stdout.log"))
     assert len(logs) == 1
-    assert "SKIPPED: unit-test torchrun skip path" in logs[0].read_text()
+    lines = logs[0].read_text().splitlines()
+    assert "SKIPPED: stale setup diagnostic" in lines
+    assert torchrun_skip_record(0, "unit-test torchrun skip path") in lines
