@@ -57,7 +57,7 @@ def test_workflows_use_current_node24_action_refs() -> None:
             "v7",
             "3d3c42e5aac5ba805825da76410c181273ba90b1",
         },
-        "actions/download-artifact": {"v7"},
+        "actions/download-artifact": {"v8"},
         "actions/setup-node": {"v7"},
         "actions/setup-python": {
             "v7",
@@ -324,7 +324,7 @@ def test_tier1_runner_is_attested_and_hardware_pinned() -> None:
         for step in promotion_steps
         if step["name"] == "Download immutable Tier-1 candidate history"
     )
-    assert download_step["uses"] == "actions/download-artifact@v7"
+    assert download_step["uses"] == "actions/download-artifact@v8"
     assert download_step["with"] == {
         "artifact-ids": "${{ env.TIER1_CANDIDATE_HISTORY_ARTIFACT_ID }}",
         "merge-multiple": "true",
