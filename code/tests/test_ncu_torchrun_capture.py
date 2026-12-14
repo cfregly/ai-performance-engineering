@@ -3361,6 +3361,9 @@ def test_marker_cleanup_drains_detached_child_that_ignores_sigterm(tmp_path: Pat
                 os.kill(child_pid, signal.SIGKILL)
 
 
+# Fake workers test argument and receipt handling. Cleanup and cancellation
+# tests below keep the production marker scanner.
+_CPU_RECEIPT_CONTROL = [sys.executable, "-m", "tests.ncu_capture_fixtures"]
 _CPU_CAPTURE_CONTROL = [
     sys.executable,
     "-c",
@@ -3379,7 +3382,7 @@ def test_cli_records_real_control_plane_subprocess_receipts(tmp_path: Path) -> N
     tcp_port = _free_port()
     command = _torchrun_command(target, interpreter=str(fake_python))
     cli = [
-        *_CPU_CAPTURE_CONTROL,
+        *_CPU_RECEIPT_CONTROL,
         "--label",
         "control-plane-test",
         "--repo-root",
@@ -3413,7 +3416,9 @@ def test_cli_records_real_control_plane_subprocess_receipts(tmp_path: Path) -> N
     expected_status = (
         "CAPTURE_ARTIFACTS_PRESENT" if _proc_cleanup_supported() else "CLEANUP_UNVERIFIED"
     )
-    assert result.returncode == (0 if _proc_cleanup_supported() else 1), result.stderr
+    assert result.returncode == (0 if _proc_cleanup_supported() else 1), (
+        result.stderr, receipt["cleanup"]
+    )
     assert receipt["status"] == expected_status
     assert receipt["schema"] == CAPTURE_RECEIPT_SCHEMA
     assert CAPTURE_RECEIPT_SCHEMA == "aisp.ncu-torchrun-capture.v1"
@@ -3444,7 +3449,7 @@ def test_application_cli_retains_repeated_post_main_receipts_and_one_report(
     output = tmp_path / "capture"
     command = _torchrun_command(target)
     cli = [
-        *_CPU_CAPTURE_CONTROL,
+        *_CPU_RECEIPT_CONTROL,
         "--label",
         "application-control-plane-test",
         "--repo-root",
@@ -3485,7 +3490,9 @@ def test_application_cli_retains_repeated_post_main_receipts_and_one_report(
     expected_status = (
         "CAPTURE_ARTIFACTS_PRESENT" if _proc_cleanup_supported() else "CLEANUP_UNVERIFIED"
     )
-    assert result.returncode == (0 if _proc_cleanup_supported() else 1), result.stderr
+    assert result.returncode == (0 if _proc_cleanup_supported() else 1), (
+        result.stderr, receipt["cleanup"]
+    )
     assert receipt["status"] == expected_status
     assert receipt["schema"] == APPLICATION_CAPTURE_RECEIPT_SCHEMA
     assert (
@@ -3589,7 +3596,7 @@ def test_range_replay_cli_propagates_exact_argv_and_receipt(tmp_path: Path) -> N
     tcp_port = _free_port()
     command = _torchrun_command(target, interpreter=str(fake_python))
     cli = [
-        *_CPU_CAPTURE_CONTROL,
+        *_CPU_RECEIPT_CONTROL,
         "--label",
         "range-replay-control-plane-test",
         "--repo-root",
@@ -3626,7 +3633,9 @@ def test_range_replay_cli_propagates_exact_argv_and_receipt(tmp_path: Path) -> N
     expected_status = (
         "CAPTURE_ARTIFACTS_PRESENT" if _proc_cleanup_supported() else "CLEANUP_UNVERIFIED"
     )
-    assert result.returncode == (0 if _proc_cleanup_supported() else 1), result.stderr
+    assert result.returncode == (0 if _proc_cleanup_supported() else 1), (
+        result.stderr, receipt["cleanup"]
+    )
     assert receipt["status"] == expected_status
     assert receipt["schema"] == CAPTURE_RECEIPT_SCHEMA
     assert receipt["replay_mode"] == "range"

@@ -51,6 +51,7 @@ from core.profiling.ncu_torchrun_single_rank import (
     validate_peer_dispatch_artifact,
 )
 from core.profiling.profiler_config import MINIMAL_METRICS
+from tests.ncu_capture_fixtures import fixture_marked_pids, run_receipt_cli
 from tests.test_ncu_torchrun_capture import (
     _all_matching_application_csv,
     _capture_environment,
@@ -65,49 +66,9 @@ CAPTURE_OWNER_ID = "a" * 32
 KERNEL_SELECTOR = "regex:ncclDevKernel_AllReduce.*"
 
 
-def _fixture_marked_pids(
-    marker: str,
-    proc_root: Path = Path("/proc"),
-    *,
-    owned_candidates: set[int] | frozenset[int] = frozenset(),
-    preexisting_identities: frozenset[tuple[int, int]] = frozenset(),
-) -> tuple[set[int], str | None]:
-    """Isolate synthetic orchestration from inaccessible host processes.
-
-    This fixture view is not production cleanup proof. It still discovers
-    every readable exact owner token and rejects unreadable owned candidates.
-    """
-
-    del preexisting_identities
-    token = f"AISP_NCU_TORCHRUN_CAPTURE_ID={marker}".encode()
-    try:
-        entries = sorted(proc_root.iterdir(), key=lambda entry: entry.name)
-    except OSError as exc:
-        return set(), f"fixture process inspection failed: {exc}"
-    found: set[int] = set()
-    for entry in entries:
-        if not entry.name.isdigit():
-            continue
-        pid = int(entry.name)
-        try:
-            environment = (entry / "environ").read_bytes()
-        except (FileNotFoundError, ProcessLookupError):
-            continue
-        except OSError as exc:
-            if (
-                exc.errno in (errno.EACCES, errno.EPERM)
-                and pid not in owned_candidates
-            ):
-                continue
-            return found, f"fixture process inspection failed for pid {pid}: {exc}"
-        if token in environment.split(b"\0") and pid != os.getpid():
-            found.add(pid)
-    return found, None
-
-
 @pytest.fixture
 def isolated_marker_scan(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(capture_module, "_marked_pids", _fixture_marked_pids)
+    monkeypatch.setattr(capture_module, "_marked_pids", fixture_marked_pids)
 
 
 def test_fixture_marker_scan_continues_after_inaccessible_host_entry(
@@ -135,7 +96,15 @@ def test_fixture_marker_scan_continues_after_inaccessible_host_entry(
 
     monkeypatch.setattr(Path, "read_bytes", read_bytes)
 
-    assert _fixture_marked_pids("owned", proc_root) == ({101, 102}, None)
+    production_scan = capture_module._marked_pids
+
+    def inspect_in_cli() -> int:
+        assert capture_module._marked_pids("owned", proc_root) == ({101, 102}, None)
+        return 0
+
+    monkeypatch.setattr(capture_module, "main", inspect_in_cli)
+    assert run_receipt_cli() == 0
+    assert capture_module._marked_pids is production_scan
 
 
 @pytest.mark.parametrize("error_number", (errno.EACCES, errno.EPERM, errno.EIO))
@@ -155,7 +124,7 @@ def test_fixture_marker_scan_rejects_unreadable_owned_candidate(
 
     monkeypatch.setattr(Path, "read_bytes", read_bytes)
 
-    pids, error = _fixture_marked_pids("owned", tmp_path, owned_candidates={4242})
+    pids, error = fixture_marked_pids("owned", tmp_path, owned_candidates={4242})
 
     assert pids == set()
     assert error is not None
@@ -178,7 +147,7 @@ def test_fixture_marker_scan_rejects_unclassified_io_error(
 
     monkeypatch.setattr(Path, "read_bytes", read_bytes)
 
-    pids, error = _fixture_marked_pids("owned", tmp_path)
+    pids, error = fixture_marked_pids("owned", tmp_path)
 
     assert pids == set()
     assert error is not None
