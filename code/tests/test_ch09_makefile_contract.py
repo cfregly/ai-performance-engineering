@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 import subprocess
 from pathlib import Path
@@ -96,3 +97,87 @@ def test_perf_reports_only_successful_recordings(tmp_path: Path, failed_option: 
         if failed_option != "-o" or binary != BINARIES[0]:
             expected.append(["perf", "report", "--stdio", "-i", output])
     assert calls == expected
+
+
+def test_pipeline_diagnostic_commands_keep_binaries_separate() -> None:
+    make = ["make", "-B", "-n", "ARCH=sm_100", "NVTX_ENABLED=1", "NVCC=/selected/nvcc"]
+    chapter = CODE_ROOT / "ch09"
+    plan = subprocess.check_output(
+        [*make, "COMPUTE_SANITIZER=/selected/compute-sanitizer", "diagnose-two-stage-pipeline"],
+        cwd=chapter,
+        text=True,
+    )
+    commands = [
+        shlex.split(command)
+        for command in plan.replace("\\\n", " ").split(";")
+        if command.strip().startswith('"/selected/')
+    ]
+    normal, instrumented, memcheck, initcheck = commands
+    for build in (normal, instrumented):
+        assert build[0] == "/selected/nvcc"
+        assert {
+            "two_stage_pipeline.cu",
+            "arch=compute_100a,code=[sm_100a,compute_100a]",
+            "-DENABLE_NVTX_PROFILING",
+            "-lcuda",
+            "-lnvToolsExt",
+        } <= set(build)
+    binary = "$out/two_stage_pipeline"
+    assert normal[normal.index("-o") + 1] == binary
+    assert "--fdevice-time-trace=$out/device-time-trace.json" in normal
+    assert "--fdevice-time-trace-granularity=1" in normal
+    assert "--fdevice-sanitize=memcheck" not in normal
+    assert instrumented[instrumented.index("-o") + 1] == f"{binary}.memcheck"
+    assert "--fdevice-sanitize=memcheck" in instrumented
+    assert plan.count(f"{binary}.memcheck") == 2
+    sanitizer = "/selected/compute-sanitizer --tool"
+    assert " ".join(memcheck) == f"{sanitizer} memcheck --error-exitcode 1 {binary}.memcheck"
+    assert " ".join(initcheck) == (
+        f"{sanitizer} initcheck --initcheck-address-space all --error-exitcode 1 {binary}"
+    )
+
+    ordinary = subprocess.check_output([*make, "two_stage_pipeline_sm100"], cwd=chapter, text=True)
+    assert "--fdevice-" not in ordinary
+    assert "compute-sanitizer" not in ordinary
+
+
+@pytest.mark.parametrize(
+    "missing", ["--fdevice-sanitize", "--fdevice-time-trace", "--initcheck-address-space", None]
+)
+def test_pipeline_diagnostic_rejects_unsupported_tools_and_reused_output(
+    tmp_path: Path, missing: str | None
+) -> None:
+    # These tools only print help. Every attempt to compile or run is an error.
+    options = {
+        "nvcc": "--fdevice-sanitize --fdevice-time-trace --fdevice-time-trace-granularity",
+        "compute-sanitizer": "--tool memcheck initcheck --error-exitcode --initcheck-address-space",
+    }
+    for name, flags in options.items():
+        tool = tmp_path / name
+        tool.write_text(
+            "#!/bin/sh\n"
+            'if [ "$*" != "--help" ]; then echo "unexpected execution" >&2; exit 97; fi\n'
+            + "".join(f"echo '{flag} arg'\n" for flag in flags.split() if flag != missing),
+            encoding="utf-8",
+        )
+        tool.chmod(0o700)
+
+    out = tmp_path / "diagnostics"
+    if missing is None:
+        out.mkdir()
+        (out / "device-time-trace.json").write_text("preserve", encoding="utf-8")
+    result = subprocess.run(
+        ["make", "ARCH=sm_100", f"CUDA_DIAG_DIR={out}", "diagnose-two-stage-pipeline"],
+        cwd=CODE_ROOT / "ch09",
+        env={"PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "unexpected execution" not in result.stderr
+    if missing is not None:
+        assert f"does not support {missing}" in result.stderr
+        assert not out.exists()
+    else:
+        assert str(out) in result.stderr
+        assert (out / "device-time-trace.json").read_text(encoding="utf-8") == "preserve"

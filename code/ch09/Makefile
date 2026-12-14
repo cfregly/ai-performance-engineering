@@ -92,6 +92,32 @@ gb300:
 	$(MAKE) ARCH=sm_103 clean
 	$(MAKE) ARCH=sm_103 all
 
+# Keep the instrumented binary separate. It must run under Compute Sanitizer.
+COMPUTE_SANITIZER ?= compute-sanitizer
+.PHONY: diagnose-two-stage-pipeline
+diagnose-two-stage-pipeline: two_stage_pipeline.cu ../core/common/nvtx_utils.cuh ../core/common/nvtx_label_utils.cuh $(CUDA_NVTX_DEPS)
+	@set -eu; \
+	require_options() { \
+		tool=$$1; shift; \
+		help=$$("$$tool" --help 2>&1) || { echo "Cannot query $$tool: $$help" >&2; exit 1; }; \
+		for option do \
+			printf '%s\n' "$$help" | grep -Eq "^[[:space:]]*$$option[[:space:]]" || \
+				{ echo "$$tool does not support $$option" >&2; exit 1; }; \
+		done; \
+	}; \
+	require_options "$(NVCC)" --fdevice-sanitize --fdevice-time-trace --fdevice-time-trace-granularity; \
+	require_options "$(COMPUTE_SANITIZER)" --tool memcheck initcheck --error-exitcode --initcheck-address-space; \
+	out="$(CUDA_DIAG_DIR)"; \
+	if [ -n "$$out" ]; then mkdir -- "$$out"; else out=$$(mktemp -d); fi; \
+	echo "Pipeline diagnostics in $$out"; \
+	"$(NVCC)" $(NVCC_FLAGS) -lineinfo --fdevice-time-trace="$$out/device-time-trace.json" \
+		--fdevice-time-trace-granularity=1 -lcuda -o "$$out/two_stage_pipeline" "$<" $(CUDA_NVTX_LDFLAGS); \
+	test -s "$$out/device-time-trace.json" || { echo "Missing device compiler trace" >&2; exit 1; }; \
+	"$(NVCC)" $(NVCC_FLAGS) -lineinfo --fdevice-sanitize=memcheck \
+		-lcuda -o "$$out/two_stage_pipeline.memcheck" "$<" $(CUDA_NVTX_LDFLAGS); \
+	"$(COMPUTE_SANITIZER)" --tool memcheck --error-exitcode 1 "$$out/two_stage_pipeline.memcheck"; \
+	"$(COMPUTE_SANITIZER)" --tool initcheck --initcheck-address-space all --error-exitcode 1 "$$out/two_stage_pipeline"
+
 # Report failures after the sweep so a failed binary cannot hide the remaining results.
 CH09_NCU_METRICS := sm__warps_active.avg.pct_of_peak_sustained_active,smsp__thread_inst_executed_per_inst_executed.ratio,sm__throughput.avg.pct_of_peak_sustained_elapsed,dram__bytes_read.sum.per_second,dram__bytes_write.sum.per_second
 
