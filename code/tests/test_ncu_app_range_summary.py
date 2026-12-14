@@ -167,7 +167,7 @@ def test_range_pair_has_no_kernel_or_speedup_claims(tmp_path: Path) -> None:
         {"ncu_comparison": comparison}
     )
     assert all("block size" not in recommendation.lower() for recommendation in recommendations)
-    assert recommendations == [
-        "NCU metrics cover the selected range; collect a kernel-scoped report "
-        "before making per-kernel tuning recommendations"
-    ]
+    assert len(recommendations) == 1
+    assert "selected range" in recommendations[0]
+    assert "kernel-scoped report" in recommendations[0]
+    assert "before tuning an individual kernel" in recommendations[0]

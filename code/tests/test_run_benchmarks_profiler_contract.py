@@ -1413,7 +1413,12 @@ def test_run_profile_subprocess_reaps_lingering_process_group_members(tmp_path: 
 
         assert result.process.returncode == 0
         assert result.timed_out is False
-        assert result.failure_warning is None
+        expected = f"profiler left live owned processes after exit: {child_pid}"
+        assert result.failure_warning == expected
+        receipt = json.loads(log_base.with_suffix(".command.json").read_text())
+        assert receipt["status"] == "failed"
+        assert receipt["returncode"] == 0
+        assert receipt["error"] == expected
         with pytest.raises(ProcessLookupError):
             os.kill(child_pid, 0)
     finally:

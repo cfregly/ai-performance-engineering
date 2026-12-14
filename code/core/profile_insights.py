@@ -2712,8 +2712,8 @@ def generate_recommendations_from_profiles(result: Dict[str, Any]) -> List[str]:
 
     if not recommendations and isinstance(ncu, dict) and ncu.get("result_scope") == "range":
         recommendations.append(
-            "NCU metrics cover the selected range, collect a kernel-scoped report "
-            "before making per-kernel tuning recommendations"
+            "NCU metrics cover the selected range. Collect a kernel-scoped report "
+            "before tuning an individual kernel."
         )
     elif not recommendations:
         recommendations.append("Profile both baseline and optimized to get detailed recommendations")
