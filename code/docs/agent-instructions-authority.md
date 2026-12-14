@@ -436,7 +436,7 @@ Origin: the 2026-06-11 GB300 sm_103a `tcgen05.wait.st` incident (runbook B69/B70
 - Benchmark-truth tests MUST execute real repo code paths end-to-end. Do not use mocks, stubs, `monkeypatch`, or similar to fake successful benchmark execution, profiler captures, verification outcomes, GPU capability, or runtime-validity success.
 - Narrow control-plane/orchestration tests MAY use `monkeypatch`/`patch` for environment variables, subprocess seams, clocks, temp roots, process inspection, or external-tool availability when the assertion is about state transitions, diagnostics, payload shaping, or error handling rather than benchmark truth.
 - When a surface area uses `monkeypatch`/`patch` for orchestration coverage, keep at least one real-path test for that same surface area (subprocess, file-backed, harness, or GPU-backed as appropriate), and prefer the real-path option whenever feasible.
-- Assume CI has real network access, GPUs, and Nsight tools (`nsys`, `ncu`) available; tests should validate real behavior accordingly.
+- Check which capabilities the runner provides. Collect the full suite in CPU CI and use narrow, explicit skips for tests that need unavailable hardware or optional tools. Verify GPU execution and Nsight captures on a runner with the required hardware and tools.
 
 ## Achieve MAXIMUM speedup when benchmarking baseline_ versus optimized_ variants when possible
 - For any speedups <1.05x, we must improve in a natural manner utilizing hardware, software, and algorithmic speedups.
@@ -822,9 +822,7 @@ Standalone entrypoints may explicitly set a documented seed before calling
 ## Tests for New Functionality (CRITICAL)
 
 - Any new functionality (new checks, CLI behavior, verification logic, benchmark validity protections) MUST ship with tests.
-- Tests MUST exercise real code paths (no mocking) and must fail without the new functionality.
-  - Prefer: temp files + real imports, subprocess CLI invocations, and end-to-end checks where feasible.
-  - If you believe mocking is unavoidable, STOP and ask for explicit approval first.
+- Exercise the real code path and verify that the test fails without the new behavior. Follow [Test Realism](#test-realism-critical) for narrow orchestration tests. For example, running Make with a profiler stub can verify command arguments and failure handling. Only a real capture can verify profiling.
 
 ## Harness Verification Architecture (IMPORTANT)
 

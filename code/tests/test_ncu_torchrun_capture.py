@@ -769,6 +769,7 @@ def _preflight_for_ncu_version(tmp_path: Path, version_output: str) -> dict[str,
     (
         "Version 2026.2.1.0 (build 38283040) (public-release)",
         "Version 2026.3.1.0 (build 38829034) (public-release)",
+        "Version 2026.4.0.0 (build 39012641) (public-release)",
     ),
 )
 def test_preflight_accepts_exact_supported_ncu_version_tokens(
@@ -777,13 +778,14 @@ def test_preflight_accepts_exact_supported_ncu_version_tokens(
 ) -> None:
     metadata = _preflight_for_ncu_version(tmp_path, version_output)
 
-    assert ncu_capture.SUPPORTED_NCU_VERSIONS == ("2026.2.1.0", "2026.3.1.0")
+    assert ncu_capture.SUPPORTED_NCU_VERSIONS == ("2026.2.1.0", "2026.3.1.0", "2026.4.0.0")
     assert metadata["ncu_version"] == version_output
 
 
 @pytest.mark.parametrize(
     "version_output",
     (
+        "Version 2026.4.0.1 (unverified patch)",
         "Version 2026.3.2.0 (unsupported numeric version)",
         "Version 2026.2.10.0 (unsupported numeric prefix)",
         "Version 2026.3.1 (prefix only)",
@@ -800,7 +802,7 @@ def test_preflight_rejects_unrecognized_or_ambiguous_ncu_versions(
     with pytest.raises(
         ValueError,
         match=(
-            r"Supported NCU versions are 2026\.2\.1\.0 and 2026\.3\.1\.0\. "
+            r"Supported NCU versions are 2026\.2\.1\.0, 2026\.3\.1\.0, 2026\.4\.0\.0\. "
             r"Observed"
         ),
     ):
@@ -815,7 +817,7 @@ def test_new_supported_ncu_version_does_not_bypass_existing_clock_gate(
     fake_ncu = _make_fake_ncu(
         tmp_path / "ncu",
         marker=marker,
-        version_output="Version 2026.3.1.0 (build 38829034) (public-release)",
+        version_output="Version 2026.4.0.0 (build 39012641) (public-release)",
     )
     plan = _plan(
         repo,

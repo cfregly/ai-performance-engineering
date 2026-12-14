@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
 from cli.aisp import app as cli_app
@@ -15,6 +16,18 @@ from core.profile_insights import (
     explain_profile_artifact,
 )
 from mcp import mcp_server
+
+
+def _explain_with_cli_and_mcp(path: Path) -> dict:
+    cli = CliRunner().invoke(cli_app, ["profile", "explain", str(path), "--format", "json"])
+    assert cli.exit_code == 0, cli.output
+    result = json.loads(cli.output)
+    response = mcp_server.MCPServer().call_tool("profile_explain", {"path": str(path)})
+    mcp_result = json.loads(response.content[0]["text"])["result"]
+    assert result["success"] is mcp_result["success"] is True
+    for key in ("result_scope", "ncu_diagnosis", "per_kernel_diagnosis", "next_steps"):
+        assert mcp_result[key] == result[key]
+    return result
 
 
 def test_classify_ncu_bottleneck_regimes() -> None:
@@ -55,6 +68,106 @@ def test_classify_ncu_bottleneck_regimes() -> None:
         }
     )
     assert low_occ["regime"] == "occupancy_or_register_bound"
+
+
+@pytest.mark.parametrize(
+    "partial",
+    [
+        {"sm_throughput_pct": 15.0, "occupancy_pct": 10.0},
+        {"sm_throughput_pct": 80.0},
+        {"dram_throughput_pct": 80.0},
+        {"l2_throughput_pct": 90.0},
+        {"sm_throughput_pct": 0.0, "dram_throughput_pct": 0.0},
+    ],
+)
+def test_partial_ncu_metrics_cannot_establish_a_bottleneck(partial: dict) -> None:
+    diagnosis = classify_ncu_bottleneck(partial)
+    assert diagnosis["regime"] == "insufficient_metrics"
+    assert diagnosis["evidence"]
+    assert all(diagnosis["metrics"][key] == value for key, value in partial.items())
+
+
+def test_explain_ch09_metrics_keeps_missing_counters_distinct_from_zero(tmp_path: Path) -> None:
+    path = tmp_path / "ch09.csv"
+    path.write_text(
+        "ID,Kernel Name,sm__throughput.avg.pct_of_peak_sustained_elapsed,"
+        "sm__warps_active.avg.pct_of_peak_sustained_active,dram__bytes_read.sum.per_second,"
+        "gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed,"
+        "lts__throughput.avg.pct_of_peak_sustained_elapsed,gpu__time_duration.avg\n"
+        ",,%,%,byte/s,%,%,us\n"
+        "0,partial,0,15,1024,,,\n"
+        "1,measured,0,50,0,0,0,0\n",
+        encoding="utf-8",
+    )
+    result = _explain_with_cli_and_mcp(path)
+    partial, measured = result["per_kernel_diagnosis"]
+    assert partial["regime"] == "insufficient_metrics"
+    assert partial["avg_time_ms"] is None and partial["total_time_ms"] is None
+    assert partial["metrics"]["dram_throughput_pct"] is None
+    assert partial["metrics"]["l2_throughput_pct"] is None
+    assert measured["regime"] == "latency_or_underutilized"
+    assert measured["avg_time_ms"] == measured["metrics"]["kernel_time_ms"] == 0.0
+    assert measured["total_time_ms"] is None
+    assert measured["metrics"]["dram_throughput_pct"] == 0.0
+    assert measured["metrics"]["l2_throughput_pct"] == 0.0
+
+
+def test_explain_ncu_range_keeps_duration_and_advice_at_range_scope(tmp_path: Path) -> None:
+    baseline = tmp_path / "baseline"
+    optimized = tmp_path / "optimized"
+    baseline.mkdir()
+    optimized.mkdir()
+    report = baseline / "baseline_app_range_ncu.csv"
+    report.write_text(
+        "ID,Kernel Name,Id:Domain:Start/Stop_Range:PL_Type:PL_Value:CLR_Type:Color:Msg_Type:Msg,"
+        "gpu__time_duration.avg,sm__throughput.avg.pct_of_peak_sustained_elapsed,"
+        "gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed\n"
+        ",,,ns,%,%\n"
+        "0,range,0:<default domain>:compute_kernel:profile:none:none:none:none:none:none,123480704,10,85\n",
+        encoding="utf-8",
+    )
+    result = _explain_with_cli_and_mcp(report)
+    assert result["result_scope"] == "range"
+    assert result["range_summary"]["nvtx_range"] == "compute_kernel:profile"
+    assert result["coverage_policy"] == "range_row_only_unverified"
+    assert result["per_kernel_diagnosis"] == []
+    assert result["ncu_diagnosis"]["regime"] == "range_only"
+    assert result["ncu_diagnosis"]["metrics"]["kernel_time_ms"] is None
+    assert result["ncu_diagnosis"]["metrics"]["range_time_ms"] == pytest.approx(123.480704)
+    assert "compute_kernel:profile" in result["markdown_summary"]
+    assert len(result["next_steps"]) == 1
+    assert "kernel-scoped report" in result["next_steps"][0]
+
+    (optimized / "optimized_app_range_ncu.csv").write_text(
+        report.read_text(encoding="utf-8").replace("123480704", "246961408"), encoding="utf-8"
+    )
+    pair = explain_profile_artifact(tmp_path)
+    assert pair["ncu_diagnosis"]["regime"] == "range_only"
+    assert pair["ncu_diagnosis"]["metrics"]["range_time_ms"] == pytest.approx(246.961408)
+    assert pair["profile_evaluation"]["deltas"]["ncu_kernel_time_delta_pct"] is None
+    assert pair["next_steps"] == result["next_steps"]
+
+
+def test_benchmark_range_times_do_not_generate_kernel_regressions() -> None:
+    evaluation = evaluate_benchmark_profile_metrics(
+        {"ncu": {"range_time_ms": 1.0}},
+        {"ncu": {"range_time_ms": 2.0, "local_mem_spill_bytes": 128.0}},
+    )
+    assert evaluation["optimized_diagnosis"]["metrics"]["range_time_ms"] == 2.0
+    assert evaluation["deltas"]["ncu_kernel_time_delta_pct"] is None
+    assert not evaluation["warnings"]
+
+
+def test_mixed_scope_metrics_cannot_form_performance_deltas() -> None:
+    evaluation = evaluate_benchmark_profile_metrics(
+        {"ncu": {"kernel_time_ms": 1.0, "sm_throughput_pct": 30.0, "occupancy": 55.0}},
+        {"ncu": {"result_scope": "range", "gpu__time_duration.avg": 0.0, "sm_throughput_pct": 5.0, "occupancy": 0.0}},
+    )
+    assert evaluation["optimized_diagnosis"]["metrics"]["range_time_ms"] == 0.0
+    assert evaluation["optimized_diagnosis"]["metrics"]["kernel_time_ms"] is None
+    assert evaluation["deltas"]["sm_throughput_delta_pp"] is None
+    assert evaluation["deltas"]["occupancy_delta_pp"] is None
+    assert not evaluation["warnings"]
 
 
 def test_classify_nsys_bottleneck_launch_storm_and_hotspot() -> None:
@@ -188,9 +301,12 @@ def test_explain_profile_artifact_on_ncu_csv_and_results_json(tmp_path: Path) ->
     parsed_cli = json.loads(cli_json.output)
     assert parsed_cli["profiled_benchmarks"] == 1
 
-    # MCP profile_explain round-trip
-    server = mcp_server.MCPServer()
-    mcp_res = server.call_tool("profile_explain", {"path": str(csv_path)})
-    envelope = json.loads(mcp_res.content[0]["text"])
-    assert envelope["result"]["success"] is True
-    assert envelope["result"]["ncu_diagnosis"]["regime"] == "memory_bandwidth_bound"
+    result = _explain_with_cli_and_mcp(csv_path)
+    assert result["ncu_diagnosis"]["regime"] == "memory_bandwidth_bound"
+    kernel, = result["per_kernel_diagnosis"]
+    assert kernel["kernel"] == "mhc4_mix_kernel"
+    assert kernel["avg_time_ms"] == pytest.approx(0.0185)
+    assert kernel["total_time_ms"] == pytest.approx(0.185)
+    assert kernel["launches"] is None
+    assert "mhc4_mix_kernel" in cli_md.output
+    assert "0.0185 ms" in cli_md.output and "0.185 ms" in cli_md.output

@@ -158,7 +158,7 @@ run_ncu() {
         ncu --set full
         --metrics "$metrics"
         --import-source yes
-        -o "$base"
+        -o "${base}.ncu-rep"
         "$PYTHON_BIN" "$SCRIPT_PATH"
     )
     if [[ -n "${SCRIPT_ARGS[*]-}" ]]; then

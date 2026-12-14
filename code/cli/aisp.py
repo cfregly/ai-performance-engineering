@@ -817,9 +817,9 @@ if typer and profile_app is not None:
     @profile_app.command("ncu-summary", help="Summarize an NCU report (top kernels + key metrics)")
     def profile_ncu_summary(
         ctx: typer.Context,
-        report_path: Path = typer.Argument(..., help="Path to .ncu-rep or exported NCU raw CSV"),
+        report_path: Path = typer.Argument(..., help="Path to .ncu-rep, .ncu-repz or exported NCU raw CSV"),
         top_k: int = typer.Option(10, "--top-k", help="Number of kernels to include (sorted by total time when available)"),
-        timeout_seconds: int = typer.Option(60, "--timeout", help="Timeout for `ncu --import` when report_path is .ncu-rep"),
+        timeout_seconds: int = typer.Option(60, "--timeout", help="Timeout for `ncu --import` for binary reports"),
     ) -> None:
         from core.engine import get_engine
 
@@ -830,7 +830,7 @@ if typer and profile_app is not None:
             timeout_seconds=timeout_seconds,
         )
         emit_json(result)
-        raise typer.Exit(0)
+        raise typer.Exit(0 if result.get("success") else 1)
 
     @profile_app.command("nsys-summary", help="Summarize an NSYS report (top CUDA kernels + API overhead)")
     def profile_nsys_summary(
@@ -866,7 +866,7 @@ if typer and profile_app is not None:
     @profile_app.command("compare-ncu", help="Compare baseline vs optimized Nsight Compute reports with bottleneck explanation")
     def profile_compare_ncu(
         ctx: typer.Context,
-        profiles_dir: Path = typer.Argument(..., help="Directory containing baseline and optimized .ncu-rep or .csv files"),
+        profiles_dir: Path = typer.Argument(..., help="Directory containing baseline and optimized .ncu-rep, .ncu-repz or .csv files"),
         pair: Optional[str] = typer.Option(None, "--pair", help="Profile pair key to select when multiple exist"),
         include_ncu_details: bool = typer.Option(
             False,
@@ -880,7 +880,7 @@ if typer and profile_app is not None:
             profiles_dir, pair_key=pair, include_ncu_details=include_ncu_details
         )
         if result is None:
-            result = {"success": False, "error": f"No comparable .ncu-rep files found in {profiles_dir}"}
+            result = {"success": False, "error": f"No comparable Nsight Compute files found in {profiles_dir}"}
         elif isinstance(result, dict) and not result.get("error"):
             explained = profile_insights.explain_profile_artifact(
                 profiles_dir,
@@ -896,13 +896,13 @@ if typer and profile_app is not None:
 
     @profile_app.command(
         "explain",
-        help="Deep-dive an .nsys-rep, .ncu-rep, NCU CSV, profile pair dir, or benchmark_test_results.json",
+        help="Deep-dive an .nsys-rep, .ncu-rep, .ncu-repz, NCU CSV, profile pair dir, or benchmark_test_results.json",
     )
     def profile_explain(
         ctx: typer.Context,
         path: Path = typer.Argument(
             ...,
-            help="Path to .nsys-rep, .ncu-rep, NCU .csv, profile pair directory, or benchmark_test_results.json",
+            help="Path to .nsys-rep, .ncu-rep, .ncu-repz, NCU .csv, profile pair directory, or benchmark_test_results.json",
         ),
         pair: Optional[str] = typer.Option(None, "--pair", help="Profile pair key when path is a multi-pair directory"),
         include_source: bool = typer.Option(False, "--include-source", help="Extract NCU/NSYS source-line hotspots"),
@@ -977,11 +977,11 @@ if typer and profile_app is not None:
 
     # --- View commands ---
 
-    @profile_app.command("flame", help="Generate flame graph")
+    @profile_app.command("flame", help="Show summed event durations from a Chrome trace")
     def profile_flame(
         ctx: typer.Context,
-        file: Optional[Path] = typer.Argument(None, help="Profile file"),
-        output: str = typer.Option("flame.html", "--output", "-o", help="Output file"),
+        file: Optional[Path] = typer.Argument(None, help="Chrome trace (.json or .json.gz)"),
+        output: str = typer.Option("flame.html", "--output", "-o", help="Output file (.html or .json)"),
     ) -> None:
         from cli.commands import profiling
         _run(profiling.flame, ctx, file=str(file) if file else None, output=output)
@@ -1135,7 +1135,7 @@ if typer and profile_app is not None:
     @profile_app.command("ilp", help="Instruction-level parallelism analysis")
     def profile_ilp(
         ctx: typer.Context,
-        report: Optional[Path] = typer.Argument(None, help="NCU report file (.ncu-rep)"),
+        report: Optional[Path] = typer.Argument(None, help="NCU report file (.ncu-rep or .ncu-repz)"),
     ) -> None:
         """Analyze ILP metrics from NCU report or run fresh capture."""
         typer.echo("\n📊 ILP (Instruction-Level Parallelism) Analysis\n")
@@ -1160,7 +1160,7 @@ if typer and profile_app is not None:
     @profile_app.command("stalls", help="Pipeline stall analysis")
     def profile_stalls(
         ctx: typer.Context,
-        report: Optional[Path] = typer.Argument(None, help="NCU report file (.ncu-rep)"),
+        report: Optional[Path] = typer.Argument(None, help="NCU report file (.ncu-rep or .ncu-repz)"),
     ) -> None:
         """Analyze pipeline stall reasons from NCU report."""
         typer.echo("\n⏱️  Pipeline Stall Analysis\n")
@@ -1194,7 +1194,7 @@ if typer and profile_app is not None:
     @profile_app.command("registers", help="Register pressure and spilling analysis")
     def profile_registers(
         ctx: typer.Context,
-        report: Optional[Path] = typer.Argument(None, help="NCU report file (.ncu-rep)"),
+        report: Optional[Path] = typer.Argument(None, help="NCU report file (.ncu-rep or .ncu-repz)"),
     ) -> None:
         """Analyze register usage and spilling from NCU report."""
         typer.echo("\n📊 Register Pressure Analysis\n")

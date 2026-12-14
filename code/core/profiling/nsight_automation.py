@@ -37,6 +37,7 @@ from core.utils.launch_ownership import (
 from core.utils.logger import get_logger
 from core.profiling.profiler_config import (
     MINIMAL_METRICS,
+    nsys_environment_options,
     validate_ncu_app_range_capture,
     validate_ncu_replay_mode,
 )
@@ -421,6 +422,7 @@ class NsightAutomation:
         # Build nsys command
         nsys_cmd = [
             'nsys', 'profile',
+            *nsys_environment_options(),
             '--output', str(output_path),
             '--force-overwrite', 'true',
         ]

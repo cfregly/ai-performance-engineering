@@ -5,7 +5,7 @@ Application replay can profile one visible device around the full torchrun
 command, coordinate one NCU process per rank over TCP, or profile one rank while
 its peer runs outside the NCU process tree. Rank-local paths can capture one
 selected launch, a caller-declared contiguous window, or every matching launch.
-The version gate recognizes NCU 2026.2.1.0 and NCU 2026.3.1.0. All modes request
+The version gate accepts only exact tokens in SUPPORTED_NCU_VERSIONS. All modes request
 the repository's five minimal metrics. Receipts prove source and argument custody
 plus bounded artifact checks. They do not qualify complete coverage or performance.
 Full process-tree cleanup proof requires Linux procfs and the inherited owner
@@ -93,7 +93,7 @@ SINGLE_RANK_APPLICATION_KERNEL_WINDOW_CAPTURE_RECEIPT_SCHEMA = (
     "aisp.ncu-torchrun-single-rank-application-kernel-window-capture.v1"
 )
 SUPPORTED_NCU_VERSION = "2026.2.1"
-SUPPORTED_NCU_VERSIONS = ("2026.2.1.0", "2026.3.1.0")
+SUPPORTED_NCU_VERSIONS = ("2026.2.1.0", "2026.3.1.0", "2026.4.0.0")
 WORLD_SIZE = 2
 MAX_KERNEL_WINDOW_COUNT = 64
 CLAIM_LIMIT = (
@@ -1006,7 +1006,7 @@ def _preflight(plan: NcuTorchrunCapturePlan, env: Mapping[str, str]) -> dict[str
     ).strip()
     observed_versions = _NCU_VERSION.findall(version)
     if len(observed_versions) != 1 or observed_versions[0] not in SUPPORTED_NCU_VERSIONS:
-        supported_versions = " and ".join(SUPPORTED_NCU_VERSIONS)
+        supported_versions = ", ".join(SUPPORTED_NCU_VERSIONS)
         raise ValueError(
             f"Supported NCU versions are {supported_versions}. Observed {version!r}"
         )

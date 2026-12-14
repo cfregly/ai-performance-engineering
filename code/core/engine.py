@@ -371,9 +371,13 @@ class ProfileDomain:
     def __init__(self, parent: 'PerformanceEngine'):
         self._parent = parent
     
-    def flame_graph(self) -> Dict[str, Any]:
-        """Get flame graph visualization data."""
-        return _get_handler().get_flame_graph_data()
+    def flame_graph(self, trace_path: str | Path | None = None) -> Dict[str, Any]:
+        """Sum complete events from one .json or .json.gz trace, or summarize the latest managed trace."""
+        if trace_path is None:
+            return _get_handler().get_flame_graph_data()
+        from core.profile_artifacts import load_flame_graph_data
+
+        return load_flame_graph_data(trace_path=trace_path)
     
     def kernels(self) -> Dict[str, Any]:
         """Get kernel execution breakdown."""
@@ -422,7 +426,7 @@ class ProfileDomain:
         metrics: Optional[List[str]] = None,
         timeout_seconds: int = 60,
     ) -> Dict[str, Any]:
-        """Summarize an existing ncu report (.ncu-rep or exported CSV)."""
+        """Summarize an existing ncu report (.ncu-rep, .ncu-repz or exported CSV)."""
         if not report_path:
             return {"success": False, "error": "report_path is required"}
 

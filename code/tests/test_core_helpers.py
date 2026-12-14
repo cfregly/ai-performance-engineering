@@ -207,7 +207,7 @@ def test_profile_insights_ncu_comparison_from_rep(tmp_path: Path):
         ]
     )
 
-    out_prefix = tmp_path / "ncu_test"
+    rep = tmp_path / "ncu_test.ncu-rep"
     with lock_gpu_clocks():
         subprocess.run(
             [
@@ -216,7 +216,7 @@ def test_profile_insights_ncu_comparison_from_rep(tmp_path: Path):
                 metrics,
                 "--force-overwrite",
                 "-o",
-                str(out_prefix),
+                str(rep),
                 sys.executable,
                 str(script),
             ],
@@ -226,7 +226,6 @@ def test_profile_insights_ncu_comparison_from_rep(tmp_path: Path):
             timeout=180,
         )
 
-    rep = out_prefix.with_suffix(".ncu-rep")
     assert rep.exists()
     (tmp_path / "baseline_test.ncu-rep").write_bytes(rep.read_bytes())
     (tmp_path / "optimized_test.ncu-rep").write_bytes(rep.read_bytes())
@@ -861,7 +860,7 @@ def test_mcp_compare_tools_include_metrics(tmp_path: Path):
             "sm__warps_active.avg.pct_of_peak_sustained_active",
         ]
     )
-    out_prefix = tmp_path / "ncu_compare"
+    rep = tmp_path / "ncu_compare.ncu-rep"
     with lock_gpu_clocks():
         subprocess.run(
             [
@@ -870,7 +869,7 @@ def test_mcp_compare_tools_include_metrics(tmp_path: Path):
                 metrics,
                 "--force-overwrite",
                 "-o",
-                str(out_prefix),
+                str(rep),
                 sys.executable,
                 str(script),
             ],
@@ -879,7 +878,6 @@ def test_mcp_compare_tools_include_metrics(tmp_path: Path):
             text=True,
             timeout=180,
         )
-    rep = out_prefix.with_suffix(".ncu-rep")
     assert rep.exists()
     (tmp_path / "baseline_compare.ncu-rep").write_bytes(rep.read_bytes())
     (tmp_path / "optimized_compare.ncu-rep").write_bytes(rep.read_bytes())

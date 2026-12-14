@@ -5,6 +5,7 @@ Single source of truth for profiler command generation and metric sets.
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 from dataclasses import dataclass
@@ -12,6 +13,14 @@ from pathlib import Path
 from typing import Any, List, Optional, Sequence
 
 from core.profiling.nvtx_helper import canonicalize_nvtx_name
+
+
+def nsys_environment_options() -> list[str]:
+    """Request a capture without environment variables on supporting Nsight releases."""
+    value = os.environ.get("AISP_NSYS_DISCARD_ENVIRONMENT", "0")
+    if value not in {"0", "1"}:
+        raise ValueError("AISP_NSYS_DISCARD_ENVIRONMENT must be 0 or 1")
+    return ["--discard-environment=true"] if value == "1" else []
 
 
 # =============================================================================
@@ -471,6 +480,7 @@ class ProfilerConfig:
             "nsys",
             "profile",
             "--force-overwrite=true",
+            *nsys_environment_options(),
             "-o",
             output_path,
             "-t", trace_types,
@@ -512,7 +522,7 @@ class ProfilerConfig:
         """Generate ncu command with configured metrics.
         
         Args:
-            output_path: Path for ncu output (without .ncu-rep extension)
+            output_path: Path for ncu output. Include the report extension for an exact filename.
             python_script: Path to Python script to profile
             python_executable: Python executable to use (defaults to sys.executable)
             metrics: Optional list of metrics (defaults to metric_set)

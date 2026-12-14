@@ -8,6 +8,8 @@ import csv
 from pathlib import Path
 from typing import Any, Dict, List
 
+from core.profiling.ncu_summary import NCU_REPORT_SUFFIXES
+
 
 def load_ncu_deepdive(code_root: Path) -> Dict[str, Any]:
     """Load NCU metrics and synthesize basic analysis."""
@@ -28,7 +30,8 @@ def load_ncu_deepdive(code_root: Path) -> Dict[str, Any]:
     ncu_files: List[Path] = []
     for profile_dir in profile_dirs:
         if profile_dir.exists():
-            ncu_files.extend(profile_dir.glob("**/*.ncu-rep"))
+            for suffix in NCU_REPORT_SUFFIXES:
+                ncu_files.extend(profile_dir.rglob(f"*{suffix}"))
             ncu_files.extend(profile_dir.glob("**/*ncu*.csv"))
 
     if ncu_files:

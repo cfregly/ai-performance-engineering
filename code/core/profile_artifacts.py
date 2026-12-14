@@ -7,7 +7,10 @@ avoid duplicating file-system scans and CSV/report generation.
 
 from __future__ import annotations
 
+import gzip
 import json
+import math
+import zlib
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
@@ -206,10 +209,10 @@ def _iter_profile_dirs(code_root: Path) -> List[Path]:
     return profile_dirs
 
 
-# The flame graph sums complete ("ph": "X") events longer than this.
+# Managed summaries retain the existing duration threshold and name limit.
 FLAME_MIN_EVENT_US = 10
-# Each category keeps only its longest event names.
 FLAME_TOP_EVENTS_PER_CATEGORY = 20
+_FLAME_ROOT = "Trace events (summed duration)"
 
 
 def chrome_trace_events(payload: Any, path: Path) -> List[Any] | None:
@@ -309,34 +312,54 @@ def find_newest_chrome_trace(code_root: Path) -> Dict[str, Any]:
     }
 
 
-def flame_graph_from_trace_events(events: List[Any], trace_path: Path) -> Dict[str, Any]:
-    """Sum the durations of complete trace events by category and event name."""
+def flame_graph_from_trace_events(
+    events: List[Any], trace_path: Path, *, summarize: bool = True
+) -> Dict[str, Any]:
+    """Group complete events by category and name. Explicit traces retain every positive duration."""
+    minimum = FLAME_MIN_EVENT_US if summarize else 0
+    name_limit = FLAME_TOP_EVENTS_PER_CATEGORY if summarize else None
     category_times: Dict[str, Dict[str, float]] = {}
     ignored_events = 0
     for event in events:
-        if not isinstance(event, dict) or not isinstance(event.get("dur", 0), (int, float)):
+        if not isinstance(event, dict):
             ignored_events += 1
             continue
-        if event.get("ph") == "X" and event.get("dur", 0) > FLAME_MIN_EVENT_US:
-            names = category_times.setdefault(event.get("cat", "other"), {})
-            name = event.get("name", "unknown")
-            names[name] = names.get(name, 0) + event["dur"]
+        if event.get("ph") != "X":
+            continue
+        duration = event.get("dur")
+        if (
+            not isinstance(duration, (int, float))
+            or isinstance(duration, bool)
+            or not math.isfinite(duration)
+            or duration < 0
+        ):
+            if not summarize:
+                raise ValueError("Each complete event must have a finite, nonnegative duration")
+            ignored_events += 1
+            continue
+        if duration > minimum:
+            names = category_times.setdefault(str(event.get("cat") or "other"), {})
+            name = str(event.get("name", "unknown"))
+            names[name] = names.get(name, 0) + duration
     children = [
         {
             "name": category,
             "value": sum(names.values()),
             "children": [
                 {"name": name, "value": value, "children": []}
-                for name, value in sorted(names.items(), key=lambda item: -item[1])[
-                    :FLAME_TOP_EVENTS_PER_CATEGORY
-                ]
+                for name, value in sorted(names.items(), key=lambda item: -item[1])[:name_limit]
             ],
         }
         for category, names in category_times.items()
     ]
     flame_data: Dict[str, Any] = {
-        "name": "GPU Execution",
+        "name": _FLAME_ROOT,
         "value": sum(child["value"] for child in children),
+        "value_unit": "us",
+        "value_semantics": (
+            "Sum of complete event durations across categories. Nested or concurrent events "
+            "can count the same interval more than once."
+        ),
         "children": children,
         "trace_path": str(trace_path),
         "trace_file": trace_path.name,
@@ -356,11 +379,41 @@ def _record_trace_selection_failure(payload: Dict[str, Any], selection: Dict[str
     _add_warning(payload, selection["error"])
 
 
-def load_flame_graph_data(code_root: Path = CODE_ROOT) -> Dict[str, Any]:
-    """Load flame graph data from the newest Chrome trace under artifacts/runs/*/profiles."""
+def _load_explicit_flame_trace(path: Path) -> Dict[str, Any]:
+    """Read only the requested Chrome trace, without searching managed runs."""
+    try:
+        if not path.name.lower().endswith((".json", ".json.gz")):
+            raise ValueError("Expected a Chrome trace ending in .json or .json.gz")
+        if not path.is_file():
+            raise ValueError("Trace file not found")
+        open_trace = gzip.open if path.suffix.lower() == ".gz" else open
+        with open_trace(path, "rt", encoding="utf-8") as stream:
+            events = chrome_trace_events(json.load(stream), path)
+        if events is None:
+            raise ValueError("Expected a traceEvents list or an array of Chrome trace events")
+        data = flame_graph_from_trace_events(events, path, summarize=False)
+        if not math.isfinite(data["value"]) or data["value"] <= 0:
+            raise ValueError("Trace must have a finite, positive sum of complete event durations")
+        data["artifact_path"] = str(path)
+        return data
+    except (OSError, EOFError, ValueError, OverflowError, RecursionError, zlib.error) as exc:
+        return {
+            "success": False,
+            "error": f"Could not read Chrome trace {path}: {exc}",
+            "error_type": "trace_read_error",
+            "trace_path": str(path),
+        }
+
+
+def load_flame_graph_data(
+    code_root: Path = CODE_ROOT, *, trace_path: str | Path | None = None
+) -> Dict[str, Any]:
+    """Read an exact trace or summarize the newest managed trace when no path is supplied."""
+    if trace_path is not None:
+        return _load_explicit_flame_trace(Path(trace_path))
     selection = find_newest_chrome_trace(code_root)
     if selection.get("error"):
-        flame_data: Dict[str, Any] = {"name": "GPU Execution", "value": 0, "children": []}
+        flame_data: Dict[str, Any] = {"name": _FLAME_ROOT, "value": 0, "children": []}
         _record_trace_selection_failure(flame_data, selection)
         return flame_data
     flame_data = flame_graph_from_trace_events(selection["events"], selection["trace_path"])

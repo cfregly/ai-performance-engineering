@@ -33,6 +33,7 @@ chapters_text/
 build/
 *.nsys-rep
 *.ncu-rep
+*.ncu-repz
 *.out
 *.err
 run_report_*.md

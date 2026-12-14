@@ -918,6 +918,13 @@ def test_nsys_summary_uses_fixture_csv(server: mcp_server.MCPServer):
     assert tool_result.get("metrics")
 
 
+def test_ncu_inputs_advertise_both_native_report_formats():
+    for name, param in (("ncu_summary", "report_path"), ("compare_ncu", "profiles_dir"), ("profile_explain", "path")):
+        description = mcp_server.TOOLS[name].input_schema["properties"][param]["description"]
+        assert ".ncu-rep," in description or ".ncu-rep " in description
+        assert ".ncu-repz" in description
+
+
 def test_ncu_summary_uses_fixture_csv(server: mcp_server.MCPServer):
     result = server.call_tool(
         "ncu_summary",

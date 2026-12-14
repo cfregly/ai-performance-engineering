@@ -7,6 +7,8 @@ import subprocess
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+NCU_REPORT_SUFFIXES = (".ncu-rep", ".ncu-repz")
+
 _NCU_NVTX_RANGE_COLUMNS = (
     "Id:Domain:Start/Stop_Range:PL_Type:PL_Value:CLR_Type:Color:Msg_Type:Msg",
     "thread Domain:Push/Pop_Range:PL_Type:PL_Value:CLR_Type:Color:Msg_Type:Msg",
@@ -237,9 +239,9 @@ def summarize_ncu_report(
     """Summarize an NCU report or exported CSV by its observed result scope.
 
     Supports:
-    - `.ncu-rep` (imports via `ncu --import ... --page raw`)
+    - `.ncu-rep` or `.ncu-repz` (imports via `ncu --import ... --page raw`)
     - `.csv` exported from `ncu --csv --page raw ...` (parsed directly)
-    - Companion `<report>.csv` next to `.ncu-rep` (parsed directly when present)
+    - Companion `<report>.csv` next to the binary report (parsed directly when present)
 
     Kernel rows retain the top-k table contract. A selected NVTX range row is
     returned as a range summary and is never exposed through kernel fields.

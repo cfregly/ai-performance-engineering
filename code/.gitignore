@@ -134,6 +134,7 @@ profile_runs/
 ch*/*_pytorch_profile/
 *.nsys-rep
 *.ncu-rep
+*.ncu-repz
 *.sqlite
 *.qdrep
 nsys_profile_*
