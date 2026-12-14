@@ -745,6 +745,12 @@ def test_cpu_ci_installs_direct_collection_dependencies() -> None:
 def test_full_test_collection_gates_cpu_and_attested_gpu_workflows() -> None:
     cpu_job = _load_workflow("benchmark-validation.yml")["jobs"]["validate"]
     cpu_step = next(step for step in cpu_job["steps"] if step["name"] == "Run full CPU test suite")
+    # Keep test names in the live log even when the runner cannot finish the XML report.
+    assert "-v" in cpu_step["run"].split()
+    assert "timeout-minutes" not in cpu_job
+    upload = next(step for step in cpu_job["steps"] if step["name"] == "Upload CPU test evidence")
+    assert upload["if"] == "always()"
+    assert upload["with"]["path"] == "code/artifacts/pytest-cpu.xml"
     gpu_job = _load_workflow("tier1-nightly.yml")["jobs"]["tier1"]
     gpu_steps = gpu_job["steps"]
     gpu_step = next(step for step in gpu_steps if step["name"] == "Run verification tests on the attested GPU runner")

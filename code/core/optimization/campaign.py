@@ -20,7 +20,7 @@ import subprocess
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from statistics import fmean, median
 from typing import Any, TypedDict
@@ -62,7 +62,7 @@ RECORD_BINDING_SHA256_KEY = "record_binding_sha256"
 
 
 def _utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(UTC).isoformat(timespec="seconds")
 
 
 def _sha256_bytes(payload: bytes) -> str:

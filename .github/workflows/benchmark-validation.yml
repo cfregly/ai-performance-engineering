@@ -73,9 +73,6 @@ defaults:
 jobs:
   validate:
     runs-on: ubuntu-latest
-    # Full CPU validation exceeded 35 minutes on a slower hosted runner.
-    # Keep the complete suite and leave time for the final audits and artifacts.
-    timeout-minutes: 60
 
     steps:
       - name: Checkout repository
@@ -163,7 +160,7 @@ jobs:
         # Collect every test file, including verification/anti-cheat suites.
         # Tests requiring real CUDA must report an explicit, narrow skip.
         # code/conftest.py provides timeout support with external plugins disabled.
-        run: python -m pytest tests -q -ra -o timeout=120 --junitxml=artifacts/pytest-cpu.xml
+        run: python -m pytest tests -v -ra --tb=short -o timeout=120 --junitxml=artifacts/pytest-cpu.xml
 
       - name: Upload CPU test evidence
         if: always()
