@@ -29,6 +29,8 @@ def test_sampling_demo_gzip_trace_reaches_cli_engine_and_mcp(tmp_path):
         "demos",
         "ch15-lm-head-sampling",
         "--",
+        "--device",
+        "cpu",
         "--hidden-size",
         "4",
         "--vocab-size",
@@ -77,6 +79,15 @@ def test_exact_trace_preserves_short_events_and_all_names(tmp_path, monkeypatch)
     assert selected["trace_path"] == str(trace.resolve())
     assert selected["value"] == sum(e["dur"] for e in events)
     assert len(selected["children"][0]["children"]) == len(events)
+
+
+def test_missing_trace_keeps_existing_output(tmp_path):
+    output = tmp_path / "output.json"
+    output.write_text("keep", encoding="utf-8")
+    with pytest.raises(subprocess.CalledProcessError) as failure:
+        _run_cli("profile", "flame", tmp_path / "missing.json", "--output", output)
+    assert "Trace file not found" in " ".join(failure.value.stdout.split())
+    assert output.read_text(encoding="utf-8") == "keep"
 
 
 def test_cli_rejects_hard_link_to_trace_as_output(tmp_path):

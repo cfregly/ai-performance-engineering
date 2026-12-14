@@ -921,6 +921,19 @@ def _inspect_ncu_range_measurement(path: Path, rows: List[Dict[str, str]]) -> Di
     }
 
 
+def _ncu_range_detail_notice(*, include_source: bool, include_disassembly: bool) -> Dict[str, List[str]]:
+    """Tell callers which kernel details a range report cannot attribute."""
+    requested = []
+    if include_source:
+        requested.append("source lines")
+    if include_disassembly:
+        requested.append("SASS disassembly")
+    if not requested:
+        return {}
+    message = f"Skipped {' and '.join(requested)} because the selected range does not identify individual kernels."
+    return {"warnings": [message]}
+
+
 def compare_ncu_files(
     profiles_dir: Path,
     pair_key: Optional[str] = None,
@@ -975,6 +988,7 @@ def compare_ncu_files(
             optimized_scope = optimized_measurement["result_scope"]
             if baseline_scope != optimized_scope:
                 return {
+                    "success": False,
                     "error": (
                         "NCU baseline/optimized result scopes differ: "
                         f"{baseline_scope!r} != {optimized_scope!r}"
@@ -1001,6 +1015,9 @@ def compare_ncu_files(
                     "baseline_provenance": baseline_measurement["provenance"],
                     "optimized_provenance": optimized_measurement["provenance"],
                     "range_comparison": range_comparison,
+                    **_ncu_range_detail_notice(
+                        include_source=include_ncu_details, include_disassembly=include_ncu_details
+                    ),
                 }
 
             baseline_metrics = baseline_measurement["metrics"]
@@ -1187,6 +1204,7 @@ def compare_ncu_files(
     optimized_scope = optimized_measurement["result_scope"]
     if baseline_scope != optimized_scope:
         return {
+            "success": False,
             "error": (
                 "NCU baseline/optimized result scopes differ: "
                 f"{baseline_scope!r} != {optimized_scope!r}"
@@ -1220,6 +1238,9 @@ def compare_ncu_files(
             "baseline_provenance": baseline_measurement["provenance"],
             "optimized_provenance": optimized_measurement["provenance"],
             "range_comparison": range_comparison,
+            **_ncu_range_detail_notice(
+                include_source=include_ncu_details, include_disassembly=include_ncu_details
+            ),
         }
 
     baseline_per_kernel = baseline_measurement["per_kernel"]
@@ -2850,7 +2871,9 @@ def classify_ncu_bottleneck(metrics: Dict[str, Any]) -> Dict[str, Any]:
                     "Cap register pressure or rebalance shared memory staging before tuning instruction schedules",
                 ]
             )
-        elif dram is not None and sm is not None and dram >= 60.0 and dram >= sm + 10.0:
+        elif sm is None or dram is None:
+            recommendations.append("Collect both SM and DRAM throughput as percentages of peak.")
+        elif dram >= 60.0 and dram >= sm + 10.0:
             regime = "memory_bandwidth_bound"
             recommendations.extend(
                 [
@@ -2859,9 +2882,7 @@ def classify_ncu_bottleneck(metrics: Dict[str, Any]) -> Dict[str, Any]:
                     "Use vectorized 128-bit loads, TMA async bulk copies, and coalesced inner-dimension layouts",
                 ]
             )
-        elif (sm is not None and dram is not None and sm >= 65.0 and sm >= dram + 10.0) or (
-            tc is not None and tc >= 60.0
-        ):
+        elif (sm >= 65.0 and sm >= dram + 10.0) or (tc is not None and tc >= 60.0):
             regime = "compute_or_tensor_core_bound"
             recommendations.extend(
                 [
@@ -2869,8 +2890,6 @@ def classify_ncu_bottleneck(metrics: Dict[str, Any]) -> Dict[str, Any]:
                     "Verify K/N tile alignment to 16/32 bytes and inspect warp stalls for pipeline bubbles between MMA and TMA",
                 ]
             )
-        elif sm is None or dram is None:
-            recommendations.append("Collect both SM and DRAM throughput as percentages of peak.")
         elif l2 is not None and l2 >= 65.0 and dram < 55.0 and sm < 55.0:
             regime = "l2_cache_bound"
             recommendations.extend(
@@ -3211,6 +3230,8 @@ def _render_explain_markdown(payload: Dict[str, Any]) -> str:
         lines.append(f"- Target: `{payload['target_path']}`")
     if payload.get("summary"):
         lines.append(f"- Summary: {payload['summary']}")
+    for warning in payload.get("warnings") or []:
+        lines.append(f"- {warning}")
 
     nsys_diag = payload.get("nsys_diagnosis")
     if isinstance(nsys_diag, dict):
@@ -3366,6 +3387,9 @@ def explain_profile_artifact(
             payload["range_summary"] = summary["range_summary"]
             payload["coverage_policy"] = summary["coverage_policy"]
             payload["provenance"] = summary["provenance"]
+            payload.update(
+                _ncu_range_detail_notice(include_source=include_source, include_disassembly=include_disassembly)
+            )
             payload["markdown_summary"] = _render_explain_markdown(payload)
             return payload
         if include_source and suffix in NCU_REPORT_SUFFIXES:
@@ -3445,8 +3469,18 @@ def explain_profile_artifact(
     # 4. Directory of baseline/optimized profile artifacts
     if target.is_dir():
         pair_health = assess_profile_pair_health(target, pair_key=pair_key)
-        nsys_comp = compare_nsys_files(target, pair_key=pair_key)
         ncu_comp = compare_ncu_files(target, pair_key=pair_key)
+        if ncu_comp and ncu_comp.get("error"):
+            return {
+                "success": False,
+                "mode": "profile_pair_dir",
+                "target_path": str(target),
+                "pair_key": pair_key,
+                "pair_health": pair_health,
+                "error": ncu_comp["error"],
+                "ncu_comparison": ncu_comp,
+            }
+        nsys_comp = compare_nsys_files(target, pair_key=pair_key)
         side_by_side = generate_side_by_side_report(target, pair_key=pair_key, ncu_comparison=ncu_comp)
 
         base_nsys_diag = None
@@ -3552,6 +3586,9 @@ def explain_profile_artifact(
         }
         if isinstance(ncu_comp, dict) and ncu_comp.get("result_scope") == "range":
             payload["range_summary"] = _summarize_ncu_side_by_side(ncu_comp)["range_summary"]
+            payload.update(
+                _ncu_range_detail_notice(include_source=include_source, include_disassembly=include_disassembly)
+            )
             payload["markdown_summary"] = _render_explain_markdown(payload)
             return payload
         if include_source and isinstance(ncu_comp, dict) and ncu_comp.get("optimized_path"):

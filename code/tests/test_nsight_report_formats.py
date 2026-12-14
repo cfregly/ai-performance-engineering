@@ -13,6 +13,13 @@ from core.profile_insights import (
 from core.profiling.profiler_config import ProfilerConfig
 
 
+@pytest.mark.parametrize("suffix", ["", ".ncu-rep", ".ncu-repz"])
+def test_explicit_ncu_output_name_across_tool_versions(suffix: str) -> None:
+    output = "attempt.1" + suffix
+    command = ProfilerConfig().get_ncu_command_for_target(output, ["workload"])
+    assert command[command.index("-o") + 1] == "attempt.1" + (suffix or ".ncu-rep")
+
+
 @pytest.mark.parametrize("first", [".ncu-rep", ".ncu-repz"])
 def test_ncu_discovery_preserves_roles_and_excludes_sidecars(tmp_path: Path, first: str) -> None:
     from core.profiling.ncu_summary import NCU_REPORT_SUFFIXES

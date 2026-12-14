@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, List, Optional, Sequence
 
+from core.profiling.ncu_summary import NCU_REPORT_SUFFIXES
 from core.profiling.nvtx_helper import canonicalize_nvtx_name
 
 
@@ -522,7 +523,7 @@ class ProfilerConfig:
         """Generate ncu command with configured metrics.
         
         Args:
-            output_path: Path for ncu output. Include the report extension for an exact filename.
+            output_path: NCU report path. Defaults to .ncu-rep when no report suffix is given.
             python_script: Path to Python script to profile
             python_executable: Python executable to use (defaults to sys.executable)
             metrics: Optional list of metrics (defaults to metric_set)
@@ -641,10 +642,11 @@ class ProfilerConfig:
         for tag in nvtx_filters:
             cmd.extend(["--nvtx-include", tag])
 
-        cmd.extend([
-            "-o", output_path,
-            *target_command,
-        ])
+        # Extensionless exports can produce a different filename across NCU releases.
+        report = str(output_path)
+        if not report.endswith(NCU_REPORT_SUFFIXES):
+            report += ".ncu-rep"
+        cmd.extend(["-o", report, *target_command])
 
         return cmd
     

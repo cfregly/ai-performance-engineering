@@ -141,43 +141,75 @@ def test_pipeline_diagnostic_commands_keep_binaries_separate() -> None:
     assert "compute-sanitizer" not in ordinary
 
 
-@pytest.mark.parametrize(
-    "missing", ["--fdevice-sanitize", "--fdevice-time-trace", "--initcheck-address-space", None]
-)
-def test_pipeline_diagnostic_rejects_unsupported_tools_and_reused_output(
-    tmp_path: Path, missing: str | None
-) -> None:
-    # These tools only print help. Every attempt to compile or run is an error.
+def _pipeline_failure(
+    tmp_path: Path, *, missing: str | None = None, nvcc_action: str = "exit 97"
+) -> str:
+    # Log tool arguments on stderr. No executable is built and the sanitizer always fails.
     options = {
         "nvcc": "--fdevice-sanitize --fdevice-time-trace --fdevice-time-trace-granularity",
         "compute-sanitizer": "--tool memcheck initcheck --error-exitcode --initcheck-address-space",
     }
     for name, flags in options.items():
         tool = tmp_path / name
+        action = nvcc_action if name == "nvcc" else "exit 42"
         tool.write_text(
             "#!/bin/sh\n"
-            'if [ "$*" != "--help" ]; then echo "unexpected execution" >&2; exit 97; fi\n'
+            f'if [ "$*" != "--help" ]; then echo "invoked {name} $*" >&2; {action}; fi\n'
             + "".join(f"echo '{flag} arg'\n" for flag in flags.split() if flag != missing),
             encoding="utf-8",
         )
         tool.chmod(0o700)
 
-    out = tmp_path / "diagnostics"
-    if missing is None:
-        out.mkdir()
-        (out / "device-time-trace.json").write_text("preserve", encoding="utf-8")
     result = subprocess.run(
-        ["make", "ARCH=sm_100", f"CUDA_DIAG_DIR={out}", "diagnose-two-stage-pipeline"],
+        [
+            "make",
+            "ARCH=sm_100",
+            f"CUDA_DIAG_DIR={tmp_path / 'diagnostics'}",
+            f"NVCC={tmp_path / 'nvcc'}",
+            f"COMPUTE_SANITIZER={tmp_path / 'compute-sanitizer'}",
+            "diagnose-two-stage-pipeline",
+        ],
         cwd=CODE_ROOT / "ch09",
         env={"PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"},
         capture_output=True,
         text=True,
     )
     assert result.returncode != 0
-    assert "unexpected execution" not in result.stderr
+    return result.stderr
+
+
+@pytest.mark.parametrize(
+    "missing", ["--fdevice-sanitize", "--fdevice-time-trace", "--initcheck-address-space", None]
+)
+def test_pipeline_diagnostic_rejects_unsupported_tools_and_reused_output(
+    tmp_path: Path, missing: str | None
+) -> None:
+    out = tmp_path / "diagnostics"
+    if missing is None:
+        out.mkdir()
+        (out / "device-time-trace.json").write_text("preserve", encoding="utf-8")
+    stderr = _pipeline_failure(tmp_path, missing=missing)
+    assert "invoked " not in stderr
     if missing is not None:
-        assert f"does not support {missing}" in result.stderr
+        assert f"does not support {missing}" in stderr
         assert not out.exists()
     else:
-        assert str(out) in result.stderr
+        assert str(out) in stderr
         assert (out / "device-time-trace.json").read_text(encoding="utf-8") == "preserve"
+
+
+def test_pipeline_diagnostic_rejects_missing_trace_after_zero_exit(tmp_path: Path) -> None:
+    stderr = _pipeline_failure(tmp_path, nvcc_action="exit 0")
+    assert "Missing device compiler trace" in stderr
+    assert stderr.count("invoked nvcc ") == 1
+    assert "invoked compute-sanitizer" not in stderr
+
+
+def test_pipeline_diagnostic_stops_after_failed_memcheck(tmp_path: Path) -> None:
+    # A nonempty marker exercises Make's file check without generating profiler data.
+    stderr = _pipeline_failure(
+        tmp_path, nvcc_action='echo marker > "$CUDA_DIAG_DIR/device-time-trace.json"; exit 0'
+    )
+    assert stderr.count("invoked nvcc ") == 2
+    assert "invoked compute-sanitizer --tool memcheck" in stderr
+    assert "--tool initcheck" not in stderr

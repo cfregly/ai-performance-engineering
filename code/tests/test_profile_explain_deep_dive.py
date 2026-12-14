@@ -18,15 +18,17 @@ from core.profile_insights import (
 from mcp import mcp_server
 
 
-def _explain_with_cli_and_mcp(path: Path) -> dict:
-    cli = CliRunner().invoke(cli_app, ["profile", "explain", str(path), "--format", "json"])
+def _explain_with_cli_and_mcp(path: Path, **options: bool) -> dict:
+    flags = [f"--{key.replace('_', '-')}" for key, enabled in options.items() if enabled]
+    cli = CliRunner().invoke(cli_app, ["profile", "explain", str(path), "--format", "json", *flags])
     assert cli.exit_code == 0, cli.output
     result = json.loads(cli.output)
-    response = mcp_server.MCPServer().call_tool("profile_explain", {"path": str(path)})
+    response = mcp_server.MCPServer().call_tool("profile_explain", {"path": str(path), **options})
     mcp_result = json.loads(response.content[0]["text"])["result"]
     assert result["success"] is mcp_result["success"] is True
     for key in ("result_scope", "ncu_diagnosis", "per_kernel_diagnosis", "next_steps"):
         assert mcp_result[key] == result[key]
+    assert mcp_result.get("warnings") == result.get("warnings")
     return result
 
 
@@ -87,6 +89,22 @@ def test_partial_ncu_metrics_cannot_establish_a_bottleneck(partial: dict) -> Non
     assert all(diagnosis["metrics"][key] == value for key, value in partial.items())
 
 
+@pytest.mark.parametrize(
+    ("counters", "expected"),
+    [
+        ({}, "insufficient_metrics"),
+        ({"dram_throughput_pct": 95.0}, "insufficient_metrics"),
+        ({"sm_throughput_pct": 75.0}, "insufficient_metrics"),
+        ({"sm_throughput_pct": 40.0, "dram_throughput_pct": 95.0}, "memory_bandwidth_bound"),
+        ({"sm_throughput_pct": 60.0, "dram_throughput_pct": 40.0}, "compute_or_tensor_core_bound"),
+    ],
+)
+def test_tensor_core_utilization_requires_sm_and_dram_for_diagnosis(counters: dict, expected: str) -> None:
+    result = classify_ncu_bottleneck({"tensor_core_utilization": 65.0, **counters})
+    assert result["metrics"]["tensor_core_pct"] == 65.0
+    assert result["regime"] == expected
+
+
 def test_explain_ch09_metrics_keeps_missing_counters_distinct_from_zero(tmp_path: Path) -> None:
     path = tmp_path / "ch09.csv"
     path.write_text(
@@ -137,6 +155,12 @@ def test_explain_ncu_range_keeps_duration_and_advice_at_range_scope(tmp_path: Pa
     assert "compute_kernel:profile" in result["markdown_summary"]
     assert len(result["next_steps"]) == 1
     assert "kernel-scoped report" in result["next_steps"][0]
+    assert not result.get("warnings")
+    requested = _explain_with_cli_and_mcp(report, include_source=True, include_disassembly=True)
+    warning, = requested["warnings"]
+    assert "source" in warning and "SASS" in warning and "range" in warning
+    assert warning in requested["markdown_summary"]
+    assert "ncu_sources" not in requested and "ncu_disassembly" not in requested
 
     (optimized / "optimized_app_range_ncu.csv").write_text(
         report.read_text(encoding="utf-8").replace("123480704", "246961408"), encoding="utf-8"
@@ -146,6 +170,50 @@ def test_explain_ncu_range_keeps_duration_and_advice_at_range_scope(tmp_path: Pa
     assert pair["ncu_diagnosis"]["metrics"]["range_time_ms"] == pytest.approx(246.961408)
     assert pair["profile_evaluation"]["deltas"]["ncu_kernel_time_delta_pct"] is None
     assert pair["next_steps"] == result["next_steps"]
+    pair_details = explain_profile_artifact(tmp_path, include_disassembly=True)
+    pair_warning, = pair_details["warnings"]
+    assert "SASS" in pair_warning and "source" not in pair_warning
+    compared = CliRunner().invoke(cli_app, ["profile", "compare-ncu", str(tmp_path), "--include-ncu-details"])
+    assert compared.exit_code == 0, compared.output
+    comparison = json.loads(compared.output)
+    assert comparison["warnings"] == [warning]
+    assert warning in comparison["markdown_summary"]
+
+
+def _assert_ncu_rejection(path: Path, command: str, expected_error: str) -> None:
+    cli = CliRunner().invoke(cli_app, ["profile", command, str(path)])
+    assert cli.exit_code == 1, cli.output
+    tool, key = ("profile_explain", "path") if command == "explain" else ("compare_ncu", "profiles_dir")
+    response = mcp_server.MCPServer().call_tool(tool, {key: str(path)})
+    assert response.is_error
+    for result in (json.loads(cli.output), json.loads(response.content[0]["text"])["result"]):
+        assert expected_error in result["error"]
+        assert result["success"] is False
+        assert "profile_evaluation" not in result and "deltas" not in result
+        assert "range_comparison" not in result and "kernel_comparison" not in result
+
+
+@pytest.mark.parametrize("command", ["explain", "compare-ncu"])
+def test_profile_tools_reject_mixed_ncu_scope_pairs(tmp_path: Path, command: str) -> None:
+    header = (
+        "ID,Kernel Name,Id:Domain:Start/Stop_Range:PL_Type:PL_Value:CLR_Type:Color:Msg_Type:Msg,"
+        "Metric Name,Metric Unit,Metric Value\n"
+    )
+    (tmp_path / "baseline_ncu.csv").write_text(
+        header + "0,range,0:<default domain>:compute_kernel:profile:none:none:none:none:none:none,"
+        "gpu__time_duration.avg,ns,1000\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "optimized_ncu.csv").write_text(
+        header + "0,matmul,,gpu__time_duration.avg,ns,700\n", encoding="utf-8"
+    )
+    _assert_ncu_rejection(tmp_path, command, "result scopes differ")
+
+
+def test_profile_explain_rejects_a_header_without_kernel_rows(tmp_path: Path) -> None:
+    path = tmp_path / "empty.csv"
+    path.write_text("ID,Kernel Name,gpu__time_duration.avg\n", encoding="utf-8")
+    _assert_ncu_rejection(path, "explain", "No kernel rows found")
 
 
 def test_benchmark_range_times_do_not_generate_kernel_regressions() -> None:

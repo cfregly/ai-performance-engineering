@@ -248,6 +248,9 @@ def main() -> int:
         raw = path.read_bytes()
         if _is_binary(path, raw):
             matched_tags: list[str] = []
+            if path.suffix.lower() == ".ncu-repz":
+                # Byte matching only sees uncompressed metadata in this container.
+                matched_tags.append("compressed_payload_unscanned")
             for name, needle in bin_needles:
                 if name == "gpu_uuid_marker":
                     # Only flag real-looking GPU UUID bytes in binary profiler captures

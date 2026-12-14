@@ -463,7 +463,9 @@ def flame(args) -> int:
         output = Path(getattr(args, 'output', None) or 'flame.html')
         if output.suffix.lower() not in ('.html', '.json'):
             raise ValueError("Flame graph output must end in .html or .json")
-        if output.resolve() == source.resolve() or (output.exists() and output.samefile(source)):
+        if output.resolve() == source.resolve() or (
+            output.exists() and source.exists() and output.samefile(source)
+        ):
             raise ValueError("Output must differ from the input trace")
         data = load_flame_graph_data(trace_path=source)
         if data.get('error'):

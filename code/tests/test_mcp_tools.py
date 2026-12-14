@@ -937,6 +937,16 @@ def test_ncu_summary_uses_fixture_csv(server: mcp_server.MCPServer):
     assert tool_result.get("success") is True
     assert tool_result.get("kernels")
 
+    from typer.testing import CliRunner
+
+    from cli.aisp import app
+
+    result = CliRunner().invoke(
+        app, ["profile", "ncu-summary", str(NCU_RAW_CSV_SAMPLE), "--top-k", "3"]
+    )
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["kernels"] == tool_result["kernels"]
+
 
 FAST_TOOL_CASES = [case for case in ALL_TOOL_CASES if not case.slow]
 

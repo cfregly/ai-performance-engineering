@@ -36,12 +36,12 @@ from core.harness.torchrun_runtime_provenance import (
     format_torchrun_runtime_provenance_frames,
 )
 from core.profiling.ncu_torchrun_capture import (
+    _CAPTURE_OWNER_ENV,
     APPLICATION_CAPTURE_RECEIPT_SCHEMA,
     CAPTURE_RECEIPT_SCHEMA,
     RANK_APPLICATION_ALL_MATCHING_CAPTURE_RECEIPT_SCHEMA,
     RANK_APPLICATION_CAPTURE_RECEIPT_SCHEMA,
     RANK_APPLICATION_KERNEL_WINDOW_CAPTURE_RECEIPT_SCHEMA,
-    _CAPTURE_OWNER_ENV,
     _all_matching_application_rows,
     _application_report_artifact,
     _args,
@@ -64,6 +64,7 @@ from core.profiling.ncu_torchrun_rank import (
     build_rank_command,
     load_rank_config,
 )
+from core.profiling.ncu_torchrun_single_rank import expected_target_command
 from core.profiling.profiler_config import MINIMAL_METRICS
 
 CODE_ROOT = Path(__file__).resolve().parents[1]
@@ -749,7 +750,9 @@ def _capture_environment(repo: Path) -> dict[str, str]:
     return environment
 
 
-def _preflight_for_ncu_version(tmp_path: Path, version_output: str) -> dict[str, object]:
+def _preflight_for_ncu_version(
+    tmp_path: Path, version_output: str
+) -> tuple[ncu_capture.NcuTorchrunCapturePlan, dict[str, object]]:
     repo, target, source = _make_git_repo(tmp_path)
     fake_ncu = _make_fake_ncu(
         tmp_path / "ncu",
@@ -761,7 +764,7 @@ def _preflight_for_ncu_version(tmp_path: Path, version_output: str) -> dict[str,
         source=source,
         ncu_path=fake_ncu,
     )
-    return ncu_capture._preflight(plan, _capture_environment(repo))
+    return plan, ncu_capture._preflight(plan, _capture_environment(repo))
 
 
 @pytest.mark.parametrize(
@@ -776,10 +779,59 @@ def test_preflight_accepts_exact_supported_ncu_version_tokens(
     tmp_path: Path,
     version_output: str,
 ) -> None:
-    metadata = _preflight_for_ncu_version(tmp_path, version_output)
+    _, metadata = _preflight_for_ncu_version(tmp_path, version_output)
 
     assert ncu_capture.SUPPORTED_NCU_VERSIONS == ("2026.2.1.0", "2026.3.1.0", "2026.4.0.0")
     assert metadata["ncu_version"] == version_output
+
+
+@pytest.mark.parametrize("version", ncu_capture.SUPPORTED_NCU_VERSIONS)
+def test_two_rank_commands_pin_report_filenames(tmp_path: Path, version: str) -> None:
+    """Check the emitted argv independently of NCU's default export suffix."""
+    kernel, metadata = _preflight_for_ncu_version(tmp_path, f"Version {version}")
+    assert metadata["ncu_version"] == f"Version {version}"
+    options = {
+        "command": list(kernel.torchrun_argv),
+        "source": kernel.source,
+        "ncu_path": kernel.ncu_path,
+    }
+
+    def check_export(argv: Sequence[str], filename: str) -> None:
+        assert argv[0] == str(kernel.ncu_path)
+        assert argv.count("--export") == 1
+        assert argv[argv.index("--export") + 1] == str(kernel.output_dir / filename)
+
+    parent = _application_plan(kernel.repo_root, **options)
+    check_export(parent.launch_argv, "application.ncu-rep")
+    for plan in (
+        kernel,
+        _plan(kernel.repo_root, replay_mode="range", all_matching_kernels=True, **options),
+        _rank_application_plan(kernel.repo_root, **options),
+        _all_matching_rank_application_plan(kernel.repo_root, **options),
+        _kernel_window_rank_application_plan(kernel.repo_root, **options),
+    ):
+        for rank in (0, 1):
+            env = {
+                "GROUP_RANK": "0",
+                "WORLD_SIZE": "2",
+                "LOCAL_WORLD_SIZE": "2",
+                "RANK": str(rank),
+                "LOCAL_RANK": str(rank),
+            }
+            argv, report, _ = build_rank_command(plan.rank_config(), env)
+            assert tuple(argv) == plan.expected_rank_argv(rank)
+            assert report == kernel.output_dir / f"rank-{rank}.ncu-rep"
+            check_export(argv, f"rank-{rank}.ncu-rep")
+
+    for rank in (0, 1):
+        single = _kernel_window_rank_application_plan(
+            kernel.repo_root,
+            application_topology="rank-single",
+            target_visible_device=rank,
+            tcp_port=None,
+            **options,
+        )
+        check_export(expected_target_command(single.rank_config()), f"rank-{rank}.ncu-rep")
 
 
 @pytest.mark.parametrize(

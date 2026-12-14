@@ -446,6 +446,7 @@ def test_nsight_automation_build_env_adds_startup_stub(tmp_path: Path):
 
 
 def test_profile_nsys_full_uses_supported_cuda_trace_categories(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("AISP_NSYS_DISCARD_ENVIRONMENT", "1")
     import subprocess
     from core.profiling.nsight_automation import NsightAutomation
 
@@ -478,6 +479,7 @@ def test_profile_nsys_full_uses_supported_cuda_trace_categories(tmp_path: Path, 
 
     assert result == tmp_path / "full_trace.nsys-rep"
     command = commands[0]
+    assert "--discard-environment=true" in command
     categories = command[command.index("--trace") + 1].split(",")
     assert categories == ["cuda", "nvtx", "osrt", "cublas", "cusolver", "cusparse", "cudnn"]
     assert command[command.index("--trace-fork-before-exec") + 1] == "true"

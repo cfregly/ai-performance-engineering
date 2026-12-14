@@ -54,6 +54,8 @@ Completion criterion: zero real private text hits, all manifest hashes match dis
 
 ## 4. Report binary capture and git-history boundaries explicitly
 
+The scanner marks every `.ncu-repz` as `compressed_payload_unscanned`. Inspect a private export with a compatible `ncu` before sharing. A byte search cannot rule out private metadata in compressed content.
+
 Never edit binary NVIDIA Nsight files (`.nsys-rep`, `.ncu-rep`, `.ncu-repz`, `.sqlite`) in place because byte substitution corrupts binary captures and breaks pinned native digests. In the final summary, state plainly:
 
 1. Exact list of any binary profiler captures still embedding capture-time host/IP/UUID metadata (so the owner can decide whether to keep or remove the raw captures).
