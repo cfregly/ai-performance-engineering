@@ -324,6 +324,7 @@ Recent sessions:
 - [PyTorch Model Optimization](resources/PyTorch_Model_Optimization.pdf)
 
 ### Monthly Meetup Summaries
+- **Dec 14, 2026** - [YouTube](https://www.youtube.com/watch?v=b6TS7elCjgo) · [Performance IQ demo](https://www.youtube.com/watch?v=b6TS7elCjgo&t=118s) by Chris Fregly · [NeurIPS 2026 Sydney Recap](https://www.youtube.com/watch?v=b6TS7elCjgo&t=599s) by Antje Barth ([slides, PDF](resources/NeurIPS_2026_Recap_Antje_Barth.pdf)) · [Faster Inference Without Silent Accuracy Regressions](https://www.youtube.com/watch?v=b6TS7elCjgo&t=1410s) by Srinidhi Goud Myadaboyina, Tech Lead Manager @ General Motors
 - **Nov 30, 2026** - [YouTube](https://www.youtube.com/watch?v=6WgWoOCG5n0): Make Your GPU Earn Its Keep: A Kernel Engineering Deep Dive by Rajat “Raj” Dandekar, Co-founder @ Vizuara
 - **Nov 16, 2026** - [YouTube](https://www.youtube.com/watch?v=F9d8kp7liKs): Wrangling PyTorch Recompiles by Chaim Rand, Machine Learning Algorithm Developer + [YouTube](https://www.youtube.com/watch?v=-JQvG7Hw8N8): Hunting Jev’s GPU Bottlenecks with Zymtrace by Israel Ogbole, Co-founder and CEO @ Zymtrace
 - **Nov 2, 2026** - [YouTube](https://www.youtube.com/watch?v=4SvFszMMI2s): Homa: A Fast Lane for Small Messages by John Ousterhout, Professor Emeritus of Computer Science @ Stanford University
