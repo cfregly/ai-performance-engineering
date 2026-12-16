@@ -695,6 +695,32 @@ def extract_nsys_metrics(nsys_rep_path: Path, output_csv: Path) -> bool:
         return False
 
 
+def _report_identity(path: Path) -> Optional[Tuple[int, int, int, int]]:
+    if not path.is_file():
+        return None
+    stat = path.stat()
+    if not stat.st_size:
+        return None
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
+def _check_report(
+    path: Path,
+    previous: Optional[Tuple[int, int, int, int]],
+    exit_code: int,
+    *,
+    dry_run: bool,
+) -> int:
+    """Require a fresh, nonempty report before extraction or a successful status."""
+    if dry_run or exit_code != 0:
+        return exit_code
+    current = _report_identity(path)
+    if current is None or current == previous:
+        log_progress("profile", "no new report", str(path))
+        return 1
+    return 0
+
+
 def run_nsys(
     example: Example,
     session_dir: Path,
@@ -725,6 +751,8 @@ def run_nsys(
     ]
     nsys_extra = unique_preserve([*BASE_NSYS_EXTRA_ARGS, *overrides.nsys_extra_args])
     command.extend(nsys_extra)
+    nsys_rep_path = Path(f"{out_base}.nsys-rep")
+    previous_report = _report_identity(nsys_rep_path)
     with nsight_target(example, "nsys") as target_command:
         command.extend(target_command)
 
@@ -741,6 +769,7 @@ def run_nsys(
             stderr_path=stderr_path,
             dry_run=context.dry_run,
         )
+    exit_code = _check_report(nsys_rep_path, previous_report, exit_code, dry_run=context.dry_run)
     (out_dir / "command.json").write_text(json.dumps({"command": command}, indent=2))
 
     if context.dry_run:
@@ -758,7 +787,6 @@ def run_nsys(
     # Automatically extract metrics from .nsys-rep file (before creating result)
     metrics_path = None
     if not context.dry_run and exit_code == 0:
-        nsys_rep_path = Path(f"{out_base}.nsys-rep")
         session_metrics_csv = session_dir / "nsys_metrics.csv"
         if extract_nsys_metrics(nsys_rep_path, session_metrics_csv):
             metrics_path = session_metrics_csv
@@ -780,15 +808,6 @@ def run_nsys(
         write_status(out_dir, exit_code=exit_code, duration=duration)
     
     return result
-
-
-def _report_identity(path: Path) -> Optional[Tuple[int, int, int, int]]:
-    if not path.is_file():
-        return None
-    stat = path.stat()
-    if not stat.st_size:
-        return None
-    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
 
 
 def run_ncu(
@@ -829,11 +848,7 @@ def run_ncu(
             stderr_path=stderr_path,
             dry_run=context.dry_run,
         )
-    if not context.dry_run and exit_code == 0:
-        report = _report_identity(out_base)
-        if report is None or report == previous_report:
-            log_progress("profile", "ncu", example.name, "no new report", str(out_base))
-            exit_code = 1
+    exit_code = _check_report(out_base, previous_report, exit_code, dry_run=context.dry_run)
     (out_dir / "command.json").write_text(json.dumps({"command": command}, indent=2))
 
     if context.dry_run:

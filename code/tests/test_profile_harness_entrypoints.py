@@ -177,26 +177,32 @@ def test_metric_extraction_rejects_empty_or_incomplete_results(
     assert output.read_text() == "prior measurement"
 
 
-def test_ncu_rejects_an_existing_report_when_no_kernel_was_profiled(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("profiler", ["nsys", "ncu"])
+@pytest.mark.parametrize("existing", [False, True])
+def test_nsight_rejects_missing_and_stale_reports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, profiler: str, existing: bool
 ) -> None:
     from core.scripts.harness.metrics_config import ProfilerOverrides
 
     example = EXAMPLE_BY_NAME["ch06_add_parallel"]
     session = tmp_path / "run"
-    directory = profile_harness.profiler_output_dir(session, "ncu", example)
+    directory = profile_harness.profiler_output_dir(session, profiler, example)
     directory.mkdir(parents=True)
-    prior = directory / f"ncu_{example.name}.ncu-rep"
-    prior.write_text("prior report")
-    tool = tmp_path / "ncu"
+    prior = directory / f"{profiler}_{example.name}.{profiler}-rep"
+    if existing:
+        prior.write_text("prior report")
+    tool = tmp_path / profiler
     tool.write_text("#!/bin/sh\necho '==WARNING== No kernels were profiled.'\n")
     tool.chmod(0o755)
     monkeypatch.setenv("PATH", str(tmp_path))
-    result = profile_harness.run_ncu(
-        example, session, argparse.Namespace(dry_run=False), None, ProfilerOverrides()
-    )
+    run = profile_harness.run_nsys if profiler == "nsys" else profile_harness.run_ncu
+    result = run(example, session, argparse.Namespace(dry_run=False), None, ProfilerOverrides())
     assert result.exit_code != 0
-    assert prior.read_text() == "prior report"
+    assert result.metrics_path is None
+    if existing:
+        assert prior.read_text() == "prior report"
+    else:
+        assert not prior.exists()
 
 
 def test_example_run_command_prefers_module_name_for_python_examples() -> None:

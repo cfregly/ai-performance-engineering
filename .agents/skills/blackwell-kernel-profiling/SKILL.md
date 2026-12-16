@@ -50,7 +50,7 @@ python -m cli.aisp profile nsys \
   --output-name smoke-nsys --timeout 60
 
 # Nsight Compute kernel metrics (discover real metric names first)
-ncu --list-sections
+ncu --query-metrics
 ncu --set basic --export kernel_run_01.ncu-rep python <script>
 
 # Run a registered benchmark factory and collect the measured kernel counters
@@ -64,8 +64,11 @@ python -m cli.aisp profile compare-ncu artifacts/runs/<run_id>/profiles/<pair_di
 ```
 
 Put the intended `nsys` and `ncu` first on `PATH` before starting Python.
-Check `nsys --version` and `ncu --version` separately. The registry runs
-benchmark factories through the paired harness wrappers. Launching a factory
+Check `nsys --version` and `ncu --version` separately. The caller’s
+`PATH` also selects `nvcc` and other CUDA executables before toolkit defaults.
+Match the compiler to `CUDA_HOME` when building extensions. The profile
+harness and CSV extractor use the paired harness wrappers for benchmark
+factories. Launching a factory
 module directly can exit successfully without running a kernel. The standalone
 CSV tool accepts kernel or application replay and checks every requested
 counter per launch. Use the paired harness for a clock-controlled comparison.
