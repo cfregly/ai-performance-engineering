@@ -94,6 +94,26 @@ def test_add_rmsnorm_preserves_input_and_returns_updated_residual():
     assert torch.equal(result.scales, expected.scales)
 
 
+def test_padded_rmsnorm_multiplies_by_the_original_width_reciprocal():
+    from labs.nvfp4_quantization.reference import _pairwise_mean_square
+
+    # The five unit squares sum exactly, including the last unpadded column.
+    # For this sum, multiplying by the rounded reciprocal differs from division.
+    x = torch.zeros(1, 1, 48, dtype=torch.bfloat16)
+    x[..., [0, 1, 15, 32, 47]] = 1
+    mean = 5 * torch.tensor(1 / 48, dtype=torch.float32)
+    assert mean != torch.tensor(5 / 48, dtype=torch.float32)
+    assert _pairwise_mean_square(x.float()).item() == mean.item()
+    result = evaluate_reference(
+        "add_rmsnorm", x, torch.ones(1), residual=torch.zeros_like(x),
+        weight=torch.ones(48, dtype=x.dtype),
+    )
+    expected = quantize_blocks((x.float() * torch.rsqrt(mean + 1e-6)).bfloat16(), torch.ones(1))
+    assert torch.equal(result.packed, expected.packed)
+    assert torch.equal(result.scales, expected.scales)
+    assert torch.equal(result.residual, x)
+
+
 def test_rmsnorm_rejects_empty_rows():
     x = torch.empty(1, 2, 0, dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="nonempty"):
@@ -209,12 +229,14 @@ def test_fused_cuda_full_buffers_and_replayed_inputs(kind):
     if torch.cuda.get_device_capability() != (10, 0):
         pytest.skip("requires SM100")
     pytest.importorskip("triton")
-    from labs.nvfp4_quantization.benchmarks import WORKLOADS, FusedPlan, NVFP4Workload, build_inputs
+    from labs.nvfp4_quantization.benchmarks import (
+        WORKLOADS, FusedPlan, NVFP4Workload, _MaterializedRMSNormPlan, build_inputs,
+    )
 
     # Include both padding/ragged cases and all six published B200 shapes.
     workloads = [NVFP4Workload(kind, 2, 3, 48)]
     if kind == "add_rmsnorm":
-        workloads.append(NVFP4Workload(kind, 2, 3, 16384))
+        workloads.extend(NVFP4Workload(kind, 2, 3, width) for width in (16, 7168, 16384))
     if kind == "quantize":
         # Exercise nonbinary batch multipliers at FP4 rounding boundaries.
         workloads.append(NVFP4Workload(kind, 8, 7, 7168))
@@ -225,12 +247,15 @@ def test_fused_cuda_full_buffers_and_replayed_inputs(kind):
         if kind == "silu_mul":
             inputs["valid_rows"][0] = 0
             inputs["valid_rows"][-1] = workload.rows
-        plan = FusedPlan(workload, inputs)
+        plans = [FusedPlan(workload, inputs)]
+        if kind == "add_rmsnorm":
+            plans.append(_MaterializedRMSNormPlan(inputs))
         for delta in [0.0, 0.125]:
             inputs["x"].add_(delta)
-            result = plan.run()
             reference = evaluate_reference(kind, **inputs)
-            assert torch.equal(result.packed, reference.packed)
-            assert torch.equal(result.scales, reference.scales)
-            if result.residual is not None:
-                assert torch.equal(result.residual, reference.residual)
+            for plan in plans:
+                result = plan.run()
+                assert torch.equal(result.packed, reference.packed)
+                assert torch.equal(result.scales, reference.scales)
+                if reference.residual is not None:
+                    assert torch.equal(result.residual, reference.residual)

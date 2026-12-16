@@ -27,10 +27,12 @@ and [block scaling](../block_scaling/README.md) remain the matrix-compute compar
 
 FP32 addition order can change a packed byte when RMSNorm lands near a BF16
 rounding boundary. Both paths sum adjacent pairs of squares in a fixed tree.
-They pad with zeros to a power of two and divide by the original width.
+They pad with zeros to a power of two and multiply the sum by the FP32
+reciprocal of the original width. Direct division can round differently.
 The RMSNorm baseline materializes the squares in PyTorch and reduces each row
 in a separate Triton kernel. This keeps the reduction to one launch. The
 independent PyTorch reference adds adjacent slices outside the timed region.
+Remeasure both paths when comparing with older runs that used `torch.mean`.
 
 - Inputs and transform outputs use BF16. RMSNorm uses FP32 with epsilon `1e-6`.
 - E2M1 values occupy two nibbles per byte, even column low, ties to even.
