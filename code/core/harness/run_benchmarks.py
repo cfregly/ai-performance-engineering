@@ -4633,7 +4633,7 @@ def profile_python_benchmark_ncu(
                         logger.warning("  %s", detail)
                     return None
                 ncu_command = profiler_config.get_ncu_command_for_target(
-                    str(ncu_output.with_suffix("")),
+                    str(ncu_output),
                     target_command,
                     metrics=metrics_override,
                     nvtx_includes=nvtx_includes,
@@ -4642,7 +4642,7 @@ def profile_python_benchmark_ncu(
                 if wrapper_path is None:
                     raise RuntimeError("Wrapper path required for non-torchrun NCU profiling")
                 ncu_command = profiler_config.get_ncu_command(
-                    str(ncu_output.with_suffix("")),
+                    str(ncu_output),
                     str(wrapper_path),
                     python_executable=sys.executable,
                     metrics=metrics_override,
@@ -4675,7 +4675,7 @@ def profile_python_benchmark_ncu(
             ncu_timeout_seconds = timing_view.timeout_for("ncu") or NCU_TIMEOUT_SECONDS
             for attempt in range(1, _NCU_DRIVER_RESOURCE_RETRY_ATTEMPTS + 1):
                 ncu_output = _attempt_output(attempt)
-                ncu_command[ncu_command.index("-o") + 1] = str(ncu_output.with_suffix(""))
+                ncu_command[ncu_command.index("-o") + 1] = str(ncu_output)
                 run_result = _run_profile_subprocess(
                     command=ncu_command,
                     cwd=chapter_dir,
@@ -4884,7 +4884,7 @@ def profile_cuda_executable_ncu(
     else:
         metrics_override = resolve_ncu_metrics(metric_set, chapter=chapter_num)
     ncu_command = profiler_config.get_ncu_command_for_target(
-        str(ncu_output.with_suffix("")),
+        str(ncu_output),
         [str(executable)],
         metrics=metrics_override,
         nvtx_includes=native_nvtx_includes,
@@ -4906,7 +4906,7 @@ def profile_cuda_executable_ncu(
         ncu_timeout_seconds = config.get_effective_timeout("ncu") or NCU_TIMEOUT_SECONDS
         for attempt in range(1, _NCU_DRIVER_RESOURCE_RETRY_ATTEMPTS + 1):
             ncu_output = _attempt_output(attempt)
-            ncu_command[ncu_command.index("-o") + 1] = str(ncu_output.with_suffix(""))
+            ncu_command[ncu_command.index("-o") + 1] = str(ncu_output)
             with _profile_clock_scope(env, config, benchmark):
                 run_result = _run_profile_subprocess(
                     command=ncu_command,

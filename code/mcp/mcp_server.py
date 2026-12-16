@@ -385,6 +385,9 @@ _OUTPUT_ENVELOPE_SUMMARY = (
 
 # Explicit overrides for tools that have notable runtime/side effects.
 _EXPECTATION_OVERRIDES: Dict[str, str] = {
+    "list_chapters": "Reads chapter and lab names through the benchmark CLI.",
+    "benchmark_targets": "Discovers benchmark targets without running them.",
+    "profile_flame": "Reads an existing trace without launching a profiler or writing files.",
     "run_benchmarks": "Runs the bench CLI; can take minutes and writes artifacts/logs under artifacts/runs/<run_id>/ by default. Run IDs are self-describing (timestamp + run kind + targets). Serialized via the MCP queue runner under artifacts/parallel_runs to prevent overlap. Also runs triage + HTML report generation unless auto_analyze/auto_report are disabled. Use artifacts_dir to control output location. For full baseline-vs-optimized profiling + diffs, use profile='deep_dive' or benchmark_deep_dive_compare.",
     "benchmark_e2e_sweep": (
         "Runs the tier1 release-confidence suite, optional discovered full sweep, cluster common-eval, "
@@ -560,7 +563,7 @@ def _expectations_from_name_and_schema(name: str, schema: Optional[Dict[str, Any
     else:
         notes.append("Typically fast, read-only snapshot.")
 
-    if props and any(_property_implies_output(prop) for prop in props):
+    if name != "profile_flame" and props and any(_property_implies_output(prop) for prop in props):
         notes.append(
             "May write files when output/path parameters are set (creates directories when needed)."
         )
@@ -1076,7 +1079,7 @@ def _collect_dir_files_recursive(dir_path: Path) -> List[Dict[str, Any]]:
 
 def _profile_prefix(path: Path) -> str:
     name = path.name
-    for suffix in (".nsys-rep", ".ncu-rep"):
+    for suffix in (".nsys-rep", ".ncu-rep", ".ncu-repz"):
         if name.endswith(suffix):
             return name[: -len(suffix)]
     return path.stem
@@ -2737,7 +2740,7 @@ def tool_clock_lock_check(params: Dict[str, Any]) -> Dict[str, Any]:
     "1) benchmark_targets → pick target like 'ch10:atomic_reduction' "
     "2) run_benchmarks(targets=['ch10:atomic_reduction'], profile='deep_dive', artifacts_dir='artifacts/runs') "
     "3) benchmark_triage(data_file=results_json from step 2) "
-    "4) profile_compare / compare_nsys / compare_ncu (point at a profiles_dir that contains baseline+optimized .nsys-rep/.ncu-rep). "
+    "4) profile_compare / compare_nsys / compare_ncu (point at a profiles_dir that contains baseline+optimized .nsys-rep and .ncu-rep or .ncu-repz reports). "
     "DEEP DIVE WORKFLOW (one-shot): use benchmark_deep_dive_compare for run+profile+diff in one call. "
     "WORKFLOW: status → list_chapters → run_benchmarks → benchmark_triage. "
     "By default, MCP runs post-benchmark triage + HTML report generation for richer detail, and emits non-LLM speedup attribution from profiler metrics when available. "
@@ -5405,18 +5408,16 @@ def tool_benchmark_compare(params: Dict[str, Any]) -> Dict[str, Any]:
 @register_tool(
     "benchmark_targets",
     "Tags: benchmarks, targets, list, chapters, examples, discovery. "
-    "List benchmark targets in chapter:example format (e.g., 'ch07:flash_attention'). "
-    "Returns: {targets: [{chapter, example, path}], count} or filtered by chapter. "
-    "USE when: Finding exact target names to pass to run_benchmarks. "
-    'Example: "List targets for ch07" or "What examples are in the attention chapter?". '
-    "PREFER list_chapters to see all chapters first. ⚡ FAST (~1s). WORKFLOW: benchmark_targets → run_benchmarks. NOT FOR: Running benchmarks (use run_benchmarks).",
+    "Find chapter:example targets for run_benchmarks. Filter by a chapter or lab from list_chapters. "
+    "The CLI returns one target per line in stdout, plus stderr and returncode. "
+    "For standalone demos such as ch15-lm-head-sampling, run aisp demos list.",
     {
         "type": "object",
         "properties": with_context_params(
             {
                 "chapter": {
                     "type": "string",
-                    "description": "Optional chapter or lab slug to filter (e.g., 'ch07', 'labs/decode')",
+                    "description": "Optional chapter or lab slug, such as ch15 or labs/decode_optimization.",
                 },
             }
         ),
@@ -7173,20 +7174,40 @@ def tool_ai_status(params: Dict[str, Any]) -> Dict[str, Any]:
 
 @register_tool(
     "profile_flame",
-    "Tags: profile, flame, hotspots, time, breakdown, visualization, call-stack. "
-    "Get flame graph data showing execution time breakdown by function/operation. "
-    "Returns: {flame_data, top_hotspots: [{function, time_pct, time_ms}], call_tree}. "
-    "USE when: Identifying time hotspots, understanding where time is spent, visualizing call stacks. "
-    'Example: "Show flame graph for my training loop" or "Where is time spent?". '
-    "ALSO USE: profile_kernels for CUDA kernel breakdown, profile_nsys for full timeline. ⚡ FAST (~2s). WORKFLOW: profile_flame → hotspots → profile_kernels.",
-    {"type": "object", "properties": with_context_params({})},
+    "Tags: profile, flame, hotspots, trace, duration. "
+    "Group complete Chrome trace events by category and name. Returns name, value, children "
+    "and trace_path. Values sum event durations in microseconds. Overlapping and nested events "
+    "can count the same interval more than once, so the sum does not measure elapsed time. "
+    "An explicit file includes all positive durations. Without a path, the newest managed JSON trace "
+    "includes events longer than 10 microseconds and lists the top 20 names per category.",
+    {
+        "type": "object",
+        "properties": with_context_params(
+            {
+                "trace_path": {
+                    "type": "string",
+                    "description": (
+                        "Exact .json or .json.gz Chrome trace, absolute or relative to code/. "
+                        "Use the trace saved by aisp demos ch15-lm-head-sampling -- --trace FILE. "
+                        "An invalid path returns an error without searching other runs."
+                    ),
+                }
+            }
+        ),
+    },
 )
 def tool_profile_flame(params: Dict[str, Any]) -> Dict[str, Any]:
-    """Get flame graph."""
+    """Read a specific Chrome trace or summarize the newest managed trace."""
     from core.engine import get_engine
 
     include_context, context_level = extract_context_opts(params)
-    result = get_engine().profile.flame_graph()
+    trace_path = None
+    if "trace_path" in params:
+        raw_path = params["trace_path"]
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            return make_error("trace_path must be a nonempty string", include_context, context_level)
+        trace_path = _resolve_profile_path(raw_path)
+    result = get_engine().profile.flame_graph(trace_path=trace_path)
     return attach_context_if_requested(result, include_context, context_level)
 
 
@@ -9634,7 +9655,7 @@ def tool_profile_compile_analysis(params: Dict[str, Any]) -> Dict[str, Any]:
     "Tags: ncu, nsight-compute, summary, kernels, top, hotspots. "
     "Summarize an existing Nsight Compute report, returning the top-N kernels with key utilization metrics. "
     "Returns: {kernels:[...], kernel_count, sort_by, total_time_sum_ms?}. "
-    '⚡ FAST (~1-10s). USE when: You want a quick "what kernel should I tune next?" table from an .ncu-rep. '
+    '⚡ FAST (~1-10s). USE when: You want a quick "what kernel should I tune next?" table from an .ncu-rep or .ncu-repz report. '
     "WORKFLOW: ncu_summary → profile_ncu (scoped) → compare_ncu.",
     {
         "type": "object",
@@ -9642,7 +9663,7 @@ def tool_profile_compile_analysis(params: Dict[str, Any]) -> Dict[str, Any]:
             {
                 "report_path": {
                     "type": "string",
-                    "description": "Path to .ncu-rep or exported NCU raw CSV",
+                    "description": "Path to .ncu-rep, .ncu-repz or exported NCU raw CSV",
                 },
                 "top_k": {
                     "type": "integer",
@@ -9657,7 +9678,7 @@ def tool_profile_compile_analysis(params: Dict[str, Any]) -> Dict[str, Any]:
                 "timeout_seconds": {
                     "type": "integer",
                     "default": 60,
-                    "description": "Timeout for `ncu --import` when report_path is .ncu-rep",
+                    "description": "Timeout for `ncu --import` for binary reports",
                 },
             }
         ),
@@ -9899,7 +9920,7 @@ def tool_compare_nsys(params: Dict[str, Any]) -> Dict[str, Any]:
             {
                 "profiles_dir": {
                     "type": "string",
-                    "description": "Directory with baseline/optimized .ncu-rep files (pair dir or a parent dir; use pair to select a sub-pair)",
+                    "description": "Directory with baseline/optimized .ncu-rep or .ncu-repz files (pair dir or a parent dir; use pair to select a sub-pair)",
                 },
                 "pair": {
                     "type": "string",
@@ -9970,7 +9991,7 @@ def tool_compare_ncu(params: Dict[str, Any]) -> Dict[str, Any]:
 @register_tool(
     "profile_explain",
     "Tags: profile, explain, deep-dive, nsys, ncu, bottleneck, optimization-loop, sass, source. "
-    "Deep-dive an Nsight Systems (.nsys-rep), Nsight Compute (.ncu-rep or .csv), baseline/optimized profile pair directory, "
+    "Deep-dive an Nsight Systems (.nsys-rep), Nsight Compute (.ncu-rep, .ncu-repz or .csv), baseline/optimized profile pair directory, "
     "or benchmark_test_results.json into structured bottleneck classification, metric deltas, optional source/SASS hotspots, "
     "and concrete next optimization hypotheses for an AI agent loop. "
     "Returns: {mode, summary, nsys_diagnosis?, ncu_diagnosis?, profile_evaluation?, next_steps, markdown_summary}. "
@@ -9982,7 +10003,7 @@ def tool_compare_ncu(params: Dict[str, Any]) -> Dict[str, Any]:
             {
                 "path": {
                     "type": "string",
-                    "description": "Path to .nsys-rep, .ncu-rep, NCU .csv, profile pair directory, or benchmark_test_results.json",
+                    "description": "Path to .nsys-rep, .ncu-rep, .ncu-repz, NCU .csv, profile pair directory, or benchmark_test_results.json",
                 },
                 "pair": {
                     "type": "string",
@@ -9991,12 +10012,12 @@ def tool_compare_ncu(params: Dict[str, Any]) -> Dict[str, Any]:
                 "include_source": {
                     "type": "boolean",
                     "default": False,
-                    "description": "Extract NCU/NSYS source-line hotspots (slower on large .ncu-rep files)",
+                    "description": "Extract NCU/NSYS source-line hotspots (slower on large reports)",
                 },
                 "include_disassembly": {
                     "type": "boolean",
                     "default": False,
-                    "description": "Extract NCU SASS disassembly hotspots from .ncu-rep (slower)",
+                    "description": "Extract NCU SASS disassembly hotspots from .ncu-rep or .ncu-repz (slower)",
                 },
                 "top_k": {
                     "type": "integer",
@@ -10040,9 +10061,8 @@ def tool_profile_explain(params: Dict[str, Any]) -> Dict[str, Any]:
 @register_tool(
     "list_chapters",
     "Tags: chapters, labs, list, discovery, book, curriculum. "
-    "List all discoverable chapters and labs from the book curriculum. "
-    "Returns: {chapters: [{name, path, description}], labs: [...]}. "
-    "⚡ FAST (~1s). USE when: Exploring what content is available. WORKFLOW: list_chapters → benchmark_targets → run_benchmarks. NOT FOR: Running benchmarks (use run_benchmarks).",
+    "Discover chapter and lab slugs to pass to benchmark_targets. The CLI returns one slug "
+    "per line in stdout, plus stderr and returncode. Run aisp demos list for standalone demos.",
     {"type": "object", "properties": with_context_params({})},
 )
 def tool_list_chapters(params: Dict[str, Any]) -> Dict[str, Any]:

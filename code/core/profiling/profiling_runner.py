@@ -347,7 +347,7 @@ def run_ncu_profiling(
     
     try:
         # Create output path
-        ncu_output = output_dir / f"ncu_{benchmark_class}"
+        ncu_output = output_dir / f"ncu_{benchmark_class}.ncu-rep"
         
         # Build ncu command using profiler_config
         metrics_list = None
@@ -373,14 +373,13 @@ def run_ncu_profiling(
             return None
         
         # Extract metrics
-        ncu_rep_path = Path(f"{ncu_output}.ncu-rep")
-        if not ncu_rep_path.exists():
+        if not ncu_output.is_file() or not ncu_output.stat().st_size:
             return None
         
-        metrics_obj = extract_ncu_metrics(ncu_rep_path)
+        metrics_obj = extract_ncu_metrics(ncu_output)
         
         return {
-            "profiling_outputs": {"ncu_rep": str(ncu_rep_path)},
+            "profiling_outputs": {"ncu_rep": str(ncu_output)},
             "metrics": metrics_obj
         }
     except (subprocess.TimeoutExpired, FileNotFoundError, Exception):

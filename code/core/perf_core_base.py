@@ -2974,6 +2974,8 @@ class PerformanceCoreBase:
     # ------------------------------------------------------------------
     def list_deep_profile_pairs(self) -> dict:
         """List all chapters/directories with baseline + optimized profile pairs."""
+        from core.profiling.ncu_summary import NCU_REPORT_SUFFIXES
+
         pairs = []
         runs_root = self.bench_root / "artifacts" / "runs"
         if runs_root.exists():
@@ -2986,8 +2988,8 @@ class PerformanceCoreBase:
                         continue
                     baseline_nsys = list(subdir.glob("*baseline*.nsys-rep"))
                     optimized_nsys = list(subdir.glob("*optimized*.nsys-rep"))
-                    baseline_ncu = list(subdir.glob("*baseline*.ncu-rep"))
-                    optimized_ncu = list(subdir.glob("*optimized*.ncu-rep"))
+                    baseline_ncu = [p for ext in NCU_REPORT_SUFFIXES for p in subdir.glob(f"*baseline*{ext}")]
+                    optimized_ncu = [p for ext in NCU_REPORT_SUFFIXES for p in subdir.glob(f"*optimized*{ext}")]
                     if not ((baseline_nsys and optimized_nsys) or (baseline_ncu and optimized_ncu)):
                         continue
 

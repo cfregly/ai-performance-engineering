@@ -132,6 +132,7 @@ def test_python_ncu_profile_uses_measured_range_and_rejects_empty_report(
     )
 
     command = json.loads(command_log.read_text(encoding="utf-8"))
+    assert command[command.index("-o") + 1].endswith(".ncu-rep")
     assert command[command.index("--nvtx-include") + 1] == "compute_kernel:profile"
     assert "--nvtx" in command
     assert "--launch-count" not in command
@@ -314,6 +315,7 @@ def test_native_ncu_accepts_only_successful_importable_scoped_fresh_report(
     )
 
     command = json.loads(command_log.read_text(encoding="utf-8"))
+    assert command[command.index("-o") + 1].endswith(".ncu-rep")
     assert command[command.index("--nvtx-include") + 1] == "compute_kernel:fixture"
     assert "--nvtx" in command
     assert "--launch-count" not in command

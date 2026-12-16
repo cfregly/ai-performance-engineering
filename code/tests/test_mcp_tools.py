@@ -918,6 +918,13 @@ def test_nsys_summary_uses_fixture_csv(server: mcp_server.MCPServer):
     assert tool_result.get("metrics")
 
 
+def test_ncu_inputs_advertise_both_native_report_formats():
+    for name, param in (("ncu_summary", "report_path"), ("compare_ncu", "profiles_dir"), ("profile_explain", "path")):
+        description = mcp_server.TOOLS[name].input_schema["properties"][param]["description"]
+        assert ".ncu-rep," in description or ".ncu-rep " in description
+        assert ".ncu-repz" in description
+
+
 def test_ncu_summary_uses_fixture_csv(server: mcp_server.MCPServer):
     result = server.call_tool(
         "ncu_summary",
@@ -929,6 +936,16 @@ def test_ncu_summary_uses_fixture_csv(server: mcp_server.MCPServer):
     tool_result = payload["result"]
     assert tool_result.get("success") is True
     assert tool_result.get("kernels")
+
+    from typer.testing import CliRunner
+
+    from cli.aisp import app
+
+    result = CliRunner().invoke(
+        app, ["profile", "ncu-summary", str(NCU_RAW_CSV_SAMPLE), "--top-k", "3"]
+    )
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["kernels"] == tool_result["kernels"]
 
 
 FAST_TOOL_CASES = [case for case in ALL_TOOL_CASES if not case.slow]

@@ -240,9 +240,19 @@ for index in range(4096):
     print(f"diagnostic-{index}-" + "x" * 240, file=sys.stderr)
 sys.stderr.flush()
 
+initialized = False
 for line in sys.stdin:
     request = json.loads(line)
-    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": {"ok": True}}), flush=True)
+    if "id" not in request:
+        assert request["method"] == "notifications/initialized"
+        initialized = True
+        continue
+    if request["method"] == "initialize":
+        result = {"capabilities": {"tools": {}}}
+    else:
+        assert initialized and request["method"] == "tools/list"
+        result = {"tools": [{"name": "diagnostics", "inputSchema": {"type": "object"}}]}
+    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
 """.lstrip(),
         encoding="utf-8",
     )
@@ -252,8 +262,15 @@ for line in sys.stdin:
         client.start()
         assert client._stderr_thread is not None
         assert client._stderr_thread.is_alive()
+        assert client.list_tools() == [{"name": "diagnostics", "inputSchema": {"type": "object"}}]
+
+        # The response on stdout can arrive while stderr still has buffered lines.
+        assert client._process is not None and client._process.stdin is not None
+        client._process.stdin.close()
+        assert client._process.wait() == 0
+        client._stderr_thread.join()
         assert client._stderr_tail
-        assert client._stderr_tail[-1].startswith("diagnostic-4095-")
+        assert client._stderr_tail[-1] == "diagnostic-4095-" + "x" * 240
     finally:
         client.stop()
 

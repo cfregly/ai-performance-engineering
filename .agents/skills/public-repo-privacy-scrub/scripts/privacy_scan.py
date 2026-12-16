@@ -20,6 +20,7 @@ BINARY_SUFFIXES = {
     ".sqlite",
     ".nsys-rep",
     ".ncu-rep",
+    ".ncu-repz",
     ".png",
     ".jpg",
     ".jpeg",
@@ -247,10 +248,13 @@ def main() -> int:
         raw = path.read_bytes()
         if _is_binary(path, raw):
             matched_tags: list[str] = []
+            if path.suffix.lower() == ".ncu-repz":
+                # Byte matching only sees uncompressed metadata in this container.
+                matched_tags.append("compressed_payload_unscanned")
             for name, needle in bin_needles:
                 if name == "gpu_uuid_marker":
                     # Only flag real-looking GPU UUID bytes in binary profiler captures
-                    if path.suffix.lower() in {".sqlite", ".nsys-rep", ".ncu-rep"}:
+                    if path.suffix.lower() in {".sqlite", ".nsys-rep", ".ncu-rep", ".ncu-repz"}:
                         if re.search(
                             rb"GPU-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
                             raw,
@@ -258,7 +262,7 @@ def main() -> int:
                             matched_tags.append("binary_gpu_uuid")
                     continue
                 if name == "macos_users_path":
-                    if path.suffix.lower() in {".sqlite", ".nsys-rep", ".ncu-rep"}:
+                    if path.suffix.lower() in {".sqlite", ".nsys-rep", ".ncu-rep", ".ncu-repz"}:
                         if re.search(rb"/Users/[A-Za-z0-9._-]+/", raw):
                             matched_tags.append("binary_macos_user_path")
                     continue

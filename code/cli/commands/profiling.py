@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import html
-import math
 import shlex
 import sys
 from pathlib import Path
@@ -413,7 +412,7 @@ def _generate_comparison_html(data: Dict[str, Any], chapter: str) -> str:
 
 
 def _flame_html(data: Dict[str, Any]) -> str:
-    """Offline SVG duration view; profile names are data, never HTML/script."""
+    """Render an offline SVG with escaped event names."""
     rectangles = []
     max_depth = 0
 
@@ -441,7 +440,8 @@ def _flame_html(data: Dict[str, Any]) -> str:
         '<style>body{font-family:system-ui;margin:24px}svg{width:100%;height:auto}text{font-size:11px;pointer-events:none}</style>'
         '</head><body><h1>Trace duration flame graph</h1>'
         '<p>Widths show summed complete-event durations, grouped by trace category. '
-        'Overlapping CPU/GPU events may double-count elapsed time. This is not a wall-time timeline or reconstructed call stack. '
+        'Nested or concurrent events may count the same interval more than once. '
+        'Use a timeline to measure elapsed time. '
         'Hover a rectangle for its full name and duration.</p>'
         f'<svg xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Trace duration flame graph" '
         f'viewBox="0 0 1200 {(max_depth + 1) * 28}">' + ''.join(rectangles) + '</svg></body></html>'
@@ -449,41 +449,27 @@ def _flame_html(data: Dict[str, Any]) -> str:
 
 
 def flame(args) -> int:
-    """Export a real Chrome trace as offline HTML/SVG or flame graph JSON."""
+    """Export a JSON or gzipped Chrome trace as offline HTML/SVG or flame graph JSON."""
     from rich.console import Console
-    from core.profiling.flame_graph import FlameGraphGenerator
+
+    from core.profile_artifacts import load_flame_graph_data
+
     console = Console()
     try:
         filename = getattr(args, 'file', None)
         if not filename:
             raise ValueError("A Chrome trace JSON file is required. Export one with torch.profiler")
         source = Path(filename)
-        if not source.is_file():
-            raise ValueError(f"Profile file not found: {source}")
-        if source.suffix.lower() != '.json':
-            raise ValueError("Only Chrome trace JSON is supported. Export binary Nsight reports to JSON first")
         output = Path(getattr(args, 'output', None) or 'flame.html')
         if output.suffix.lower() not in ('.html', '.json'):
             raise ValueError("Flame graph output must end in .html or .json")
-        if output.resolve() == source.resolve():
+        if output.resolve() == source.resolve() or (
+            output.exists() and source.exists() and output.samefile(source)
+        ):
             raise ValueError("Output must differ from the input trace")
-        # Preserve invalid durations for explicit validation instead of hiding
-        # them behind a minimum-duration filter.
-        generator = FlameGraphGenerator(min_duration_us=float('-inf'))
-        data = generator.from_chrome_trace(source, root_name='Trace events (summed duration)')
+        data = load_flame_graph_data(trace_path=source)
         if data.get('error'):
             raise ValueError(data['error'])
-
-        def validate(node):
-            value = float(node['value'])
-            if not math.isfinite(value) or value < 0:
-                raise ValueError("Trace contains non-finite or negative event durations")
-            for child in node.get('children', []):
-                validate(child)
-
-        validate(data)
-        if data['value'] <= 0 or not data.get('children'):
-            raise ValueError("Trace has no positive complete-event durations to visualize")
         for warning in data.get('warnings', []):
             console.print(f"Warning: {warning}", markup=False)
         content = json.dumps(data, indent=2, allow_nan=False) if output.suffix.lower() == '.json' else _flame_html(data)

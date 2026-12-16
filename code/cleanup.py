@@ -29,6 +29,7 @@ CACHE_DIR_PATTERNS = [
 PROFILE_FILE_PATTERNS = [
     "*.nsys-rep",
     "*.ncu-rep",
+    "*.ncu-repz",
     "*.qdrep",
     "*.sqlite",
 ]

@@ -57,10 +57,10 @@ ncu --set full \
   --launch-skip 10 \
   --launch-count 2 \
   --section Sleep,LaunchStats,MemoryWorkloadAnalysis,RooflineChart \
-  --export "${NCU_DIR}/flexattention_fp8" \
+  --export "${NCU_DIR}/flexattention_fp8.ncu-rep" \
   "${TORCHRUN_CMD[@]}" \
   --skip-power-monitor
 
 echo "[capture] Done. Inspect:"
-echo "  Nsight Systems: ${NSYS_DIR}/flexattention_fp8.qdrep"
+echo "  Nsight Systems: ${NSYS_DIR}/flexattention_fp8.nsys-rep"
 echo "  Nsight Compute: ${NCU_DIR}/flexattention_fp8.ncu-rep"

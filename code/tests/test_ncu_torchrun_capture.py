@@ -36,12 +36,12 @@ from core.harness.torchrun_runtime_provenance import (
     format_torchrun_runtime_provenance_frames,
 )
 from core.profiling.ncu_torchrun_capture import (
+    _CAPTURE_OWNER_ENV,
     APPLICATION_CAPTURE_RECEIPT_SCHEMA,
     CAPTURE_RECEIPT_SCHEMA,
     RANK_APPLICATION_ALL_MATCHING_CAPTURE_RECEIPT_SCHEMA,
     RANK_APPLICATION_CAPTURE_RECEIPT_SCHEMA,
     RANK_APPLICATION_KERNEL_WINDOW_CAPTURE_RECEIPT_SCHEMA,
-    _CAPTURE_OWNER_ENV,
     _all_matching_application_rows,
     _application_report_artifact,
     _args,
@@ -64,6 +64,7 @@ from core.profiling.ncu_torchrun_rank import (
     build_rank_command,
     load_rank_config,
 )
+from core.profiling.ncu_torchrun_single_rank import expected_target_command
 from core.profiling.profiler_config import MINIMAL_METRICS
 
 CODE_ROOT = Path(__file__).resolve().parents[1]
@@ -749,7 +750,9 @@ def _capture_environment(repo: Path) -> dict[str, str]:
     return environment
 
 
-def _preflight_for_ncu_version(tmp_path: Path, version_output: str) -> dict[str, object]:
+def _preflight_for_ncu_version(
+    tmp_path: Path, version_output: str
+) -> tuple[ncu_capture.NcuTorchrunCapturePlan, dict[str, object]]:
     repo, target, source = _make_git_repo(tmp_path)
     fake_ncu = _make_fake_ncu(
         tmp_path / "ncu",
@@ -761,7 +764,7 @@ def _preflight_for_ncu_version(tmp_path: Path, version_output: str) -> dict[str,
         source=source,
         ncu_path=fake_ncu,
     )
-    return ncu_capture._preflight(plan, _capture_environment(repo))
+    return plan, ncu_capture._preflight(plan, _capture_environment(repo))
 
 
 @pytest.mark.parametrize(
@@ -769,21 +772,72 @@ def _preflight_for_ncu_version(tmp_path: Path, version_output: str) -> dict[str,
     (
         "Version 2026.2.1.0 (build 38283040) (public-release)",
         "Version 2026.3.1.0 (build 38829034) (public-release)",
+        "Version 2026.4.0.0 (build 39012641) (public-release)",
     ),
 )
 def test_preflight_accepts_exact_supported_ncu_version_tokens(
     tmp_path: Path,
     version_output: str,
 ) -> None:
-    metadata = _preflight_for_ncu_version(tmp_path, version_output)
+    _, metadata = _preflight_for_ncu_version(tmp_path, version_output)
 
-    assert ncu_capture.SUPPORTED_NCU_VERSIONS == ("2026.2.1.0", "2026.3.1.0")
+    assert ncu_capture.SUPPORTED_NCU_VERSIONS == ("2026.2.1.0", "2026.3.1.0", "2026.4.0.0")
     assert metadata["ncu_version"] == version_output
+
+
+@pytest.mark.parametrize("version", ncu_capture.SUPPORTED_NCU_VERSIONS)
+def test_two_rank_commands_pin_report_filenames(tmp_path: Path, version: str) -> None:
+    """Check the emitted argv independently of NCU's default export suffix."""
+    kernel, metadata = _preflight_for_ncu_version(tmp_path, f"Version {version}")
+    assert metadata["ncu_version"] == f"Version {version}"
+    options = {
+        "command": list(kernel.torchrun_argv),
+        "source": kernel.source,
+        "ncu_path": kernel.ncu_path,
+    }
+
+    def check_export(argv: Sequence[str], filename: str) -> None:
+        assert argv[0] == str(kernel.ncu_path)
+        assert argv.count("--export") == 1
+        assert argv[argv.index("--export") + 1] == str(kernel.output_dir / filename)
+
+    parent = _application_plan(kernel.repo_root, **options)
+    check_export(parent.launch_argv, "application.ncu-rep")
+    for plan in (
+        kernel,
+        _plan(kernel.repo_root, replay_mode="range", all_matching_kernels=True, **options),
+        _rank_application_plan(kernel.repo_root, **options),
+        _all_matching_rank_application_plan(kernel.repo_root, **options),
+        _kernel_window_rank_application_plan(kernel.repo_root, **options),
+    ):
+        for rank in (0, 1):
+            env = {
+                "GROUP_RANK": "0",
+                "WORLD_SIZE": "2",
+                "LOCAL_WORLD_SIZE": "2",
+                "RANK": str(rank),
+                "LOCAL_RANK": str(rank),
+            }
+            argv, report, _ = build_rank_command(plan.rank_config(), env)
+            assert tuple(argv) == plan.expected_rank_argv(rank)
+            assert report == kernel.output_dir / f"rank-{rank}.ncu-rep"
+            check_export(argv, f"rank-{rank}.ncu-rep")
+
+    for rank in (0, 1):
+        single = _kernel_window_rank_application_plan(
+            kernel.repo_root,
+            application_topology="rank-single",
+            target_visible_device=rank,
+            tcp_port=None,
+            **options,
+        )
+        check_export(expected_target_command(single.rank_config()), f"rank-{rank}.ncu-rep")
 
 
 @pytest.mark.parametrize(
     "version_output",
     (
+        "Version 2026.4.0.1 (unverified patch)",
         "Version 2026.3.2.0 (unsupported numeric version)",
         "Version 2026.2.10.0 (unsupported numeric prefix)",
         "Version 2026.3.1 (prefix only)",
@@ -800,7 +854,7 @@ def test_preflight_rejects_unrecognized_or_ambiguous_ncu_versions(
     with pytest.raises(
         ValueError,
         match=(
-            r"Supported NCU versions are 2026\.2\.1\.0 and 2026\.3\.1\.0\. "
+            r"Supported NCU versions are 2026\.2\.1\.0, 2026\.3\.1\.0, 2026\.4\.0\.0\. "
             r"Observed"
         ),
     ):
@@ -815,7 +869,7 @@ def test_new_supported_ncu_version_does_not_bypass_existing_clock_gate(
     fake_ncu = _make_fake_ncu(
         tmp_path / "ncu",
         marker=marker,
-        version_output="Version 2026.3.1.0 (build 38829034) (public-release)",
+        version_output="Version 2026.4.0.0 (build 39012641) (public-release)",
     )
     plan = _plan(
         repo,
@@ -3307,6 +3361,9 @@ def test_marker_cleanup_drains_detached_child_that_ignores_sigterm(tmp_path: Pat
                 os.kill(child_pid, signal.SIGKILL)
 
 
+# Fake workers test argument and receipt handling. Cleanup and cancellation
+# tests below keep the production marker scanner.
+_CPU_RECEIPT_CONTROL = [sys.executable, "-m", "tests.ncu_capture_fixtures"]
 _CPU_CAPTURE_CONTROL = [
     sys.executable,
     "-c",
@@ -3325,7 +3382,7 @@ def test_cli_records_real_control_plane_subprocess_receipts(tmp_path: Path) -> N
     tcp_port = _free_port()
     command = _torchrun_command(target, interpreter=str(fake_python))
     cli = [
-        *_CPU_CAPTURE_CONTROL,
+        *_CPU_RECEIPT_CONTROL,
         "--label",
         "control-plane-test",
         "--repo-root",
@@ -3359,7 +3416,9 @@ def test_cli_records_real_control_plane_subprocess_receipts(tmp_path: Path) -> N
     expected_status = (
         "CAPTURE_ARTIFACTS_PRESENT" if _proc_cleanup_supported() else "CLEANUP_UNVERIFIED"
     )
-    assert result.returncode == (0 if _proc_cleanup_supported() else 1), result.stderr
+    assert result.returncode == (0 if _proc_cleanup_supported() else 1), (
+        result.stderr, receipt["cleanup"]
+    )
     assert receipt["status"] == expected_status
     assert receipt["schema"] == CAPTURE_RECEIPT_SCHEMA
     assert CAPTURE_RECEIPT_SCHEMA == "aisp.ncu-torchrun-capture.v1"
@@ -3390,7 +3449,7 @@ def test_application_cli_retains_repeated_post_main_receipts_and_one_report(
     output = tmp_path / "capture"
     command = _torchrun_command(target)
     cli = [
-        *_CPU_CAPTURE_CONTROL,
+        *_CPU_RECEIPT_CONTROL,
         "--label",
         "application-control-plane-test",
         "--repo-root",
@@ -3431,7 +3490,9 @@ def test_application_cli_retains_repeated_post_main_receipts_and_one_report(
     expected_status = (
         "CAPTURE_ARTIFACTS_PRESENT" if _proc_cleanup_supported() else "CLEANUP_UNVERIFIED"
     )
-    assert result.returncode == (0 if _proc_cleanup_supported() else 1), result.stderr
+    assert result.returncode == (0 if _proc_cleanup_supported() else 1), (
+        result.stderr, receipt["cleanup"]
+    )
     assert receipt["status"] == expected_status
     assert receipt["schema"] == APPLICATION_CAPTURE_RECEIPT_SCHEMA
     assert (
@@ -3535,7 +3596,7 @@ def test_range_replay_cli_propagates_exact_argv_and_receipt(tmp_path: Path) -> N
     tcp_port = _free_port()
     command = _torchrun_command(target, interpreter=str(fake_python))
     cli = [
-        *_CPU_CAPTURE_CONTROL,
+        *_CPU_RECEIPT_CONTROL,
         "--label",
         "range-replay-control-plane-test",
         "--repo-root",
@@ -3572,7 +3633,9 @@ def test_range_replay_cli_propagates_exact_argv_and_receipt(tmp_path: Path) -> N
     expected_status = (
         "CAPTURE_ARTIFACTS_PRESENT" if _proc_cleanup_supported() else "CLEANUP_UNVERIFIED"
     )
-    assert result.returncode == (0 if _proc_cleanup_supported() else 1), result.stderr
+    assert result.returncode == (0 if _proc_cleanup_supported() else 1), (
+        result.stderr, receipt["cleanup"]
+    )
     assert receipt["status"] == expected_status
     assert receipt["schema"] == CAPTURE_RECEIPT_SCHEMA
     assert receipt["replay_mode"] == "range"

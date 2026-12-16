@@ -20,6 +20,7 @@ import torch.profiler as profiler
 
 from core.analysis.deep_profiling_report import parse_ncu_csv
 from core.benchmark.metrics import BLACKWELL_B200, hardware_specs_for_device
+from core.profiling.ncu_summary import NCU_REPORT_SUFFIXES
 from core.profiling.nsight_systems import NsightSystemsReportParser
 from core.profiling.nvtx_helper import standardize_nvtx_label
 
@@ -147,10 +148,12 @@ class NsightComputeProfiler:
             "smsp__sass_thread_inst_executed_op_dmul_pred_on.sum",
         ]
         output_path = Path(output_name)
-        if output_path.suffix.lower() in {".csv", ".ncu-rep"}:
+        extension = output_path.suffix.lower()
+        if extension in (".csv", *NCU_REPORT_SUFFIXES):
             output_path = output_path.with_suffix("")
         csv_path = Path(f"{output_path}.csv")
-        binary_report_path = Path(f"{output_path}.ncu-rep")
+        report_suffix = extension if extension in NCU_REPORT_SUFFIXES else ".ncu-rep"
+        binary_report_path = Path(f"{output_path}{report_suffix}")
         cmd = [
             "ncu",
             "--metrics",
@@ -180,14 +183,14 @@ class NsightComputeProfiler:
             )
         if not report.is_file():
             raise ValueError(f"Nsight Compute artifact is not a file: {report}")
-        if report.suffix.lower() == ".ncu-rep":
+        if report.suffix.lower() in NCU_REPORT_SUFFIXES:
             if report.stat().st_size == 0:
                 raise ValueError(
-                    "Nsight Compute .ncu-rep artifact is empty; capture or export a "
+                    f"Nsight Compute {report.suffix} artifact is empty; capture or export a "
                     "non-empty raw CSV artifact"
                 )
             raise ValueError(
-                "Binary .ncu-rep artifacts are not parsed by this offline guide; "
+                f"Binary {report.suffix} artifacts are not parsed by this offline guide; "
                 "export one with 'ncu --import REPORT --csv --page raw' and pass "
                 "the resulting .csv file"
             )

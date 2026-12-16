@@ -162,8 +162,8 @@ class TestProfilerConfig:
         assert "--set" in cmd
         assert "--metrics" in cmd
         assert "-o" in cmd
-        assert "/tmp/test" in cmd
-    
+        assert cmd[cmd.index("-o") + 1] == "/tmp/test.ncu-rep"
+
     def test_ncu_command_with_custom_metrics(self):
         """ncu command should use custom metrics when provided."""
         config = ProfilerConfig()

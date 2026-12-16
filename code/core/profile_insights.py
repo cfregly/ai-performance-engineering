@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from core.profiling.ncu_summary import (
+    NCU_REPORT_SUFFIXES,
     _is_ncu_range_record,
     _ncu_nvtx_range_metadata,
     _range_metrics_from_model,
@@ -920,6 +921,19 @@ def _inspect_ncu_range_measurement(path: Path, rows: List[Dict[str, str]]) -> Di
     }
 
 
+def _ncu_range_detail_notice(*, include_source: bool, include_disassembly: bool) -> Dict[str, List[str]]:
+    """Tell callers which kernel details a range report cannot attribute."""
+    requested = []
+    if include_source:
+        requested.append("source lines")
+    if include_disassembly:
+        requested.append("SASS disassembly")
+    if not requested:
+        return {}
+    message = f"Skipped {' and '.join(requested)} because the selected range does not identify individual kernels."
+    return {"warnings": [message]}
+
+
 def compare_ncu_files(
     profiles_dir: Path,
     pair_key: Optional[str] = None,
@@ -927,7 +941,7 @@ def compare_ncu_files(
 ) -> Optional[Dict[str, Any]]:
     """Extract and compare ncu metrics between baseline and optimized."""
     pair_health = assess_profile_pair_health(profiles_dir, pair_key=pair_key)
-    baseline_ncu, optimized_ncu = _collect_profile_role_files(profiles_dir, ".ncu-rep")
+    baseline_ncu, optimized_ncu = _collect_profile_role_files(profiles_dir, NCU_REPORT_SUFFIXES)
     baseline_csv, optimized_csv = _collect_profile_role_files(
         profiles_dir,
         ".csv",
@@ -939,7 +953,7 @@ def compare_ncu_files(
         if error:
             return {**error, "pair_health": pair_health}
         if pair_dir:
-            baseline_ncu, optimized_ncu = _collect_profile_role_files(pair_dir, ".ncu-rep")
+            baseline_ncu, optimized_ncu = _collect_profile_role_files(pair_dir, NCU_REPORT_SUFFIXES)
             baseline_csv, optimized_csv = _collect_profile_role_files(
                 pair_dir,
                 ".csv",
@@ -974,6 +988,7 @@ def compare_ncu_files(
             optimized_scope = optimized_measurement["result_scope"]
             if baseline_scope != optimized_scope:
                 return {
+                    "success": False,
                     "error": (
                         "NCU baseline/optimized result scopes differ: "
                         f"{baseline_scope!r} != {optimized_scope!r}"
@@ -1000,6 +1015,9 @@ def compare_ncu_files(
                     "baseline_provenance": baseline_measurement["provenance"],
                     "optimized_provenance": optimized_measurement["provenance"],
                     "range_comparison": range_comparison,
+                    **_ncu_range_detail_notice(
+                        include_source=include_ncu_details, include_disassembly=include_ncu_details
+                    ),
                 }
 
             baseline_metrics = baseline_measurement["metrics"]
@@ -1186,6 +1204,7 @@ def compare_ncu_files(
     optimized_scope = optimized_measurement["result_scope"]
     if baseline_scope != optimized_scope:
         return {
+            "success": False,
             "error": (
                 "NCU baseline/optimized result scopes differ: "
                 f"{baseline_scope!r} != {optimized_scope!r}"
@@ -1219,6 +1238,9 @@ def compare_ncu_files(
             "baseline_provenance": baseline_measurement["provenance"],
             "optimized_provenance": optimized_measurement["provenance"],
             "range_comparison": range_comparison,
+            **_ncu_range_detail_notice(
+                include_source=include_ncu_details, include_disassembly=include_ncu_details
+            ),
         }
 
     baseline_per_kernel = baseline_measurement["per_kernel"]
@@ -1680,7 +1702,7 @@ def _safe_float(value: Any) -> Optional[float]:
 def _select_profile_pair_paths(
     profiles_dir: Path,
     pair_key: Optional[str],
-    suffix: str,
+    suffix: str | tuple[str, ...],
     label: str,
 ) -> tuple[Optional[Path], Optional[Path], Optional[str], Optional[Dict[str, Any]]]:
     baseline_files, optimized_files = _collect_profile_role_files(profiles_dir, suffix)
@@ -1816,7 +1838,7 @@ def generate_side_by_side_report(
         }
 
     baseline_ncu, optimized_ncu, _, ncu_error = _select_profile_pair_paths(
-        search_dir, pair_key, ".ncu-rep", "ncu"
+        search_dir, pair_key, NCU_REPORT_SUFFIXES, "ncu"
     )
     if ncu_error:
         return {"success": False, **ncu_error, "pair_health": pair_health}
@@ -2043,8 +2065,8 @@ def generate_side_by_side_report(
 def _strip_profile_suffix(name: str) -> str:
     if name.endswith(".nsys-rep"):
         return name[:-9]
-    if name.endswith(".ncu-rep"):
-        return name[:-8]
+    if name.endswith(NCU_REPORT_SUFFIXES):
+        return name.rsplit(".", 1)[0]
     if name.endswith(".csv"):
         return name[:-4]
     if name.endswith(".sqlite"):
@@ -2135,7 +2157,7 @@ def _classify_profile_role(path: Path) -> Optional[str]:
 
 def _collect_profile_role_files(
     profiles_dir: Path,
-    suffix: str,
+    suffix: str | tuple[str, ...],
     name_predicate: Optional[Callable[[Path], bool]] = None,
 ) -> Tuple[List[Path], List[Path]]:
     def _safe_mtime_ns(path: Path) -> int:
@@ -2147,8 +2169,8 @@ def _collect_profile_role_files(
     def _capture_order(path: Path) -> Tuple[int, str]:
         return (_safe_mtime_ns(path), str(path.absolute()))
 
-    files = list(profiles_dir.glob(f"*{suffix}"))
-    files.extend(list(profiles_dir.rglob(f"*{suffix}")))
+    suffixes = (suffix,) if isinstance(suffix, str) else suffix
+    files = [path for ext in suffixes for path in profiles_dir.rglob(f"*{ext}") if path.is_file()]
 
     # Avoid recursive self-noise from internal copy staging.
     files = [
@@ -2440,7 +2462,7 @@ def assess_profile_pair_health(
 
     search_dir = pair_dir or profiles_dir
     baseline_nsys, optimized_nsys = _collect_profile_role_files(search_dir, ".nsys-rep")
-    baseline_ncu_rep, optimized_ncu_rep = _collect_profile_role_files(search_dir, ".ncu-rep")
+    baseline_ncu_rep, optimized_ncu_rep = _collect_profile_role_files(search_dir, NCU_REPORT_SUFFIXES)
     baseline_ncu_csv, optimized_ncu_csv = _collect_profile_role_files(
         search_dir,
         ".csv",
@@ -2672,6 +2694,12 @@ def _generate_optimization_insight(baseline_api: Dict, optimized_api: Dict) -> s
     return "; ".join(insights) if insights else "Profile comparison available"
 
 
+_NCU_RANGE_GUIDANCE = (
+    "NCU metrics cover the selected range. Collect a kernel-scoped report "
+    "before tuning an individual kernel."
+)
+
+
 def generate_recommendations_from_profiles(result: Dict[str, Any]) -> List[str]:
     """Generate recommendations based on profile comparison data."""
     recommendations: List[str] = []
@@ -2711,10 +2739,7 @@ def generate_recommendations_from_profiles(result: Dict[str, Any]) -> List[str]:
                     pass
 
     if not recommendations and isinstance(ncu, dict) and ncu.get("result_scope") == "range":
-        recommendations.append(
-            "NCU metrics cover the selected range. Collect a kernel-scoped report "
-            "before tuning an individual kernel."
-        )
+        recommendations.append(_NCU_RANGE_GUIDANCE)
     elif not recommendations:
         recommendations.append("Profile both baseline and optimized to get detailed recommendations")
 
@@ -2731,13 +2756,13 @@ def _pick_metric_value(metrics: Dict[str, Any], candidates: Tuple[str, ...]) -> 
         if raw is None:
             continue
         val = _safe_float(raw)
-        if val is not None:
+        if val is not None and math.isfinite(val):
             return val
     return None
 
 
 def classify_ncu_bottleneck(metrics: Dict[str, Any]) -> Dict[str, Any]:
-    """Classify an Nsight Compute metric dictionary into a concrete GPU bottleneck regime."""
+    """Classify only what the measured counters and capture scope support."""
     sm = _pick_metric_value(
         metrics,
         (
@@ -2794,13 +2819,13 @@ def classify_ncu_bottleneck(metrics: Dict[str, Any]) -> Dict[str, Any]:
             "l1tex__t_sectors_pipe_lsu_mem_local_op_ld.sum",
         ),
     )
-    kernel_ms = _pick_metric_value(
-        metrics,
-        ("kernel_time_ms", "range_time_ms", "gpu__time_duration.avg"),
-    )
+    range_ms = _pick_metric_value(metrics, ("range_time_ms",))
+    is_range = range_ms is not None or (isinstance(metrics, dict) and metrics.get("result_scope") == "range")
 
     normalized = {
-        "kernel_time_ms": kernel_ms,
+        "kernel_time_ms": None if is_range else _pick_metric_value(
+            metrics, ("kernel_time_ms", "gpu__time_duration.avg")
+        ),
         "sm_throughput_pct": sm,
         "dram_throughput_pct": dram,
         "l2_throughput_pct": l2,
@@ -2814,7 +2839,15 @@ def classify_ncu_bottleneck(metrics: Dict[str, Any]) -> Dict[str, Any]:
     recommendations: List[str] = []
     regime = "insufficient_metrics"
 
-    if any(v is not None for v in (sm, dram, l2, occ, tc)):
+    if is_range:
+        if range_ms is None:
+            range_ms = _pick_metric_value(metrics, ("gpu__time_duration.avg",))
+        normalized["range_time_ms"] = range_ms
+        regime = "range_only"
+        if range_ms is not None:
+            evidence.append(f"Selected range duration {range_ms:.12g} ms")
+        recommendations.append(_NCU_RANGE_GUIDANCE)
+    elif any(v is not None for v in (sm, dram, l2, occ, tc)):
         if sm is not None:
             evidence.append(f"SM throughput {sm:.1f}%")
         if dram is not None:
@@ -2830,11 +2863,6 @@ def classify_ncu_bottleneck(metrics: Dict[str, Any]) -> Dict[str, Any]:
         if local_spill is not None and local_spill > 0:
             evidence.append(f"local memory spills detected ({local_spill:.0f})")
 
-        sm_v = sm or 0.0
-        dram_v = dram or 0.0
-        l2_v = l2 or 0.0
-        tc_v = tc or 0.0
-
         if local_spill is not None and local_spill > 0:
             regime = "register_spill_bound"
             recommendations.extend(
@@ -2843,7 +2871,9 @@ def classify_ncu_bottleneck(metrics: Dict[str, Any]) -> Dict[str, Any]:
                     "Cap register pressure or rebalance shared memory staging before tuning instruction schedules",
                 ]
             )
-        elif dram is not None and (dram_v >= 60.0 and (sm is None or dram_v >= sm_v + 10.0)):
+        elif sm is None or dram is None:
+            recommendations.append("Collect both SM and DRAM throughput as percentages of peak.")
+        elif dram >= 60.0 and dram >= sm + 10.0:
             regime = "memory_bandwidth_bound"
             recommendations.extend(
                 [
@@ -2852,7 +2882,7 @@ def classify_ncu_bottleneck(metrics: Dict[str, Any]) -> Dict[str, Any]:
                     "Use vectorized 128-bit loads, TMA async bulk copies, and coalesced inner-dimension layouts",
                 ]
             )
-        elif (sm is not None and sm_v >= 65.0 and (dram is None or sm_v >= dram_v + 10.0)) or tc_v >= 60.0:
+        elif (sm >= 65.0 and sm >= dram + 10.0) or (tc is not None and tc >= 60.0):
             regime = "compute_or_tensor_core_bound"
             recommendations.extend(
                 [
@@ -2860,7 +2890,7 @@ def classify_ncu_bottleneck(metrics: Dict[str, Any]) -> Dict[str, Any]:
                     "Verify K/N tile alignment to 16/32 bytes and inspect warp stalls for pipeline bubbles between MMA and TMA",
                 ]
             )
-        elif l2 is not None and l2_v >= 65.0 and dram_v < 55.0 and sm_v < 55.0:
+        elif l2 is not None and l2 >= 65.0 and dram < 55.0 and sm < 55.0:
             regime = "l2_cache_bound"
             recommendations.extend(
                 [
@@ -2868,7 +2898,7 @@ def classify_ncu_bottleneck(metrics: Dict[str, Any]) -> Dict[str, Any]:
                     "Stage reused tiles in shared memory (SMEM/TMEM) to cut repeated L2 traffic",
                 ]
             )
-        elif occ is not None and occ < 30.0 and sm_v < 50.0 and dram_v < 50.0:
+        elif occ is not None and occ < 30.0 and sm < 50.0 and dram < 50.0:
             regime = "occupancy_or_register_bound"
             recommendations.extend(
                 [
@@ -2876,7 +2906,9 @@ def classify_ncu_bottleneck(metrics: Dict[str, Any]) -> Dict[str, Any]:
                     "Consider smaller block tiles, split-K for small M, or persistent kernels that hide latency with software pipelining",
                 ]
             )
-        elif sm_v < 35.0 and dram_v < 35.0 and l2_v < 35.0:
+        elif l2 is None:
+            recommendations.append("Collect L2 throughput as a percentage of peak to check cache utilization.")
+        elif sm < 35.0 and dram < 35.0 and l2 < 35.0:
             regime = "latency_or_underutilized"
             recommendations.extend(
                 [
@@ -2893,7 +2925,7 @@ def classify_ncu_bottleneck(metrics: Dict[str, Any]) -> Dict[str, Any]:
                 ]
             )
 
-        if occ is not None and occ < 25.0 and regime != "occupancy_or_register_bound":
+        if occ is not None and occ < 25.0 and regime not in {"occupancy_or_register_bound", "insufficient_metrics"}:
             recommendations.append(
                 f"Low occupancy advisory ({occ:.1f}%): verify register count and shared memory per CTA are intentional"
             )
@@ -3082,6 +3114,8 @@ def evaluate_benchmark_profile_metrics(
 
     base_diag = classify_ncu_bottleneck(base_ncu)
     opt_diag = classify_ncu_bottleneck(opt_ncu)
+    opt_is_range = opt_diag["regime"] == "range_only"
+    mixed_scopes = (base_diag["regime"] == "range_only") != opt_is_range
 
     def _pct_delta(before: Optional[float], after: Optional[float]) -> Optional[float]:
         if before is None or after is None or before == 0:
@@ -3089,7 +3123,7 @@ def evaluate_benchmark_profile_metrics(
         return round((after - before) / before * 100.0, 2)
 
     def _pp_delta(before: Optional[float], after: Optional[float]) -> Optional[float]:
-        if before is None or after is None:
+        if mixed_scopes or before is None or after is None:
             return None
         return round(after - before, 2)
 
@@ -3115,12 +3149,13 @@ def evaluate_benchmark_profile_metrics(
                 f"Timing speedup is {speedup:.2f}x but nsys total_gpu_time_ms increased by "
                 f"{deltas['nsys_gpu_time_delta_pct']:+.1f}% (verify capture range alignment)"
             )
-    if om["local_mem_spill"] is not None and om["local_mem_spill"] > 0:
+    if not opt_is_range and om["local_mem_spill"] is not None and om["local_mem_spill"] > 0:
         warnings.append(
             f"Optimized kernel has local memory register spills ({om['local_mem_spill']:.0f})"
         )
     if (
-        om["occupancy_pct"] is not None
+        not opt_is_range
+        and om["occupancy_pct"] is not None
         and om["occupancy_pct"] < 25.0
         and deltas["occupancy_delta_pp"] is not None
         and deltas["occupancy_delta_pp"] < -15.0
@@ -3195,6 +3230,8 @@ def _render_explain_markdown(payload: Dict[str, Any]) -> str:
         lines.append(f"- Target: `{payload['target_path']}`")
     if payload.get("summary"):
         lines.append(f"- Summary: {payload['summary']}")
+    for warning in payload.get("warnings") or []:
+        lines.append(f"- {warning}")
 
     nsys_diag = payload.get("nsys_diagnosis")
     if isinstance(nsys_diag, dict):
@@ -3214,9 +3251,22 @@ def _render_explain_markdown(payload: Dict[str, Any]) -> str:
     if isinstance(ncu_diag, dict):
         lines.append("")
         lines.append("### Nsight Compute (`ncu`)")
-        lines.append(f"- Bottleneck regime: `{ncu_diag.get('regime')}`")
+        if ncu_diag.get("regime") == "range_only":
+            nvtx_range = (payload.get("range_summary") or {}).get("nvtx_range")
+            if nvtx_range:
+                lines.append(f"- Selected NVTX range `{nvtx_range}`")
+        else:
+            lines.append(f"- Bottleneck regime: `{ncu_diag.get('regime')}`")
         if ncu_diag.get("evidence"):
             lines.append(f"- Evidence: {', '.join(ncu_diag['evidence'])}")
+        for row in payload.get("per_kernel_diagnosis") or []:
+            times = [
+                f"{label} {row[key]:.12g} ms"
+                for key, label in (("avg_time_ms", "average"), ("total_time_ms", "total"))
+                if row.get(key) is not None
+            ]
+            timing = f" ({', '.join(times)})" if times else ""
+            lines.append(f"- `{row['kernel']}`{timing}")
 
     evaluation = payload.get("profile_evaluation")
     if isinstance(evaluation, dict):
@@ -3254,7 +3304,7 @@ def explain_profile_artifact(
     include_disassembly: bool = False,
     top_k: int = 8,
 ) -> Dict[str, Any]:
-    """Deep-dive an .nsys-rep, .ncu-rep, NCU CSV, profile pair dir, or benchmark_test_results.json."""
+    """Deep-dive an .nsys-rep, .ncu-rep, .ncu-repz, NCU CSV, profile pair dir, or benchmark_test_results.json."""
     target = Path(path).expanduser()
     if not target.exists():
         return {"success": False, "error": f"Path not found: {target}"}
@@ -3280,7 +3330,7 @@ def explain_profile_artifact(
         return payload
 
     # 2. Single Nsight Compute report or exported raw CSV
-    if target.is_file() and suffix in {".ncu-rep", ".csv"}:
+    if target.is_file() and suffix in (*NCU_REPORT_SUFFIXES, ".csv"):
         from core.profiling.ncu_summary import summarize_ncu_report
 
         summary = summarize_ncu_report(target, top_k=top_k)
@@ -3293,38 +3343,36 @@ def explain_profile_artifact(
                 "raw_summary": summary,
             }
 
-        agg_metrics: Dict[str, Any] = {}
         per_kernel_diag: List[Dict[str, Any]] = []
         if summary.get("result_scope") == "range":
-            range_info = summary.get("range_summary") or {}
-            agg_metrics = dict(range_info.get("metrics") or {})
-            if range_info.get("range_time_ms") is not None:
-                agg_metrics.setdefault("range_time_ms", range_info["range_time_ms"])
+            range_info = summary["range_summary"]
+            ncu_diag = classify_ncu_bottleneck(
+                {
+                    **range_info["metrics"],
+                    "result_scope": "range",
+                    "range_time_ms": range_info["range_time_ms"],
+                }
+            )
         else:
-            kernels = summary.get("kernels") or []
-            if kernels:
-                top_kernel = kernels[0]
-                agg_metrics = dict(top_kernel.get("metrics") or {})
-                if top_kernel.get("avg_time_ms") is not None:
-                    agg_metrics.setdefault("kernel_time_ms", top_kernel["avg_time_ms"])
-                for row in kernels[:top_k]:
-                    k_metrics = dict(row.get("metrics") or {})
-                    if row.get("avg_time_ms") is not None:
-                        k_metrics.setdefault("kernel_time_ms", row["avg_time_ms"])
-                    k_diag = classify_ncu_bottleneck(k_metrics)
-                    per_kernel_diag.append(
-                        {
-                            "kernel": row.get("kernel") or row.get("name"),
-                            "launches": row.get("launches"),
-                            "total_time_ms": row.get("total_time_ms"),
-                            "avg_time_ms": row.get("avg_time_ms"),
-                            "regime": k_diag["regime"],
-                            "metrics": k_diag["metrics"],
-                            "recommendations": k_diag["recommendations"][:2],
-                        }
-                    )
-
-        ncu_diag = classify_ncu_bottleneck(agg_metrics)
+            # The summary already orders and selects the requested kernel rows.
+            kernels = summary["kernels"]
+            diagnoses = [
+                classify_ncu_bottleneck({**row["metrics"], "kernel_time_ms": row["time_avg_ms"]})
+                for row in kernels
+            ]
+            ncu_diag = diagnoses[0]
+            for row, diagnosis in zip(kernels, diagnoses, strict=True):
+                per_kernel_diag.append(
+                    {
+                        "kernel": row["kernel_name"],
+                        "launches": row.get("launches"),
+                        "total_time_ms": row["time_sum_ms"],
+                        "avg_time_ms": row["time_avg_ms"],
+                        "regime": diagnosis["regime"],
+                        "metrics": diagnosis["metrics"],
+                        "recommendations": diagnosis["recommendations"][:2],
+                    }
+                )
         payload = {
             "success": True,
             "mode": "ncu_single",
@@ -3335,9 +3383,18 @@ def explain_profile_artifact(
             "per_kernel_diagnosis": per_kernel_diag,
             "next_steps": list(ncu_diag["recommendations"]),
         }
-        if include_source and suffix == ".ncu-rep":
+        if summary["result_scope"] == "range":
+            payload["range_summary"] = summary["range_summary"]
+            payload["coverage_policy"] = summary["coverage_policy"]
+            payload["provenance"] = summary["provenance"]
+            payload.update(
+                _ncu_range_detail_notice(include_source=include_source, include_disassembly=include_disassembly)
+            )
+            payload["markdown_summary"] = _render_explain_markdown(payload)
+            return payload
+        if include_source and suffix in NCU_REPORT_SUFFIXES:
             payload["ncu_sources"] = _extract_ncu_sources(target, limit=12)
-        if include_disassembly and suffix == ".ncu-rep":
+        if include_disassembly and suffix in NCU_REPORT_SUFFIXES:
             payload["ncu_disassembly"] = _extract_ncu_disassembly(target, limit=40)
         payload["markdown_summary"] = _render_explain_markdown(payload)
         return payload
@@ -3412,8 +3469,18 @@ def explain_profile_artifact(
     # 4. Directory of baseline/optimized profile artifacts
     if target.is_dir():
         pair_health = assess_profile_pair_health(target, pair_key=pair_key)
-        nsys_comp = compare_nsys_files(target, pair_key=pair_key)
         ncu_comp = compare_ncu_files(target, pair_key=pair_key)
+        if ncu_comp and ncu_comp.get("error"):
+            return {
+                "success": False,
+                "mode": "profile_pair_dir",
+                "target_path": str(target),
+                "pair_key": pair_key,
+                "pair_health": pair_health,
+                "error": ncu_comp["error"],
+                "ncu_comparison": ncu_comp,
+            }
+        nsys_comp = compare_nsys_files(target, pair_key=pair_key)
         side_by_side = generate_side_by_side_report(target, pair_key=pair_key, ncu_comparison=ncu_comp)
 
         base_nsys_diag = None
@@ -3440,7 +3507,15 @@ def explain_profile_artifact(
         if opt_nsys_diag and opt_nsys_diag.get("total_gpu_time_ms") is not None:
             opt_m_dict["nsys"] = {"total_gpu_time_ms": opt_nsys_diag["total_gpu_time_ms"]}
 
-        if isinstance(ncu_comp, dict):
+        if isinstance(ncu_comp, dict) and ncu_comp.get("result_scope") == "range":
+            comparison = ncu_comp["range_comparison"]
+            for arm, destination in (("baseline", base_m_dict), ("optimized", opt_m_dict)):
+                destination["ncu"] = {
+                    **{row["name"]: row[arm] for row in comparison["metrics"]},
+                    "result_scope": "range",
+                    "range_time_ms": comparison[f"{arm}_range_time_ms"],
+                }
+        elif isinstance(ncu_comp, dict):
             b_ncu: Dict[str, float] = {}
             o_ncu: Dict[str, float] = {}
             agg = ncu_comp.get("aggregate")
@@ -3509,13 +3584,20 @@ def explain_profile_artifact(
             "side_by_side_report": side_by_side,
             "next_steps": next_steps[:6],
         }
+        if isinstance(ncu_comp, dict) and ncu_comp.get("result_scope") == "range":
+            payload["range_summary"] = _summarize_ncu_side_by_side(ncu_comp)["range_summary"]
+            payload.update(
+                _ncu_range_detail_notice(include_source=include_source, include_disassembly=include_disassembly)
+            )
+            payload["markdown_summary"] = _render_explain_markdown(payload)
+            return payload
         if include_source and isinstance(ncu_comp, dict) and ncu_comp.get("optimized_path"):
             opt_ncu_p = Path(ncu_comp["optimized_path"])
-            if opt_ncu_p.exists() and opt_ncu_p.suffix.lower() == ".ncu-rep":
+            if opt_ncu_p.exists() and opt_ncu_p.suffix.lower() in NCU_REPORT_SUFFIXES:
                 payload["optimized_ncu_sources"] = _extract_ncu_sources(opt_ncu_p, limit=12)
         if include_disassembly and isinstance(ncu_comp, dict) and ncu_comp.get("optimized_path"):
             opt_ncu_p = Path(ncu_comp["optimized_path"])
-            if opt_ncu_p.exists() and opt_ncu_p.suffix.lower() == ".ncu-rep":
+            if opt_ncu_p.exists() and opt_ncu_p.suffix.lower() in NCU_REPORT_SUFFIXES:
                 payload["optimized_ncu_disassembly"] = _extract_ncu_disassembly(opt_ncu_p, limit=40)
         payload["markdown_summary"] = _render_explain_markdown(payload)
         return payload
@@ -3523,7 +3605,7 @@ def explain_profile_artifact(
     return {
         "success": False,
         "error": (
-            f"Unsupported profile path '{target}'. Pass an .nsys-rep, .ncu-rep, NCU .csv, "
+            f"Unsupported profile path '{target}'. Pass an .nsys-rep, .ncu-rep, .ncu-repz, NCU .csv, "
             "profile pair directory, or benchmark_test_results.json."
         ),
     }

@@ -5,6 +5,7 @@ Extracts performance metrics from test outputs, NCU reports, Nsys reports,
 PyTorch profiler outputs, and benchmark JSON files.
 """
 
+from core.profiling.ncu_summary import NCU_REPORT_SUFFIXES
 from core.utils import compile_utils as _compile_utils_patch  # noqa: F401
 import csv
 import json
@@ -472,9 +473,9 @@ def discover_and_extract_all(directory: Path) -> Dict[str, Any]:
             results["benchmark"][json_file.name] = metrics
     
     # Extract from NCU reports
-    for ncu_file in directory.rglob("*.ncu-rep"):
-        metrics = extract_from_ncu_report(ncu_file)
-        results["ncu"][ncu_file.name] = metrics
+    for suffix in NCU_REPORT_SUFFIXES:
+        for ncu_file in directory.rglob(f"*{suffix}"):
+            results["ncu"][ncu_file.name] = extract_from_ncu_report(ncu_file)
     
     # Extract from Nsys reports
     for nsys_file in directory.rglob("*.nsys-rep"):

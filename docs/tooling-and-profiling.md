@@ -66,6 +66,40 @@ as hang evidence. Each attachment is a bounded observation and does not establis
 complete execution coverage. Zymtrace can provide supplemental observations, but
 it is not the sole diagnostic path.
 
+## CUDA 13.5 pipeline diagnostics
+
+Use this check for a Chapter 9 build that produces the wrong sums or may
+read uninitialized shared memory. In a separate shell, put the chosen
+toolkit and profiler binaries first on `PATH`. This leaves the repository's
+CUDA 13.0 PyTorch environment unchanged. The following example targets a B200.
+
+```bash
+nvcc --version
+compute-sanitizer --version
+nsys --version
+ncu --version
+run_dir=$(mktemp -d)
+make -C ch09 ARCH=sm_100 CUDA_VERSION=13.5 \
+  CUDA_DIAG_DIR="$run_dir/pipeline" diagnose-two-stage-pipeline
+python -m cli.aisp profile flame "$run_dir/pipeline/device-time-trace.json" \
+  --output "$run_dir/compile.html"
+```
+
+The target checks the selected tools' options before compiling twice.
+[Compute Sanitizer](https://docs.nvidia.com/compute-sanitizer/ComputeSanitizer/index.html)
+runs Memcheck on the instrumented build and Initcheck on the normal build
+with global and shared memory checking enabled. Each run verifies every sum
+for 1, 2, 3 and 8 tiles. Run the instrumented binary only under Memcheck.
+Use a new output directory for each attempt.
+
+The [compiler trace](https://docs.nvidia.com/cuda/cuda-compiler-driver-nvcc/index.html)
+records compilation events at a one-microsecond threshold. For a runtime
+trace, use the [Chapter 15 sampler](../code/ch15/README.md) with `--trace`.
+The CLI and MCP `profile_flame` accept a specific `.json` or `.json.gz`
+Chrome trace. Pass its path as `trace_path` in MCP. The summary adds complete
+event durations in microseconds. Nested and concurrent intervals can overlap,
+so use the original timeline to measure elapsed time.
+
 ## NVIDIA Nsight Systems
 
 Check the installed binary and supported trace options on the target:
@@ -86,6 +120,12 @@ timeline. Add library/NCCL tracing only if the installed version advertises it.
 The timeline can expose stream dependencies, transfers and idle gaps. Verify that
 its captured interval covers the intended work.
 
+On a version advertising [`--discard-environment`](https://docs.nvidia.com/nsight-systems/UserGuide/index.html),
+set `AISP_NSYS_DISCARD_ENVIRONMENT=1` for the Python profiler commands and MCP
+server to omit environment variables from new reports. The command fails if
+the option is unsupported. Inspect captures before sharing them because paths,
+arguments and machine identifiers can still appear.
+
 The repository wrapper accepts a quoted command:
 
 ```bash
@@ -102,10 +142,19 @@ Discover metrics on the actual GPU instead of copying legacy nvprof names:
 ncu --version
 ncu --list-sections
 ncu --query-metrics --query-metrics-mode all
-ncu --set basic --export=kernel_attempt_01 \
+ncu --set basic --export=kernel_attempt_01.ncu-rep \
   python tests/fixtures/mcp_torch_profile_target.py
 ncu --import kernel_attempt_01.ncu-rep --page raw --csv > kernel_attempt_01.csv
 ```
+
+Specify the report extension when another step needs an exact filename.
+An extensionless export on Nsight Compute 2026.4.0 produced a
+[compressed report](https://docs.nvidia.com/nsight-compute/ReleaseNotes/)
+with the `.ncu-repz` suffix. Keep that filename. Both native formats work with
+`profile ncu-summary`, `profile explain` and `profile compare-ncu` using
+a compatible `ncu` on `PATH`. An absent counter cannot establish low utilization.
+Range summaries describe the selected NVTX range. Use kernel-level capture
+for per-kernel conclusions.
 
 The [Nsight Compute CLI guide](https://docs.nvidia.com/nsight-compute/NsightComputeCli/index.html)
 explains section sets and metric suffixes. `achieved_occupancy`,
@@ -122,12 +171,12 @@ The explicit `core.profiling.ncu_torchrun_capture` command launches one profiler
 per rank, with TCP coordination and lockstep limited to named NCCL NVTX ranges.
 That kernel and range topology supports one Linux host, two visible GPUs, and
 the repository's five minimal metrics. The preflight gate recognizes the exact
-NCU version tokens `2026.2.1.0` and `2026.3.1.0`, which correspond to Nsight
-Compute 2026.2.1 and 2026.3.1. It rejects every other version token. Version
+NCU version tokens `2026.2.1.0`, `2026.3.1.0` and `2026.4.0.0`. It rejects
+every other version token. Version
 recognition changes only tool admission. The same source, topology, metric,
 replay, process, device, artifact, cleanup, and reconciliation gates still
-apply. Recognizing NCU 2026.3.1 does not establish that a hardware capture
-passed or that shutdown behavior differs from NCU 2026.2.1.
+apply. A single-GPU capture with NCU 2026.4.0 does not qualify two-rank
+replay or establish how its processes shut down.
 
 The helper uses kernel replay by default or explicit range replay. Application
 replay has three explicit topologies. The default `parent` topology wraps the
@@ -158,7 +207,7 @@ Every capture still rejects invalid percentages. Never clamp the values,
 normalize them using a peer's duration, or accept a report by dropping a metric.
 
 From a clean checkout's `code/` directory, use the Python environment for the
-workload and set `NCU` to the absolute path of a recognized 2026.2.1 or 2026.3.1
+workload and set `NCU` to the absolute path of a recognized 2026.2.1, 2026.3.1 or 2026.4.0
 executable. Choose unused loopback ports and a new output directory for each
 attempt:
 

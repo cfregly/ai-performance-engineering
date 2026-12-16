@@ -60,6 +60,34 @@ python -m cli.aisp profile compare-nsys artifacts/runs/<run_id>/profiles/<pair_d
 python -m cli.aisp profile compare-ncu artifacts/runs/<run_id>/profiles/<pair_dir> --include-ncu-details
 ```
 
+## Check a CUDA 13.5 build
+
+Use the [pipeline diagnostics](../../../docs/tooling-and-profiling.md#cuda-135-pipeline-diagnostics)
+to check global and shared memory initialization and run compiler-instrumented
+Memcheck on a separate binary. Record the selected tools' versions independently
+of `torch.version.cuda`. Keep the compiler trace separate from runtime measurements.
+
+## Read a sampler trace
+
+From `code/`, capture the Chapter 15 CPU reference in a fresh directory.
+The demo preserves an existing trace and rejects attempts to overwrite it.
+
+```bash
+run_dir=$(mktemp -d)
+python -m cli.aisp demos ch15-lm-head-sampling -- --device cpu \
+  --batch-size 3 --hidden-size 4 --vocab-size 11 --tile-size 4 \
+  --trace "$run_dir/cpu.json" > "$run_dir/report.json"
+```
+
+1. Check the exit status and `report.json`. A complete trace can survive a parity
+   failure. Expect `all_token_ids_match` to be true and `vocabulary_tiles` to be 3.
+2. Open `cpu.json` in a trace viewer. Under `lm_head_sampling.materialized`, find
+   one `aten::mm` projecting 11 columns. Under `lm_head_sampling.tiled`, find
+   three projecting 4, 4, and 3. The largest projection shrinks from 33 to 12
+   elements. This example measures neither peak memory nor speedup.
+3. On a CUDA host, repeat with `--device cuda` and new output paths. Require
+   a positive-duration `kernel` event before claiming CUDA execution.
+
 ## Two-tier agent optimization loop (CLI + MCP)
 
 Keep the inner edit loop fast and gate deeper profiling deliberately so `ncu` kernel replay (`10x-100x` overhead and exclusive GPU profiler lock) never blocks iteration:
@@ -75,6 +103,18 @@ replay, follow the rank-local TCP workflow in `docs/tooling-and-profiling.md` an
 
 ## Evidence rules
 
+- Use `profile_flame` with an explicit `trace_path` to inspect the same trace as
+  the CLI. Summed durations can include overlapping intervals.
+- Record the exact NCU output path. Both `.ncu-rep` and `.ncu-repz` are native
+  reports. Pass the actual path to `profile_explain`. Check which counters
+  were captured before classifying utilization.
+- Chapter 9 profiling targets process every built example by default. Select
+  one with `make -C ch09 ARCH=sm_100 TARGETS=two_stage_pipeline_sm100 profile-ncu`.
+  Inspect each output and the final status. The sweep continues after failures.
+- Check the harness profiler's `.command.json` status and error. A process can
+  exit zero and still fail because it left live child processes.
+- NCU range metrics describe the selected range. Collect a kernel-scoped report
+  before attributing a bottleneck to an individual kernel.
 - Never substitute profiled duration for a separately measured end-to-end timing.
 - Confirm that a Torch trace actually contains CUDA kernel, memcpy, or memset events
   with positive durations before citing GPU activity.

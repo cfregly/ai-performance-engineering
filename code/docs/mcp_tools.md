@@ -173,8 +173,8 @@ Generated from `mcp.mcp_server.TOOLS`. Run `python -m scripts.generate_mcp_docs`
 - `nsys_summary`: Quick Nsight Systems summary stats without full profile capture
 - `profile_compare`: Generate visual flame graph comparison showing WHY optimized code is faster
 - `profile_compile_analysis`: Summarize torch.compile behavior from the latest benchmark results (graphs, breaks, time in compile)
-- `profile_explain`: Deep-dive an Nsight Systems (.nsys-rep), Nsight Compute (.ncu-rep or .csv), baseline/optimized profile pair directory, or benchmark_test_results.json into structured bottleneck classification, metric deltas, optional source/SASS hotspots, and concrete next optimization hypotheses for an AI agent loop
-- `profile_flame`: Get flame graph data showing execution time breakdown by function/operation
+- `profile_explain`: Deep-dive an Nsight Systems (.nsys-rep), Nsight Compute (.ncu-rep, .ncu-repz or .csv), baseline/optimized profile pair directory, or benchmark_test_results.json into structured bottleneck classification, metric deltas, optional source/SASS hotspots, and concrete next optimization hypotheses for an AI agent loop
+- `profile_flame`: Group complete Chrome trace events by category and name
 - `profile_hta`: Run Nsight Systems capture with HTA (Holistic Trace Analysis) for automated bottleneck detection
 - `profile_kernels`: Get CUDA kernel execution breakdown: time per kernel, launch counts, occupancy hints
 - `profile_list_profiles`: List available baseline/optimized profile pairs discovered under artifacts
@@ -230,13 +230,13 @@ Generated from `mcp.mcp_server.TOOLS`. Run `python -m scripts.generate_mcp_docs`
 - `benchmark_opportunities`: Rank benchmark evidence by next optimization opportunity
 - `benchmark_overview`: Summarize the latest benchmark results (status counts, top speedups, per-chapter stats)
 - `benchmark_report`: Generate PDF/HTML report from benchmark results for sharing and documentation
-- `benchmark_targets`: List benchmark targets in chapter:example format (e.g., 'ch07:flash_attention')
+- `benchmark_targets`: Find chapter:example targets for run_benchmarks
 - `benchmark_tier1`: Inspect canonical Tier-1 suite history, trends, or per-target history, or launch `aisp bench run-tier1` (use dry_run=true to preview)
 - `benchmark_trends`: Compute performance trends over time (avg/max speedup by run)
 - `benchmark_triage`: 🔍 POST-BENCHMARK ANALYSIS: Analyze benchmark results and get actionable recommendations
 - `benchmark_variants`: Shortcut to profile and generate optimized variants via LLM: runs benchmarks with profile='minimal', forces LLM analysis, applies patches, and rebenchmarks patched variants by default
 - `benchmark_verify`: Run verification or read-only audit/quarantine/expectations inspection via `aisp bench`
-- `list_chapters`: List all discoverable chapters and labs from the book curriculum
+- `list_chapters`: Discover chapter and lab slugs to pass to benchmark_targets
 - `render_benchmark_run`: Render BenchmarkRun YAML through the shared backend template renderer
 - `run_benchmarks`: Run benchmarks via the bench CLI with optional profiling and LLM analysis
 

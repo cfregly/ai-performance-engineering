@@ -15,6 +15,7 @@ from pathlib import Path
 
 import torch
 
+from core.profiling.ncu_summary import NCU_REPORT_SUFFIXES
 from labs.nvfp4_quantization.benchmarks import NVFP4Workload, build_inputs
 from labs.trace_replay.adapters import (
     CODE_ROOT,
@@ -304,7 +305,7 @@ def profiler_receipts(outcomes, event_root):
         return reports, ["paired replay must contain exactly one optimized outcome"]
     for arm, outcome in (("baseline", baseline), ("optimized", optimized[0])):
         statuses = outcome.get(f"{arm}_profiler_statuses")
-        for profiler, suffix in (("nsys", ".nsys-rep"), ("ncu", ".ncu-rep")):
+        for profiler, suffixes in (("nsys", (".nsys-rep",)), ("ncu", NCU_REPORT_SUFFIXES)):
             if not isinstance(statuses, dict) or statuses.get(profiler) != "succeeded":
                 issues.append(f"{arm}:{profiler}: native capture did not explicitly succeed")
                 continue
@@ -317,7 +318,7 @@ def profiler_receipts(outcomes, event_root):
                     path = CODE_ROOT / path
                 relative = path.absolute().relative_to(event_root / "harness")
                 report = safe_file(event_root / "harness", relative.as_posix())
-                if report.suffix != suffix or report.stat().st_size <= 0:
+                if report.suffix not in suffixes or report.stat().st_size <= 0:
                     raise ValueError("native report must have the correct suffix and nonempty contents")
                 reports.append({
                     "arm": arm, "profiler": profiler,
