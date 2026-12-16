@@ -94,6 +94,63 @@ def test_add_rmsnorm_preserves_input_and_returns_updated_residual():
     assert torch.equal(result.scales, expected.scales)
 
 
+def test_rmsnorm_rejects_empty_rows():
+    x = torch.empty(1, 2, 0, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="nonempty"):
+        evaluate_reference(
+            "add_rmsnorm", x, torch.ones(1), residual=x, weight=torch.empty(0, dtype=x.dtype)
+        )
+
+
+def _rms_rounding_inputs(device):
+    # Each 2^-12 contribution squares to half an FP32 ulp at 1. Summing
+    # those terms into 1 serially changes the BF16 result at column 1.
+    x = torch.zeros(1, 128, 2048, dtype=torch.bfloat16, device=device)
+    x[..., 0] = 1
+    x[..., 1] = 2**-12
+    x[..., 64] = 85 / 1024
+    x[..., 96] = 249 / 32768
+    x[..., 128::128] = 2**-12
+    weight = torch.zeros(2048, dtype=x.dtype, device=device)
+    weight[0], weight[1] = 17 / 128, 114
+    return {
+        "x": x,
+        "residual": torch.zeros_like(x),
+        "weight": weight,
+        "global_scale": torch.ones(1, device=device),
+        "valid_rows": torch.tensor([128], device=device, dtype=torch.int32),
+    }
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_rmsnorm_rounding_boundary_preserves_the_first_packed_byte(device):
+    if device == "cuda" and (
+        not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 0)
+    ):
+        pytest.skip("requires SM100")
+    inputs = _rms_rounding_inputs(device)
+    expected = evaluate_reference("add_rmsnorm", **inputs)
+    # Adjacent-pair FP32 accumulation rounds column 1 to BF16 1.25.
+    # With a unit scale, ties-to-even selects E2M1 code 2.
+    assert (expected.packed[..., 0] == 0x27).all()
+    assert (expected.scales[..., 0] == 0x38).all()
+    if device == "cuda":
+        pytest.importorskip("triton")
+        from labs.nvfp4_quantization.benchmarks import NVFP4Benchmark
+
+        for optimized in (False, True):
+            bench = NVFP4Benchmark("add_rmsnorm", optimized, input_tensors=inputs)
+            bench.setup()
+            try:
+                bench.benchmark_fn()
+                bench.capture_verification_payload()
+                assert torch.equal(bench.output.packed, expected.packed)
+                assert torch.equal(bench.output.scales, expected.scales)
+                assert torch.equal(bench.output.residual, inputs["x"])
+            finally:
+                bench.teardown()
+
+
 def test_expert_mask_and_silu_fusion():
     generator = torch.Generator().manual_seed(602)
     x = torch.randn(2, 3, 64, generator=generator).bfloat16()
@@ -156,6 +213,8 @@ def test_fused_cuda_full_buffers_and_replayed_inputs(kind):
 
     # Include both padding/ragged cases and all six published B200 shapes.
     workloads = [NVFP4Workload(kind, 2, 3, 48)]
+    if kind == "add_rmsnorm":
+        workloads.append(NVFP4Workload(kind, 2, 3, 16384))
     if kind == "quantize":
         # Exercise nonbinary batch multipliers at FP4 rounding boundaries.
         workloads.append(NVFP4Workload(kind, 8, 7, 7168))

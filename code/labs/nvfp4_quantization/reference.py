@@ -136,6 +136,20 @@ def dequantize(result: Quantized, global_scale):
     )
 
 
+def _pairwise_mean_square(h):
+    """Match adjacent FP32 pairs even when a row needs zero padding."""
+    width = h.shape[-1]
+    if width == 0:
+        raise ValueError("RMSNorm requires a nonempty row")
+    squares = h.square()
+    padded = 1 << (width - 1).bit_length()
+    if padded != width:
+        squares = functional.pad(squares, (0, padded - width))
+    while squares.shape[-1] > 1:
+        squares = squares[..., 0::2] + squares[..., 1::2]
+    return squares * (1.0 / width)
+
+
 def evaluate_reference(
     kind, x, global_scale, *, residual=None, weight=None, valid_rows=None, eps=1e-6
 ):
@@ -154,7 +168,7 @@ def evaluate_reference(
             raise ValueError("add_rmsnorm requires matching BF16 residual and row weight")
         residual_output = x + residual
         h = residual_output.float()
-        normalized = h * torch.rsqrt(h.square().mean(-1, keepdim=True) + eps) * weight.float()
+        normalized = h * torch.rsqrt(_pairwise_mean_square(h) + eps) * weight.float()
         values = normalized.to(x.dtype)
     elif kind == "silu_mul":
         if x.shape[-1] % 32:

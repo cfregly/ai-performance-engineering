@@ -6,6 +6,24 @@ from triton.language.extra.cuda import libdevice
 
 
 @triton.jit
+def _pairwise_mean_square(squares, width: tl.constexpr, levels: tl.constexpr):
+    # The FP32 addition order matters when a BF16 midpoint changes a packed byte.
+    for level in tl.static_range(levels):
+        left, right = tl.split(tl.reshape(squares, (1 << (levels - level - 1), 2)))
+        squares = left + right
+    return tl.sum(squares, axis=0) * (1.0 / width)
+
+
+@triton.jit
+def row_mean_square(squares_ptr, out_ptr, width: tl.constexpr, levels: tl.constexpr):
+    """Reduce the materialized baseline's FP32 squares in one launch."""
+    row = tl.program_id(0)
+    offsets = tl.arange(0, 1 << levels)
+    squares = tl.load(squares_ptr + row * width + offsets, offsets < width, other=0.0)
+    tl.store(out_ptr + row, _pairwise_mean_square(squares, width, levels))
+
+
+@triton.jit
 def fused_quantize(
     input_ptr,
     residual_ptr,
@@ -21,8 +39,9 @@ def fused_quantize(
     padded_rows: tl.constexpr,
     padded_groups: tl.constexpr,
     eps: tl.constexpr,
-    block_size: tl.constexpr,
+    levels: tl.constexpr,
 ):
+    block_size: tl.constexpr = 1 << levels
     index = tl.program_id(0)
     batch = index // num_rows
     row = index % num_rows
@@ -38,7 +57,7 @@ def fused_quantize(
         ).to(tl.float32)
         h = (x + r).to(tl.bfloat16).to(tl.float32)
         tl.store(residual_out_ptr + index * num_cols + offsets, h.to(tl.bfloat16), offsets < num_cols)
-        variance = tl.sum(h * h, axis=0) / num_cols
+        variance = _pairwise_mean_square(h * h, num_cols, levels)
         weight = tl.load(weight_ptr + offsets, offsets < num_cols, other=0).to(tl.float32)
         values = (h * tl.rsqrt(variance + eps) * weight).to(tl.bfloat16).to(tl.float32)
     elif kind == "silu_mul":

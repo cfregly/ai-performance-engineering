@@ -8,7 +8,7 @@ import torch
 
 from core.benchmark.verification_mixin import VerificationPayloadMixin
 from core.harness.benchmark_harness import BaseBenchmark, BenchmarkConfig
-from labs.nvfp4_quantization.reference import Quantized, evaluate_reference
+from labs.nvfp4_quantization.reference import Quantized, evaluate_reference, quantize_blocks
 
 
 @dataclass(frozen=True)
@@ -110,18 +110,22 @@ def validate_inputs(workload, inputs):
                 raise ValueError(f"invalid {name} tensor")
 
 
+def _load_kernels():
+    try:
+        return importlib.import_module("labs.nvfp4_quantization.kernels")
+    except ModuleNotFoundError as exc:
+        if exc.name not in {"triton", "triton.language"}:
+            raise
+        raise RuntimeError("SKIPPED: NVFP4 kernels require Triton") from exc
+
+
 class FusedPlan:
     def __init__(self, workload, inputs):
         require_sm100(inputs["x"].device)
         validate_inputs(workload, inputs)
         self.workload, self.inputs = workload, inputs
         w = workload
-        try:
-            self.kernels = importlib.import_module("labs.nvfp4_quantization.kernels")
-        except ModuleNotFoundError as exc:
-            if exc.name not in {"triton", "triton.language"}:
-                raise
-            raise RuntimeError("SKIPPED: fused NVFP4 requires Triton") from exc
+        self.kernels = _load_kernels()
         device = inputs["x"].device
         if device.type != "cuda":
             raise ValueError("fused plan inputs must be on CUDA")
@@ -158,11 +162,36 @@ class FusedPlan:
             self.padded_rows,
             self.padded_groups,
             1e-6,
-            1 << (w.cols - 1).bit_length(),
+            (w.cols - 1).bit_length(),
             num_warps=8,
             enable_fp_fusion=False,
         )
         return self.output
+
+
+class _MaterializedRMSNormPlan:
+    """Keep the row reduction to one launch while materializing each transform."""
+
+    def __init__(self, inputs):
+        self.reduce = _load_kernels().row_mean_square
+        self.inputs = inputs
+        x = inputs["x"]
+        self.mean = torch.empty((*x.shape[:-1], 1), device=x.device, dtype=torch.float32)
+
+    def run(self):
+        residual = self.inputs["x"] + self.inputs["residual"]
+        h = residual.float()
+        width = h.shape[-1]
+        self.reduce[(self.mean.numel(),)](
+            h.square(), self.mean, width, (width - 1).bit_length(),
+            num_warps=8, enable_fp_fusion=False,
+        )
+        normalized = h * torch.rsqrt(self.mean + 1e-6) * self.inputs["weight"].float()
+        result = quantize_blocks(
+            normalized.bfloat16(), self.inputs["global_scale"], valid_rows=self.inputs["valid_rows"]
+        )
+        result.residual = residual
+        return result
 
 
 class NVFP4Benchmark(VerificationPayloadMixin, BaseBenchmark):
@@ -222,7 +251,12 @@ class NVFP4Benchmark(VerificationPayloadMixin, BaseBenchmark):
                 for name, value in self._input_tensors.items()
             }
         validate_inputs(self.workload, self.inputs)
-        self.plan = FusedPlan(self.workload, self.inputs) if self.optimized else None
+        if self.optimized:
+            self.plan = FusedPlan(self.workload, self.inputs)
+        elif self.kind == "add_rmsnorm":
+            self.plan = _MaterializedRMSNormPlan(self.inputs)
+        else:
+            self.plan = None
 
     def benchmark_fn(self):
         if self.inputs is None:
@@ -230,7 +264,7 @@ class NVFP4Benchmark(VerificationPayloadMixin, BaseBenchmark):
         self.output = None
         self.output = (
             self.plan.run()
-            if self.optimized
+            if self.plan is not None
             else evaluate_reference(self.workload.kind, **self.inputs)
         )
 
