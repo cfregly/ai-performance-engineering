@@ -9,9 +9,9 @@ Usage examples:
   python -m core.profiling.extract_ncu_metrics --example ch06_add_parallel \
       --metrics default --output artifacts/runs/analysis/metrics/ch06_add_parallel.csv
 
-By default we collect a set of latency/throughput counters that are useful when
-contrasting vectorised vs scalar kernels. The script reuses the profiling harness'
-example registry, so any registered example name can be passed via --example.
+The default metrics cover duration, throughput and occupancy. Benchmark factories
+run through the harness wrapper. Only kernels in its measured NVTX range count.
+The CSV requires a finite value for each requested counter on each launch.
 """
 
 from __future__ import annotations
@@ -19,8 +19,9 @@ from __future__ import annotations
 import argparse
 import csv
 import json
-import os
+import math
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -29,12 +30,11 @@ from typing import List
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
+from core.profiling.metrics_extractor import _ncu_csv_table
 from core.scripts.harness.profile_harness import (
-    CUDA_BIN_DIRS,
-    CUDA_LIB_DIRS,
     REPO_ROOT as HARNESS_ROOT,
     base_env,
-    example_run_command,
+    nsight_target,
     EXAMPLE_BY_NAME,
 )
 
@@ -44,15 +44,6 @@ DEFAULT_METRICS = [
     "sm__throughput.avg.pct_of_peak_sustained_elapsed",
     "sm__warps_active.avg.pct_of_peak_sustained_active",
 ]
-
-
-def resolve_ncu() -> str:
-    """Return the Nsight Compute binary path, searching CUDA toolchain locations."""
-    for directory in CUDA_BIN_DIRS:
-        candidate = Path(directory) / "ncu"
-        if candidate.exists() and os.access(candidate, os.X_OK):
-            return str(candidate)
-    return "ncu"
 
 
 def ensure_dirs(output: Path) -> None:
@@ -79,10 +70,45 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--replay-mode",
         default="kernel",
-        choices=["kernel", "application", "singlepass"],
+        choices=["kernel", "application"],
         help="Nsight Compute replay mode (default: kernel).",
     )
     return parser.parse_args()
+
+
+def _kernel_metrics(raw_output: str, metrics: List[str]):
+    """Require the requested counters on each launch before replacing an existing CSV."""
+    try:
+        header, rows = _ncu_csv_table(
+            raw_output,
+            required_headers=("ID", "Kernel Name", "Metric Name", "Metric Value"),
+            reject_overlong_rows=True,
+        )
+    except ValueError as exc:
+        raise SystemExit(f"Malformed kernel metrics: {exc}") from exc
+    if not rows:
+        raise SystemExit("Nsight Compute recorded no kernel metrics. Check the launch and NVTX range.")
+
+    launches = {}
+    for row in rows:
+        name = row["Metric Name"]
+        if not row["ID"].isdigit() or not row["Kernel Name"].strip() or not name.strip():
+            raise SystemExit("Malformed kernel metrics. Expected a launch ID, kernel and counter name.")
+        launch = (row.get("Process ID"), row["ID"], row["Kernel Name"])
+        seen = launches.setdefault(launch, set())
+        if name in metrics:
+            try:
+                value = float(row["Metric Value"].replace(",", ""))
+            except ValueError:
+                value = math.nan
+            if not math.isfinite(value) or name in seen:
+                raise SystemExit(f"Invalid or duplicate {name} for kernel ID {row['ID']}")
+            seen.add(name)
+    for (_, kernel_id, _), seen in launches.items():
+        missing = set(metrics) - seen
+        if missing:
+            raise SystemExit(f"Missing metrics for kernel ID {kernel_id}: {', '.join(sorted(missing))}")
+    return header, rows
 
 
 def main() -> None:
@@ -111,11 +137,16 @@ def main() -> None:
         output_path = output_dir / f"{example.name}_{timestamp}.csv"
     ensure_dirs(output_path)
 
-    ncu_path = resolve_ncu()
+    env = base_env(example)
+    ncu_path = shutil.which("ncu", path=env["PATH"])
+    if ncu_path is None:
+        raise SystemExit("Nsight Compute (ncu) was not found on the profiler PATH.")
     base_command = [
         ncu_path,
-        "--set",
-        "full",
+        "--page",
+        "details",
+        "--print-metric-name",
+        "name",
         "--metrics",
         ",".join(metrics),
         "--replay-mode",
@@ -123,19 +154,9 @@ def main() -> None:
         "--csv",
     ]
 
-    command = base_command + example_run_command(example, HARNESS_ROOT)
-
-    env = base_env(example)
-    # Guarantee Nsight can resolve libraries when CUDA toolkit is not on the default loader path.
-    for var, candidates in (("PATH", CUDA_BIN_DIRS), ("LD_LIBRARY_PATH", CUDA_LIB_DIRS)):
-        segments = [p for p in env.get(var, "").split(os.pathsep) if p]
-        for candidate in candidates:
-            if os.path.isdir(candidate) and candidate not in segments:
-                segments.insert(0, candidate)
-        env[var] = os.pathsep.join(segments)
-
-    print(f"[extract-ncu] Running: {' '.join(command)}")
-    try:
+    with nsight_target(example, "ncu", replay_mode=args.replay_mode) as target:
+        command = base_command + target
+        print(f"[extract-ncu] Running: {' '.join(command)}")
         completed = subprocess.run(  # noqa: S603
             command,
             cwd=str(example.resolved_workdir(HARNESS_ROOT)),
@@ -144,29 +165,22 @@ def main() -> None:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            timeout=60,  # 60 second timeout - extraction can be slow for detailed reports
         )
-    except subprocess.TimeoutExpired:
-        print(f"[extract-ncu] WARNING: NCU extraction timed out after 60s (file may be very large or hanging)")
-        return
 
     raw_output = completed.stdout
     stderr_path = output_path.with_suffix(".stderr.log")
     stderr_path.write_text(completed.stderr)
-
-    # Filter narration from CSV output (retain only comma-delimited rows)
-    csv_lines: List[str] = []
-    for line in raw_output.splitlines():
-        if "," in line and not line.startswith("=="):
-            csv_lines.append(line)
-    if csv_lines:
-        Path(output_path).write_text("\n".join(csv_lines) + "\n")
-    else:
-        Path(output_path).write_text(raw_output)
-
     if completed.returncode != 0:
         print(f"[extract-ncu] Nsight Compute exited with {completed.returncode}. See {stderr_path}", file=sys.stderr)
         raise SystemExit(completed.returncode)
+
+    # Nsight status messages can follow the CSV on stdout.
+    table = "\n".join(line for line in raw_output.splitlines() if not line.startswith("=="))
+    header, rows = _kernel_metrics(table, metrics)
+    with output_path.open("w", newline="", encoding="utf-8") as output:
+        writer = csv.DictWriter(output, fieldnames=header)
+        writer.writeheader()
+        writer.writerows(rows)
 
     print(f"[extract-ncu] Metrics written to {output_path}")
 

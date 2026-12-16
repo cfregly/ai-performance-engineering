@@ -23,6 +23,17 @@ def _dedupe_entries(entries: Iterable[str]) -> List[str]:
     return ordered
 
 
+def tool_search_path(directories: Iterable[str], *, path: Optional[str] = None) -> str:
+    """Search the caller's PATH before any additional tool directories."""
+    if path is None:
+        path = os.environ.get("PATH", os.defpath)
+    entries = path.split(os.pathsep) if path else []
+    for directory in directories:
+        if directory not in entries and os.path.isdir(directory):
+            entries.append(directory)
+    return os.pathsep.join(entries)
+
+
 def build_repo_python_env(
     repo_root: Path,
     *,

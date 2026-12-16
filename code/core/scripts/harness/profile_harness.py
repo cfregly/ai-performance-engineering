@@ -5,14 +5,23 @@ import argparse
 import json
 import os
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
+from core.discovery import is_benchmark_entrypoint_file
+from core.profiling.profiler_config import nsys_environment_options
+from core.profiling.profiler_wrapper import (
+    render_ncu_python_profile_wrapper,
+    render_nsys_python_profile_wrapper,
+    temporary_python_profile_wrapper,
+)
 from core.scripts.harness.example_registry import (
     EXAMPLE_BY_NAME,
     EXAMPLES,
@@ -28,7 +37,11 @@ from core.scripts.harness.metrics_config import (
     resolve_overrides,
 )
 
-from core.utils.python_entrypoints import build_python_entry_command, build_repo_python_env
+from core.utils.python_entrypoints import (
+    build_python_entry_command,
+    build_repo_python_env,
+    tool_search_path,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 PYTHON = sys.executable
@@ -121,6 +134,52 @@ def example_run_command(example: Example, repo_root: Path) -> List[str]:
         base_command = [str(example.resolved_path(repo_root))]
 
     return base_command + list(example.default_args)
+
+
+@contextmanager
+def nsight_target(
+    example: Example, profiler: str, *, replay_mode: str = "kernel"
+) -> Iterator[List[str]]:
+    """Run a benchmark factory through the same workload range as the paired harness."""
+    path = example.resolved_path(REPO_ROOT)
+    if (
+        example.run_command
+        or example.kind is not ExampleKind.PYTHON
+        or not path.is_file()
+        or not is_benchmark_entrypoint_file(path)
+    ):
+        yield example_run_command(example, REPO_ROOT)
+        return
+
+    # Standalone diagnostics have no parent harness to lend a clock lock.
+    common = dict(
+        benchmark_path=path,
+        target_label=example.name,
+        target_override_argv=example.default_args,
+        validity_profile="strict",
+        lock_gpu_clocks_flag=False,
+        gpu_sm_clock_mhz=None,
+        gpu_mem_clock_mhz=None,
+    )
+    if profiler == "ncu":
+        label = "compute_kernel:profile"
+        wrapper = render_ncu_python_profile_wrapper(
+            **common,
+            configured_nvtx_includes=None,
+            profile_type="minimal",
+            ncu_metric_set="minimal",
+            pm_sampling_interval=None,
+            ncu_replay_mode=replay_mode,
+            profile_nvtx_label=label,
+        )
+        options = ["--nvtx", "--nvtx-include", label]
+    elif profiler == "nsys":
+        wrapper = render_nsys_python_profile_wrapper(**common, nvtx_includes=None)
+        options = ["--capture-range=cudaProfilerApi", "--capture-range-end=stop"]
+    else:
+        raise ValueError(f"Unexpected profiler {profiler!r}")
+    with temporary_python_profile_wrapper(wrapper) as script:
+        yield [*options, sys.executable, str(script)]
 
 
 def resolved_build_steps(example: Example, repo_root: Path) -> List[BuildStep]:
@@ -513,22 +572,21 @@ def run_command(
     return exit_code, duration
 
 
+def _profiler_path(example: Example) -> str:
+    return tool_search_path(CUDA_BIN_DIRS, path=example.env.get("PATH"))
+
+
 def base_env(example: Example) -> Dict[str, str]:
     env = os.environ.copy()
     env.update(example.env)
+    env["PATH"] = _profiler_path(example)
 
-    # Ensure CUDA/Nsight binaries and shared libraries are on PATH/LD_LIBRARY_PATH
-    def _prepend_unique(var: str, candidates: Iterable[str]) -> None:
-        current = env.get(var, "")
-        parts = [p for p in current.split(os.pathsep) if p]
-        for candidate in candidates:
-            if os.path.isdir(candidate) and candidate not in parts:
-                parts.insert(0, candidate)
-        if parts:
-            env[var] = os.pathsep.join(parts)
-
-    _prepend_unique("PATH", CUDA_BIN_DIRS)
-    _prepend_unique("LD_LIBRARY_PATH", CUDA_LIB_DIRS)
+    libs = [p for p in env.get("LD_LIBRARY_PATH", "").split(os.pathsep) if p]
+    for directory in CUDA_LIB_DIRS:
+        if os.path.isdir(directory) and directory not in libs:
+            libs.insert(0, directory)
+    if libs:
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(libs)
 
     tmp_dir = Path(env.get("TMPDIR", REPO_ROOT / "artifacts" / "runs" / "tmp"))
     tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -554,21 +612,6 @@ def base_env(example: Example) -> Dict[str, str]:
     return build_repo_python_env(REPO_ROOT, base_env=env)
 
 
-def _find_command(cmd: str) -> Optional[str]:
-    """Return absolute path to a command, searching CUDA directories when needed."""
-    import shutil
-
-    path = shutil.which(cmd)
-    if path:
-        return path
-
-    for directory in CUDA_BIN_DIRS:
-        candidate = Path(directory) / cmd
-        if candidate.exists() and os.access(candidate, os.X_OK):
-            return str(candidate)
-    return None
-
-
 def check_preconditions(example: Example, profiler: str) -> Optional[str]:
     missing = missing_modules(example.requires_modules)
     if missing:
@@ -580,7 +623,8 @@ def check_preconditions(example: Example, profiler: str) -> Optional[str]:
     elif profiler == "ncu":
         command_requirements.append("ncu")
 
-    unavailable = [cmd for cmd in command_requirements if _find_command(cmd) is None]
+    path = _profiler_path(example)
+    unavailable = [cmd for cmd in command_requirements if shutil.which(cmd, path=path) is None]
     if unavailable:
         return f"missing commands: {', '.join(sorted(set(unavailable)))}"
 
@@ -661,13 +705,13 @@ def run_nsys(
     out_dir = profiler_output_dir(session_dir, "nsys", example)
     out_dir.mkdir(parents=True, exist_ok=True)
     out_base = out_dir / f"nsys_{example.name}"
-    target_command = example_run_command(example, REPO_ROOT)
     trace_modules = overrides.nsys_trace or BASE_NSYS_TRACE_MODULES
     trace_modules = unique_preserve(trace_modules)
     command = [
         "nsys",
         "profile",
         "--force-overwrite=true",
+        *nsys_environment_options(),
         "-o",
         str(out_base),
         "-t",
@@ -681,21 +725,22 @@ def run_nsys(
     ]
     nsys_extra = unique_preserve([*BASE_NSYS_EXTRA_ARGS, *overrides.nsys_extra_args])
     command.extend(nsys_extra)
-    command.extend(target_command)
+    with nsight_target(example, "nsys") as target_command:
+        command.extend(target_command)
 
-    stdout_path = out_dir / "stdout.log"
-    stderr_path = out_dir / "stderr.log"
+        stdout_path = out_dir / "stdout.log"
+        stderr_path = out_dir / "stderr.log"
 
-    log_progress("profile", "nsys", example.name, "start", format_command(command))
-    exit_code, duration = run_command(
-        command,
-        cwd=example.resolved_workdir(REPO_ROOT),
-        env=base_env(example),
-        timeout=timeout,
-        stdout_path=stdout_path,
-        stderr_path=stderr_path,
-        dry_run=context.dry_run,
-    )
+        log_progress("profile", "nsys", example.name, "start", format_command(command))
+        exit_code, duration = run_command(
+            command,
+            cwd=example.resolved_workdir(REPO_ROOT),
+            env=base_env(example),
+            timeout=timeout,
+            stdout_path=stdout_path,
+            stderr_path=stderr_path,
+            dry_run=context.dry_run,
+        )
     (out_dir / "command.json").write_text(json.dumps({"command": command}, indent=2))
 
     if context.dry_run:
@@ -737,6 +782,15 @@ def run_nsys(
     return result
 
 
+def _report_identity(path: Path) -> Optional[Tuple[int, int, int, int]]:
+    if not path.is_file():
+        return None
+    stat = path.stat()
+    if not stat.st_size:
+        return None
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
 def run_ncu(
     example: Example,
     session_dir: Path,
@@ -746,8 +800,7 @@ def run_ncu(
 ) -> RunResult:
     out_dir = profiler_output_dir(session_dir, "ncu", example)
     out_dir.mkdir(parents=True, exist_ok=True)
-    out_base = out_dir / f"ncu_{example.name}"
-    target_command = example_run_command(example, REPO_ROOT)
+    out_base = out_dir / f"ncu_{example.name}.ncu-rep"
     command = [
         "ncu",
         "--set",
@@ -759,21 +812,28 @@ def run_ncu(
     if metrics:
         command.extend(["--metrics", ",".join(metrics)])
         command.extend(["--replay-mode", "kernel"])
-    command.extend(target_command)
+    previous_report = _report_identity(out_base)
+    with nsight_target(example, "ncu") as target_command:
+        command.extend(target_command)
 
-    stdout_path = out_dir / "stdout.log"
-    stderr_path = out_dir / "stderr.log"
+        stdout_path = out_dir / "stdout.log"
+        stderr_path = out_dir / "stderr.log"
 
-    log_progress("profile", "ncu", example.name, "start", format_command(command))
-    exit_code, duration = run_command(
-        command,
-        cwd=example.resolved_workdir(REPO_ROOT),
-        env=base_env(example),
-        timeout=timeout,
-        stdout_path=stdout_path,
-        stderr_path=stderr_path,
-        dry_run=context.dry_run,
-    )
+        log_progress("profile", "ncu", example.name, "start", format_command(command))
+        exit_code, duration = run_command(
+            command,
+            cwd=example.resolved_workdir(REPO_ROOT),
+            env=base_env(example),
+            timeout=timeout,
+            stdout_path=stdout_path,
+            stderr_path=stderr_path,
+            dry_run=context.dry_run,
+        )
+    if not context.dry_run and exit_code == 0:
+        report = _report_identity(out_base)
+        if report is None or report == previous_report:
+            log_progress("profile", "ncu", example.name, "no new report", str(out_base))
+            exit_code = 1
     (out_dir / "command.json").write_text(json.dumps({"command": command}, indent=2))
 
     if context.dry_run:

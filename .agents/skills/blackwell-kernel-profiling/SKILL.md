@@ -44,14 +44,17 @@ Run commands from `code/` after sourcing the pinned environment (`runtime-env.sh
 python -m cli.aisp profile torch tests/fixtures/mcp_torch_profile_target.py \
   --mode full --output-name smoke-torch --timeout 60
 
-# Nsight Systems 2026.5.1 timeline (cuda, nvtx, osrt)
+# Nsight Systems timeline (cuda, nvtx, osrt)
 python -m cli.aisp profile nsys \
   "python tests/fixtures/mcp_torch_profile_target.py" \
   --output-name smoke-nsys --timeout 60
 
-# Nsight Compute 2026.2.1 kernel metrics (discover real metric names first)
+# Nsight Compute kernel metrics (discover real metric names first)
 ncu --list-sections
-ncu --set basic --export kernel_run_01 python <script>
+ncu --set basic --export kernel_run_01.ncu-rep python <script>
+
+# Run a registered benchmark factory and collect the measured kernel counters
+python -m core.profiling.extract_ncu_metrics --example ch06_add_parallel --metrics default
 
 # Deep-dive nsys/ncu explanation for human engineers or AI coding agents
 python -m cli.aisp profile explain artifacts/runs/<run_id>/profiles/<pair_dir> --format md
@@ -59,6 +62,13 @@ python -m cli.aisp profile explain path/to/report.ncu-rep --include-source --for
 python -m cli.aisp profile compare-nsys artifacts/runs/<run_id>/profiles/<pair_dir>
 python -m cli.aisp profile compare-ncu artifacts/runs/<run_id>/profiles/<pair_dir> --include-ncu-details
 ```
+
+Put the intended `nsys` and `ncu` first on `PATH` before starting Python.
+Check `nsys --version` and `ncu --version` separately. The registry runs
+benchmark factories through the paired harness wrappers. Launching a factory
+module directly can exit successfully without running a kernel. The standalone
+CSV tool accepts kernel or application replay and checks every requested
+counter per launch. Use the paired harness for a clock-controlled comparison.
 
 ## Check a CUDA 13.5 build
 

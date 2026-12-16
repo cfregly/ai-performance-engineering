@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from core.utils import compile_utils as _compile_utils_patch  # noqa: F401
+from core.utils.python_entrypoints import tool_search_path
 from core.harness.cuda_capabilities import (
     pipeline_support_status,
     pipeline_runtime_allowed,
@@ -413,7 +414,6 @@ def apply_env_defaults() -> Dict[str, str]:
     if "CUDA_HOME" not in os.environ or os.environ["CUDA_HOME"] == ENV_DEFAULTS.get("CUDA_HOME"):
         _ensure_cuda_paths()
     else:
-        # CUDA_HOME is set by user - only prepend paths if they're missing (don't force our defaults)
         _ensure_cuda_paths(use_existing_cuda_home=True)
 
     # Ensure CUDA wheel user-mode runtime libs are discoverable (e.g. libcublas.so.12).
@@ -459,17 +459,15 @@ def _ensure_cuda_paths(use_existing_cuda_home: bool = False) -> None:
     path_prefixes = _build_paths(cuda_home, CUDA_PATH_SUFFIXES)
     lib_prefixes = _build_paths(cuda_home, CUDA_LIBRARY_SUFFIXES)
 
-    # Only prepend if missing (this function already checks)
-    for prefix in path_prefixes:
-        if os.path.exists(prefix):  # Only add if path exists
-            _prepend_if_missing("PATH", prefix)
+    # The toolkit can ship older copies of the Nsight tools selected on PATH.
+    os.environ["PATH"] = tool_search_path(path_prefixes)
     for prefix in lib_prefixes:
         if os.path.exists(prefix):  # Only add if path exists
             _prepend_if_missing("LD_LIBRARY_PATH", prefix)
 
 
 def _maybe_add_binary_to_path(binary_name: str, patterns: Iterable[str]) -> None:
-    """Search common install locations for a binary and prepend its directory to PATH."""
+    """Add the missing tool without replacing other tools already on PATH."""
     for pattern in patterns:
         # Prefer newer installs by reversing sorted order
         for candidate in sorted(glob.glob(pattern), reverse=True):
@@ -478,7 +476,7 @@ def _maybe_add_binary_to_path(binary_name: str, patterns: Iterable[str]) -> None
                 candidate_path = candidate_path / binary_name
             if not candidate_path.exists() or not os.access(candidate_path, os.X_OK):
                 continue
-            _prepend_if_missing("PATH", str(candidate_path.parent))
+            os.environ["PATH"] = tool_search_path([str(candidate_path.parent)])
             return
 
 

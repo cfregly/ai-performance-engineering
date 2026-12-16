@@ -3,13 +3,200 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 from core.scripts.harness.example_registry import EXAMPLE_BY_NAME, _example
 from core.scripts.harness import profile_harness
+
+
+def _install_tool_probes(directory: Path, *tools: str) -> None:
+    directory.mkdir(parents=True)
+    for tool in tools:
+        probe = directory / tool
+        probe.write_text('#!/bin/sh\necho "$0" >&2\nexit 73\n', encoding="utf-8")
+        probe.chmod(0o755)
+
+
+def test_cli_import_keeps_selected_nsight_tools(tmp_path: Path) -> None:
+    selected = tmp_path / "selected"
+    toolkit = tmp_path / "cuda" / "bin"
+    for directory in (selected, toolkit):
+        _install_tool_probes(directory, "nsys", "ncu")
+    env = dict(os.environ, CUDA_HOME=str(toolkit.parent))
+    env["PATH"] = os.pathsep.join([str(selected), env["PATH"]])
+    probe = """
+import os
+import shutil
+before = [shutil.which(tool) for tool in ("nsys", "ncu")]
+import cli.aisp
+after = [shutil.which(tool) for tool in ("nsys", "ncu")]
+assert after == before, (before, after)
+assert os.path.join(os.environ["CUDA_HOME"], "bin") in os.get_exec_path()
+"""
+    subprocess.run([sys.executable, "-c", probe], cwd=REPO_ROOT, env=env, check=True)
+
+
+def test_discovering_ncu_preserves_selected_nsys(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from core.env import _maybe_add_binary_to_path
+
+    selected = tmp_path / "selected"
+    toolkit = tmp_path / "cuda" / "bin"
+    _install_tool_probes(selected, "nsys")
+    _install_tool_probes(toolkit, "nsys", "ncu")
+    monkeypatch.setenv("PATH", str(selected))
+    _maybe_add_binary_to_path("ncu", [str(toolkit)])
+    assert shutil.which("ncu") == str(toolkit / "ncu")
+    assert shutil.which("nsys") == str(selected / "nsys")
+
+
+def test_harness_uses_selected_tools_before_cuda_copies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    selected = tmp_path / "selected"
+    toolkit = tmp_path / "cuda" / "bin"
+    _install_tool_probes(selected, "nsys", "ncu")
+    _install_tool_probes(toolkit, "nsys", "ncu", "nvcc")
+    monkeypatch.setenv("PATH", str(selected))
+    monkeypatch.setattr(profile_harness, "CUDA_BIN_DIRS", [str(toolkit), str(selected)])
+    monkeypatch.setenv("LD_LIBRARY_PATH", str(selected))
+    monkeypatch.setattr(
+        profile_harness, "CUDA_LIB_DIRS", [str(toolkit), str(selected), str(tmp_path / "missing")]
+    )
+    env = profile_harness.base_env(EXAMPLE_BY_NAME["ch06_add_parallel"])
+    assert env["LD_LIBRARY_PATH"].split(os.pathsep) == [str(toolkit), str(selected)]
+    assert os.get_exec_path(env) == [str(selected), str(toolkit)]
+    assert shutil.which("nsys", path=env["PATH"]) == str(selected / "nsys")
+    assert shutil.which("ncu", path=env["PATH"]) == str(selected / "ncu")
+    assert shutil.which("nvcc", path=env["PATH"]) == str(toolkit / "nvcc")
+    shutil.copy2(toolkit / "nvcc", selected / "nvcc")
+    assert shutil.which("nvcc", path=env["PATH"]) == str(selected / "nvcc")
+
+
+def test_harness_checks_the_example_path_before_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    selected = tmp_path / "selected"
+    _install_tool_probes(selected, "nsys")
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(profile_harness, "CUDA_BIN_DIRS", [])
+    example = _example("demo", "demo.py", "demo", env={"PATH": str(selected)})
+    assert profile_harness.check_preconditions(example, "nsys") is None
+    assert profile_harness.check_preconditions(example, "ncu") == "missing commands: ncu"
+    assert shutil.which("nsys", path=profile_harness.base_env(example)["PATH"]) == str(selected / "nsys")
+
+
+def test_metric_extraction_launches_selected_ncu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    selected = tmp_path / "selected"
+    toolkit = tmp_path / "cuda" / "bin"
+    _install_tool_probes(selected, "ncu")
+    _install_tool_probes(toolkit, "ncu")
+    monkeypatch.setenv("PATH", str(selected))
+    monkeypatch.setattr(profile_harness, "CUDA_BIN_DIRS", [str(toolkit)])
+    from core.profiling import extract_ncu_metrics
+
+    output = tmp_path / "metrics.csv"
+    monkeypatch.setattr(
+        sys, "argv", ["extract_ncu_metrics", "--example", "ch06_add_parallel", "--output", str(output)]
+    )
+    with pytest.raises(SystemExit) as error:
+        extract_ncu_metrics.main()
+    assert error.value.code == 73
+    assert output.with_suffix(".stderr.log").read_text().strip() == str(selected / "ncu")
+
+
+def test_metric_extraction_reports_missing_ncu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from core.profiling import extract_ncu_metrics
+
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(profile_harness, "CUDA_BIN_DIRS", [])
+    output = tmp_path / "metrics.csv"
+    monkeypatch.setattr(
+        sys, "argv", ["extract_ncu_metrics", "--example", "ch06_add_parallel", "--output", str(output)]
+    )
+    with pytest.raises(SystemExit, match=r"Nsight Compute .* not found"):
+        extract_ncu_metrics.main()
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("profiler", ["nsys", "ncu"])
+def test_nsight_profiles_the_add_benchmark_and_keeps_demos_direct(profiler: str) -> None:
+    example = EXAMPLE_BY_NAME["ch06_add_parallel"]
+    with profile_harness.nsight_target(example, profiler) as command:
+        assert command[-2] == sys.executable
+        script = Path(command[-1])
+        source = script.read_text()
+        assert str(example.resolved_path(REPO_ROOT)) in source
+        assert "benchmark.benchmark_fn()" in source
+        if profiler == "ncu":
+            assert command[:-2] == ["--nvtx", "--nvtx-include", "compute_kernel:profile"]
+        else:
+            assert "--capture-range=cudaProfilerApi" in command
+    assert not script.exists()
+    demo = EXAMPLE_BY_NAME["ch20_ai_kernel_generator"]
+    with profile_harness.nsight_target(demo, profiler) as command:
+        assert command == [sys.executable, "-m", "ch20.ai_kernel_generator"]
+
+
+@pytest.mark.parametrize(
+    ("csv_text", "error"),
+    [
+        ("==WARNING== No kernels were profiled.", "no kernel metrics"),
+        ("ID,Kernel Name,Metric Name,Metric Value\n0,add,cycles,1\n0,add,time,2\n1,,cycles,3", "Malformed"),
+        ("ID,Kernel Name,Metric Name,Metric Value\n0,add,cycles,1\n0,add,time,2\n1", "Malformed"),
+        ("ID,Kernel Name,Metric Name,Metric Value\n0,add,cycles,1\n0,add,time,2\n0,add,time,n/a", "time"),
+        ("ID,Kernel Name,Metric Name,Metric Value\n0,add,cycles,1\n0,add,time,2\n0,add,time,3", "time"),
+        ("ID,Kernel Name,Metric Name,Metric Value\n0,add,cycles,n/a", "cycles"),
+        ("ID,Kernel Name,Metric Name,Metric Value\n0,add,cycles,1\n1,other,time,2", "time"),
+    ],
+)
+def test_metric_extraction_rejects_empty_or_incomplete_results(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, csv_text: str, error: str
+) -> None:
+    from core.profiling import extract_ncu_metrics
+
+    tool = tmp_path / "ncu"
+    tool.write_text("#!/bin/sh\nprintf '%s\\n' \"$NCU_OUTPUT\"\n")
+    tool.chmod(0o755)
+    monkeypatch.setenv("NCU_OUTPUT", csv_text)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    output = tmp_path / "metrics.csv"
+    output.write_text("prior measurement")
+    monkeypatch.setattr(
+        sys, "argv",
+        ["extract_ncu_metrics", "--example", "ch06_add_parallel", "--output", str(output),
+         "--metrics", "cycles,time"],
+    )
+    with pytest.raises(SystemExit, match=error):
+        extract_ncu_metrics.main()
+    assert output.read_text() == "prior measurement"
+
+
+def test_ncu_rejects_an_existing_report_when_no_kernel_was_profiled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from core.scripts.harness.metrics_config import ProfilerOverrides
+
+    example = EXAMPLE_BY_NAME["ch06_add_parallel"]
+    session = tmp_path / "run"
+    directory = profile_harness.profiler_output_dir(session, "ncu", example)
+    directory.mkdir(parents=True)
+    prior = directory / f"ncu_{example.name}.ncu-rep"
+    prior.write_text("prior report")
+    tool = tmp_path / "ncu"
+    tool.write_text("#!/bin/sh\necho '==WARNING== No kernels were profiled.'\n")
+    tool.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    result = profile_harness.run_ncu(
+        example, session, argparse.Namespace(dry_run=False), None, ProfilerOverrides()
+    )
+    assert result.exit_code != 0
+    assert prior.read_text() == "prior report"
 
 
 def test_example_run_command_prefers_module_name_for_python_examples() -> None:
