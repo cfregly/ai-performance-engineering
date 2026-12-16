@@ -1293,12 +1293,54 @@ def _proc_cleanup_supported(proc_root: Path = _PROC_ROOT) -> bool:
     return sys.platform.startswith("linux") and proc_root.is_dir()
 
 
+def _proc_stat(entry: Path) -> tuple[bytes, int, int]:
+    """Read state, thread count and start time from Linux stat fields 3, 20 and 22."""
+
+    try:
+        stat = (entry / "stat").read_bytes()
+    except (FileNotFoundError, ProcessLookupError) as missing:
+        # Only a vanished PID directory proves that the process is gone.
+        entry.stat()
+        raise ValueError(f"Missing process metadata in {entry}") from missing
+    if not stat.startswith(f"{entry.name} (".encode()):
+        raise ValueError(f"Unexpected PID in {entry}/stat")
+    # The process name can contain spaces and closing parentheses.
+    fields = stat.rsplit(b")", 1)[1].split()
+    return fields[0], int(fields[17]), int(fields[19])
+
+
 def _proc_identity(entry: Path) -> _ProcIdentity:
     """Return a PID/start-time identity that is stable across PID reuse."""
 
-    stat = (entry / "stat").read_bytes()
-    fields_after_comm = stat.rsplit(b")", 1)[1].split()
-    return int(entry.name), int(fields_after_comm[19])
+    _, _, start_time = _proc_stat(entry)
+    return int(entry.name), start_time
+
+
+def _proc_environment(entry: Path, *, exit_deadline: float | None = None) -> bytes:
+    """Read owner markers, treating a confirmed exit like a missing process."""
+
+    try:
+        return (entry / "environ").read_bytes()
+    except PermissionError as denied:
+        # Linux can revoke access to environ between exit and reaping. A
+        # zombie group leader may still have live threads, so check both.
+        start_time = None
+        while True:
+            try:
+                state, threads, current_start = _proc_stat(entry)
+            except (FileNotFoundError, ProcessLookupError):
+                raise
+            except (OSError, ValueError, IndexError) as stat_error:
+                raise denied from stat_error
+            if start_time is not None and start_time != current_start:
+                raise denied
+            if state in (b"Z", b"X") and threads == 1:
+                raise ProcessLookupError(f"Process {entry.name} exited") from None
+            # Only a PID we sent SIGKILL gets the remaining cleanup grace.
+            if exit_deadline is None or (remaining := exit_deadline - time.monotonic()) <= 0:
+                raise denied
+            start_time = current_start
+            time.sleep(min(0.05, remaining))
 
 
 def _snapshot_proc_identities(proc_root: Path = _PROC_ROOT) -> frozenset[_ProcIdentity]:
@@ -1332,13 +1374,12 @@ def _marked_pids(
     *,
     owned_candidates: set[int] | frozenset[int] = frozenset(),
     preexisting_identities: frozenset[_ProcIdentity] = frozenset(),
+    exit_deadlines: dict[int, float] | None = None,
 ) -> tuple[set[int], str | None]:
     """Find live processes carrying this launch's exact inherited marker.
 
-    An unreadable environment is ignored only when its PID/start-time identity
-    was observed before capture launch. The launcher, a previously marked PID,
-    or any unclassified post-snapshot process fails closed without being
-    signaled.
+    Ignore confirmed exits and unrelated processes identified before launch.
+    An unreadable live worker or unclassified process fails closed.
     """
 
     token = f"{_CAPTURE_OWNER_ENV}={marker}".encode()
@@ -1350,12 +1391,14 @@ def _marked_pids(
     for entry in entries:
         if not entry.name.isdigit():
             continue
+        pid = int(entry.name)
         try:
-            environment = (entry / "environ").read_bytes()
+            environment = _proc_environment(
+                entry, exit_deadline=exit_deadlines.get(pid) if exit_deadlines else None
+            )
         except (FileNotFoundError, ProcessLookupError):
             continue
         except (PermissionError, OSError) as exc:
-            pid = int(entry.name)
             if pid in owned_candidates:
                 return (
                     found,
@@ -1377,10 +1420,8 @@ def _marked_pids(
                 found,
                 f"process-tree inspection failed for unclassified post-snapshot pid {pid}: {exc}",
             )
-        if token in environment.split(b"\0"):
-            pid = int(entry.name)
-            if pid != os.getpid():
-                found.add(pid)
+        if token in environment.split(b"\0") and pid != os.getpid():
+            found.add(pid)
     return found, None
 
 
@@ -1391,20 +1432,25 @@ def _wait_marked_processes(
     proc_root: Path,
     owned_candidates: set[int],
     preexisting_identities: frozenset[_ProcIdentity],
+    *,
+    killed_pids: Sequence[int] = (),
 ) -> tuple[set[int], set[int], str | None]:
     observed: set[int] = set()
     deadline = time.monotonic() + timeout
+    exit_deadlines = dict.fromkeys(killed_pids, deadline)
     while True:
-        launcher_returncode = process.poll()  # Reap a zombie before scanning.
+        process.poll()  # Reap an exited launcher before scanning.
         remaining, error = _marked_pids(
             marker,
             proc_root,
             owned_candidates=owned_candidates,
             preexisting_identities=preexisting_identities,
+            exit_deadlines=exit_deadlines,
         )
         observed.update(remaining)
         owned_candidates.update(remaining)
-        if error is None and launcher_returncode is None and process.pid not in remaining:
+        # The launcher can exit during the scan.
+        if error is None and process.pid not in remaining and process.poll() is None:
             error = f"live launcher {process.pid} owner marker is unreadable or absent"
         if error or not remaining or time.monotonic() >= deadline:
             return remaining, observed, error
@@ -1424,7 +1470,7 @@ def _signal_marked_processes(
     token = f"{_CAPTURE_OWNER_ENV}={marker}".encode()
     for pid in sorted(pids):
         try:
-            environment = (proc_root / str(pid) / "environ").read_bytes()
+            environment = _proc_environment(proc_root / str(pid))
             if token not in environment.split(b"\0"):
                 continue
             os.kill(pid, sig)
@@ -1495,6 +1541,7 @@ def _cleanup_capture_processes(
             proc_root,
             owned_candidates,
             preexisting_identities,
+            killed_pids=signaled if sig == signal.SIGKILL else (),
         )
         observed.update(newly_observed)
         if scan_error:

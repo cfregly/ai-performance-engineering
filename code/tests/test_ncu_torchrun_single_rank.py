@@ -131,6 +131,178 @@ def test_fixture_marker_scan_rejects_unreadable_owned_candidate(
     assert "pid 4242" in error
 
 
+@pytest.mark.parametrize(
+    ("state", "threads", "error_number", "exited"),
+    [
+        ("Z", 1, errno.EACCES, True),
+        ("X", 1, errno.EPERM, True),
+        ("R", 1, errno.EACCES, False),
+        ("S", 1, errno.EPERM, False),
+        ("Z", 2, errno.EACCES, False),
+        ("Z", 1, errno.EIO, False),
+    ],
+)
+def test_marker_permission_denial_requires_confirmed_exit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    state: str,
+    threads: int,
+    error_number: int,
+    exited: bool,
+) -> None:
+    entry = tmp_path / "4242"
+    entry.mkdir()
+    # Linux stat fields 3, 20 and 22 give state, thread count and start time.
+    fields = [state, *(["0"] * 16), str(threads), "0", "200"]
+    (entry / "stat").write_text(f"4242 (worker ) name) {' '.join(fields)}\n")
+    other = tmp_path / "4243"
+    other.mkdir()
+    (other / "environ").write_bytes(b"AISP_NCU_TORCHRUN_CAPTURE_ID=owned\0")
+    read = Path.read_bytes
+
+    def denied(path: Path) -> bytes:
+        if path == entry / "environ":
+            raise OSError(error_number, "unreadable worker", str(path))
+        return read(path)
+
+    monkeypatch.setattr(Path, "read_bytes", denied)
+    for scan in (capture_module._marked_pids, fixture_marked_pids):
+        found, error = scan("owned", tmp_path, owned_candidates={4242})
+        if exited:
+            assert (found, error) == ({4243}, None)
+        else:
+            assert error and "4242" in error
+    sent, errors = capture_module._signal_marked_processes(
+        "owned", {4242}, signal.SIGTERM, tmp_path
+    )
+    assert sent == []
+    assert bool(errors) == (not exited)
+
+
+def test_marker_scan_requires_pid_disappearance_when_stat_is_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entry = tmp_path / "4242"
+    entry.mkdir()
+    read = Path.read_bytes
+
+    def denied(path: Path) -> bytes:
+        if path == entry / "environ":
+            raise PermissionError(errno.EACCES, "unreadable worker", str(path))
+        return read(path)
+
+    monkeypatch.setattr(Path, "read_bytes", denied)
+    _, error = capture_module._marked_pids("owned", tmp_path)
+    assert error and "4242" in error
+
+    # The entry can disappear between listing the directory and reading stat.
+    entry.rmdir()
+    monkeypatch.setattr(Path, "iterdir", lambda self: iter([entry]))
+    for scan in (capture_module._marked_pids, fixture_marked_pids):
+        assert scan("owned", tmp_path, owned_candidates={4242}) == (set(), None)
+
+
+@pytest.mark.parametrize(
+    ("last_state", "last_start", "exited"),
+    [("Z", 200, True), ("R", 200, False), ("Z", 201, False)],
+    ids=["exited", "still-running", "pid-reused"],
+)
+def test_marker_scan_during_sigkill_exit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    last_state: str,
+    last_start: int,
+    exited: bool,
+) -> None:
+    entry = tmp_path / "4242"
+    entry.mkdir()
+    read = Path.read_bytes
+    now = 0.0
+
+    def read_worker(path: Path) -> bytes:
+        if path == entry / "environ":
+            raise PermissionError(errno.EACCES, "unreadable worker", str(path))
+        if path == entry / "stat":
+            state, start = (last_state, last_start) if now else ("R", 200)
+            return f"4242 (worker) {state} {'0 ' * 16}1 0 {start}".encode()
+        return read(path)
+
+    def advance(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+
+    monkeypatch.setattr(Path, "read_bytes", read_worker)
+    with monkeypatch.context() as patch:
+        patch.setattr(time, "monotonic", lambda: now)
+        patch.setattr(time, "sleep", advance)
+        for scan in (capture_module._marked_pids, fixture_marked_pids):
+            now = 0.0
+            found, error = scan(
+                "owned", tmp_path, owned_candidates={4242}, exit_deadlines={4242: 0.1}
+            )
+            assert not found
+            assert 0 < now <= 0.1
+            if exited:
+                assert error is None
+            else:
+                assert error and "4242" in error
+
+
+@pytest.mark.parametrize("exit_during_scan", [False, True])
+def test_marker_scan_rechecks_missing_launcher(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exit_during_scan: bool
+) -> None:
+    with subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE) as child:
+        def scan(*args, **kwargs):
+            if exit_during_scan:
+                child.communicate(b"done\n")
+            return set(), None
+
+        monkeypatch.setattr(capture_module, "_marked_pids", scan)
+        try:
+            _, _, error = capture_module._wait_marked_processes(
+                child, "owned", 0, tmp_path, {child.pid}, frozenset()
+            )
+            if exit_during_scan:
+                assert error is None
+            else:
+                assert error and "live launcher" in error
+        finally:
+            if child.poll() is None:
+                child.kill()
+
+
+@pytest.mark.skipif(not _proc_cleanup_supported(), reason="requires Linux procfs")
+def test_marker_scan_before_and_after_reaping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    marker = "owned-worker"
+    proc_root = Path("/proc")
+    with subprocess.Popen(
+        [sys.executable, "-c", "input()"],
+        stdin=subprocess.PIPE,
+        env={**os.environ, "AISP_NCU_TORCHRUN_CAPTURE_ID": marker},
+    ) as child:
+        entry = proc_root / str(child.pid)
+        # Restrict enumeration to this child. All procfs reads are real.
+        monkeypatch.setattr(Path, "iterdir", lambda self: iter([entry]))
+
+        def check(expected: set[int]) -> None:
+            for scan in (capture_module._marked_pids, fixture_marked_pids):
+                assert scan(marker, proc_root, owned_candidates={child.pid}) == (expected, None)
+
+        try:
+            check({child.pid})
+            child.kill()
+            os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+            check(set())
+            child.wait()
+            check(set())
+        finally:
+            if child.poll() is None:
+                child.kill()
+
+
 def test_fixture_marker_scan_rejects_unclassified_io_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

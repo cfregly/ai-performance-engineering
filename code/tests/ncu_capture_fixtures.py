@@ -17,11 +17,12 @@ def fixture_marked_pids(
     *,
     owned_candidates: set[int] | frozenset[int] = frozenset(),
     preexisting_identities: frozenset[tuple[int, int]] = frozenset(),
+    exit_deadlines: dict[int, float] | None = None,
 ) -> tuple[set[int], str | None]:
     """Isolate synthetic orchestration from inaccessible host processes.
 
     Only synthetic receipt tests use this view. Check every readable exact
-    owner token and reject any unreadable known worker.
+    owner token and reject any unreadable live worker.
     """
 
     del preexisting_identities
@@ -36,7 +37,9 @@ def fixture_marked_pids(
             continue
         pid = int(entry.name)
         try:
-            environment = (entry / "environ").read_bytes()
+            environment = capture._proc_environment(
+                entry, exit_deadline=exit_deadlines.get(pid) if exit_deadlines else None
+            )
         except (FileNotFoundError, ProcessLookupError):
             continue
         except OSError as exc:
