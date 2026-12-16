@@ -3361,8 +3361,8 @@ def test_marker_cleanup_drains_detached_child_that_ignores_sigterm(tmp_path: Pat
                 os.kill(child_pid, signal.SIGKILL)
 
 
-# Fake workers test argument and receipt handling. Cleanup and cancellation
-# tests below keep the production marker scanner.
+# Synthetic CLI receipts use the fixture's host process view. The direct
+# marker cleanup and live cancellation tests use the production scanner.
 _CPU_RECEIPT_CONTROL = [sys.executable, "-m", "tests.ncu_capture_fixtures"]
 _CPU_CAPTURE_CONTROL = [
     sys.executable,
@@ -3517,6 +3517,24 @@ def test_application_cli_retains_repeated_post_main_receipts_and_one_report(
     assert list(output.glob("*.ncu-rep")) == [output / "application.ncu-rep"]
 
 
+def _assert_forced_cleanup(receipt: dict, child_pid: int) -> None:
+    cleanup = receipt["cleanup"]
+    assert receipt["returncode"] == 0
+    assert cleanup["natural"] is False, cleanup
+    assert cleanup["drained"] is _proc_cleanup_supported(), cleanup
+    if _proc_cleanup_supported():
+        assert receipt["status"] == "FORCED_CLEANUP", cleanup
+        assert cleanup["forced"] is True, cleanup
+        assert child_pid in cleanup["observed_pids"], cleanup
+        assert any(child_pid in event.get("pids", ()) for event in cleanup["signal_events"]), cleanup
+        assert cleanup["surviving_pids"] == [], cleanup
+        assert cleanup["errors"] == [], cleanup
+    else:
+        assert receipt["status"] == "CLEANUP_UNVERIFIED", cleanup
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid, 0)
+
+
 def test_application_zero_exit_rejects_and_reaps_detached_child(
     tmp_path: Path,
 ) -> None:
@@ -3535,7 +3553,7 @@ def test_application_zero_exit_rejects_and_reaps_detached_child(
     output = tmp_path / "capture"
     command = _torchrun_command(target)
     cli = [
-        *_CPU_CAPTURE_CONTROL,
+        *_CPU_RECEIPT_CONTROL,
         "--label",
         "application-detached-child-test",
         "--repo-root",
@@ -3575,13 +3593,7 @@ def test_application_zero_exit_rejects_and_reaps_detached_child(
         receipt = json.loads((output / "receipt.json").read_text(encoding="utf-8"))
 
         assert result.returncode == 1, result.stderr
-        assert receipt["returncode"] == 0
-        assert receipt["status"] == (
-            "FORCED_CLEANUP" if _proc_cleanup_supported() else "CLEANUP_UNVERIFIED"
-        )
-        assert receipt["cleanup"]["natural"] is False
-        with pytest.raises(ProcessLookupError):
-            os.kill(child_pid, 0)
+        _assert_forced_cleanup(receipt, child_pid)
     finally:
         if child_pid > 0:
             with suppress(ProcessLookupError):
@@ -3657,7 +3669,7 @@ def test_zero_return_with_reports_and_forced_cleanup_is_not_success(tmp_path: Pa
     )
     output = tmp_path / "capture"
     cli = [
-        *_CPU_CAPTURE_CONTROL,
+        *_CPU_RECEIPT_CONTROL,
         "--label",
         "forced-cleanup-test",
         "--repo-root",
@@ -3690,23 +3702,13 @@ def test_zero_return_with_reports_and_forced_cleanup_is_not_success(tmp_path: Pa
 
         assert result.returncode == 1, result.stderr
         receipt = json.loads((output / "receipt.json").read_text(encoding="utf-8"))
-        assert receipt["returncode"] == 0
-        assert receipt["status"] != "CAPTURE_ARTIFACTS_PRESENT"
-        assert receipt["status"] == (
-            "FORCED_CLEANUP" if _proc_cleanup_supported() else "CLEANUP_UNVERIFIED"
-        )
+        _assert_forced_cleanup(receipt, int(child_pid_path.read_text()))
         assert receipt["artifact_errors"] == []
-        assert receipt["cleanup"]["natural"] is False
-        assert receipt["cleanup"]["drained"] is _proc_cleanup_supported()
-        if _proc_cleanup_supported():
-            assert receipt["cleanup"]["forced"] is True
-        else:
+        if not _proc_cleanup_supported():
             assert any(
                 event.get("mode") == "shared-owner-marker"
                 for event in receipt["cleanup"]["signal_events"]
             )
-        with pytest.raises(ProcessLookupError):
-            os.kill(int(child_pid_path.read_text()), 0)
     finally:
         if child_pid_path.is_file():
             with suppress(ProcessLookupError):
