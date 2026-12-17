@@ -80,6 +80,8 @@ def test_two_rank_capture_docs_cover_each_explicit_replay_topology() -> None:
     )[0]
 
     assert "kernel replay by default or explicit range replay" in section
+    assert "--disable-nvls" in section
+    assert "NCCL_NVLS_ENABLE=0" in section
     assert "--replay-mode range" in section
     assert "Range replay requires" in section
     assert "does not provide per-kernel attribution" in section
@@ -672,6 +674,7 @@ def _make_fake_ncu(
     marker: Path | None = None,
     *,
     version_output: str = "Version 2026.2.1.0 (test control plane)",
+    memory_error_stream: str | None = None,
 ) -> Path:
     path.write_text(
         "#!/usr/bin/env python3\n"
@@ -689,6 +692,13 @@ def _make_fake_ncu(
         "    raise SystemExit(2)\n"
         "export_index = sys.argv.index('--export')\n"
         "report = Path(sys.argv[export_index + 1])\n"
+        f"error_stream = {memory_error_stream!r}\n"
+        "if error_stream:\n"
+        "    if error_stream == 'stderr':\n"
+        "        (report.parent / 'stdout.log').unlink()\n"
+        "    print('==ERROR== [Comm rank 0]  Failed to save memory for replay.', "
+        "file=getattr(sys, error_stream))\n"
+        "    raise SystemExit(1)\n"
         "report.write_text('rank=' + os.environ['LOCAL_RANK'] + '\\n')\n"
         "worker = sys.argv[export_index + 2:]\n"
         "os.execvpe(worker[0], worker, os.environ)\n",
@@ -728,7 +738,7 @@ def _make_fake_python_launcher(path: Path, *, lingering_child_pid_path: Path | N
     source += indented_linger
     source += (
         "if args[:2] == ['-m', 'core.harness.torchrun_wrapper']:\n"
-        "    print('control-plane worker only', flush=True)\n"
+        "    print('control-plane worker only', os.getenv('NCCL_NVLS_ENABLE'), flush=True)\n"
         "    raise SystemExit(0)\n"
         "os.execv(sys.executable, [sys.executable, *args])\n"
     )
@@ -1233,6 +1243,7 @@ def test_report_import_timeout_control_plane_cli_propagates_budget(
             returncode=0,
             timed_out=False,
             receipt_path=tmp_path / "receipt.json",
+            diagnostic=None,
         ),
     )
     result = ncu_capture.main(
@@ -1302,6 +1313,7 @@ def test_kernel_window_cli_propagates_public_tuple_without_fake_capture_success(
             returncode=1,
             timed_out=False,
             receipt_path=tmp_path / "receipt.json",
+            diagnostic=None,
         ),
     )
     result = ncu_capture.main(
@@ -3374,9 +3386,47 @@ _CPU_CAPTURE_CONTROL = [
 ]
 
 
-def test_cli_records_real_control_plane_subprocess_receipts(tmp_path: Path) -> None:
+@pytest.mark.parametrize("mode", ["application", "range"])
+def test_disable_nvls_requires_kernel_replay(tmp_path: Path, mode: str) -> None:
+    with pytest.raises(ValueError, match="disable_nvls requires kernel replay"):
+        _plan(tmp_path, replay_mode=mode, disable_nvls=True)
+
+
+def test_disable_nvls_requires_boolean(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="disable_nvls must be a boolean"):
+        _plan(tmp_path, disable_nvls="false")
+
+
+def test_kernel_replay_diagnostic_requires_profiler_error(tmp_path: Path) -> None:
+    plan = _plan(tmp_path)
+    plan.output_dir.mkdir()
+    plan.stdout_path.write_bytes(b"Failed to save memory for replay.\n")
+    plan.stderr_path.write_bytes(b"==ERROR== Failed to connect.\n")
+    assert ncu_capture._kernel_replay_diagnostic(plan, {}) is None
+    plan.stdout_path.unlink()
+    plan.stderr_path.write_bytes(b"==ERROR== Failed to save memory for replay.\n")
+    assert "--disable-nvls" in ncu_capture._kernel_replay_diagnostic(plan, {})
+    plan.stderr_path.rename(tmp_path / "unrelated.log")
+    plan.stderr_path.symlink_to(tmp_path / "unrelated.log")
+    assert ncu_capture._kernel_replay_diagnostic(plan, {}) is None
+
+
+@pytest.mark.parametrize(
+    ("inherited", "disable_nvls", "memory_error_stream"),
+    [
+        (None, False, None),
+        ("2", False, None),
+        ("1", True, None),
+        (None, False, "stdout"),
+        ("0", False, "stderr"),
+        ("1", True, "stdout"),
+    ],
+)
+def test_cli_records_real_control_plane_subprocess_receipts(
+    tmp_path: Path, inherited: str | None, disable_nvls: bool, memory_error_stream: str | None
+) -> None:
     repo, target, source = _make_git_repo(tmp_path)
-    fake_ncu = _make_fake_ncu(tmp_path / "ncu")
+    fake_ncu = _make_fake_ncu(tmp_path / "ncu", memory_error_stream=memory_error_stream)
     fake_python = _make_fake_python_launcher(tmp_path / "python")
     output = tmp_path / "capture"
     tcp_port = _free_port()
@@ -3398,6 +3448,13 @@ def test_cli_records_real_control_plane_subprocess_receipts(tmp_path: Path) -> N
         "--timeout-seconds",
         "45",
     ]
+    env = _capture_environment(repo)
+    if inherited is None:
+        env.pop("NCCL_NVLS_ENABLE", None)
+    else:
+        env["NCCL_NVLS_ENABLE"] = inherited
+    if disable_nvls:
+        cli.append("--disable-nvls")
     for include in NCCL_RANGES:
         cli.extend(["--nvtx-include", include])
     cli.extend(["--", *command])
@@ -3405,7 +3462,7 @@ def test_cli_records_real_control_plane_subprocess_receipts(tmp_path: Path) -> N
     result = subprocess.run(
         cli,
         cwd=CODE_ROOT,
-        env=_capture_environment(repo),
+        env=env,
         capture_output=True,
         text=True,
         timeout=60,
@@ -3413,6 +3470,26 @@ def test_cli_records_real_control_plane_subprocess_receipts(tmp_path: Path) -> N
     )
 
     receipt = json.loads((output / "receipt.json").read_text(encoding="utf-8"))
+    expected_nvls = "0" if disable_nvls else inherited
+    assert receipt["nccl_nvls"] == {
+        "disabled_by_request": disable_nvls,
+        "NCCL_NVLS_ENABLE": expected_nvls,
+    }
+    if memory_error_stream:
+        if memory_error_stream == "stderr":
+            assert not (output / "stdout.log").exists()
+        assert result.returncode == 1 and receipt["returncode"] == 1
+        assert receipt["status"] == (
+            "CAPTURE_FAILED" if _proc_cleanup_supported() else "CLEANUP_UNVERIFIED"
+        )
+        hint = receipt["kernel_replay_diagnostic"]
+        assert hint in result.stderr and "application replay" in hint
+        assert ("--disable-nvls" in hint) == (expected_nvls != "0")
+        return
+
+    assert "kernel_replay_diagnostic" not in receipt
+    stdout = (output / "stdout.log").read_text(encoding="utf-8")
+    assert stdout.count(f"control-plane worker only {expected_nvls}\n") == 2
     expected_status = (
         "CAPTURE_ARTIFACTS_PRESENT" if _proc_cleanup_supported() else "CLEANUP_UNVERIFIED"
     )

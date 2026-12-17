@@ -206,6 +206,22 @@ concurrent launch. `rank-single` keeps that peer outside the profiler tree.
 Every capture still rejects invalid percentages. Never clamp the values,
 normalize them using a peer's duration, or accept a report by dropping a metric.
 
+#### Kernel replay on two B200s
+
+If NCU reports `Failed to save memory for replay`, it could not take the
+[memory snapshot](https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html#kernel-replay)
+needed for multiple passes. In a two-B200 pipeline test, the first send/receive
+kernel failed on both ranks with NVLink SHARP (NVLS) available. Disabling NVLS
+let both ranks complete all nine passes with the same five metrics.
+
+The command below sets [`NCCL_NVLS_ENABLE=0`](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html#nccl-nvls-enable)
+only for this capture. It can change how NCCL runs collectives. Omit
+`--disable-nvls` to inherit your usual settings. If you need those settings and
+the snapshot fails, use application replay. The `nccl_nvls` field in
+`receipt.json` records the flag and the environment passed to the workers.
+A null value means the variable was unset. Check NCCL logs to see which
+channels NCCL actually created.
+
 From a clean checkout's `code/` directory, use the Python environment for the
 workload and set `NCU` to the absolute path of a recognized 2026.2.1, 2026.3.1 or 2026.4.0
 executable. Choose unused loopback ports and a new output directory for each
@@ -217,7 +233,7 @@ CUDA_VISIBLE_DEVICES=0,1 PYTHONPATH="$PWD" \
 python -m core.profiling.ncu_torchrun_capture \
   --label pipeline-nccl --repo-root .. --source "$(git rev-parse HEAD)" \
   --output-dir /tmp/pipeline-nccl-attempt-01 --ncu "$NCU" \
-  --tcp-port 29601 --timeout-seconds 180 --all-matching-kernels \
+  --tcp-port 29601 --timeout-seconds 180 --disable-nvls \
   --nvtx-include 'NCCL@ncclGroupEnd/' --nvtx-include 'NCCL@ncclAllReduce/' \
   -- python -m torch.distributed.run --nproc_per_node 2 --nnodes 1 \
   --rdzv_backend c10d --rdzv_endpoint 127.0.0.1:29600 --max_restarts 0 \
@@ -225,16 +241,17 @@ python -m core.profiling.ncu_torchrun_capture \
   --aisp-target-module core.harness.benchmark_worker \
   --aisp-expected-torch-seed 42 --aisp-expected-cuda-seed 42 \
   --module ch04.baseline_pipeline_parallel --callable main \
-  -- --iters 3 --warmup 5 --seed 42
+  -- --iters 1 --warmup 0 --seed 42 --batch-size 2 --micro-batches 2 \
+  --seq-length 32 --hidden-size 128 --num-layers 2
 ```
 
-The example uses the default kernel replay. Add `--replay-mode range` to collect
-range-level metrics for every selected NCCL range. Range replay requires
-`--all-matching-kernels` and does not provide per-kernel attribution.
+This diagnostic profiles the first matching kernel per rank. Add
+`--all-matching-kernels` to collect every match. For range-level metrics,
+replace `--disable-nvls` with `--replay-mode range --all-matching-kernels`.
+Range replay requires `--all-matching-kernels` and does not provide per-kernel attribution.
 
-For kernel replay, omit `--all-matching-kernels` for a faster diagnostic of the
-first matching kernel per rank. The selected ranges must be observed in the
-workload's trace. Globally matching launch ordinals are unsafe for asymmetric
+The selected ranges must be observed in the workload's trace. Globally
+matching launch ordinals are unsafe for asymmetric
 pipeline stages. Neither replay mode captures non-NCCL compute or changes the
 default benchmark profiler.
 

@@ -113,6 +113,10 @@ Keep the inner edit loop fast and gate deeper profiling deliberately so `ncu` ke
 For multi-rank NCCL or distributed captures that deadlock under default NCU process-tree
 replay, follow the rank-local TCP workflow in `docs/tooling-and-profiling.md` and
 `core/profiling/ncu_torchrun_capture.py`.
+If kernel replay reports `Failed to save memory for replay` on two B200s,
+try `--disable-nvls` in a fresh output directory and check `nccl_nvls` in the
+receipt. This changes the available NCCL algorithms for that capture. Use
+application replay when measuring the original NVLS configuration.
 
 ## Evidence rules
 

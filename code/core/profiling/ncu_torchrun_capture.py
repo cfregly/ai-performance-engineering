@@ -173,6 +173,7 @@ class NcuTorchrunCapturePlan:
     expected_kernel_counts: tuple[int, int] | None = None
     report_import_timeout_seconds: float = 60.0
     kernel_window: tuple[int, int] | None = None
+    disable_nvls: bool = False
 
     @property
     def is_rank_application(self) -> bool:
@@ -374,6 +375,7 @@ class NcuTorchrunCaptureResult:
     receipt_path: Path
     stdout_path: Path
     stderr_path: Path
+    diagnostic: str | None = None
 
 
 @dataclass(frozen=True)
@@ -499,6 +501,7 @@ def build_capture_plan(
     all_matching_kernels: bool = False,
     kernel_window: tuple[int, int] | None = None,
     replay_mode: str = "kernel",
+    disable_nvls: bool = False,
     target_visible_device: int | None = None,
     kernel_name: str | None = None,
     launch_skip: int | None = None,
@@ -559,6 +562,10 @@ def build_capture_plan(
         )
     if type(replay_mode) is not str or replay_mode not in {"application", "kernel", "range"}:
         raise ValueError("replay_mode must be 'application', 'kernel' or 'range'")
+    if type(disable_nvls) is not bool:
+        raise ValueError("disable_nvls must be a boolean")
+    if disable_nvls and replay_mode != "kernel":
+        raise ValueError("disable_nvls requires kernel replay")
     if type(application_topology) is not str or application_topology not in {
         "parent",
         "rank-tcp",
@@ -922,6 +929,7 @@ def build_capture_plan(
         expected_kernel_counts,
         float(report_import_timeout_seconds),
         kernel_window,
+        disable_nvls,
     )
 
 
@@ -3464,6 +3472,33 @@ def _capture_clock_scope(env: dict[str, str]):
     )
 
 
+def _kernel_replay_diagnostic(
+    plan: NcuTorchrunCapturePlan, env: Mapping[str, str]
+) -> str | None:
+    """Recognize NCU snapshot failures without changing the capture or retrying it."""
+    error = re.compile(
+        rb"==ERROR==\s+(?:\[Comm rank \d+\]\s+)?Failed to save memory for replay\b"
+    )
+    for path in (plan.stdout_path, plan.stderr_path):
+        try:
+            if path.is_symlink() or not path.is_file():
+                continue
+            with path.open("rb") as stream:
+                if not any(error.match(line) for line in stream):
+                    continue
+        except OSError:
+            # A missing log must not prevent the final failure receipt.
+            continue
+        hint = "NCU could not save memory for kernel replay. "
+        if env.get("NCCL_NVLS_ENABLE") != "0":
+            hint += (
+                "For a diagnostic capture, retry with --disable-nvls in a new "
+                "output directory. This can change NCCL collective selection. "
+            )
+        return hint + "Use application replay to preserve the current NCCL settings."
+    return None
+
+
 @unwind_on_process_termination()
 def run_capture(
     plan: NcuTorchrunCapturePlan, *, environment: Mapping[str, str] | None = None
@@ -3471,7 +3506,15 @@ def run_capture(
     """Execute a plan, drain its owned process group, and retain a receipt."""
 
     env = dict(os.environ if environment is None else environment)
+    if plan.disable_nvls:
+        env["NCCL_NVLS_ENABLE"] = "0"
     preflight = _preflight(plan, env)
+    if plan.replay_mode == "kernel":
+        nvls = env.get("NCCL_NVLS_ENABLE")
+        preflight["nccl_nvls"] = {
+            "disabled_by_request": plan.disable_nvls,
+            "NCCL_NVLS_ENABLE": nvls if nvls in (None, "0", "1", "2") else "other",
+        }
     result = None
     try:
         with _capture_clock_scope(env):
@@ -3937,6 +3980,11 @@ def _run_clock_owned_capture(
                 receipt["target_rank_window_rows_validated"] = (
                     target_report_validated
                 )
+    diagnostic = None
+    if plan.replay_mode == "kernel" and process.returncode and not timed_out:
+        diagnostic = _kernel_replay_diagnostic(plan, env)
+        if diagnostic:
+            receipt["kernel_replay_diagnostic"] = diagnostic
     _write_json(plan.receipt_path, receipt)
     return NcuTorchrunCaptureResult(
         status,
@@ -3945,6 +3993,7 @@ def _run_clock_owned_capture(
         plan.receipt_path,
         plan.stdout_path,
         plan.stderr_path,
+        diagnostic,
     )
 
 
@@ -3964,6 +4013,14 @@ def _args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument("--tcp-port", type=int)
     parser.add_argument("--timeout-seconds", required=True, type=float)
     parser.add_argument("--all-matching-kernels", action="store_true")
+    parser.add_argument(
+        "--disable-nvls",
+        action="store_true",
+        help=(
+            "Set NCCL_NVLS_ENABLE=0 only for this kernel replay capture. "
+            "Disabling NVLink SHARP can change NCCL collective selection."
+        ),
+    )
     parser.add_argument(
         "--kernel-window",
         nargs=2,
@@ -4032,6 +4089,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 tuple(args.kernel_window) if args.kernel_window is not None else None
             ),
             replay_mode=args.replay_mode,
+            disable_nvls=args.disable_nvls,
             target_visible_device=args.target_visible_device,
             kernel_name=args.kernel_name,
             launch_skip=args.launch_skip,
@@ -4061,6 +4119,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             sort_keys=True,
         )
     )
+    if result.diagnostic:
+        print(result.diagnostic, file=sys.stderr)
     return 0 if result.status == "CAPTURE_ARTIFACTS_PRESENT" else 1
 
 
