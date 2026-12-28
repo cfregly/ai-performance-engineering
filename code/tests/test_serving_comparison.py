@@ -19,6 +19,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from core.analysis.serving_trace import summarize
 from labs.serving_comparison import lifecycle as serving_lifecycle
 from labs.serving_comparison import protocol as serving_protocol
 from labs.serving_comparison.lifecycle import _terminate_process
@@ -164,6 +165,12 @@ class Handler(BaseHTTPRequestHandler):
                     "finish_reason": "length",
                 }]},
             ])
+        events[0]["usage"] = {
+            "prompt_tokens": len(prompt),
+            "prompt_tokens_details": {"cached_tokens": 1},
+            "completion_tokens": len(events[0]["choices"][0]["token_ids"]),
+            "total_tokens": len(prompt) + len(events[0]["choices"][0]["token_ids"]),
+        }
         events.append({
             "choices": [],
             "usage": {
@@ -510,6 +517,11 @@ def test_multi_token_sse_event_rejects_per_token_latency_claim(tmp_path: Path) -
     assert request["max_token_ids_per_sse_event"] == 2
     assert request["token_timing_scope"] == "observed_chunk_event_only"
     assert request["tpot_s"] is None
+    assert request["usage"]["cached_prompt_tokens"] == 1
+    original = result["iterations"][0]["serving_trace"]
+    replayed = summarize(json.loads(json.dumps(original["requests"])), **original["slos"])
+    assert replayed == original
+    assert replayed["goodput_requests_per_second"] == 0
     assert any("TPOT and ITL are unmeasured" in reason for reason in result["rejections"])
 
 
@@ -1199,3 +1211,38 @@ def test_shipped_engine_profile_and_launch_digests_are_valid() -> None:
     cancelled = next(row for row in trace if row["expected_status"] == "cancelled")
     assert cancelled["cancel_after_ms"] == 2500
     assert cancelled["max_tokens"] == 2048
+
+@pytest.mark.parametrize("value", [None, 0, 2])
+def test_cached_prompt_usage_distinguishes_absence_from_zero(value):
+    usage = {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3}
+    assert serving_protocol._usage({"usage": usage}) == usage
+    for details in (None, {}, {"cached_tokens": value}):
+        parsed = serving_protocol._usage({"usage": usage | {"prompt_tokens_details": details}})
+        expected = value if details else None
+        assert parsed.get("cached_prompt_tokens") == expected
+
+
+@pytest.mark.parametrize(
+    "details",
+    [[], {"cached_tokens": True}, {"cached_tokens": -1}, {"cached_tokens": 3}, {"cached_tokens": 0.5}],
+)
+def test_cached_prompt_usage_rejects_invalid_counts(details):
+    usage = {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3}
+    with pytest.raises(ConfigError):
+        serving_protocol._usage({"usage": usage | {"prompt_tokens_details": details}})
+
+
+def test_stream_usage_preserves_reported_cache_count_and_rejects_conflicts():
+    totals = {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4}
+    first = serving_protocol._usage(
+        {"usage": totals | {"prompt_tokens_details": {"cached_tokens": 0}}}
+    )
+    later = {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+    assert serving_protocol._usage({"usage": later}, first) == later | {"cached_prompt_tokens": 0}
+    with pytest.raises(ConfigError, match="cached"):
+        serving_protocol._usage(
+            {"usage": later | {"prompt_tokens_details": {"cached_tokens": 1}}}, first
+        )
+
+    with pytest.raises(ConfigError, match="prompt_tokens changed"):
+        serving_protocol._usage({"usage": later | {"prompt_tokens": 4, "total_tokens": 6}}, first)

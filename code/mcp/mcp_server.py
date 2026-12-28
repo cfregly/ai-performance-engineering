@@ -11331,6 +11331,7 @@ def tool_tools_trace_replay(params: Dict[str, Any]) -> Dict[str, Any]:
     "Run a diagnostic tool or analyze retained evidence through the same aisp CLI. "
     "Use args=['--help'] to inspect its contract. Network and fabric collection needs the declared host capabilities. "
     "Serving replay and transport tests generate load only when explicitly requested by their arguments. "
+    "For serving-trace, pass --summary-only to keep request rows local. Add --graded for supplied grades and USD charges. "
     "serving-prepare-runtime writes a new isolated SGLang package and leaves the installed package unchanged. "
     "Diagnostic results are not canonical benchmark speedup evidence.",
     {
@@ -11354,6 +11355,8 @@ def tool_tools_diagnostics(params: Dict[str, Any]) -> Dict[str, Any]:
     args = params.get("args", ["--help"])
     if not isinstance(args, list) or not all(isinstance(value, str) for value in args):
         return make_error("args must be a list of strings", include_context, context_level)
+    if name == "serving-trace" and not {"--help", "-h", "--summary-only"}.intersection(args):
+        return make_error("serving-trace requires --summary-only over MCP", include_context, context_level)
     timeout = params.get("timeout_seconds", 300)
     if isinstance(timeout, bool) or not isinstance(timeout, int) or not 1 <= timeout <= 86400:
         return make_error("timeout_seconds must be an integer from 1 through 86400", include_context, context_level)

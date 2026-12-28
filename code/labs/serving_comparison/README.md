@@ -61,6 +61,10 @@ Every measured request uses `POST /v1/completions` with deterministic sampling, 
 
 Token timestamps mean client-observed SSE event times. Text chunks are never split into invented tokens. If one event contains several explicit token ids, those ids retain the same chunk timestamp and the run rejects TPOT and ITL conclusions. TTFT and request completion evidence remain visible.
 
+The [offline trace analyzer](../../core/analysis/serving_trace.md) also honors that grouping when you export the `serving_trace.requests` rows from one iteration. When the engine reports `usage.prompt_tokens_details.cached_tokens`, the lab records it as `usage.cached_prompt_tokens`. A later usage event for the same prompt may omit that field. The lab keeps the reported count, including zero, and rejects conflicting counts. If no event reports it, the count stays unknown.
+
+Treat this as engine-reported usage. [vLLM's counter](https://github.com/vllm-project/vllm/blob/568afb3a13806beb53bb2e6bd518269357b237c0/vllm/v1/metrics/stats.py#L278-L291) can include external KV transfers, and [SGLang](https://github.com/sgl-project/sglang/blob/94602c9c2b7cbdb8efd5c52802dac6a1c180089e/python/sglang/srt/entrypoints/openai/usage_processor.py#L12-L15) can omit zero counts. Keep the independent transfer checks below. This count alone cannot establish prefix reuse or cost savings.
+
 The request trace is JSONL. Each row uses `serving-comparison.request-trace.v1` and includes:
 
 - `request_id`

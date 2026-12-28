@@ -263,30 +263,12 @@ def _serving_summary(
         max_tpot_s=max_tpot_s,
         max_itl_s=max_itl_s,
     )
-    observations = {item.request_id: item for item in replay.observations}
-    timing_rejections: list[str] = []
-    for row in summary["requests"]:
-        observation = observations[row["request_id"]]
-        maximum = max(
-            (int(event.get("token_id_count", 0)) for event in observation.events), default=0
-        )
-        row["max_token_ids_per_sse_event"] = maximum
-        if maximum <= 1:
-            row["token_timing_scope"] = "observed_per_token_event"
-            continue
-        row["token_timing_scope"] = "observed_chunk_event_only"
-        row["tpot_s"] = None
-        row["max_itl_s"] = None
-        row["meets_slo"] = False
-        timing_rejections.append(
-            f"{row['request_id']}: an SSE event contained {maximum} token ids, so TPOT and ITL are unmeasured"
-        )
-    if timing_rejections:
-        good = [row for row in summary["requests"] if row["meets_slo"]]
-        elapsed = summary["observation_seconds"]
-        summary["slo_attainment_fraction"] = len(good) / len(summary["requests"])
-        summary["goodput_requests_per_second"] = len(good) / elapsed
-        summary["goodput_tokens_per_second"] = sum(row["emitted_tokens"] for row in good) / elapsed
+    timing_rejections = [
+        f"{row['request_id']}: an SSE event contained {row['max_token_ids_per_sse_event']} "
+        "token ids, so TPOT and ITL are unmeasured"
+        for row in summary["requests"]
+        if row["token_timing_scope"] == "observed_chunk_event_only"
+    ]
     return summary, timing_rejections
 
 

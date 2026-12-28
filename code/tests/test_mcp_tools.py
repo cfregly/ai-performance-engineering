@@ -856,6 +856,7 @@ def test_gpu_bandwidth_reports_missing_cuda_through_mcp_dispatch(
             ("export csv here", "export_csv"),
             ("network status ib", "system_network"),
             ("path mtu and tcp window diagnosis", "tools_diagnostics"),
+            ("serving trace cost per correct answer", "tools_diagnostics"),
             ("topology matrix", "gpu_topology_matrix"),
             ("cloud cost estimate", "cost_estimate"),
             ("llm status", "ai_status"),

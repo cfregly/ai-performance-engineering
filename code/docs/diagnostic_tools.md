@@ -15,6 +15,7 @@ checks and the remaining hardware qualification.
 | How do grouped P2P calls, overlap, and registered buffers change one fixed numerical workload? | `aisp tools multi-gpu-communication` | [MPI, NCCL, and NVSHMEM lab](../labs/multi_gpu_communication/README.md) |
 | How do GPU-issued NVSHMEM puts, notifications, waits, and buffer reuse work together? | `aisp tools nvshmem-device` | [NVSHMEM device lab](../labs/nvshmem_device/README.md) |
 | Which engine and serving architecture meets the workload's latency objectives? | `aisp tools serving-compare` | [Serving comparison](../labs/serving_comparison/README.md) |
+| How many correct answers met the latency targets and what did each cost? | `aisp tools serving-trace` | [Request accounting](../core/analysis/serving_trace.md) |
 | How do I expose the supported SGLang build's native failure counters before its first failure? | `aisp tools serving-prepare-runtime` | [Runtime preparation](../labs/serving_comparison/README.md#prepare-sglang-failure-counters) |
 | Does a workload symptom coincide with fabric evidence? | `aisp tools cross-layer-diagnose` | [Cross-layer diagnosis](../core/analysis/cross_layer_diagnosis.md) |
 
@@ -28,6 +29,7 @@ python -m cli.aisp tools collective-diagnose -- --help
 python -m cli.aisp tools multi-gpu-communication -- --help
 python -m cli.aisp tools nvshmem-device -- --help
 python -m cli.aisp tools serving-compare -- --help
+python -m cli.aisp tools serving-trace -- --help
 python -m cli.aisp tools serving-prepare-runtime -- --help
 python -m cli.aisp tools cross-layer-diagnose -- --help
 ```

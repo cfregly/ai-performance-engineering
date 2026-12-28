@@ -25,6 +25,10 @@ unified Python engine (`code/core/engine.py`) share a single contract:
 - From `code/`, run `python -m mcp.mcp_server --list`. Check that each name in
   `mcp_server.TOOLS` appears once and the displayed count matches the registry.
   Avoid hard-coded tool counts in tests and documentation.
+- Use `tools_diagnostics` with `tool="serving-trace"` and `--summary-only` for
+  [offline serving traces](../../../code/core/analysis/serving_trace.md). Preserve explicit
+  stream grouping. Add `--graded` only for independently graded completions.
+  Missing charges leave prices unknown. Never infer savings from cached tokens.
 - When updating `core/profile_insights.py` or automated `profile_evaluation` wiring in
   `core/harness/run_benchmarks.py`, verify both the per-variant profiling path and the
   best-only profiling path attach `profile_evaluation`, and guard
