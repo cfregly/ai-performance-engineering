@@ -505,12 +505,22 @@ MCP exposes the same registry through `tools_diagnostics`:
 ```
 
 `tool` is one of `network-diagnose`, `fabric-diagnose`, `transport-diagnose`,
-`collective-diagnose`, `serving-compare`, `serving-prepare-runtime` or
+`collective-diagnose`, `serving-compare`, `serving-trace`, `serving-prepare-runtime` or
 `cross-layer-diagnose`. `args` is an
 argument vector, defaulting to `--help`. The timeout defaults to 300 seconds and
 must be between 1 and 86400 seconds. Results include the command, exit code,
 stdout, stderr and timeout state. Paths are local to the MCP server. Unsupported
 hardware and missing measurements are not successful benchmark results.
+
+[Serving trace analysis](../core/analysis/serving_trace.md) reads request
+timestamps offline. MCP requires `--summary-only` to keep request rows local.
+Add `--graded` to use matching grader IDs, answer verdicts and recorded charges.
+The CLI also supports per-request output. In Python use
+`core.analysis.serving_trace.summarize(records, max_ttft_s=0.25, max_tpot_s=0.05, graded=True)`.
+
+```json
+{"tool":"serving-trace","args":["--trace","graded.jsonl","--ttft-ms","250","--tpot-ms","50","--graded","--summary-only"]}
+```
 
 `serving-prepare-runtime` takes `--package-dir` and `--output-dir`. It copies the
 supported SGLang package into a new directory and initializes its native P/D

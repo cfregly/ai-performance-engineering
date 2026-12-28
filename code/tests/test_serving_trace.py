@@ -152,3 +152,136 @@ def test_real_cli_roundtrip_and_registration(tmp_path):
     report = json.loads(output.read_text())
     assert report["slo_attainment_fraction"] == 0.25
     assert report["total_requests"] == 4
+
+
+def graded_trace():
+    rows = trace()
+    for row, charge in zip(rows, (0.10, 0.20, 0.03, 0.07), strict=True):
+        row["charged_usd"] = charge
+        if row["status"] == "completed":
+            row.update(grader_id="exact-v1", answer_correct=row["request_id"] == "fast")
+    return rows
+
+
+def graded_report(rows):
+    return summarize(rows, max_ttft_s=0.25, max_tpot_s=0.5, max_itl_s=0.25, graded=True)
+
+
+def test_grades_intersect_with_slo_and_include_all_attempt_costs():
+    rows = graded_trace()
+    assert "graded" not in summarize(rows, max_ttft_s=0.25, max_tpot_s=0.5)
+    report = graded_report(rows)
+    assert report["graded"] == {
+        "grader_id": "exact-v1",
+        "correct_requests": 1,
+        "correct_slo_requests": 1,
+        "correct_goodput_requests_per_second": 1.0,
+        "missing_charges": 0,
+        "total_charged_usd": 0.4,
+        "usd_per_correct_answer": 0.4,
+        "usd_per_correct_slo_answer": 0.4,
+    }
+    rows[0]["answer_correct"], rows[1]["answer_correct"] = False, True
+    stalled = graded_report(rows)
+    assert stalled["slo_attainment_fraction"] == report["slo_attainment_fraction"]
+    assert stalled["graded"]["usd_per_correct_answer"] == 0.4
+    assert stalled["graded"]["correct_goodput_requests_per_second"] == 0
+    assert stalled["graded"]["usd_per_correct_slo_answer"] is None
+    rows[1]["answer_correct"] = False
+    assert graded_report(rows)["graded"]["usd_per_correct_answer"] is None
+
+
+def test_missing_and_explicit_zero_charges_are_distinct():
+    rows = graded_trace()
+    for row in rows:
+        row["charged_usd"] = 0
+    assert graded_report(rows)["graded"]["usd_per_correct_answer"] == 0
+    del rows[2]["charged_usd"]
+    rows[3]["charged_usd"] = None
+    summary = graded_report(rows)["graded"]
+    assert summary["missing_charges"] == 2
+    assert summary["total_charged_usd"] is None
+    assert summary["usd_per_correct_answer"] is None
+    assert summary["usd_per_correct_slo_answer"] is None
+    assert summary["correct_slo_requests"] == 1
+
+
+@pytest.mark.parametrize(
+    ("index", "change"),
+    [
+        (0, {"answer_correct": 1}),
+        (1, {"answer_correct": None}),
+        (0, {"grader_id": " "}),
+        (1, {"grader_id": "other-v1"}),
+        (2, {"answer_correct": True}),
+        (3, {"charged_usd": True}),
+        (2, {"charged_usd": -0.01}),
+        (1, {"charged_usd": float("inf")}),
+        (0, {"charged_usd": "0"}),
+    ],
+)
+def test_graded_report_rejects_ambiguous_evidence(index, change):
+    rows = graded_trace()
+    rows[index].update(change)
+    with pytest.raises(ValueError):
+        graded_report(rows)
+
+
+@pytest.mark.parametrize("marker", [
+    {"max_token_ids_per_sse_event": 2},
+    {"token_timing_scope": "observed_chunk_event_only"},
+])
+def test_grouped_tokens_retain_ttft_and_cost_but_cannot_earn_goodput(marker):
+    row = graded_trace()[0] | marker
+    row.update(token_timestamps_s=[0.125, 0.125], meets_slo=True, tpot_s=0, max_itl_s=0)
+    report = graded_report([row])
+    request = report["requests"][0]
+    assert request["ttft_s"] == 0.125
+    assert request["tpot_s"] is request["max_itl_s"] is None
+    assert not request["meets_slo"]
+    assert report["emitted_tokens_per_second"] == 4
+    assert report["goodput_requests_per_second"] == report["goodput_tokens_per_second"] == 0
+    assert report["graded"]["usd_per_correct_answer"] == 0.1
+    assert report["graded"]["usd_per_correct_slo_answer"] is None
+
+
+def test_equal_timestamps_without_grouping_evidence_remain_eligible():
+    row = trace()[0] | {"token_timestamps_s": [0.125, 0.125]}
+    report = summarize([row], max_ttft_s=0.25, max_tpot_s=0)
+    assert report["requests"][0]["meets_slo"]
+
+
+@pytest.mark.parametrize("change", [
+    {"max_token_ids_per_sse_event": True},
+    {"max_token_ids_per_sse_event": 0},
+    {"max_token_ids_per_sse_event": 4},
+    {"token_timing_scope": "unknown"},
+    {"token_timing_scope": "observed_per_token_event", "max_token_ids_per_sse_event": 2},
+    {"token_timing_scope": "observed_chunk_event_only", "max_token_ids_per_sse_event": 1},
+])
+def test_invalid_timing_metadata_fails(change):
+    with pytest.raises(ValueError):
+        summarize([trace()[0] | change], max_ttft_s=1, max_tpot_s=1)
+
+
+def test_graded_cli_retains_source_and_can_hide_rows(tmp_path, capsys):
+    source = tmp_path / "requests.jsonl"
+    source.write_text("\n".join(json.dumps(row) for row in graded_trace()))
+    args = ["--trace", str(source), "--ttft-ms", "250", "--tpot-ms", "500", "--graded"]
+    assert main([*args, "--summary-only"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert "requests" not in report
+    assert report["graded"]["usd_per_correct_slo_answer"] == 0.4
+    original = source.read_bytes()
+    with pytest.raises(SystemExit):
+        main([*args, "--output", str(source)])
+    assert source.read_bytes() == original
+    with pytest.raises(SystemExit):
+        main([*args, "--summary-only", "--output", str(tmp_path / "unexpected")])
+
+
+def test_no_completed_requests_cannot_produce_a_unit_price():
+    report = graded_report(graded_trace()[2:])["graded"]
+    assert report["correct_requests"] == report["correct_slo_requests"] == 0
+    assert report["total_charged_usd"] == 0.10
+    assert report["usd_per_correct_answer"] is report["usd_per_correct_slo_answer"] is None

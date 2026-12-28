@@ -95,7 +95,7 @@ TOOLS: Dict[str, ToolSpec] = {
     "serving-trace": ToolSpec(
         name="serving-trace",
         script_path=REPO_ROOT / "core" / "analysis" / "serving_trace.py",
-        description="Compute TTFT, TPOT, token gaps and SLO goodput from request timestamp JSONL.",
+        description="Compute latency and SLO goodput from JSONL. Use --graded for cost per correct answer.",
         module_name="core.analysis.serving_trace",
     ),
     "trace-replay": ToolSpec(
@@ -300,7 +300,7 @@ TOOLS: Dict[str, ToolSpec] = {
 # Shared with the MCP surface so the diagnostic tool allowlist cannot drift.
 DIAGNOSTIC_TOOLS = (
     "network-diagnose", "fabric-diagnose", "transport-diagnose",
-    "collective-diagnose", "serving-compare", "serving-prepare-runtime", "cross-layer-diagnose",
+    "collective-diagnose", "serving-compare", "serving-trace", "serving-prepare-runtime", "cross-layer-diagnose",
 )
 
 

@@ -10,7 +10,7 @@ from core.llm import get_llm_status, llm_call
 DEFAULT_SUGGEST_RULES: List[Dict[str, Any]] = [
     {
         "tool": "tools_diagnostics",
-        "keywords": ["tcp window", "path mtu", "bandwidth delay", "pfc", "ecn", "collective diagnosis", "serving comparison", "cross-layer diagnosis"],
+        "keywords": ["tcp window", "path mtu", "bandwidth delay", "pfc", "ecn", "collective diagnosis", "serving comparison", "serving trace", "cost per correct answer", "cross-layer diagnosis"],
         "reason": "Run network, fabric, collective or serving diagnostics with retained evidence",
     },
     {

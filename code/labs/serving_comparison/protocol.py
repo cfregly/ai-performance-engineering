@@ -52,6 +52,10 @@ class RequestObservation:
         return {
             "request_id": self.request_id,
             "arrival_s": self.scheduled_arrival_s,
+            "max_token_ids_per_sse_event": max(
+                (event.get("token_id_count", 0) for event in self.events), default=0
+            ),
+            "usage": self.usage,
             "token_timestamps_s": list(self.token_timestamps_s),
             "finish_s": self.finish_s,
             "status": self.status,
@@ -128,7 +132,9 @@ def _extract_prompt_token_ids(document: dict[str, Any], choice: dict[str, Any]) 
     return raw
 
 
-def _usage(document: dict[str, Any]) -> dict[str, int] | None:
+def _usage(
+    document: dict[str, Any], previous: dict[str, int] | None = None
+) -> dict[str, int] | None:
     raw = document.get("usage")
     if raw is None:
         return None
@@ -137,7 +143,24 @@ def _usage(document: dict[str, Any]) -> dict[str, int] | None:
     required = ("prompt_tokens", "completion_tokens", "total_tokens")
     if any(type(raw.get(key)) is not int or raw[key] < 0 for key in required):
         raise ConfigError("stream usage token counts must be nonnegative integers")
-    return {key: raw[key] for key in required}
+    counts = {key: raw[key] for key in required}
+    details = raw.get("prompt_tokens_details")
+    if details is not None:
+        if not isinstance(details, dict):
+            raise ConfigError("stream prompt_tokens_details must be an object")
+        cached = details.get("cached_tokens")
+        if cached is not None:
+            if type(cached) is not int or not 0 <= cached <= counts["prompt_tokens"]:
+                raise ConfigError("stream cached_tokens must be an integer between zero and prompt_tokens")
+            counts["cached_prompt_tokens"] = cached
+    # A final usage-only event can omit details sent earlier for the same prompt.
+    if previous and "cached_prompt_tokens" in previous:
+        if previous["prompt_tokens"] != counts["prompt_tokens"]:
+            raise ConfigError("prompt_tokens changed after cached_tokens was reported")
+        cached = counts.setdefault("cached_prompt_tokens", previous["cached_prompt_tokens"])
+        if cached != previous["cached_prompt_tokens"]:
+            raise ConfigError("stream changed cached_tokens between events")
+    return counts
 
 
 async def _stream_one(
@@ -254,7 +277,7 @@ async def _stream_one(
                     if raw_choice.get("finish_reason") is not None:
                         finish_reason = str(raw_choice["finish_reason"])
                         progress["finish_reason"] = finish_reason
-                event_usage = _usage(document)
+                event_usage = _usage(document, usage)
                 if event_usage is not None:
                     usage = event_usage
                     progress["usage"] = usage

@@ -60,3 +60,28 @@ def test_fabric_eval_attaches_only_matching_run_and_keeps_unknown_unknown(tmp_pa
     path.write_text(json.dumps({"run_id": "other", "signals": [signal]}))
     with pytest.raises(ValueError, match="run ID"):
         load_timed_diagnostic_evidence("example", tmp_path)
+
+
+def test_serving_trace_mcp_returns_aggregates_only(tmp_path):
+    from mcp.mcp_server import tool_tools_diagnostics
+
+    source = tmp_path / "requests.jsonl"
+    source.write_text(json.dumps({
+        "request_id": "private-example-row", "arrival_s": 0, "finish_s": 1,
+        "token_timestamps_s": [0.1], "status": "completed",
+        "answer_correct": True, "grader_id": "exact-v1", "charged_usd": 0.05,
+    }))
+    args = ["--trace", str(source), "--ttft-ms", "200", "--tpot-ms", "50", "--graded"]
+    params = {"tool": "serving-trace", "args": args}
+    assert "error" in tool_tools_diagnostics(params)
+    result = tool_tools_diagnostics(params | {"args": [*args, "--summary-only"]})
+    assert result["returncode"] == 0, result
+    assert "private-example-row" not in result["stdout"]
+    assert json.loads(result["stdout"])["graded"]["usd_per_correct_answer"] == 0.05
+    source.write_text(json.dumps({
+        "request_id": "private-example-row", "status": "invalid",
+    }))
+    rejected = tool_tools_diagnostics(params | {"args": [*args, "--summary-only"]})
+    assert rejected["returncode"] != 0
+    assert "invalid status" in rejected["error"]
+    assert "private-example-row" not in json.dumps(rejected)
